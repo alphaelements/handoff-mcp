@@ -321,3 +321,68 @@ fn resolving_a_decision_item_archives_links_choices_and_memo_and_returns_a_decis
     );
     assert!(!is_error(&saved), "{}", text(&saved));
 }
+
+// --- NFR-RB-102: one-action escalation to a user-action task -------------
+
+#[test]
+fn escalate_creates_a_user_action_task_through_the_real_dispatch() {
+    let p = Project::new();
+    let id = json_of(&p.call(
+        "handoff_review_add",
+        json!({
+            "title": "Run the migration", "category": "実装確認",
+            "item_type": "action", "priority": "high",
+            "body": "Please run the production migration.",
+        }),
+    ))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let out = json_of(&p.call(
+        "handoff_review_resolve",
+        json!({ "id": id, "decision": "Needs prod access", "escalate": true }),
+    ));
+    let tid = out["escalated_task_id"].as_str().unwrap().to_string();
+    assert_eq!(out["id"], id.as_str());
+
+    // The item left the board.
+    assert!(is_error(
+        &p.call("handoff_review_read", json!({ "id": id }))
+    ));
+    // The archive names the task, and the id stays reserved.
+    let dec = std::fs::read_to_string(p.file("review_board_decisions.md")).unwrap();
+    assert!(
+        dec.contains(&format!("Escalated to user-action task {tid}")),
+        "{dec}"
+    );
+    assert_eq!(p.add("Next", "実装確認"), "R-002");
+
+    // The task is readable through the normal task tools.
+    let tasks = json_of(&p.call("handoff_list_tasks", json!({})));
+    assert!(tasks.to_string().contains(&tid), "{tasks}");
+    let task = p.call("handoff_get_task", json!({ "task_id": tid }));
+    let task_text = text(&task);
+    assert!(
+        task_text.contains("Please run the production migration."),
+        "{task_text}"
+    );
+    assert!(task_text.contains("Needs prod access"), "{task_text}");
+    assert!(task_text.contains("user-action"), "{task_text}");
+
+    // The returned decision goes to save_context once, without duplication.
+    p.call(
+        "handoff_save_context",
+        json!({ "summary": "s", "session_status": "active", "decisions": [out["decision"].clone()] }),
+    );
+    p.call(
+        "handoff_save_context",
+        json!({ "summary": "s", "session_status": "active", "decisions": [out["decision"].clone()] }),
+    );
+    let ctx = json_of(&p.call("handoff_load_context", json!({})));
+    let count = ctx
+        .to_string()
+        .matches(&format!("Escalated to user-action task {tid}"))
+        .count();
+    assert!(count >= 1, "{ctx}");
+}

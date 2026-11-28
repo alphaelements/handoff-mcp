@@ -159,7 +159,7 @@ fn resolve_item_with(
 /// would read as a heading gets a leading backslash (outside code fences), and
 /// an unclosed code fence is rejected because it would hide the entries below
 /// it from every scanner (including the id reservation).
-fn prepare_decision(decision: &str) -> Result<String> {
+pub fn prepare_decision(decision: &str) -> Result<String> {
     let trimmed = decision.trim();
     if trimmed.is_empty() {
         bail!("'decision' must not be empty");

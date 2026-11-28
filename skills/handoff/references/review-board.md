@@ -82,3 +82,26 @@ trailing entries are dropped and `review_board.truncated` is `true`.
 item (for example a session-loop that applies decisions) cannot rely on the
 compact list: call `handoff_review_list(status_filter: "answered")` and
 `handoff_review_read` per item, or `handoff_load_context(task_tree: "full")`.
+
+## Reflecting answered items
+
+At session start (after the session is active), when `review_board.answered_items`
+is non-empty, process the answers. The compact list holds at most 3 items; when
+`answered_count` is larger, fetch all with
+`handoff_review_list(status_filter: "answered")` and `handoff_review_read` per item.
+Route by `item_type`:
+
+- `decision`: apply the selected choice (and memo) to its target with
+  `handoff_update_task` (notes/status), `handoff_doc_update_section`, or
+  `handoff_update_config`.
+- `confirmation`: OK, proceed; NG, create a rework task quoting the memo.
+- `action`: record the completion in the linked task's notes.
+- An auto-synced Task Review item (`task_id`, no `item_type`, no selected
+  choices) follows the task status; leave it alone.
+
+After a successful reflection call `handoff_review_resolve(id, decision)`, pass
+the returned `decision` to `handoff_update_session(add_decision=...)`, and add a
+`context` handoff note with the result. On failure, do NOT call
+`handoff_review_resolve`: the item stays unresolved; record the item id, the
+target and the error as a `caution` handoff note via
+`handoff_update_session(add_handoff_note=...)`.
