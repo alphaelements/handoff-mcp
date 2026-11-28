@@ -473,6 +473,7 @@ fn requirement_change_warnings(
                 "Create a task and link it with handoff_update_task(requirement_ids=[\"{stable_id}\"])."
             )),
             affected_doc_ids: vec![doc_id.to_string()],
+            affected_items: Vec::new(),
         });
     }
     for stable_id in removed {
@@ -497,6 +498,7 @@ fn requirement_change_warnings(
                     .to_string(),
             ),
             affected_doc_ids: vec![doc_id.to_string()],
+            affected_items: Vec::new(),
         });
     }
     out
@@ -852,6 +854,7 @@ fn zero_item_warning(
             prefixes.join(", ")
         )),
         affected_doc_ids: vec![doc.id.clone()],
+        affected_items: Vec::new(),
     })
 }
 
@@ -887,7 +890,82 @@ fn plan_roadmap_warning(doc: &DocMetadata) -> Option<StructuredWarning> {
                 .to_string(),
         ),
         affected_doc_ids: vec![doc.id.clone()],
+        affected_items: Vec::new(),
     })
+}
+
+/// Structured warning code for plan `SubItem`s that lack an `order` or a
+/// `milestone` (FR-PLA-003).
+const CODE_PLAN_ITEM_ATTRS: &str = "DIAG-D004";
+
+/// FR-PLA-003: `DIAG-D004` for a `plan` document whose `SubItem`s (those with
+/// a `stable_id`) have no `order`, or no effective `milestone` (the item's own
+/// or the document-level one). One warning per missing attribute, listing the
+/// `stable_id`s in `affected_items`. Informational only — the save is never
+/// blocked — and never emitted for other `doc_type`s.
+fn plan_item_attribute_warnings(doc: &DocMetadata) -> Vec<StructuredWarning> {
+    if doc.doc_type != "plan" {
+        return Vec::new();
+    }
+    let Some(verification) = &doc.verification else {
+        return Vec::new();
+    };
+    let mut missing_order: Vec<String> = Vec::new();
+    let mut missing_milestone: Vec<String> = Vec::new();
+    for sub in verification.items.iter().flat_map(|i| &i.sub_items) {
+        let Some(stable_id) = &sub.stable_id else {
+            continue;
+        };
+        if sub.plan_order().is_none() {
+            missing_order.push(stable_id.clone());
+        }
+        if sub.effective_milestone(doc).is_none() {
+            missing_milestone.push(stable_id.clone());
+        }
+    }
+    let mut out = Vec::new();
+    if !missing_order.is_empty() {
+        out.push(plan_attr_warning(
+            doc,
+            "order",
+            "- order: 1",
+            "the execution order used by the Roadmap and handoff_auto_schedule",
+            missing_order,
+        ));
+    }
+    if !missing_milestone.is_empty() {
+        out.push(plan_attr_warning(
+            doc,
+            "milestone",
+            "- milestone: <name>",
+            "the milestone the Roadmap files it under (or pass the document-level `milestone` to doc_save)",
+            missing_milestone,
+        ));
+    }
+    out
+}
+
+fn plan_attr_warning(
+    doc: &DocMetadata,
+    attr: &str,
+    example_line: &str,
+    purpose: &str,
+    affected_items: Vec<String>,
+) -> StructuredWarning {
+    StructuredWarning {
+        severity: "warning".to_string(),
+        code: CODE_PLAN_ITEM_ATTRS.to_string(),
+        message: format!(
+            "{} plan item(s) have no `{attr}` attribute: {}.",
+            affected_items.len(),
+            affected_items.join(", ")
+        ),
+        fix_hint: Some(format!(
+            "Add `{example_line}` under each listed heading — {purpose}."
+        )),
+        affected_doc_ids: vec![doc.id.clone()],
+        affected_items,
+    }
 }
 
 /// M2-06 (wiki/260-vmodel-m2-design.md §4.11): like [`sync_layer_items_if_needed`]
@@ -1925,6 +2003,7 @@ pub fn handle_doc_save(ctx: &HandlerContext, arguments: &Value) -> Result<String
                 .to_string(),
         ),
         affected_doc_ids: vec![doc.id.clone()],
+        affected_items: Vec::new(),
     });
     // wiki/260 §2.1 (M2-01): per-document profile override. Same
     // empty-string-clears convention as `layer` above.
@@ -2156,6 +2235,11 @@ pub fn handle_doc_save(ctx: &HandlerContext, arguments: &Value) -> Result<String
     let mut response_warnings: Vec<Warning> = warnings.into_iter().map(Warning::from).collect();
     response_warnings.extend(layer_missing_warning.map(Warning::from));
     response_warnings.extend(plan_roadmap_warning(&doc).map(Warning::from));
+    response_warnings.extend(
+        plan_item_attribute_warnings(&doc)
+            .into_iter()
+            .map(Warning::from),
+    );
     response_warnings.extend(requirement_diag.warnings.into_iter().map(Warning::from));
 
     // REQ-PLA-005: `task_ids` is the plan's schedule input, so a changed set
@@ -14050,7 +14134,7 @@ mod unresolved_prefix_hint_tests {
             h.contains("the prefix 'RQ' is not in the allowed list"),
             "{h}"
         );
-        assert!(h.contains("requirement=[REQ,FR,NFR]"), "{h}");
+        assert!(h.contains("requirement=[REQ,FR,NFR,PL]"), "{h}");
         assert!(h.contains("[trace.id_prefixes]"), "{h}");
     }
 
@@ -14090,7 +14174,7 @@ mod unresolved_prefix_hint_tests {
         config.insert("requirement".to_string(), vec!["RQ".to_string()]);
         assert_eq!(hint(&["RQ-VGAP-001"], &config), "");
         let h = hint(&["ZZ-001"], &config);
-        assert!(h.contains("requirement=[REQ,FR,NFR,RQ]"), "{h}");
+        assert!(h.contains("requirement=[REQ,FR,NFR,PL,RQ]"), "{h}");
     }
 }
 
@@ -14675,5 +14759,99 @@ mod requirement_change_diag_tests {
         .expect("layer doc must sync");
         let hint = sync.zero_item_warning.expect("DIAG-D002").fix_hint.unwrap();
         assert!(hint.contains("RB"), "custom prefix must be listed: {hint}");
+    }
+}
+
+#[cfg(test)]
+mod plan_item_attribute_warning_tests {
+    use super::*;
+
+    fn item(id: Option<&str>, order: Option<u32>, milestone: Option<&str>) -> SubItem {
+        SubItem {
+            stable_id: id.map(String::from),
+            tree_order: order,
+            milestone: milestone.map(String::from),
+            ..Default::default()
+        }
+    }
+
+    fn doc(doc_type: &str, doc_milestone: Option<&str>, subs: Vec<SubItem>) -> DocMetadata {
+        let mut d = DocMetadata::new(
+            "doc-1".to_string(),
+            "p".to_string(),
+            "P".to_string(),
+            doc_type.to_string(),
+            "2026-11-29T00:00:00Z".to_string(),
+        );
+        d.milestone = doc_milestone.map(String::from);
+        let vi: VerificationItem = serde_json::from_value(serde_json::json!({
+            "heading": "h", "status": "pending", "sub_items": subs,
+        }))
+        .unwrap();
+        d.verification = Some(Verification {
+            status: "pending".to_string(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            items: vec![vi],
+        });
+        d
+    }
+
+    #[test]
+    fn complete_items_yield_no_warning() {
+        let d = doc("plan", None, vec![item(Some("PL-001"), Some(1), Some("m"))]);
+        assert!(plan_item_attribute_warnings(&d).is_empty());
+    }
+
+    #[test]
+    fn per_parent_order_counts_as_order() {
+        let mut s = item(Some("PL-001"), None, Some("m"));
+        s.tree_order_per_parent.insert("PL-000".to_string(), 3);
+        let d = doc("plan", None, vec![s]);
+        assert!(plan_item_attribute_warnings(&d).is_empty());
+    }
+
+    #[test]
+    fn one_warning_per_missing_attribute_listing_every_item() {
+        let d = doc(
+            "plan",
+            None,
+            vec![
+                item(Some("PL-001"), None, None),
+                item(Some("PL-002"), Some(2), None),
+                item(Some("PL-003"), None, Some("m")),
+            ],
+        );
+        let ws = plan_item_attribute_warnings(&d);
+        assert_eq!(ws.len(), 2);
+        assert!(ws
+            .iter()
+            .all(|w| w.code == "DIAG-D004" && w.severity == "warning"));
+        assert_eq!(ws[0].affected_items, vec!["PL-001", "PL-003"]);
+        assert!(ws[0].message.contains("order"));
+        assert_eq!(ws[1].affected_items, vec!["PL-001", "PL-002"]);
+        assert!(ws[1].message.contains("milestone"));
+        assert!(ws[1].fix_hint.as_deref().unwrap().contains("- milestone:"));
+    }
+
+    #[test]
+    fn document_level_milestone_satisfies_the_milestone_check() {
+        let d = doc("plan", Some("m"), vec![item(Some("PL-001"), Some(1), None)]);
+        assert!(plan_item_attribute_warnings(&d).is_empty());
+    }
+
+    #[test]
+    fn items_without_stable_id_and_non_plan_docs_are_ignored() {
+        let d = doc("plan", None, vec![item(None, None, None)]);
+        assert!(plan_item_attribute_warnings(&d).is_empty());
+        let d = doc("spec", None, vec![item(Some("SPEC-1"), None, None)]);
+        assert!(plan_item_attribute_warnings(&d).is_empty());
+    }
+
+    #[test]
+    fn plan_without_verification_matrix_yields_nothing() {
+        let mut d = doc("plan", None, vec![]);
+        d.verification = None;
+        assert!(plan_item_attribute_warnings(&d).is_empty());
     }
 }

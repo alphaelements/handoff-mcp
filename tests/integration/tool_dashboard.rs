@@ -968,3 +968,71 @@ fn dashboard_roadmap_unreadable_docs_warns_and_falls_back() {
         "expected a roadmap-aware docs warning, got {warnings:?}"
     );
 }
+
+/// FR-PLA-004 / SPEC-PLA-004 + SPEC-PLA-007 through the real server: a plan
+/// saved with `doc_save` drives `item_progress` and the task order of the
+/// roadmap rows, while `progress` stays task-count based.
+#[test]
+fn dashboard_roadmap_plan_mode_has_item_progress_and_orders_tasks() {
+    let scan_dir = setup_scan_dir();
+    init_project(scan_dir.path(), "rm-ip");
+    let pd = scan_dir.path().join("rm-ip").to_string_lossy().to_string();
+    for name in ["m1", "m2"] {
+        ok_call(
+            "handoff_add_milestone",
+            json!({ "project_dir": &pd, "name": name }),
+        );
+    }
+    let body = "# Plan\n\n## Overview\n\nO.\n\n\
+        ## PL-001 Phase 1\n\n- order: 1\n\nA.\n\n\
+        ## PL-002 Phase 2\n\n- order: 2\n\nB.\n\n\
+        ## PL-003 Phase 3\n\n- order: 3\n\nC.\n";
+    ok_call(
+        "handoff_doc_save",
+        json!({ "project_dir": &pd, "slug": "plan", "title": "Plan", "doc_type": "plan",
+                "layer": "requirement", "milestone": "m1", "body": body }),
+    );
+    for (id, stage) in [("PL-001", "tested"), ("PL-002", "implemented")] {
+        ok_call(
+            "handoff_doc_verify",
+            json!({ "project_dir": &pd, "doc_id": "plan", "action": "set_dev_stage",
+                    "sub_item_id": id, "dev_stage": stage }),
+        );
+    }
+    // Created in the opposite order of the plan so ordering is visible.
+    for (title, req) in [("second", "PL-002"), ("none", ""), ("first", "PL-001")] {
+        let mut task = json!({ "title": title, "status": "todo",
+                               "schedule": { "milestone": "m1" } });
+        if !req.is_empty() {
+            task["requirement_ids"] = json!([req]);
+        }
+        ok_call(
+            "handoff_update_task",
+            json!({ "project_dir": &pd, "task": task }),
+        );
+    }
+
+    let proj = dashboard_project(scan_dir.path(), "rm-ip");
+    let roadmap = &proj["roadmap"];
+    assert_eq!(roadmap["source"], "plan_subitems");
+    let rows = roadmap["milestones"].as_array().unwrap();
+    assert_eq!(
+        rows[0]["item_progress"],
+        json!({ "total": 3, "implemented": 2, "tested": 1 })
+    );
+    assert_eq!(
+        rows[1]["item_progress"],
+        json!({ "total": 0, "implemented": 0, "tested": 0 })
+    );
+    assert_eq!(
+        rows[0]["progress"],
+        json!({ "done": 0, "total": 3, "rate": 0.0 })
+    );
+    let titles: Vec<&str> = rows[0]["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles, vec!["first", "second", "none"]);
+}

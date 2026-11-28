@@ -915,6 +915,14 @@ impl SubItem {
     pub fn effective_milestone<'a>(&'a self, doc: &'a DocMetadata) -> Option<&'a str> {
         self.milestone.as_deref().or(doc.milestone.as_deref())
     }
+
+    /// The item's execution order: its `- order: <n>` value, or — with only
+    /// per-parent keys (`- order@<parent>: <n>`) — the smallest of them.
+    /// `None` when the item carries no order at all.
+    pub fn plan_order(&self) -> Option<u32> {
+        self.tree_order
+            .or_else(|| self.tree_order_per_parent.values().copied().min())
+    }
 }
 
 impl Default for SubItem {

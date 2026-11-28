@@ -360,6 +360,11 @@ pub struct StructuredWarning {
     /// JSON when empty so every other diagnostic keeps its existing shape.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub affected_doc_ids: Vec<String>,
+    /// Ids of the sub-document items (e.g. SubItem `stable_id`s) the
+    /// diagnostic is about (e.g. `DIAG-D004`). Omitted from the JSON when
+    /// empty so every other diagnostic keeps its existing shape.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub affected_items: Vec<String>,
 }
 
 /// A single `warnings` array entry. `#[serde(untagged)]` lets plain strings
@@ -442,6 +447,7 @@ mod warning_tests {
             message: "config.toml に [trace] セクションがありません".to_string(),
             fix_hint: Some("config.toml に [trace] セクションを追加してください".to_string()),
             affected_doc_ids: Vec::new(),
+            affected_items: Vec::new(),
         };
         let json = serde_json::to_value(&warning).expect("should serialize");
         assert_eq!(json["severity"], "warning");
@@ -464,6 +470,7 @@ mod warning_tests {
             message: "layer 付きドキュメントが 0 件です".to_string(),
             fix_hint: None,
             affected_doc_ids: Vec::new(),
+            affected_items: Vec::new(),
         };
         let json = serde_json::to_value(&warning).expect("should serialize");
         assert!(
@@ -489,6 +496,7 @@ mod warning_tests {
             message: "unreadable ドキュメントがあります".to_string(),
             fix_hint: None,
             affected_doc_ids: Vec::new(),
+            affected_items: Vec::new(),
         }
         .into();
         let json = serde_json::to_value(&warning).expect("should serialize");
@@ -509,6 +517,7 @@ mod warning_tests {
                 message: "structured warning".to_string(),
                 fix_hint: Some("run handoff_doc_req_scan".to_string()),
                 affected_doc_ids: Vec::new(),
+                affected_items: Vec::new(),
             }
             .into(),
         ];

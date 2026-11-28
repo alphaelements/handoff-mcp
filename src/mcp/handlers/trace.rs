@@ -1095,6 +1095,7 @@ pub(super) fn empty_result_diagnostics(loaded: &LoadedTrace, graph: &TraceGraph)
             message: "No trace layers configured. trace_report has no data to analyze.".to_string(),
             fix_hint: Some(DIAG_T001_FIX_HINT.to_string()),
             affected_doc_ids: Vec::new(),
+            affected_items: Vec::new(),
         }));
 
         let total_docs = loaded.docs.len();
@@ -1109,6 +1110,7 @@ pub(super) fn empty_result_diagnostics(loaded: &LoadedTrace, graph: &TraceGraph)
                 ),
                 fix_hint: Some(DIAG_T002_FIX_HINT.to_string()),
                 affected_doc_ids: Vec::new(),
+                affected_items: Vec::new(),
             }));
         }
     }
@@ -1130,6 +1132,7 @@ pub(super) fn empty_result_diagnostics(loaded: &LoadedTrace, graph: &TraceGraph)
                 "Check file permissions and encoding of the listed documents.".to_string(),
             ),
             affected_doc_ids: Vec::new(),
+            affected_items: Vec::new(),
         }));
     }
 

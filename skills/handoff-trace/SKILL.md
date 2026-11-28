@@ -24,7 +24,7 @@ tool to call. Details live in reference files — read the one you need:
 
 ```
  definition (left)                              verification (right)
- requirement   REQ/FR/NFR  ── verified by ──▶  acceptance   AT/AC
+ requirement   REQ/FR/NFR/PL ── verified by ──▶  acceptance   AT/AC
    │ refined by                                    ▲
  basic_spec    SPEC/BS     ── verified by ──▶  system_test  ST
    │ refined by                                    ▲

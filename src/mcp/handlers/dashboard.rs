@@ -1,13 +1,15 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
+use super::plan_links::linked_stable_ids;
 use super::HandlerContext;
 use crate::storage::agents::{compute_status, list_agents};
 use crate::storage::config::{read_config, Config, DashboardConfig};
-use crate::storage::docs::model::{DocMetadata, UNSET_DEV_STAGE};
+use crate::storage::docs::model::{DocMetadata, SubItem, UNSET_DEV_STAGE};
 use crate::storage::docs::read_all_docs;
 use crate::storage::expand_tilde;
 use crate::storage::referrals::read_referral_summaries;
@@ -18,6 +20,10 @@ use crate::storage::tasks::{build_task_index_with_expiry, TaskIndex, TaskLock};
 /// `requirement_coverage` (`implemented` and everything beyond it). Mirrors
 /// `handoff_get_metrics`' definition of `coverage_percent`.
 const COVERED_DEV_STAGES: &[&str] = &["implemented", "tested", "verified"];
+
+/// Dev stages that count a plan `SubItem` as tested in a roadmap row's
+/// `item_progress.tested` (a subset of [`COVERED_DEV_STAGES`]).
+const TESTED_DEV_STAGES: &[&str] = &["tested", "verified"];
 
 /// `handoff_dashboard` scans multiple projects under `scan_dirs`, so it does
 /// not use `ctx.project_dir`/`ctx.handoff_dir` (there is no single project in
@@ -338,10 +344,17 @@ fn ordered_milestone_names(config: &Config) -> Vec<&String> {
 /// config.toml, not validated) and `progress` = `{ done, total, rate }`, where
 /// `rate` is `done / total` and `0` for a milestone with no task so the field
 /// is always a number.
+///
+/// In `plan_subitems` mode (FR-PLA-004) every row also carries
+/// `item_progress` = `{ total, implemented, tested }`, counted from the
+/// selected plan's `SubItem` `dev_stage`s, and its `tasks` are ordered by the
+/// `order` of the `SubItem`s they link to. `progress` stays task-count based.
 fn roadmap_summary(config: &Config, tree: &[TaskIndex], docs: &[DocMetadata]) -> Option<Value> {
     if config.milestones.is_empty() {
         return None;
     }
+    let plan = latest_plan_with_subitems(docs);
+    let item_orders = plan.map(plan_item_orders).unwrap_or_default();
     let rows: Vec<Value> = ordered_milestone_names(config)
         .into_iter()
         .map(|name| {
@@ -352,7 +365,7 @@ fn roadmap_summary(config: &Config, tree: &[TaskIndex], docs: &[DocMetadata]) ->
             } else {
                 f64::from(done) / f64::from(total)
             };
-            serde_json::json!({
+            let mut row = serde_json::json!({
                 "name": name,
                 "status": ms.effective_status(),
                 "date": ms.date,
@@ -360,8 +373,12 @@ fn roadmap_summary(config: &Config, tree: &[TaskIndex], docs: &[DocMetadata]) ->
                 "description": ms.description,
                 "depends_on": ms.depends_on,
                 "progress": { "done": done, "total": total, "rate": rate },
-                "tasks": milestone_tasks(tree, name),
-            })
+                "tasks": milestone_tasks(tree, name, &item_orders),
+            });
+            if let Some(plan) = plan {
+                row["item_progress"] = plan_item_progress(plan, name);
+            }
+            row
         })
         .collect();
 
@@ -369,12 +386,43 @@ fn roadmap_summary(config: &Config, tree: &[TaskIndex], docs: &[DocMetadata]) ->
         "source": "milestone_fallback",
         "milestones": rows,
     });
-    if let Some(plan) = latest_plan_with_subitems(docs) {
+    if let Some(plan) = plan {
         roadmap["source"] = Value::String("plan_subitems".into());
         roadmap["plan_doc_id"] = Value::String(plan.id.clone());
         roadmap["plan_slug"] = Value::String(plan.slug.clone());
     }
     Some(roadmap)
+}
+
+/// Every `SubItem` (with a `stable_id`) of `doc`, in document order.
+fn doc_sub_items(doc: &DocMetadata) -> impl Iterator<Item = &SubItem> {
+    doc.verification
+        .iter()
+        .flat_map(|v| &v.items)
+        .flat_map(|i| &i.sub_items)
+        .filter(|s| s.stable_id.is_some())
+}
+
+/// FR-PLA-004: `{ total, implemented, tested }` over the `SubItem`s of `plan`
+/// whose effective milestone is `milestone`. `implemented` covers
+/// [`COVERED_DEV_STAGES`], `tested` the [`TESTED_DEV_STAGES`] subset; an unset
+/// `dev_stage` counts as `not_started`, so `tested <= implemented <= total`.
+fn plan_item_progress(plan: &DocMetadata, milestone: &str) -> Value {
+    let (mut total, mut implemented, mut tested) = (0u32, 0u32, 0u32);
+    for sub in doc_sub_items(plan).filter(|s| s.effective_milestone(plan) == Some(milestone)) {
+        let stage = sub.dev_stage.as_deref().unwrap_or(UNSET_DEV_STAGE);
+        total += 1;
+        implemented += u32::from(COVERED_DEV_STAGES.contains(&stage));
+        tested += u32::from(TESTED_DEV_STAGES.contains(&stage));
+    }
+    serde_json::json!({ "total": total, "implemented": implemented, "tested": tested })
+}
+
+/// `stable_id -> order` of the `SubItem`s of `plan` that carry an order.
+fn plan_item_orders(plan: &DocMetadata) -> HashMap<String, u32> {
+    doc_sub_items(plan)
+        .filter_map(|s| Some((s.stable_id.clone()?, s.plan_order()?)))
+        .collect()
 }
 
 /// The most recently updated `doc_type: plan` document that has at least one
@@ -401,23 +449,49 @@ fn latest_plan_with_subitems(docs: &[DocMetadata]) -> Option<&DocMetadata> {
 /// The tasks of `nodes` (recursively, tree order) scheduled on `milestone`, as
 /// `{ id, title, status, start_date, due_date }`; a date the task lacks is
 /// `null`, so the keys are always present.
-fn milestone_tasks(nodes: &[TaskIndex], milestone: &str) -> Vec<Value> {
-    let mut out = Vec::new();
-    collect_milestone_tasks(nodes, milestone, &mut out);
-    out
-}
-
-fn collect_milestone_tasks(nodes: &[TaskIndex], milestone: &str, out: &mut Vec<Value>) {
-    for node in nodes {
-        let schedule = node.schedule.as_ref();
-        if schedule.and_then(|s| s.milestone.as_deref()) == Some(milestone) {
-            out.push(serde_json::json!({
+///
+/// SPEC-PLA-007: with plan `item_orders`, a task linked (requirement link) to
+/// ordered `SubItem`s sorts by the smallest such order; tasks with no ordered
+/// link keep their tree order after the ordered ones (the sort is stable).
+fn milestone_tasks(
+    nodes: &[TaskIndex],
+    milestone: &str,
+    item_orders: &HashMap<String, u32>,
+) -> Vec<Value> {
+    let mut found: Vec<&TaskIndex> = Vec::new();
+    collect_milestone_tasks(nodes, milestone, &mut found);
+    if !item_orders.is_empty() {
+        found.sort_by_key(|node| {
+            let order = linked_stable_ids(&node.task_links, false)
+                .iter()
+                .filter_map(|id| item_orders.get(id).copied())
+                .min();
+            (order.is_none(), order)
+        });
+    }
+    found
+        .into_iter()
+        .map(|node| {
+            let schedule = node.schedule.as_ref();
+            serde_json::json!({
                 "id": node.id,
                 "title": node.title,
                 "status": node.status,
                 "start_date": schedule.and_then(|s| s.start_date.as_deref()),
                 "due_date": schedule.and_then(|s| s.due_date.as_deref()),
-            }));
+            })
+        })
+        .collect()
+}
+
+fn collect_milestone_tasks<'a>(
+    nodes: &'a [TaskIndex],
+    milestone: &str,
+    out: &mut Vec<&'a TaskIndex>,
+) {
+    for node in nodes {
+        if node.schedule.as_ref().and_then(|s| s.milestone.as_deref()) == Some(milestone) {
+            out.push(node);
         }
         collect_milestone_tasks(&node.children, milestone, out);
     }
@@ -912,5 +986,195 @@ mod tests {
         assert_eq!(roadmap["plan_doc_id"], "new-id");
         assert_eq!(roadmap["plan_slug"], "new");
         assert_eq!(roadmap["milestones"].as_array().unwrap().len(), 1);
+    }
+
+    fn plan(milestone: Option<&str>, subs: Vec<SubItem>) -> DocMetadata {
+        let mut d = doc(milestone, subs);
+        d.doc_type = "plan".into();
+        d
+    }
+
+    fn ordered(id: &str, order: u32, stage: Option<&str>, milestone: Option<&str>) -> SubItem {
+        SubItem {
+            tree_order: Some(order),
+            ..requirement(id, stage, milestone)
+        }
+    }
+
+    fn linked_task(id: &str, milestone: &str, stable_ids: &[&str]) -> TaskIndex {
+        let mut t = task(id, "todo", Some(milestone), vec![]);
+        t.task_links = stable_ids
+            .iter()
+            .map(|sid| crate::storage::tasks::TaskLink {
+                target: (*sid).to_string(),
+                link_type: "requirement".to_string(),
+                label: Some((*sid).to_string()),
+                ..Default::default()
+            })
+            .collect();
+        t
+    }
+
+    fn one_milestone_config() -> Config {
+        config_with(vec![("m1", ms("0.1.0", None, None, None))])
+    }
+
+    /// SPEC-PLA-004 AC1/AC2: counts by dev_stage; unset counts as not_started.
+    #[test]
+    fn item_progress_counts_total_implemented_and_tested() {
+        let docs = vec![plan(
+            Some("m1"),
+            vec![
+                requirement("PL-1", Some("not_started"), None),
+                requirement("PL-2", Some("implemented"), None),
+                requirement("PL-3", Some("tested"), None),
+                requirement("PL-4", Some("verified"), None),
+                requirement("PL-5", None, None),
+            ],
+        )];
+        let roadmap = roadmap_summary(&one_milestone_config(), &[], &docs).unwrap();
+        assert_eq!(
+            roadmap["milestones"][0]["item_progress"],
+            serde_json::json!({ "total": 5, "implemented": 3, "tested": 2 })
+        );
+    }
+
+    /// SPEC-PLA-004 AC3: the SubItem's own milestone beats the document's;
+    /// SubItems of another milestone or without a stable_id are not counted.
+    #[test]
+    fn item_progress_uses_effective_milestone_and_skips_items_without_id() {
+        let config = config_with(vec![
+            ("m1", ms("0.1.0", None, None, None)),
+            ("m2", ms("0.2.0", None, None, None)),
+        ]);
+        let docs = vec![plan(
+            Some("m1"),
+            vec![
+                requirement("PL-1", Some("tested"), None),
+                requirement("PL-2", Some("tested"), Some("m2")),
+                SubItem {
+                    dev_stage: Some("tested".into()),
+                    ..Default::default()
+                },
+            ],
+        )];
+        let rows = roadmap_summary(&config, &[], &docs).unwrap()["milestones"].clone();
+        assert_eq!(
+            rows[0]["item_progress"],
+            serde_json::json!({ "total": 1, "implemented": 1, "tested": 1 })
+        );
+        assert_eq!(
+            rows[1]["item_progress"],
+            serde_json::json!({ "total": 1, "implemented": 1, "tested": 1 })
+        );
+    }
+
+    /// SPEC-PLA-004: only the plan selected for `plan_subitems` counts, not
+    /// other plan or non-plan documents.
+    #[test]
+    fn item_progress_ignores_other_documents() {
+        let mut older = plan(Some("m1"), vec![requirement("PL-9", Some("tested"), None)]);
+        older.id = "old".into();
+        older.slug = "old".into();
+        older.updated_at = "2026-01-01T00:00:00Z".into();
+        let mut newer = plan(Some("m1"), vec![requirement("PL-1", None, None)]);
+        newer.id = "new".into();
+        newer.slug = "new".into();
+        newer.updated_at = "2026-02-01T00:00:00Z".into();
+        let spec = doc(Some("m1"), vec![requirement("REQ-1", Some("tested"), None)]);
+        let roadmap = roadmap_summary(&one_milestone_config(), &[], &[older, newer, spec]).unwrap();
+        assert_eq!(
+            roadmap["milestones"][0]["item_progress"],
+            serde_json::json!({ "total": 1, "implemented": 0, "tested": 0 })
+        );
+    }
+
+    /// SPEC-PLA-004 AC4: no `item_progress` in the fallback mode.
+    #[test]
+    fn item_progress_absent_in_milestone_fallback_mode() {
+        let docs = vec![doc(Some("m1"), vec![requirement("REQ-1", None, None)])];
+        let roadmap = roadmap_summary(&one_milestone_config(), &[], &docs).unwrap();
+        assert_eq!(roadmap["source"], "milestone_fallback");
+        assert!(roadmap["milestones"][0].get("item_progress").is_none());
+    }
+
+    /// SPEC-PLA-007 AC3: a milestone without SubItems carries zeros.
+    #[test]
+    fn item_progress_is_zero_for_a_milestone_without_subitems() {
+        let config = config_with(vec![
+            ("m1", ms("0.1.0", None, None, None)),
+            ("m2", ms("0.2.0", None, None, None)),
+        ]);
+        let docs = vec![plan(Some("m1"), vec![requirement("PL-1", None, None)])];
+        let rows = roadmap_summary(&config, &[], &docs).unwrap()["milestones"].clone();
+        assert_eq!(
+            rows[1]["item_progress"],
+            serde_json::json!({ "total": 0, "implemented": 0, "tested": 0 })
+        );
+    }
+
+    /// SPEC-PLA-004 AC5: the task-count `progress` is unchanged.
+    #[test]
+    fn item_progress_leaves_task_progress_untouched() {
+        let tree = vec![
+            task("a", "done", Some("m1"), vec![]),
+            task("b", "todo", Some("m1"), vec![]),
+        ];
+        let docs = vec![plan(
+            Some("m1"),
+            vec![requirement("PL-1", Some("tested"), None)],
+        )];
+        let roadmap = roadmap_summary(&one_milestone_config(), &tree, &docs).unwrap();
+        assert_eq!(
+            roadmap["milestones"][0]["progress"],
+            serde_json::json!({ "done": 1, "total": 2, "rate": 0.5 })
+        );
+    }
+
+    fn task_ids(roadmap: &Value) -> Vec<String> {
+        roadmap["milestones"][0]["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// SPEC-PLA-007 AC1/AC2: tasks follow the order of the SubItem they link
+    /// to (smallest when several); unlinked and unordered tasks keep their
+    /// tree order after the ordered ones.
+    #[test]
+    fn tasks_are_sorted_by_linked_subitem_order_in_plan_mode() {
+        let docs = vec![plan(
+            Some("m1"),
+            vec![
+                ordered("PL-1", 1, None, None),
+                ordered("PL-2", 2, None, None),
+                requirement("PL-3", None, None),
+            ],
+        )];
+        let tree = vec![
+            task("free", "todo", Some("m1"), vec![]),
+            linked_task("t-pl2", "m1", &["PL-2"]),
+            linked_task("t-pl3", "m1", &["PL-3"]),
+            linked_task("t-both", "m1", &["PL-2", "PL-1"]),
+            linked_task("t-pl1", "m1", &["PL-1"]),
+        ];
+        let roadmap = roadmap_summary(&one_milestone_config(), &tree, &docs).unwrap();
+        assert_eq!(
+            task_ids(&roadmap),
+            vec!["t-both", "t-pl1", "t-pl2", "free", "t-pl3"]
+        );
+    }
+
+    /// The fallback mode keeps the plain tree order.
+    #[test]
+    fn task_order_is_unchanged_in_milestone_fallback_mode() {
+        let tree = vec![
+            linked_task("b", "m1", &["PL-2"]),
+            linked_task("a", "m1", &["PL-1"]),
+        ];
+        let roadmap = roadmap_summary(&one_milestone_config(), &tree, &[]).unwrap();
+        assert_eq!(task_ids(&roadmap), vec!["b", "a"]);
     }
 }

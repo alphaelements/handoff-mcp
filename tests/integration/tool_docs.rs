@@ -900,7 +900,7 @@ fn doc_save_layer_param_description_documents_id_prefix_format() {
     for needle in [
         "### <PREFIX>-<NUMBER>",
         "REQ-001",
-        "requirement=REQ/FR/NFR",
+        "requirement=REQ/FR/NFR/PL",
         "basic_spec=SPEC/BS",
         "detailed_spec=DS",
         "acceptance=AT/AC",
@@ -3579,4 +3579,224 @@ fn doc_list_null_new_arguments_equal_no_arguments_and_keep_the_legacy_shape() {
     let mut expected = DOC_LIST_KEYS.to_vec();
     expected.sort();
     assert_eq!(keys, expected);
+}
+
+/// All `DIAG-D004` warnings of a save payload.
+fn d004_warnings(p: &Value) -> Vec<Value> {
+    p["warnings"]
+        .as_array()
+        .map(|ws| {
+            ws.iter()
+                .filter(|w| w["code"] == "DIAG-D004")
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn plan_args(body: &str, extra: Value) -> Value {
+    let mut args = json!({ "doc_type": "plan", "layer": "requirement", "body": body });
+    for (k, v) in extra.as_object().expect("extra object") {
+        args[k] = v.clone();
+    }
+    args
+}
+
+/// FR-PLA-001 / SPEC-PLA-001 AC1+AC2: a `### PL-001` heading in a layered plan
+/// is a SubItem with no `[trace.id_prefixes]` entry and no DIAG-D002.
+#[test]
+fn doc_save_plan_pl_heading_is_recognized_without_config() {
+    let (_tmp, dir) = setup_project();
+    let body = "# Plan\n\n## Overview\n\nO.\n\n## PL-001 Phase 1: Schema\n\n- order: 1\n- milestone: m1\n\nA.\n\n### PL-002 Phase 2\n\n- order: 2\n- milestone: m1\n\nB.\n";
+    let p = save_with_body(&dir, "pl-plan", plan_args(body, json!({})));
+    assert!(!warning_codes(&p).iter().any(|c| c == "DIAG-D002"), "{p}");
+    let list = call(
+        &dir,
+        "handoff_doc_req_list",
+        json!({ "doc_id": p["doc_id"] }),
+    );
+    let items = payload(&list)["items"].clone();
+    let ids: Vec<&str> = items
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["stable_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["PL-001", "PL-002"], "{items}");
+}
+
+/// SPEC-PLA-001 AC3: `PLAN-` headings (project-registered prefix) keep their
+/// `stable_id`; they are not swallowed by the shorter built-in `PL`.
+#[test]
+fn doc_save_plan_plan_prefix_headings_keep_working() {
+    let (_tmp, dir) = setup_project();
+    let upd = call(
+        &dir,
+        "handoff_update_config",
+        json!({ "updates": { "trace.id_prefixes.requirement": ["PLAN"] } }),
+    );
+    assert!(!is_error(&upd), "{}", payload_text(&upd));
+    let body = "# Plan\n\n### PLAN-RW-001 Step\n\n- order: 1\n- milestone: m1\n\nA.\n\n### PL-004 Other\n\n- order: 2\n- milestone: m1\n\nB.\n";
+    let p = save_with_body(&dir, "plan-prefix", plan_args(body, json!({})));
+    let list = call(
+        &dir,
+        "handoff_doc_req_list",
+        json!({ "doc_id": p["doc_id"] }),
+    );
+    let items = payload(&list)["items"].clone();
+    let ids: Vec<&str> = items
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["stable_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["PL-004", "PLAN-RW-001"], "{items}");
+}
+
+/// SPEC-PLA-006 AC2: a layerless plan with a `PL-` heading still gets DIAG-D003.
+#[test]
+fn doc_save_layerless_plan_with_pl_heading_still_warns_d003() {
+    let (_tmp, dir) = setup_project();
+    let p = save_with_body(
+        &dir,
+        "pl-nolayer",
+        json!({ "doc_type": "plan", "body": "# P\n\n### PL-011 X\n\nB.\n" }),
+    );
+    assert!(warning_codes(&p).iter().any(|c| c == "DIAG-D003"), "{p}");
+}
+
+/// SPEC-PLA-003 AC1+AC4: missing `order` -> DIAG-D004 naming the item.
+#[test]
+fn doc_save_plan_item_without_order_warns_diag_d004() {
+    let (_tmp, dir) = setup_project();
+    let body = "# P\n\n### PL-001 A\n\n- milestone: m1\n\nA.\n";
+    let p = save_with_body(&dir, "d004-order", plan_args(body, json!({})));
+    let ws = d004_warnings(&p);
+    assert_eq!(ws.len(), 1, "{p}");
+    let w = &ws[0];
+    assert_eq!(w["severity"], "warning");
+    assert!(w["message"].as_str().unwrap().contains("order"), "{w}");
+    assert!(w["fix_hint"].as_str().unwrap().contains("- order:"), "{w}");
+    assert_eq!(w["affected_items"], json!(["PL-001"]));
+}
+
+/// SPEC-PLA-003 AC2: missing `milestone` without a document-level milestone.
+#[test]
+fn doc_save_plan_item_without_milestone_warns_diag_d004() {
+    let (_tmp, dir) = setup_project();
+    let body = "# P\n\n### PL-002 B\n\n- order: 2\n\nB.\n";
+    let p = save_with_body(&dir, "d004-ms", plan_args(body, json!({})));
+    let ws = d004_warnings(&p);
+    assert_eq!(ws.len(), 1, "{p}");
+    assert!(ws[0]["message"].as_str().unwrap().contains("milestone"));
+    assert_eq!(ws[0]["affected_items"], json!(["PL-002"]));
+}
+
+/// SPEC-PLA-003 AC3+AC5: a document-level milestone satisfies the milestone
+/// check; and a D004-triggering save still writes the body verbatim.
+#[test]
+fn doc_save_plan_doc_level_milestone_silences_d004_and_save_is_not_blocked() {
+    let (_tmp, dir) = setup_project();
+    let ok_body = "# P\n\n### PL-003 C\n\n- order: 1\n\nC.\n";
+    let p = save_with_body(
+        &dir,
+        "d004-doc-ms",
+        plan_args(ok_body, json!({ "milestone": "m1" })),
+    );
+    assert!(d004_warnings(&p).is_empty(), "{p}");
+
+    let bad_body = "# P\n\n### PL-004 D\n\nD.\n";
+    let p = save_with_body(&dir, "d004-bad", plan_args(bad_body, json!({})));
+    assert_eq!(d004_warnings(&p).len(), 2, "{p}");
+    let got = call(&dir, "handoff_doc_get", json!({ "doc_id": p["doc_id"] }));
+    assert_eq!(payload(&got)["body"], bad_body);
+}
+
+/// SPEC-PLA-003 AC6: non-plan documents never get DIAG-D004.
+#[test]
+fn doc_save_non_plan_items_without_order_have_no_d004() {
+    let (_tmp, dir) = setup_project();
+    let p = save_with_body(
+        &dir,
+        "spec-no-order",
+        json!({ "doc_type": "spec", "layer": "basic_spec", "body": "# S\n\n### SPEC-001 A\n\nA.\n" }),
+    );
+    assert!(d004_warnings(&p).is_empty(), "{p}");
+}
+
+/// FR-PLA-002 / SPEC-PLA-002: the `handoff_doc_save` description carries the
+/// plan document guidance and keeps its earlier text.
+#[test]
+fn doc_save_description_documents_plan_structure_attributes_and_policy() {
+    let resp = send(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#).unwrap();
+    let tools = resp["result"]["tools"].as_array().unwrap();
+    let desc = tools
+        .iter()
+        .find(|t| t["name"] == "handoff_doc_save")
+        .expect("handoff_doc_save listed")["description"]
+        .as_str()
+        .unwrap();
+    for needle in [
+        // AC1: heading structure
+        "Plan documents",
+        "PL-001",
+        "H1",
+        "H2",
+        // AC2: attribute lines
+        "order",
+        "milestone",
+        "dev_stage",
+        "depends_on",
+        "priority",
+        "DIAG-D004",
+        // AC3: when to use plan vs requirement vs spec
+        "plan vs requirement vs spec",
+        // AC4: earlier text is kept
+        "append_body",
+        "DIAG-D001",
+        "DIAG-D003",
+    ] {
+        assert!(desc.contains(needle), "missing {needle:?} in: {desc}");
+    }
+    assert!(desc.contains("`layer`") || desc.contains("layer"), "{desc}");
+}
+
+/// FR-PLA-005 through the real server: `migration_hint` appears for a project
+/// with milestones and no plan document, and goes away once a plan is saved.
+#[test]
+fn load_context_migration_hint_follows_milestones_and_plan_documents() {
+    let (_tmp, dir) = setup_project();
+    let load = |dir: &std::path::Path| payload(&call(dir, "handoff_load_context", json!({})));
+    assert!(load(&dir).get("migration_hint").is_none());
+
+    let added = call(&dir, "handoff_add_milestone", json!({ "name": "m1" }));
+    assert!(!is_error(&added), "{}", payload_text(&added));
+    let hint = load(&dir)["migration_hint"].clone();
+    assert!(
+        hint["message"].as_str().is_some_and(|m| !m.is_empty()),
+        "{hint}"
+    );
+    assert!(
+        hint["action"].as_str().is_some_and(|m| !m.is_empty()),
+        "{hint}"
+    );
+
+    save_with_body(&dir, "the-plan", json!({ "doc_type": "plan" }));
+    assert!(load(&dir).get("migration_hint").is_none());
+}
+
+/// FR-PLA-002: the `handoff_load_context` description mentions the hint.
+#[test]
+fn load_context_description_mentions_migration_hint() {
+    let resp = send(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#).unwrap();
+    let desc = resp["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "handoff_load_context")
+        .unwrap()["description"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(desc.contains("migration_hint"), "{desc}");
 }

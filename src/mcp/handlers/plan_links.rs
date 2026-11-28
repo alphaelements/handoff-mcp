@@ -22,7 +22,7 @@ use crate::storage::tasks::TaskLink;
 use super::docs::resolve_stable_ids_from;
 
 /// `doc_type` of an implementation-plan document.
-const PLAN_DOC_TYPE: &str = "plan";
+pub(crate) const PLAN_DOC_TYPE: &str = "plan";
 
 /// The `dev_stage` a finished task suggests for its plan `SubItem`.
 const SUGGESTED_DEV_STAGE_ON_DONE: &str = "implemented";
@@ -86,9 +86,7 @@ pub(crate) fn resolve_plan_sub_items(
                 doc_id: r.doc_id,
                 stable_id: r.stable_id,
                 dev_stage: sub.dev_stage.clone(),
-                order: sub
-                    .tree_order
-                    .or_else(|| sub.tree_order_per_parent.values().copied().min()),
+                order: sub.plan_order(),
             })
         })
         .collect()

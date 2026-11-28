@@ -601,7 +601,7 @@ fn unregistered_multi_segment_prefix_warns_on_doc_save_and_hints_on_update_task(
     );
     assert!(
         unresolved.contains("the prefix 'RQ' is not in the allowed list")
-            && unresolved.contains("requirement=[REQ,FR,NFR]")
+            && unresolved.contains("requirement=[REQ,FR,NFR,PL]")
             && unresolved.contains("[trace.id_prefixes]"),
         "unresolved warning must carry the prefix hint: {unresolved}"
     );
