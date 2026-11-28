@@ -52,6 +52,13 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let result = json!({
         "id": resolved.id,
         "title": resolved.title,
+        "task_id": resolved.task_id,
+        "doc_id": resolved.doc_id,
+        "memo": resolved.memo,
+        "selected_choices": resolved.selected_choices,
+        // Same shape as `handoff_save_context` / `add_decision` take, so the
+        // caller can pass it on unchanged (FR-RB-103).
+        "decision": review_session_decision::session_decision(&resolved.id, &resolved.title, decision),
         "decisions_path": format!(".handoff/{DECISIONS_FILE}"),
         "warnings": warnings,
     });
@@ -96,6 +103,39 @@ mod tests {
         assert!(!board.contains("R-001"));
         let dec = std::fs::read_to_string(ctx.handoff_dir.join(DECISIONS_FILE)).unwrap();
         assert!(dec.contains("original_id: R-001"));
+    }
+
+    #[test]
+    fn response_carries_a_decision_object_ready_for_save_context() {
+        let (_d, ctx) = ctx();
+        let out: Value =
+            serde_json::from_str(&handle(&ctx, &json!({"id": "R-001", "decision": "Go"})).unwrap())
+                .unwrap();
+        assert_eq!(
+            out["decision"],
+            json!({
+                "decision": "Resolved R-001: A \u{2014} Go",
+                "confidence": "confirmed",
+                "reason": "User resolved via review board",
+            })
+        );
+        assert_eq!(out["task_id"], Value::Null);
+        assert_eq!(out["memo"], "");
+        assert_eq!(out["selected_choices"], json!([]));
+    }
+
+    #[test]
+    fn the_decision_object_is_accepted_by_save_context() {
+        let (_d, ctx) = ctx();
+        std::fs::create_dir_all(ctx.handoff_dir.join("sessions")).unwrap();
+        let out: Value =
+            serde_json::from_str(&handle(&ctx, &json!({"id": "R-001", "decision": "Go"})).unwrap())
+                .unwrap();
+        crate::mcp::handlers::save_context::handle(
+            &ctx,
+            &json!({"summary": "s", "decisions": [out["decision"].clone()]}),
+        )
+        .unwrap();
     }
 
     #[test]

@@ -163,3 +163,161 @@ fn the_tool_is_listed_with_id_and_decision_required() {
         .expect("handoff_review_resolve must be listed");
     assert_eq!(tool["inputSchema"]["required"], json!(["id", "decision"]));
 }
+
+// --- FR-RB-102: item_type through the real dispatch ---------------------
+
+#[test]
+fn every_item_type_is_stored_and_read_back_by_list_and_read() {
+    let p = Project::new();
+    let bodies = [
+        (
+            "decision",
+            "Which one?\n\n- [ ] **A** fast\n- [ ] **B** safe",
+        ),
+        ("confirmation", "Looks right?"),
+        ("information", "FYI the build is green."),
+        ("action", "Please run the migration."),
+    ];
+    let mut ids = Vec::new();
+    for (ty, body) in bodies {
+        let mut args = json!({
+            "title": format!("{ty} item"), "category": "設計判断",
+            "item_type": ty, "body": body,
+        });
+        if ty == "confirmation" {
+            args["image_paths"] = json!(["review_board_assets/shot.png"]);
+        }
+        ids.push((
+            ty,
+            json_of(&p.call("handoff_review_add", args))["id"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        ));
+    }
+
+    let board = std::fs::read_to_string(p.file("review_board.md")).unwrap();
+    assert!(board.contains("- item_type: decision\n"), "{board}");
+    assert!(board.contains("- [ ] **A** fast"), "{board}");
+    assert!(board.contains("![shot.png](review_board_assets/shot.png)"));
+
+    let list = json_of(&p.call("handoff_review_list", json!({})));
+    for (ty, id) in &ids {
+        let listed = list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == id.as_str())
+            .unwrap();
+        assert_eq!(listed["item_type"], *ty);
+        let read = json_of(&p.call("handoff_review_read", json!({ "id": id })));
+        assert_eq!(read["item_type"], *ty, "{read}");
+    }
+}
+
+#[test]
+fn an_unknown_item_type_is_rejected_and_nothing_is_written() {
+    let p = Project::new();
+    p.call("handoff_review_init", json!({}));
+    let before = std::fs::read(p.file("review_board.md")).unwrap();
+    let r = p.call(
+        "handoff_review_add",
+        json!({ "title": "A", "category": "X", "item_type": "poll" }),
+    );
+    assert!(is_error(&r));
+    assert!(text(&r).contains("item_type"), "{}", text(&r));
+    assert_eq!(std::fs::read(p.file("review_board.md")).unwrap(), before);
+}
+
+#[test]
+fn an_item_without_item_type_lists_it_as_null() {
+    let p = Project::new();
+    p.add("Plain", "X");
+    let list = json_of(&p.call("handoff_review_list", json!({})));
+    assert_eq!(list["items"][0]["item_type"], Value::Null);
+}
+
+#[test]
+fn item_type_is_in_the_add_tool_schema_as_an_enum() {
+    let resp: Value = serde_json::from_str(
+        &handoff_mcp::mcp::protocol::process_line(
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}).to_string(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let tool = resp["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "handoff_review_add")
+        .unwrap();
+    assert_eq!(
+        tool["inputSchema"]["properties"]["item_type"]["enum"],
+        json!(["decision", "confirmation", "information", "action"])
+    );
+}
+
+// --- FR-RB-103: decision archive enhancements ---------------------------
+
+#[test]
+fn resolving_a_decision_item_archives_links_choices_and_memo_and_returns_a_decision() {
+    let p = Project::new();
+    let id = json_of(&p.call(
+        "handoff_review_add",
+        json!({
+            "title": "Pick store", "category": "設計判断", "item_type": "decision",
+            "task_id": "t-9", "doc_id": "doc-4",
+            "body": "Which store?\n\n- [ ] **A** files\n- [ ] **B** sqlite\n- [ ] **C** both",
+        }),
+    ))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // The user ticks B and writes a memo, by hand in the board file.
+    let board = std::fs::read_to_string(p.file("review_board.md")).unwrap();
+    let board = board
+        .replace("- [ ] **B** sqlite", "- [x] **B** sqlite")
+        .replace("メモ:\n", "メモ: B because of queries\n");
+    std::fs::write(p.file("review_board.md"), board).unwrap();
+
+    let out = json_of(&p.resolve(&id, "Use sqlite"));
+    assert_eq!(out["task_id"], "t-9");
+    assert_eq!(out["doc_id"], "doc-4");
+    assert_eq!(out["memo"], "B because of queries");
+    assert_eq!(out["selected_choices"], json!(["**B** sqlite"]));
+    assert_eq!(
+        out["decision"],
+        json!({
+            "decision": "Resolved R-001: Pick store \u{2014} Use sqlite",
+            "confidence": "confirmed",
+            "reason": "User resolved via review board",
+        })
+    );
+
+    let dec = std::fs::read_to_string(p.file("review_board_decisions.md")).unwrap();
+    for needle in [
+        "### Pick store <!-- rb-id: R-001 -->\n",
+        "\n- item_type: decision\n",
+        "\n- task_id: t-9\n",
+        "\n- doc_id: doc-4\n",
+        "\n- original_id: R-001\n",
+        "\nUse sqlite\n",
+        "\n- [x] **B** sqlite\n",
+        "\n> B because of queries\n",
+    ] {
+        assert!(dec.contains(needle), "missing {needle:?} in:\n{dec}");
+    }
+    assert!(!dec.contains("**A** files"), "unselected choices stay out");
+
+    // Removed from the board, and the returned decision feeds save_context.
+    assert!(is_error(
+        &p.call("handoff_review_read", json!({ "id": id }))
+    ));
+    let saved = p.call(
+        "handoff_save_context",
+        json!({ "summary": "s", "decisions": [out["decision"].clone()] }),
+    );
+    assert!(!is_error(&saved), "{}", text(&saved));
+}

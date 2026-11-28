@@ -5,7 +5,9 @@
 //!
 //! - a change **to** `review` adds one item to the [`AUTO_CATEGORY`] section
 //!   of `review_board.md` (creating the board when it is missing), carrying a
-//!   `- task_id:` attribute and the task's unchecked `done_criteria`;
+//!   `- task_id:` attribute and a rich body (FR-RB-101): the task's notes,
+//!   `done_criteria` checklist, linked requirements and changed files, plus
+//!   the VRT images of the linked requirements' latest visual evidence;
 //! - a change **away from** `review` resolves that item into the decisions
 //!   archive: `done` -> `approved`, `in_progress` -> `rework`, anything else ->
 //!   `superseded`.
@@ -21,16 +23,186 @@ use std::path::Path;
 use anyhow::Result;
 use chrono::NaiveDate;
 
+use super::docs::DocSet;
 use super::review_board::{add_item, board_path, read_optional, NewReviewItem};
 use super::review_board_items::parse_items;
 use super::review_decisions::resolve_item;
-use super::tasks::DoneCriterion;
+use super::tasks::{DoneCriterion, TaskData};
+use super::test_runs::{list_test_runs, VrtEvidence};
 
 /// Category of the items this module creates and resolves.
 pub const AUTO_CATEGORY: &str = "Task Review";
 
 /// The status the Review Board follows.
 const REVIEW_STATUS: &str = "review";
+
+/// `link_type` of a task link that points at a requirement `SubItem`.
+const REQUIREMENT_LINK_TYPE: &str = "requirement";
+
+/// Most lines of a task's notes copied into the item body (FR-RB-101); the
+/// rest is replaced by an ellipsis line so one task cannot flood the board.
+pub const MAX_NOTE_LINES: usize = 20;
+
+/// How many of the newest test runs are searched for VRT evidence.
+const VRT_TEST_RUN_WINDOW: usize = 50;
+
+/// A requirement a task is linked to, for the item body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequirementRef {
+    pub stable_id: String,
+    /// The requirement's own description; `None` when no document defines it.
+    pub title: Option<String>,
+}
+
+/// Image comparison of a task's visual evidence (RB-011 attributes).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VrtImages {
+    pub expected: Option<String>,
+    pub actual: Option<String>,
+    pub diff: Option<String>,
+    pub similarity_pct: Option<f64>,
+    pub threshold: Option<f64>,
+}
+
+impl VrtImages {
+    fn from_evidence(vrt: &VrtEvidence) -> Option<Self> {
+        if vrt.baseline_path.is_none() && vrt.actual_path.is_none() {
+            return None;
+        }
+        Some(Self {
+            expected: vrt.baseline_path.clone(),
+            actual: vrt.actual_path.clone(),
+            diff: vrt.diff_path.clone(),
+            similarity_pct: vrt.similarity_pct,
+            threshold: vrt.threshold,
+        })
+    }
+}
+
+/// The task as the Review Board item needs it. Only `id` matters when a task
+/// leaves `review`.
+#[derive(Debug, Clone, Default)]
+pub struct ReviewTask {
+    pub id: String,
+    pub title: String,
+    pub done_criteria: Vec<DoneCriterion>,
+    pub notes: Option<String>,
+    pub requirements: Vec<RequirementRef>,
+    pub scope_paths: Vec<String>,
+    pub vrt: Option<VrtImages>,
+}
+
+impl ReviewTask {
+    /// Builds the item's view of `data`: its notes and scope paths, the
+    /// requirements it links to (titles looked up in the documents), and the
+    /// newest VRT evidence recorded against those requirements in a test run.
+    ///
+    /// The lookups are best-effort enrichment: when documents or test runs
+    /// cannot be read the item is still created, without the titles or
+    /// images, and the reason comes back as a warning for the caller to show.
+    pub fn from_task(handoff_dir: &Path, data: &TaskData) -> (Self, Vec<String>) {
+        let mut warnings = Vec::new();
+        let ids = requirement_ids(data);
+        let titles = match requirement_titles(handoff_dir, &ids) {
+            Ok(titles) => titles,
+            Err(e) => {
+                warnings.push(format!("requirement titles unavailable: {e:#}"));
+                Vec::new()
+            }
+        };
+        let requirements = ids
+            .iter()
+            .map(|id| RequirementRef {
+                stable_id: id.clone(),
+                title: titles
+                    .iter()
+                    .find(|(sid, _)| sid == id)
+                    .map(|(_, title)| title.clone()),
+            })
+            .collect();
+        let vrt = match latest_vrt(handoff_dir, &ids) {
+            Ok(vrt) => vrt,
+            Err(e) => {
+                warnings.push(format!("VRT evidence unavailable: {e:#}"));
+                None
+            }
+        };
+        let task = Self {
+            id: data.id.clone(),
+            title: data.title.clone(),
+            done_criteria: data.done_criteria.clone(),
+            notes: data.notes.clone(),
+            requirements,
+            scope_paths: data.scope_paths.clone(),
+            vrt,
+        };
+        (task, warnings)
+    }
+}
+
+/// Stable ids of the requirements `data` links to, first-seen order, no
+/// duplicates. A link's `label` is the id; `target` stands in without one.
+fn requirement_ids(data: &TaskData) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for link in data
+        .task_links
+        .iter()
+        .filter(|l| l.link_type == REQUIREMENT_LINK_TYPE)
+    {
+        let id = link.label.as_deref().unwrap_or(&link.target).trim();
+        if !id.is_empty() && !ids.iter().any(|i| i == id) {
+            ids.push(id.to_string());
+        }
+    }
+    ids
+}
+
+/// `(stable_id, description)` of every requested id some document defines.
+/// No document is loaded when `ids` is empty.
+fn requirement_titles(handoff_dir: &Path, ids: &[String]) -> Result<Vec<(String, String)>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let doc_set = DocSet::load(handoff_dir)?;
+    let mut found: Vec<(String, String)> = Vec::new();
+    for sub in doc_set
+        .docs()
+        .iter()
+        .filter_map(|d| d.verification.as_ref())
+        .flat_map(|v| v.items.iter())
+        .flat_map(|i| i.sub_items.iter())
+    {
+        let Some(sid) = sub.stable_id.as_deref() else {
+            continue;
+        };
+        if ids.iter().any(|i| i == sid) && !found.iter().any(|(f, _)| f == sid) {
+            found.push((sid.to_string(), sub.description.clone()));
+        }
+    }
+    Ok(found)
+}
+
+/// The VRT images of the newest test run that holds visual evidence for one
+/// of `ids` (the last such evidence entry of that run's row).
+fn latest_vrt(handoff_dir: &Path, ids: &[String]) -> Result<Option<VrtImages>> {
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    let (runs, _truncated) = list_test_runs(handoff_dir, VRT_TEST_RUN_WINDOW)?;
+    for run in &runs {
+        let found = run
+            .checklist
+            .iter()
+            .filter(|row| ids.contains(&row.item_id))
+            .flat_map(|row| row.evidence.iter())
+            .filter_map(|e| e.vrt.as_ref().and_then(VrtImages::from_evidence))
+            .next_back();
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    Ok(None)
+}
 
 /// What an [`on_status_change`] call did, for the `handoff_update_task` reply.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -51,15 +223,13 @@ pub fn resolution_for(new_status: &str) -> &'static str {
     }
 }
 
-/// Syncs the board with the status change `from` -> `to` of task `task_id`.
+/// Syncs the board with the status change `from` -> `to` of `task`.
 ///
 /// Does nothing when neither side is `review`. Errors are the caller's to
 /// downgrade to a warning: the status change is already committed.
 pub fn on_status_change(
     handoff_dir: &Path,
-    task_id: &str,
-    title: &str,
-    criteria: &[DoneCriterion],
+    task: &ReviewTask,
     from: &str,
     to: &str,
     date: NaiveDate,
@@ -68,10 +238,10 @@ pub fn on_status_change(
         return Ok(SyncOutcome::default());
     }
     if to == REVIEW_STATUS {
-        return add_for_task(handoff_dir, task_id, title, criteria, date);
+        return add_for_task(handoff_dir, task, date);
     }
     if from == REVIEW_STATUS {
-        return resolve_for_task(handoff_dir, task_id, to, date);
+        return resolve_for_task(handoff_dir, &task.id, to, date);
     }
     Ok(SyncOutcome::default())
 }
@@ -88,13 +258,8 @@ fn pending_item_ids(handoff_dir: &Path, task_id: &str) -> Result<Vec<String>> {
         .collect())
 }
 
-fn add_for_task(
-    handoff_dir: &Path,
-    task_id: &str,
-    title: &str,
-    criteria: &[DoneCriterion],
-    date: NaiveDate,
-) -> Result<SyncOutcome> {
+fn add_for_task(handoff_dir: &Path, task: &ReviewTask, date: NaiveDate) -> Result<SyncOutcome> {
+    let task_id = task.id.as_str();
     let existing = pending_item_ids(handoff_dir, task_id)?;
     if let Some(id) = existing.first() {
         return Ok(SyncOutcome {
@@ -105,8 +270,9 @@ fn add_for_task(
         });
     }
 
-    let body = render_body(task_id, criteria);
-    let title = single_line_title(title, task_id);
+    let body = render_body(task);
+    let title = single_line_title(&task.title, task_id);
+    let vrt = task.vrt.clone().unwrap_or_default();
     let added = add_item(
         handoff_dir,
         &NewReviewItem {
@@ -114,6 +280,11 @@ fn add_for_task(
             category: AUTO_CATEGORY,
             body: Some(&body),
             task_id: Some(task_id),
+            expected_image: vrt.expected.as_deref(),
+            actual_image: vrt.actual.as_deref(),
+            diff_image: vrt.diff.as_deref(),
+            similarity_pct: vrt.similarity_pct,
+            threshold: vrt.threshold,
             ..Default::default()
         },
         date,
@@ -149,31 +320,94 @@ fn resolve_for_task(
     Ok(SyncOutcome { notes, warnings })
 }
 
-/// Item body: the unchecked criteria as plain bullets (not checkboxes, which
-/// the board reserves for the item's own confirmation line).
-fn render_body(task_id: &str, criteria: &[DoneCriterion]) -> String {
-    let unchecked: Vec<String> = criteria
+/// Item body (FR-RB-101). Sections are bold labels, never `#` headings (the
+/// board reserves those for its own structure); notes are quoted line by line
+/// so nothing in them can act as a heading, code fence or board marker. Every
+/// free-text value is folded to one line and stripped of comment markers.
+fn render_body(task: &ReviewTask) -> String {
+    let title = single_line_title(&task.title, &task.id);
+    let mut sections = vec![format!("Task {}: {title}", task.id)];
+
+    if let Some(notes) = render_notes(task.notes.as_deref()) {
+        sections.push(format!("**Notes**\n{notes}"));
+    }
+
+    let checked = task.done_criteria.iter().filter(|c| c.checked).count();
+    let mut criteria = format!(
+        "**Done criteria** ({checked}/{} checked)",
+        task.done_criteria.len()
+    );
+    if task.done_criteria.is_empty() {
+        criteria.push_str("\nNo done_criteria.");
+    }
+    for c in &task.done_criteria {
+        let mark = if c.checked { 'x' } else { ' ' };
+        criteria.push_str(&format!("\n- [{mark}] {}", sanitize_inline(&c.item)));
+    }
+    sections.push(criteria);
+
+    let requirements: Vec<String> = task
+        .requirements
         .iter()
-        .filter(|c| !c.checked)
-        .map(|c| fold_whitespace(&c.item))
-        .filter(|c| !c.is_empty())
+        .map(|r| match r.title.as_deref().map(sanitize_inline) {
+            Some(title) if !title.is_empty() => {
+                format!("- {}: {title}", sanitize_inline(&r.stable_id))
+            }
+            _ => format!("- {}", sanitize_inline(&r.stable_id)),
+        })
         .collect();
-    if unchecked.is_empty() {
-        return format!("Task {task_id} moved to review. No unchecked done_criteria.");
+    if !requirements.is_empty() {
+        sections.push(format!("**Requirements**\n{}", requirements.join("\n")));
     }
-    let mut body = format!("Task {task_id} moved to review. Unchecked done_criteria:\n");
-    for criterion in unchecked {
-        body.push_str(&format!("\n- {criterion}"));
+
+    let files: Vec<String> = task
+        .scope_paths
+        .iter()
+        .map(|p| sanitize_inline(p).replace('`', "'"))
+        .filter(|p| !p.is_empty())
+        .map(|p| format!("- `{p}`"))
+        .collect();
+    if !files.is_empty() {
+        sections.push(format!("**Changed files**\n{}", files.join("\n")));
     }
-    body
+
+    sections.join("\n\n")
+}
+
+/// The first [`MAX_NOTE_LINES`] lines of `notes` as a block quote, with an
+/// ellipsis line when more follow. `None` for absent or blank notes.
+fn render_notes(notes: Option<&str>) -> Option<String> {
+    let notes = notes?.trim();
+    if notes.is_empty() {
+        return None;
+    }
+    let lines: Vec<&str> = notes.lines().collect();
+    let mut quoted: Vec<String> = lines
+        .iter()
+        .take(MAX_NOTE_LINES)
+        .map(|l| {
+            let l = l.trim_end().replace("<!--", "<!- -").replace("-->", "- ->");
+            format!("> {l}").trim_end().to_string()
+        })
+        .collect();
+    if lines.len() > MAX_NOTE_LINES {
+        quoted.push("> ...".to_string());
+    }
+    Some(quoted.join("\n"))
+}
+
+/// A free-text value as one body line: whitespace folded, comment markers
+/// defused.
+fn sanitize_inline(text: &str) -> String {
+    fold_whitespace(text)
+        .replace("<!--", "<!- -")
+        .replace("-->", "- ->")
 }
 
 /// A task title as a board item title: one line, no HTML comment marker, and
 /// never empty (the board rejects those).
 fn single_line_title(title: &str, task_id: &str) -> String {
-    let folded = fold_whitespace(title)
-        .replace("<!--", "<!- -")
-        .replace("-->", "- ->");
+    let folded = sanitize_inline(title);
     if folded.is_empty() {
         task_id.to_string()
     } else {
@@ -217,21 +451,21 @@ mod tests {
         std::fs::read_to_string(decisions_path(h)).unwrap_or_default()
     }
 
+    fn task(id: &str, criteria: &[DoneCriterion]) -> ReviewTask {
+        ReviewTask {
+            id: id.to_string(),
+            title: "Fix the thing".to_string(),
+            done_criteria: criteria.to_vec(),
+            ..Default::default()
+        }
+    }
+
     fn to_review(h: &Path, id: &str, criteria: &[DoneCriterion]) -> SyncOutcome {
-        on_status_change(
-            h,
-            id,
-            "Fix the thing",
-            criteria,
-            "in_progress",
-            "review",
-            date(),
-        )
-        .unwrap()
+        on_status_change(h, &task(id, criteria), "in_progress", "review", date()).unwrap()
     }
 
     fn leave_review(h: &Path, id: &str, to: &str) -> SyncOutcome {
-        on_status_change(h, id, "Fix the thing", &[], "review", to, date()).unwrap()
+        on_status_change(h, &task(id, &[]), "review", to, date()).unwrap()
     }
 
     #[test]
@@ -248,8 +482,8 @@ mod tests {
         assert!(text.contains("## Task Review"));
         assert!(text.contains("### Fix the thing <!-- rb-id: R-001 -->"));
         assert!(text.contains("- task_id: t1"));
-        assert!(text.contains("- tests pass"));
-        assert!(!text.contains("lint ok"), "checked criteria are omitted");
+        assert!(text.contains("- [ ] tests pass"));
+        assert!(text.contains("- [x] lint ok"), "checked state is preserved");
     }
 
     #[test]
@@ -270,7 +504,7 @@ mod tests {
         let text = board(&h);
         assert!(text.contains("### Manual <!-- rb-id: R-001 -->"));
         assert!(text.contains("### Fix the thing <!-- rb-id: R-002 -->"));
-        assert!(text.contains("No unchecked done_criteria"));
+        assert!(text.contains("No done_criteria"), "{text}");
     }
 
     #[test]
@@ -400,7 +634,7 @@ mod tests {
             ("in_progress", "done"),
             ("review", "review"),
         ] {
-            let outcome = on_status_change(&h, "t1", "T", &[], from, to, date()).unwrap();
+            let outcome = on_status_change(&h, &task("t1", &[]), from, to, date()).unwrap();
             assert!(outcome.notes.is_empty());
         }
         assert!(!board_path(&h).exists());
@@ -409,19 +643,12 @@ mod tests {
     #[test]
     fn awkward_titles_and_criteria_still_produce_a_valid_item() {
         let (_d, h) = setup();
-        on_status_change(
-            &h,
-            "t1",
-            "multi\nline <!-- evil --> title",
-            &[crit("# not a heading\nsecond line", false)],
-            "todo",
-            "review",
-            date(),
-        )
-        .unwrap();
+        let mut t = task("t1", &[crit("# not a heading\nsecond line", false)]);
+        t.title = "multi\nline <!-- evil --> title".to_string();
+        on_status_change(&h, &t, "todo", "review", date()).unwrap();
         let text = board(&h);
         assert!(text.contains("### multi line <!- - evil - -> title <!-- rb-id: R-001 -->"));
-        assert!(text.contains("- # not a heading second line"));
+        assert!(text.contains("- [ ] # not a heading second line"));
         let items = parse_items(&text);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].task_id.as_deref(), Some("t1"));
@@ -430,8 +657,175 @@ mod tests {
     #[test]
     fn empty_title_falls_back_to_the_task_id() {
         let (_d, h) = setup();
-        on_status_change(&h, "t9", "  ", &[], "todo", "review", date()).unwrap();
+        let mut t = task("t9", &[]);
+        t.title = "  ".to_string();
+        on_status_change(&h, &t, "todo", "review", date()).unwrap();
         assert!(board(&h).contains("### t9 <!-- rb-id: R-001 -->"));
+    }
+
+    fn rich_task() -> ReviewTask {
+        ReviewTask {
+            id: "t1".to_string(),
+            title: "Fix the thing".to_string(),
+            done_criteria: vec![crit("tests pass", false), crit("lint ok", true)],
+            notes: Some("first note line\nsecond note line".to_string()),
+            requirements: vec![
+                RequirementRef {
+                    stable_id: "FR-RB-101".to_string(),
+                    title: Some("Rich content".to_string()),
+                },
+                RequirementRef {
+                    stable_id: "FR-NOPE".to_string(),
+                    title: None,
+                },
+            ],
+            scope_paths: vec!["src/a.rs".to_string(), "tests/b.rs".to_string()],
+            vrt: None,
+        }
+    }
+
+    fn rich_body() -> String {
+        let (_d, h) = setup();
+        on_status_change(&h, &rich_task(), "in_progress", "review", date()).unwrap();
+        board(&h)
+    }
+
+    #[test]
+    fn body_carries_notes_criteria_requirements_and_changed_files() {
+        let text = rich_body();
+        assert!(text.contains("> first note line"), "{text}");
+        assert!(text.contains("> second note line"), "{text}");
+        assert!(text.contains("- [ ] tests pass") && text.contains("- [x] lint ok"));
+        assert!(text.contains("- FR-RB-101: Rich content"), "{text}");
+        assert!(text.contains("- FR-NOPE\n"), "no title -> bare id: {text}");
+        assert!(text.contains("- `src/a.rs`") && text.contains("- `tests/b.rs`"));
+    }
+
+    #[test]
+    fn body_is_never_only_the_moved_to_review_line() {
+        let (_d, h) = setup();
+        on_status_change(&h, &task("t1", &[]), "todo", "review", date()).unwrap();
+        let text = board(&h);
+        let body = text.split("- task_id: t1").nth(1).unwrap();
+        assert!(body.contains("Task t1: Fix the thing"), "{body}");
+        assert!(body.contains("**Done criteria**"), "{body}");
+        assert!(!body.contains("moved to review"), "{body}");
+    }
+
+    #[test]
+    fn notes_longer_than_twenty_lines_are_truncated_with_an_ellipsis() {
+        let (_d, h) = setup();
+        let mut t = task("t1", &[]);
+        t.notes = Some(
+            (1..=25)
+                .map(|n| format!("n{n}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        on_status_change(&h, &t, "todo", "review", date()).unwrap();
+        let text = board(&h);
+        assert!(text.contains("> n20\n"), "{text}");
+        assert!(!text.contains("n21"), "{text}");
+        assert!(text.contains("> ..."), "{text}");
+    }
+
+    #[test]
+    fn exactly_twenty_note_lines_are_not_truncated() {
+        let (_d, h) = setup();
+        let mut t = task("t1", &[]);
+        t.notes = Some(
+            (1..=20)
+                .map(|n| format!("n{n}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        on_status_change(&h, &t, "todo", "review", date()).unwrap();
+        assert!(!board(&h).contains("> ..."));
+    }
+
+    #[test]
+    fn notes_with_headings_fences_and_comment_markers_keep_the_board_valid() {
+        let (_d, h) = setup();
+        let mut t = task("t1", &[]);
+        t.notes = Some("# Heading\n```rust\nfn x() {}\n<!-- rb-id: R-099 -->".to_string());
+        on_status_change(&h, &t, "todo", "review", date()).unwrap();
+        let items = parse_items(&board(&h));
+        assert_eq!(items.len(), 1, "{}", board(&h));
+        assert_eq!(items[0].id.as_deref(), Some("R-001"));
+    }
+
+    #[test]
+    fn blank_notes_and_blank_scope_entries_are_omitted() {
+        let (_d, h) = setup();
+        let mut t = task("t1", &[]);
+        t.notes = Some("  \n ".to_string());
+        t.scope_paths = vec!["  ".to_string()];
+        on_status_change(&h, &t, "todo", "review", date()).unwrap();
+        let text = board(&h);
+        assert!(!text.contains("**Notes**"), "{text}");
+        assert!(!text.contains("**Changed files**"), "{text}");
+    }
+
+    #[test]
+    fn vrt_evidence_sets_the_item_image_attributes() {
+        let (_d, h) = setup();
+        let mut t = task("t1", &[]);
+        t.vrt = Some(VrtImages {
+            expected: Some("golden/a.png".to_string()),
+            actual: Some("out/a.png".to_string()),
+            diff: Some("out/diff.png".to_string()),
+            similarity_pct: Some(99.5),
+            threshold: Some(98.0),
+        });
+        on_status_change(&h, &t, "todo", "review", date()).unwrap();
+        let text = board(&h);
+        assert!(text.contains("- expected_image: golden/a.png"), "{text}");
+        assert!(text.contains("- actual_image: out/a.png"), "{text}");
+        assert!(text.contains("- diff_image: out/diff.png"), "{text}");
+        assert!(text.contains("- similarity_pct: 99.5"), "{text}");
+        assert!(text.contains("- threshold: 98"), "{text}");
+    }
+
+    #[test]
+    fn no_vrt_means_no_image_attributes() {
+        let text = rich_body();
+        assert!(!text.contains("expected_image") && !text.contains("actual_image"));
+    }
+
+    #[test]
+    fn from_task_reads_notes_scope_requirement_links_and_titles() {
+        use crate::storage::tasks::{TaskData, TaskLink};
+        let (_d, h) = setup();
+        let data = TaskData {
+            id: "t1".to_string(),
+            title: "T".to_string(),
+            notes: Some("n".to_string()),
+            scope_paths: vec!["src/x.rs".to_string()],
+            task_links: vec![
+                TaskLink {
+                    target: "doc".to_string(),
+                    link_type: "requirement".to_string(),
+                    label: Some("FR-1".to_string()),
+                    role: None,
+                    baseline_hash: None,
+                },
+                TaskLink {
+                    target: "http://x".to_string(),
+                    link_type: "url".to_string(),
+                    label: Some("not a requirement".to_string()),
+                    role: None,
+                    baseline_hash: None,
+                },
+            ],
+            ..serde_json::from_str(r#"{"id":"t1","title":"T"}"#).unwrap()
+        };
+        let (task, warnings) = ReviewTask::from_task(&h, &data);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(task.notes.as_deref(), Some("n"));
+        assert_eq!(task.scope_paths, vec!["src/x.rs"]);
+        assert_eq!(task.requirements.len(), 1);
+        assert_eq!(task.requirements[0].stable_id, "FR-1");
+        assert!(task.vrt.is_none());
     }
 
     #[test]

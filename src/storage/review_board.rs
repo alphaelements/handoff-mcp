@@ -38,6 +38,11 @@ pub const CHECKBOX_LINE: &str = "- [ ] 確認済み";
 /// Memo line every item ends with; the user writes after the colon.
 pub const MEMO_LINE: &str = "メモ:";
 
+/// Accepted `item_type` values (FR-RB-102). The type is metadata only: it is
+/// stored as a `- item_type:` attribute and read back by list and read; the
+/// template that shapes the body is the caller's (skill's) job.
+pub const ITEM_TYPES: [&str; 4] = ["decision", "confirmation", "information", "action"];
+
 /// Path of the board file for a `.handoff/` directory.
 pub fn board_path(handoff_dir: &Path) -> PathBuf {
     handoff_dir.join(BOARD_FILE)
@@ -53,6 +58,8 @@ pub struct NewReviewItem<'a> {
     pub assignee: Option<&'a str>,
     pub task_id: Option<&'a str>,
     pub doc_id: Option<&'a str>,
+    /// Structured-template kind, one of [`ITEM_TYPES`] (FR-RB-102).
+    pub item_type: Option<&'a str>,
     /// Expected / golden image path (RB-011); written as an attribute line,
     /// not copied and not embedded.
     pub expected_image: Option<&'a str>,
@@ -205,6 +212,20 @@ impl<'a> ValidItem<'a> {
             .ok_or_else(|| anyhow::anyhow!("'category' must not be empty"))?;
 
         let mut attributes = Vec::new();
+        if let Some(ty) = item
+            .item_type
+            .map(|v| single_line("item_type", v))
+            .transpose()?
+            .flatten()
+        {
+            if !ITEM_TYPES.contains(&ty) {
+                bail!(
+                    "'item_type' must be one of {}: got {ty:?}",
+                    ITEM_TYPES.join(", ")
+                );
+            }
+            attributes.push(("item_type", ty.to_string()));
+        }
         for (key, value) in [
             ("priority", item.priority),
             ("assignee", item.assignee),
@@ -608,6 +629,54 @@ Option A or B.
         let n = lines.iter().position(|l| l.starts_with("### A")).unwrap();
         assert_eq!(lines[n + 1], "- priority: high");
         assert_eq!(lines[n + 2], "- assignee: ryoma");
+    }
+
+    // --- add: item_type (FR-RB-102) -------------------------------------
+
+    #[test]
+    fn item_type_is_written_first_and_read_back_by_read_and_list() {
+        use crate::storage::review_section::{read_item, SectionRef};
+        for ty in ITEM_TYPES {
+            let (_d, h) = setup();
+            let mut it = item("Typed", "設計判断");
+            it.item_type = Some(ty);
+            it.priority = Some("high");
+            let added = add_item(&h, &it, date()).unwrap();
+            let lines: Vec<String> = read(&h).lines().map(str::to_string).collect();
+            let n = lines
+                .iter()
+                .position(|l| l.starts_with("### Typed"))
+                .unwrap();
+            assert_eq!(lines[n + 1], format!("- item_type: {ty}"));
+            assert_eq!(lines[n + 2], "- priority: high");
+            let read = read_item(&h, SectionRef::Id(&added.id)).unwrap();
+            assert_eq!(read.item_type.as_deref(), Some(ty));
+            let listed = crate::storage::review_board_items::parse_items(&self::read(&h));
+            assert_eq!(listed[0].item_type.as_deref(), Some(ty));
+        }
+    }
+
+    #[test]
+    fn item_type_absent_writes_no_line_and_reads_none() {
+        let (_d, h) = setup();
+        add_item(&h, &item("Plain", "その他"), date()).unwrap();
+        assert!(!read(&h).contains("item_type"));
+        let listed = crate::storage::review_board_items::parse_items(&read(&h));
+        assert_eq!(listed[0].item_type, None);
+    }
+
+    #[test]
+    fn unknown_or_multiline_item_type_is_rejected_and_the_board_untouched() {
+        let (_d, h) = setup();
+        init_board(&h).unwrap();
+        let before = std::fs::read(board_path(&h)).unwrap();
+        for bad in ["bogus", "Decision", "decision\nx"] {
+            let mut it = item("A", "その他");
+            it.item_type = Some(bad);
+            let err = add_item(&h, &it, date()).unwrap_err().to_string();
+            assert!(err.contains("item_type"), "{err}");
+            assert_eq!(std::fs::read(board_path(&h)).unwrap(), before);
+        }
     }
 
     #[test]

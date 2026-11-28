@@ -83,3 +83,45 @@ fn no_board_and_no_review_tasks_is_null() {
     add_task(&path, "todo");
     assert!(review_board(&path).is_null());
 }
+
+/// FR-RB-104 / NFR-RB-101: the default (compact) `review_board` carries the
+/// selected choices, memo and links of at most 3 answered items, under 2 KB,
+/// and `task_tree: "full"` lists them all.
+#[test]
+fn answered_items_carry_choices_and_memo_and_stay_small_when_compact() {
+    let (_d, path) = project();
+    let mut board = String::from("## C\n");
+    for i in 1..=50 {
+        let memo = if i <= 10 {
+            "あ".repeat(300)
+        } else {
+            String::new()
+        };
+        board.push_str(&format!(
+            "### Item {i} <!-- rb-id: R-{i:03} -->\n- item_type: decision\n- task_id: t{i}\n\n- [x] Option A\n- [ ] Option B\n\n- [ ] 確認済み\n\nメモ: {memo}\n"
+        ));
+    }
+    let board_path = std::path::Path::new(&path).join(".handoff/review_board.md");
+    std::fs::write(&board_path, &board).unwrap();
+
+    let rb = review_board(&path);
+    assert_eq!(rb["pending_count"], 40);
+    assert_eq!(rb["answered_count"], 10);
+    let items = rb["answered_items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0]["id"], "R-001");
+    assert_eq!(items[0]["item_type"], "decision");
+    assert_eq!(items[0]["task_id"], "t1");
+    assert!(items[0]["doc_id"].is_null());
+    assert!(serde_json::to_string(&rb).unwrap().len() < 2048);
+    assert_eq!(std::fs::read_to_string(&board_path).unwrap(), board);
+
+    let full = payload(&call(
+        "handoff_load_context",
+        json!({ "project_dir": path, "task_tree": "full" }),
+    ));
+    let items = full["review_board"]["answered_items"].as_array().unwrap();
+    assert_eq!(items.len(), 10);
+    assert_eq!(items[0]["selected"], json!(["Option A"]));
+    assert_eq!(items[0]["memo"].as_str().unwrap().chars().count(), 300);
+}

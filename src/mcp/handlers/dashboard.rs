@@ -360,6 +360,7 @@ fn roadmap_summary(config: &Config, tree: &[TaskIndex], docs: &[DocMetadata]) ->
                 "description": ms.description,
                 "depends_on": ms.depends_on,
                 "progress": { "done": done, "total": total, "rate": rate },
+                "tasks": milestone_tasks(tree, name),
             })
         })
         .collect();
@@ -395,6 +396,31 @@ fn latest_plan_with_subitems(docs: &[DocMetadata]) -> Option<&DocMetadata> {
                 .cmp(&b.updated_at)
                 .then_with(|| b.slug.cmp(&a.slug))
         })
+}
+
+/// The tasks of `nodes` (recursively, tree order) scheduled on `milestone`, as
+/// `{ id, title, status, start_date, due_date }`; a date the task lacks is
+/// `null`, so the keys are always present.
+fn milestone_tasks(nodes: &[TaskIndex], milestone: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    collect_milestone_tasks(nodes, milestone, &mut out);
+    out
+}
+
+fn collect_milestone_tasks(nodes: &[TaskIndex], milestone: &str, out: &mut Vec<Value>) {
+    for node in nodes {
+        let schedule = node.schedule.as_ref();
+        if schedule.and_then(|s| s.milestone.as_deref()) == Some(milestone) {
+            out.push(serde_json::json!({
+                "id": node.id,
+                "title": node.title,
+                "status": node.status,
+                "start_date": schedule.and_then(|s| s.start_date.as_deref()),
+                "due_date": schedule.and_then(|s| s.due_date.as_deref()),
+            }));
+        }
+        collect_milestone_tasks(&node.children, milestone, out);
+    }
 }
 
 /// `(done, total)` over every task in `nodes` (recursively) scheduled on
@@ -801,6 +827,53 @@ mod tests {
             rows[1]["progress"],
             serde_json::json!({"done": 2, "total": 4, "rate": 0.5})
         );
+    }
+
+    /// t472: every roadmap row lists its tasks (nested ones included, in tree
+    /// order) with status and dates, `null` for a date the task does not have,
+    /// so a client can draw the milestone without reading any plan document.
+    #[test]
+    fn roadmap_rows_list_their_tasks_with_status_and_dates() {
+        let config = config_with(vec![
+            ("m1", ms("0.1.0", None, None, Some(1))),
+            ("m2", ms("0.2.0", None, None, Some(2))),
+        ]);
+        let mut dated = task("a1", "done", Some("m1"), vec![]);
+        dated.schedule = serde_json::from_value(serde_json::json!({
+            "milestone": "m1", "start_date": "2026-11-01", "due_date": "2026-11-10"
+        }))
+        .unwrap();
+        let tree = vec![
+            task(
+                "a",
+                "in_progress",
+                Some("m1"),
+                vec![dated, task("a2", "todo", Some("m2"), vec![])],
+            ),
+            task("z", "todo", None, vec![]),
+        ];
+        let roadmap = roadmap_summary(&config, &tree, &[]).unwrap();
+        let rows = roadmap["milestones"].as_array().unwrap();
+        assert_eq!(
+            rows[0]["tasks"],
+            serde_json::json!([
+                { "id": "a", "title": "a", "status": "in_progress",
+                  "start_date": null, "due_date": null },
+                { "id": "a1", "title": "a1", "status": "done",
+                  "start_date": "2026-11-01", "due_date": "2026-11-10" },
+            ])
+        );
+        assert_eq!(rows[1]["tasks"].as_array().unwrap().len(), 1);
+        assert_eq!(rows[1]["tasks"][0]["id"], "a2");
+    }
+
+    /// t472: a milestone with no task has an empty `tasks` array, not a
+    /// missing key.
+    #[test]
+    fn roadmap_row_of_an_empty_milestone_has_an_empty_task_list() {
+        let config = config_with(vec![("m1", ms("0.1.0", None, None, None))]);
+        let roadmap = roadmap_summary(&config, &[], &[]).unwrap();
+        assert_eq!(roadmap["milestones"][0]["tasks"], serde_json::json!([]));
     }
 
     #[test]

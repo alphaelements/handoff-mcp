@@ -36,11 +36,11 @@ Option A keeps everything in one file.
 | tool | use |
 |---|---|
 | `handoff_review_init()` | create the board with the default categories (設計判断, 実装確認, テスト確認, その他); an existing board is left byte-identical. Optional: `handoff_review_add` creates the board on first use |
-| `handoff_review_add(title, category, body?, priority?, assignee?, image_paths?, task_id?, doc_id?)` | append an item at the end of the `##` section named `category` (created when missing); returns `{id, category, category_created, board_created, path}` |
-| `handoff_review_list(status_filter?, assignee_filter?, category_filter?)` | list the items with `{id, title, status, priority, assignee, date, has_images, category}` plus `{total, pending, answered}` counts, without loading the whole board; filters combine with AND, a missing board gives an empty list |
-| `handoff_review_read(id? \| seq?, format?)` | read ONE item section without loading the whole board. `id` is the stable id (`R-001`), `seq` the 0-based index among `###` items (`id` wins when both are given). Returns `{seq, id, title, category, body, status, priority, assignee, date, task_id, doc_id, images[], checkbox_checked, memo, content_hash}`; `format: "meta"` omits `body` and `memo`. `status` is `answered` once the user ticked the checkbox or wrote a memo, else `pending`. An unknown id, an out-of-range `seq`, neither argument, or a missing board is an error |
+| `handoff_review_add(title, category, body?, priority?, assignee?, image_paths?, task_id?, doc_id?, item_type?)` | append an item at the end of the `##` section named `category` (created when missing); returns `{id, category, category_created, board_created, path}`. `item_type` (`decision` / `confirmation` / `information` / `action`) is stored as a first `- item_type:` line and read back by list and read; it is metadata only, the body template is the caller's job |
+| `handoff_review_list(status_filter?, assignee_filter?, category_filter?)` | list the items with `{id, title, status, item_type, priority, assignee, date, has_images, category}` plus `{total, pending, answered}` counts, without loading the whole board; filters combine with AND, a missing board gives an empty list |
+| `handoff_review_read(id? \| seq?, format?)` | read ONE item section without loading the whole board. `id` is the stable id (`R-001`), `seq` the 0-based index among `###` items (`id` wins when both are given). Returns `{seq, id, title, category, body, status, item_type, priority, assignee, date, task_id, doc_id, images[], checkbox_checked, memo, content_hash}`; `format: "meta"` omits `body` and `memo`. `status` is `answered` once the user ticked the checkbox or wrote a memo, else `pending`. An unknown id, an out-of-range `seq`, neither argument, or a missing board is an error |
 | `handoff_review_update(id, expected_hash, updates)` | rewrite ONE item section under an optimistic lock; every other byte of the file is kept exactly and the file is replaced atomically. `updates` keys (at least one): `body`, `priority`, `assignee` (empty string removes the line), `checkbox_checked`, `memo` (empty clears it), `images` (replaces the body's image links; empty array removes them). Returns `{id, updated[], status, checkbox_checked, content_hash}` |
-| `handoff_review_resolve(id, decision)` | move ONE item (pending or answered) from the board to `.handoff/review_board_decisions.md`. The archive starts with `# Decisions`; each entry is `### <title> <!-- rb-id: R-NNN -->`, `- date:`, `- original_id:` and the decision text, newest entry first. The archive is written first, then the board (both atomically), so a failed board write keeps the entry and the item; a retry does not duplicate it. Resolved ids are never reused. Returns `{id, title, decisions_path, warnings[]}`; an unknown id or an empty decision is an error |
+| `handoff_review_resolve(id, decision, record_session_decision?)` | move ONE item (pending or answered) from the board to `.handoff/review_board_decisions.md`. The archive starts with `# Decisions`; each entry is `### <title> <!-- rb-id: R-NNN -->`, `- date:`, the item's `- item_type:` / `- task_id:` / `- doc_id:` (links back to the task and document) when it had them, `- original_id:` and the decision text followed by the checked body checkboxes (`**Selected choices:**`) and the memo (`**Memo:**`, quoted), newest entry first. The archive is written first, then the board (both atomically), so a failed board write keeps the entry and the item; a retry does not duplicate it. Resolved ids are never reused. Returns `{id, title, task_id, doc_id, memo, selected_choices[], decision: {decision, reason, confidence}, decisions_path, warnings[]}` (pass `decision` as-is to `handoff_save_context`); an unknown id or an empty decision is an error |
 
 ## Reading and updating one item
 
@@ -65,3 +65,20 @@ an unclosed code fence. Image paths are embedded as `![name](path)` links after
 the body: `review_board_assets/x.png` for a file under
 `.handoff/review_board_assets/`, or `../design/x.png` for a project-relative
 file, both as seen from `.handoff/`.
+
+## Answered items in `handoff_load_context`
+
+`handoff_load_context` returns `review_board: {pending_count, answered_count,
+answered_items[]}` (`null` without a board; a count-only task fallback when tasks wait in review). Each answered item carries
+`{id, title, answer_summary, selected[], memo, item_type, task_id, doc_id}`;
+`selected` is the checked body checkboxes the user chose (an auto-synced Task
+Review item offers none: its checkboxes are the task's done criteria).
+
+The default (compact) call lists **at most 3** answered items, each with its
+`selected` + `memo` text cut to 200 characters (`truncated: true` marks a cut
+entry), and keeps `review_board` under 2 KB; when titles alone would exceed that,
+trailing entries are dropped and `review_board.truncated` is `true`.
+`answered_count` always stays exact. A caller that must process every answered
+item (for example a session-loop that applies decisions) cannot rely on the
+compact list: call `handoff_review_list(status_filter: "answered")` and
+`handoff_review_read` per item, or `handoff_load_context(task_tree: "full")`.
