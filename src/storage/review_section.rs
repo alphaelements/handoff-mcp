@@ -40,7 +40,8 @@ use super::review_scan::{
 /// Attribute keys in the order the tool writes them. A key the tool adds to
 /// an existing section is inserted at its place in this order; keys it does
 /// not know keep their position and sort after these.
-const ATTR_ORDER: [&str; 10] = [
+const ATTR_ORDER: [&str; 11] = [
+    "item_type",
     "priority",
     "assignee",
     "task_id",
@@ -89,6 +90,8 @@ pub struct ReviewSection {
     pub date: Option<String>,
     pub task_id: Option<String>,
     pub doc_id: Option<String>,
+    /// Structured-template kind (FR-RB-102), as written.
+    pub item_type: Option<String>,
     /// Expected / golden image path (RB-011), as written.
     pub expected_image: Option<String>,
     pub actual_image: Option<String>,
@@ -122,6 +125,7 @@ impl ReviewSection {
         m.insert("date".into(), json!(self.date));
         m.insert("task_id".into(), json!(self.task_id));
         m.insert("doc_id".into(), json!(self.doc_id));
+        m.insert("item_type".into(), json!(self.item_type));
         m.insert("expected_image".into(), json!(self.expected_image));
         m.insert("actual_image".into(), json!(self.actual_image));
         m.insert("diff_image".into(), json!(self.diff_image));
@@ -639,6 +643,7 @@ pub(super) fn parse_item(section: &str, span: &SectionSpan) -> ReviewSection {
         date: attr("date"),
         task_id: attr("task_id"),
         doc_id: attr("doc_id"),
+        item_type: attr("item_type"),
         expected_image: attr("expected_image"),
         actual_image: attr("actual_image"),
         diff_image: attr("diff_image"),

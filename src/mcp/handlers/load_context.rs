@@ -658,7 +658,11 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
 
     // RB-007: answers the user left on the review board since the last
     // session. Read-only; `null` when the project has no board.
-    match review_board_summary(handoff, &task_summary) {
+    match review_board_summary(
+        handoff,
+        &task_summary,
+        task_tree_mode == TaskTreeMode::Compact,
+    ) {
         Ok(summary) => result["review_board"] = summary,
         // A board that cannot be read must not cost the caller its context:
         // say so and report no board.
@@ -695,6 +699,13 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     serde_json::to_string_pretty(&result).context("Failed to serialize context")
 }
 
+/// Most answered items the compact `review_board` lists (NFR-RB-101 AC1).
+const COMPACT_ANSWERED_ITEMS: usize = 3;
+/// Characters of free text (selected choices + memo) one compact entry keeps.
+const COMPACT_ENTRY_TEXT_CHARS: usize = 200;
+/// The compact `review_board` field serializes to fewer bytes than this.
+const COMPACT_REVIEW_BOARD_BYTES: usize = 2048;
+
 /// The `review_board` field of the response (RB-007): pending/answered counts
 /// and the answered items of `.handoff/review_board.md`. A missing file is the
 /// normal "no board yet" state (FR-RB-003): when tasks wait in `review` status
@@ -702,7 +713,16 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
 /// pending review work is still visible, and is `null` only when there is no
 /// board and no review task. Any other read failure is an error for the
 /// caller to surface.
-fn review_board_summary(handoff: &Path, task_summary: &TaskSummary) -> Result<Value> {
+///
+/// In `compact` mode (the default `task_tree` mode) the answered items are
+/// limited as NFR-RB-101 asks: [`COMPACT_ANSWERED_ITEMS`] entries, free text
+/// cut to [`COMPACT_ENTRY_TEXT_CHARS`] characters, the whole field under
+/// [`COMPACT_REVIEW_BOARD_BYTES`]. `answered_count` stays the full count.
+fn review_board_summary(
+    handoff: &Path,
+    task_summary: &TaskSummary,
+    compact: bool,
+) -> Result<Value> {
     let path = crate::storage::review_board::board_path(handoff);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -723,8 +743,15 @@ fn review_board_summary(handoff: &Path, task_summary: &TaskSummary) -> Result<Va
             return Err(anyhow::Error::new(e).context(format!("Failed to read {}", path.display())))
         }
     };
-    serde_json::to_value(crate::storage::review_board_items::summarize_board(&text))
-        .context("serialize review_board")
+    let mut summary = crate::storage::review_board_items::summarize_board(&text);
+    if compact {
+        summary = summary.compacted(
+            COMPACT_ANSWERED_ITEMS,
+            COMPACT_ENTRY_TEXT_CHARS,
+            COMPACT_REVIEW_BOARD_BYTES,
+        );
+    }
+    serde_json::to_value(summary).context("serialize review_board")
 }
 
 /// Appends `message` to the `warnings` array of the response, creating the
@@ -1581,11 +1608,18 @@ mod suspect_summary_tests {
         assert_eq!(items.len(), 3);
         assert_eq!(
             items[0],
-            json!({ "id": "R-002", "title": "B", "answer_summary": "checked" })
+            json!({
+                "id": "R-002", "title": "B", "answer_summary": "checked",
+                "selected": [], "memo": "",
+                "item_type": null, "task_id": null, "doc_id": null,
+            })
         );
         assert_eq!(items[1]["answer_summary"], "この方針で進めてください");
+        assert_eq!(items[1]["memo"], "この方針で進めてください");
         assert_eq!(items[2]["answer_summary"], "あ".repeat(100));
-        assert_eq!(items[2].as_object().unwrap().len(), 3);
+        assert_eq!(items[2]["memo"], "あ".repeat(200));
+        assert_eq!(items[2]["truncated"], true);
+        assert!(items[0].get("truncated").is_none());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), board);
 
         // A user checking the pending item is picked up by the next call.
@@ -1597,6 +1631,79 @@ mod suspect_summary_tests {
         let rb = load(&ctx)["review_board"].clone();
         assert_eq!(rb["pending_count"], 0);
         assert_eq!(rb["answered_count"], 4);
+    }
+
+    const RICH_BOARD: &str = "## C\n\
+### Pick <!-- rb-id: R-001 -->\n- item_type: decision\n- task_id: t1\n- doc_id: doc-1\n\n\
+- [x] Option A\n- [ ] Option B\n\n- [ ] 確認済み\n\nメモ: go with A\n";
+
+    #[test]
+    fn answered_item_carries_selected_choices_memo_type_and_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = init_project(&tmp);
+        let path = ctx.handoff_dir.join("review_board.md");
+        std::fs::write(&path, RICH_BOARD).unwrap();
+        let rb = load(&ctx)["review_board"].clone();
+        let item = &rb["answered_items"][0];
+        assert_eq!(item["selected"], json!(["Option A"]));
+        assert_eq!(item["memo"], "go with A");
+        assert_eq!(item["item_type"], "decision");
+        assert_eq!(item["task_id"], "t1");
+        assert_eq!(item["doc_id"], "doc-1");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), RICH_BOARD);
+    }
+
+    fn board_of(n: usize, answered: usize, memo: &str) -> String {
+        let mut text = String::from("## C\n");
+        for i in 1..=n {
+            let memo = if i <= answered { memo } else { "" };
+            text.push_str(&format!(
+                "### Item {i} <!-- rb-id: R-{i:03} -->\n- [ ] 確認済み\nメモ: {memo}\n"
+            ));
+        }
+        text
+    }
+
+    #[test]
+    fn compact_mode_lists_three_answered_items_cut_to_200_characters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = init_project(&tmp);
+        std::fs::write(
+            ctx.handoff_dir.join("review_board.md"),
+            board_of(5, 5, &"x".repeat(250)),
+        )
+        .unwrap();
+        let rb = load(&ctx)["review_board"].clone();
+        assert_eq!(rb["answered_count"], 5);
+        let items = rb["answered_items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["id"], "R-001");
+        assert_eq!(items[0]["memo"].as_str().unwrap().chars().count(), 200);
+        assert_eq!(items[0]["truncated"], true);
+
+        let full: Value =
+            serde_json::from_str(&handle(&ctx, &json!({ "task_tree": "full" })).unwrap()).unwrap();
+        let items = full["review_board"]["answered_items"].as_array().unwrap();
+        assert_eq!(items.len(), 5);
+        assert_eq!(items[0]["memo"].as_str().unwrap().chars().count(), 250);
+    }
+
+    #[test]
+    fn compact_review_board_of_a_50_item_board_stays_under_2kb() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = init_project(&tmp);
+        for memo in ["x".repeat(400), "あ".repeat(400)] {
+            std::fs::write(
+                ctx.handoff_dir.join("review_board.md"),
+                board_of(50, 10, &memo),
+            )
+            .unwrap();
+            let rb = load(&ctx)["review_board"].clone();
+            assert_eq!(rb["pending_count"], 40);
+            assert_eq!(rb["answered_count"], 10);
+            let size = serde_json::to_string(&rb).unwrap().len();
+            assert!(size < 2048, "review_board is {size} bytes");
+        }
     }
 
     #[test]

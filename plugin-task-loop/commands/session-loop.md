@@ -136,6 +136,44 @@ handoff_load_context
 -> Read suggestion notes and continue from where the previous session left off
 ```
 
+### 0a. Reflect answered Review Board items (every session start, after Step 0)
+
+The user answers Review Board items between sessions. Before planning, turn each answer into
+the source of truth, resolve the item, and carry the decision into this session, in one flow
+with no manual `handoff_review_resolve` call. The session is already active (Step 0), so the
+notes below land in it.
+
+1. Read `review_board.answered_items` from the `handoff_load_context` response of Step 0. The
+   compact list holds at most 3 items with cut text; when `answered_count` is larger than the
+   list, or any entry has `truncated: true`, fetch all of them with
+   `handoff_review_list(status_filter="answered")` and `handoff_review_read(id=...)` per item.
+   Nothing answered: skip this step.
+2. For each answered item, route by `item_type` and reflect the answer (the `selected` choices
+   and the `memo`) into its target:
+   - `decision`: apply the selected choice to the target named by `task_id` / `doc_id` or by the
+     item body. A task: `handoff_update_task` (notes, status, criteria). A document:
+     `handoff_doc_update_section`. A setting: `handoff_update_config`. When no choice is
+     selected and the memo does not settle it, that is a failure (see below), not a guess.
+   - `confirmation`: OK (checkbox ticked, no objection in the memo) means proceed; record it
+     and continue. NG (objection or change request in the memo) means create a rework task with
+     `handoff_update_task` that quotes the memo and links the item's `task_id`.
+   - `action`: record the user's completion report in the linked task's notes (or the session
+     notes when there is no task).
+   - An auto-synced Task Review item (it has a `task_id`, no `item_type`, and no `selected`
+     choices) is settled by the task status sync of Step 6, not here: leave it alone.
+3. Only after the reflection succeeded, call `handoff_review_resolve(id, decision="<what was
+   applied>")`. It archives the item in `.handoff/review_board_decisions.md` and returns a
+   `decision` object; pass that to `handoff_update_session(add_decision=...)` so the decision is
+   recorded in this session. Then note the outcome with `handoff_update_session(
+   add_handoff_note={category: "context", note: "..."})`, one line per item ("R-007 decision applied to
+   t42, resolved").
+4. On failure (the target is missing or rejects the update, the answer is ambiguous, or the
+   resolve call errors): do NOT call `handoff_review_resolve`, so the item stays on the board
+   and is retried next session. Record the error with `handoff_update_session(add_handoff_note=
+   {category: "caution", note: "..."})` naming the item id, the target and the error text. One failed item
+   never stops the others, and never blocks the session.
+5. Mention the result in the session plan ("Review Board: N answers reflected, M failed").
+
 ### 0b. Preflight (only when `[onboarding] preflight` is `check` or `run`)
 
 Read the project configuration once, right after Step 0. Steps 0b and 0c both use this
@@ -332,6 +370,10 @@ For each task in the session:
   milestone's `status` (`handoff_dashboard` `milestones`, or `handoff_list_milestones`). If it is
   `frozen`, warn the user in the session plan: adding or changing scope there is scope creep
   unless deliberate. See the `handoff` skill (milestones, frozen guard).
+- **Roadmap visibility**: registering milestones alone does not populate the VSCode Roadmap tab.
+  Either create a plan document with requirement SubItems, or use a handoff-vscode release that
+  reads the `roadmap` object of `handoff_dashboard` (`source: milestone_fallback`). If the user
+  expects to see the milestones in the Roadmap tab, tell them which of the two applies.
 - **VRT label = GUI requirement task**: a task labelled `vrt` carries done_criteria for the
   golden capture, the VRT comparison (pixelmatch), and the AI verification. Put those
   criteria and the mock/golden paths into the developer's `instructions`. See the `gui-vrt`

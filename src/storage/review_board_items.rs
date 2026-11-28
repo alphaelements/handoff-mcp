@@ -18,6 +18,7 @@ use anyhow::{bail, Result};
 use serde::Serialize;
 use serde_json::Number;
 
+use super::review_scan::{checkbox_state, fenced_flags};
 use super::review_section::{index_sections, parse_item, ReviewSection};
 
 /// Review state of an item.
@@ -67,6 +68,8 @@ pub struct ReviewItem {
     pub date: Option<String>,
     pub task_id: Option<String>,
     pub doc_id: Option<String>,
+    /// Structured-template kind (FR-RB-102); `None` when the line is absent.
+    pub item_type: Option<String>,
     /// Image comparison attributes (RB-011), as [`ReviewSection`] reads them.
     pub expected_image: Option<String>,
     pub actual_image: Option<String>,
@@ -135,6 +138,53 @@ pub struct AnsweredItem {
     pub id: Option<String>,
     pub title: String,
     pub answer_summary: String,
+    /// Text of the checked choices of the item body, in body order
+    /// (see [`selected_choices`]).
+    pub selected: Vec<String>,
+    /// The memo as written (trimmed; empty when none).
+    pub memo: String,
+    pub item_type: Option<String>,
+    pub task_id: Option<String>,
+    pub doc_id: Option<String>,
+    /// `selected` / `memo` were cut by [`BoardSummary::compacted`]. Absent
+    /// from the JSON when nothing was cut.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+impl AnsweredItem {
+    /// A copy whose free text (`selected` first, then `memo`) fits
+    /// `max_chars` Unicode characters together; the short fields are kept.
+    fn with_text_limit(&self, max_chars: usize) -> AnsweredItem {
+        let mut remaining = max_chars;
+        let mut truncated = self.truncated;
+        let mut cut = |text: &str| -> String {
+            let kept: String = text.chars().take(remaining).collect();
+            let used = kept.chars().count();
+            truncated |= used < text.chars().count();
+            remaining -= used;
+            kept
+        };
+        let selected: Vec<String> = self
+            .selected
+            .iter()
+            .map(|c| cut(c))
+            .filter(|c| !c.is_empty())
+            .collect();
+        let memo = cut(&self.memo);
+        let answer_summary = if self.memo.trim().is_empty() {
+            self.answer_summary.clone()
+        } else {
+            memo.chars().take(ANSWER_SUMMARY_MAX_CHARS).collect()
+        };
+        AnsweredItem {
+            answer_summary,
+            selected,
+            memo,
+            truncated,
+            ..self.clone()
+        }
+    }
 }
 
 /// Board counts and the answered items, for `handoff_load_context`.
@@ -145,28 +195,137 @@ pub struct BoardSummary {
     /// Answered items in file order. Resolved items live in the decisions
     /// file, so every answered item still on the board is unresolved.
     pub answered_items: Vec<AnsweredItem>,
+    /// Entries were dropped from `answered_items` to meet the byte budget of
+    /// [`BoardSummary::compacted`]. Absent from the JSON when nothing was
+    /// dropped.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
+
+impl BoardSummary {
+    /// The compact form (NFR-RB-101): at most `max_items` entries, each with
+    /// its free text cut to `max_text_chars` characters, and the serialized
+    /// summary under `max_bytes`. The counts stay exact. When the cut text
+    /// still does not fit the byte budget (multi-byte text), the per-entry
+    /// character limit is halved until it does, down to no free text at all.
+    /// Entries whose short fields (title, ids) alone still exceed the budget
+    /// are then dropped from the end and `truncated` is set, so the budget
+    /// holds for any board.
+    pub fn compacted(mut self, max_items: usize, max_text_chars: usize, max_bytes: usize) -> Self {
+        self.answered_items.truncate(max_items);
+        let mut full = std::mem::take(&mut self.answered_items);
+        let mut limit = max_text_chars;
+        loop {
+            self.answered_items = full.iter().map(|i| i.with_text_limit(limit)).collect();
+            if self.fits(max_bytes) {
+                return self;
+            }
+            if limit == 0 {
+                break;
+            }
+            limit /= 2;
+        }
+        // Text is already gone: shed whole entries, last first.
+        while !full.is_empty() {
+            full.pop();
+            self.truncated = true;
+            self.answered_items = full.iter().map(|i| i.with_text_limit(0)).collect();
+            if self.fits(max_bytes) {
+                break;
+            }
+        }
+        self
+    }
+
+    fn fits(&self, max_bytes: usize) -> bool {
+        // A summary of plain counts and strings always serializes; an
+        // unexpected failure counts as "does not fit" and keeps shrinking.
+        serde_json::to_string(self).is_ok_and(|json| json.len() < max_bytes)
+    }
+}
+
+/// Text of every checked task-list line (`- [x] ...`) of an item body, in
+/// order. The confirmation checkbox, lines inside fenced code and the
+/// task-state checklist that autosync renders (see [`is_done_criteria_label`])
+/// are not choices: a pre-checked task criterion is not a user's selection.
+pub fn selected_choices(body: &str) -> Vec<String> {
+    let lines: Vec<&str> = body.lines().collect();
+    let fenced = fenced_flags(&lines);
+    let mut in_criteria = false;
+    let mut out = Vec::new();
+    for (line, fenced) in lines.iter().zip(&fenced) {
+        if *fenced {
+            continue;
+        }
+        if line.trim().is_empty() {
+            in_criteria = false;
+        } else if is_done_criteria_label(line) {
+            in_criteria = true;
+            continue;
+        }
+        if in_criteria || checkbox_state(line) != Some(true) {
+            continue;
+        }
+        // "- [x]" is 5 ASCII bytes.
+        let text = line[5..].trim();
+        if !text.is_empty() && text != CONFIRMATION_LABEL {
+            out.push(text.to_string());
+        }
+    }
+    out
+}
+
+/// The choices a user selected on one item. An auto-synced Task Review item
+/// (it has a `task_id` and no `item_type`) offers no choices: the task-list
+/// lines in its body are the task's `done_criteria`, which a pre-checked
+/// criterion would otherwise turn into a "selection".
+pub fn section_choices(section: &ReviewSection) -> Vec<String> {
+    if section.task_id.is_some() && section.item_type.is_none() {
+        return Vec::new();
+    }
+    selected_choices(&section.body)
+}
+
+/// The bold label autosync puts above a task's `done_criteria` checklist
+/// (`**Done criteria** (1/2 checked)`). The block runs to the next blank line.
+fn is_done_criteria_label(line: &str) -> bool {
+    line.starts_with("**Done criteria**")
+}
+
+/// Label of the confirmation checkbox every item ends with.
+const CONFIRMATION_LABEL: &str = "確認済み";
 
 /// Summarizes a board text using the same parse as `handoff_review_list`.
 pub fn summarize_board(text: &str) -> BoardSummary {
-    let items = parse_items(text);
-    let pending_count = items
-        .iter()
-        .filter(|i| i.status == ReviewStatus::Pending)
-        .count();
-    let answered_items: Vec<AnsweredItem> = items
-        .iter()
-        .filter(|i| i.status == ReviewStatus::Answered)
-        .map(|i| AnsweredItem {
-            id: i.id.clone(),
-            title: i.title.clone(),
-            answer_summary: answer_summary(i),
-        })
-        .collect();
+    let mut pending_count = 0;
+    let mut answered_items = Vec::new();
+    for span in index_sections(text) {
+        let raw = &text[span.start..span.end];
+        let section = parse_item(raw, &span);
+        match section.status {
+            ReviewStatus::Pending => pending_count += 1,
+            ReviewStatus::Answered => {
+                let item = ReviewItem::from(section.clone());
+                answered_items.push(AnsweredItem {
+                    id: section.id.clone(),
+                    title: section.title.clone(),
+                    answer_summary: answer_summary(&item),
+                    selected: section_choices(&section),
+                    memo: section.memo.clone(),
+                    item_type: section.item_type.clone(),
+                    task_id: section.task_id.clone(),
+                    doc_id: section.doc_id.clone(),
+                    truncated: false,
+                });
+            }
+            ReviewStatus::Resolved => {}
+        }
+    }
     BoardSummary {
         pending_count,
         answered_count: answered_items.len(),
         answered_items,
+        truncated: false,
     }
 }
 
@@ -181,6 +340,7 @@ impl From<ReviewSection> for ReviewItem {
             date: section.date,
             task_id: section.task_id,
             doc_id: section.doc_id,
+            item_type: section.item_type,
             expected_image: section.expected_image,
             actual_image: section.actual_image,
             diff_image: section.diff_image,
@@ -202,6 +362,12 @@ mod tests {
         let mut items = parse_items(text);
         assert_eq!(items.len(), 1, "expected one item in:\n{text}");
         items.remove(0)
+    }
+
+    #[test]
+    fn autosync_done_criteria_are_not_selected_choices() {
+        let body = "Task t-1: x\n\n**Done criteria** (1/2 checked)\n- [x] already verified\n- [ ] other\n\n**Requirements**\n- FR-1\n\n- [x] real pick";
+        assert_eq!(selected_choices(body), vec!["real pick"]);
     }
 
     #[test]
@@ -470,6 +636,104 @@ mod tests {
         let s = summarize_board(&format!("### A\n- [ ] 確認済み\nメモ: {exact}\n"));
         assert_eq!(s.answered_items[0].answer_summary, exact);
         assert_eq!(s.answered_items[0].id, None);
+    }
+
+    const RICH: &str = "## C\n\
+### Pick <!-- rb-id: R-001 -->\n- item_type: decision\n- task_id: t1\n- doc_id: doc-1\n\n\
+- [x] Option A\n- [ ] Option B\n```\n- [x] fenced\n```\n- [x] 確認済み\n\nメモ: go with A\n\
+### Plain <!-- rb-id: R-002 -->\n- [x] 確認済み\nメモ:\n";
+
+    #[test]
+    fn answered_item_carries_selected_memo_type_and_links() {
+        let s = summarize_board(RICH);
+        let a = &s.answered_items[0];
+        assert_eq!(a.selected, ["Option A"]);
+        assert_eq!(a.memo, "go with A");
+        assert_eq!(a.item_type.as_deref(), Some("decision"));
+        assert_eq!(a.task_id.as_deref(), Some("t1"));
+        assert_eq!(a.doc_id.as_deref(), Some("doc-1"));
+        assert_eq!(a.answer_summary, "go with A");
+        let b = &s.answered_items[1];
+        assert!(b.selected.is_empty());
+        assert_eq!(b.memo, "");
+        assert_eq!((&b.item_type, &b.task_id, &b.doc_id), (&None, &None, &None));
+    }
+
+    #[test]
+    fn item_type_line_outside_the_attribute_block_is_not_read() {
+        let s = summarize_board(
+            "### A <!-- rb-id: R-001 -->\nbody\n- item_type: action\n- [x] 確認済み\nメモ:\n",
+        );
+        assert_eq!(s.answered_items[0].item_type, None);
+    }
+
+    fn many(n: usize, memo: &str) -> BoardSummary {
+        let mut text = String::from("## C\n");
+        for i in 1..=n {
+            text.push_str(&format!(
+                "### I{i} <!-- rb-id: R-{i:03} -->\n- [x] Choice {i}\n- [x] 確認済み\nメモ: {memo}\n"
+            ));
+        }
+        summarize_board(&text)
+    }
+
+    #[test]
+    fn compact_keeps_the_first_entries_and_the_exact_counts() {
+        let c = many(5, "m").compacted(3, 200, 2048);
+        assert_eq!(c.answered_count, 5);
+        let ids: Vec<_> = c.answered_items.iter().map(|i| i.id.as_deref()).collect();
+        assert_eq!(ids, [Some("R-001"), Some("R-002"), Some("R-003")]);
+        assert_eq!(many(5, "m").answered_items.len(), 5);
+    }
+
+    #[test]
+    fn compact_cuts_free_text_to_200_characters_and_flags_it() {
+        let c = many(1, &"x".repeat(250)).compacted(3, 200, 4096);
+        let a = &c.answered_items[0];
+        let total =
+            a.memo.chars().count() + a.selected.iter().map(|s| s.chars().count()).sum::<usize>();
+        assert_eq!(total, 200);
+        assert!(a.truncated);
+        let c = many(1, &"あ".repeat(120)).compacted(3, 200, 4096);
+        let a = &c.answered_items[0];
+        assert_eq!(a.memo, "あ".repeat(120));
+        assert!(!a.truncated);
+    }
+
+    #[test]
+    fn compact_shrinks_text_until_the_byte_budget_holds() {
+        let memo = "あ".repeat(250);
+        let board = many(50, &memo);
+        assert_eq!(board.pending_count, 0);
+        let c = board.compacted(3, 200, 2048);
+        let size = serde_json::to_string(&c).unwrap().len();
+        assert!(size < 2048, "size {size}");
+        assert_eq!(c.answered_count, 50);
+        assert_eq!(c.answered_items.len(), 3);
+    }
+
+    #[test]
+    fn compact_sheds_entries_when_titles_alone_exceed_the_budget() {
+        let title = "t".repeat(1500);
+        let text = format!(
+            "## C\n### {title} <!-- rb-id: R-001 -->\n- [x] 確認済み\nメモ: m\n### {title} <!-- rb-id: R-002 -->\n- [x] 確認済み\nメモ: m\n"
+        );
+        let c = summarize_board(&text).compacted(3, 200, 2048);
+        let size = serde_json::to_string(&c).unwrap().len();
+        assert!(size < 2048, "size {size}");
+        assert!(c.truncated);
+        assert_eq!(c.answered_count, 2);
+        assert_eq!(c.answered_items.len(), 1);
+        assert!(!many(2, "m").compacted(3, 200, 2048).truncated);
+    }
+
+    #[test]
+    fn task_review_item_criteria_are_not_answered_selections() {
+        let s = summarize_board(
+            "## Task Review\n### Review t-1 <!-- rb-id: R-001 -->\n- task_id: t-1\n\nTask t-1: x\n\n**Done criteria** (1/1 checked)\n- [x] already verified\n\n- [x] 確認済み\nメモ: ok\n",
+        );
+        assert_eq!(s.answered_items.len(), 1);
+        assert!(s.answered_items[0].selected.is_empty());
     }
 
     #[test]

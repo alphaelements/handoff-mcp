@@ -27,6 +27,7 @@ fn item_json(item: &ReviewItem) -> Value {
         "id": item.id,
         "title": item.title,
         "status": item.status,
+        "item_type": item.item_type,
         "priority": item.priority,
         "assignee": item.assignee,
         "date": item.date,

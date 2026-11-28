@@ -31,9 +31,10 @@ use anyhow::{bail, Context, Result};
 use chrono::NaiveDate;
 
 use super::review_board::{board_path, read_optional, DECISIONS_FILE};
+use super::review_board_items::section_choices;
 use super::review_lock::BoardLock;
 use super::review_scan::{heading, Fence};
-use super::review_section::{index_sections, locate, read_board, SectionRef};
+use super::review_section::{index_sections, locate, parse_item, read_board, SectionRef};
 
 /// The level-1 heading every decisions file starts with.
 const DECISIONS_HEADING: &str = "# Decisions";
@@ -47,6 +48,13 @@ const ORIGINAL_ID_PREFIX: &str = "- original_id:";
 pub struct ResolvedItem {
     pub id: String,
     pub title: String,
+    pub task_id: Option<String>,
+    pub doc_id: Option<String>,
+    /// The item's `memo` text (trimmed; empty when the user wrote none).
+    pub memo: String,
+    /// Text of each checked checkbox in the item's body (outside code fences),
+    /// without the `- [x] ` prefix: the choices the user selected.
+    pub selected_choices: Vec<String>,
     /// The decisions file already held an identical entry (an earlier resolve
     /// wrote it but failed to update the board), so none was added.
     pub entry_already_present: bool,
@@ -95,6 +103,9 @@ fn resolve_item_with(
     let board = read_board(handoff_dir)?;
     let spans = index_sections(&board.text);
     let span = locate(&spans, SectionRef::Id(id))?;
+    let section = parse_item(&board.text[span.start..span.end], span);
+    let selected_choices = section_choices(&section);
+    let entry_body = entry_body(&decision_text, &selected_choices, &section.memo);
 
     // The section is removed first in memory, so a structural surprise is
     // found before anything is written.
@@ -107,14 +118,19 @@ fn resolve_item_with(
 
     let decisions_file = decisions_path(handoff_dir);
     let existing = read_optional(&decisions_file)?;
-    let entry_already_present = has_entry(&existing, id, &decision_text);
+    let entry_already_present = has_entry(&existing, id, &entry_body);
     if !entry_already_present {
         let eol = if existing.contains("\r\n") {
             "\r\n"
         } else {
             "\n"
         };
-        let entry = render_entry(&span.title, id, date, &decision_text, eol);
+        let links = [
+            ("item_type", section.item_type.as_deref()),
+            ("task_id", section.task_id.as_deref()),
+            ("doc_id", section.doc_id.as_deref()),
+        ];
+        let entry = render_entry(&span.title, id, date, &links, &entry_body, eol);
         let updated = prepend_entry(&existing, &entry, eol);
         write(&decisions_file, updated.as_bytes())
             .with_context(|| format!("Failed to write {DECISIONS_FILE}; the board is unchanged"))?;
@@ -130,6 +146,10 @@ fn resolve_item_with(
     Ok(ResolvedItem {
         id: id.to_string(),
         title: span.title.clone(),
+        task_id: section.task_id,
+        doc_id: section.doc_id,
+        memo: section.memo,
+        selected_choices,
         entry_already_present,
         warnings: board.warnings,
     })
@@ -139,7 +159,7 @@ fn resolve_item_with(
 /// would read as a heading gets a leading backslash (outside code fences), and
 /// an unclosed code fence is rejected because it would hide the entries below
 /// it from every scanner (including the id reservation).
-fn prepare_decision(decision: &str) -> Result<String> {
+pub fn prepare_decision(decision: &str) -> Result<String> {
     let trimmed = decision.trim();
     if trimmed.is_empty() {
         bail!("'decision' must not be empty");
@@ -162,12 +182,48 @@ fn prepare_decision(decision: &str) -> Result<String> {
     Ok(lines.join("\n"))
 }
 
-fn render_entry(title: &str, id: &str, date: NaiveDate, decision_text: &str, eol: &str) -> String {
+/// The entry text below the attribute block: the decision, then the selected
+/// choices and the memo when there are any. The memo is quoted line by line
+/// (`> `), so a heading or an unclosed code fence in what the user typed can
+/// neither split the archive nor hide the entries below it from a scanner.
+fn entry_body(decision_text: &str, choices: &[String], memo: &str) -> String {
+    let mut out = decision_text.to_string();
+    if !choices.is_empty() {
+        out.push_str("\n\n**Selected choices:**");
+        for choice in choices {
+            out.push_str(&format!("\n- [x] {choice}"));
+        }
+    }
+    if !memo.is_empty() {
+        out.push_str("\n\n**Memo:**");
+        for line in memo.lines() {
+            let quoted = format!("> {line}");
+            out.push('\n');
+            out.push_str(quoted.trim_end());
+        }
+    }
+    out
+}
+
+fn render_entry(
+    title: &str,
+    id: &str,
+    date: NaiveDate,
+    links: &[(&str, Option<&str>)],
+    body: &str,
+    eol: &str,
+) -> String {
     let mut out = format!(
-        "### {title} <!-- rb-id: {id} -->{eol}- date: {date}{eol}{ORIGINAL_ID_PREFIX} {id}{eol}{eol}",
+        "### {title} <!-- rb-id: {id} -->{eol}- date: {date}{eol}",
         date = date.format("%Y-%m-%d"),
     );
-    for line in decision_text.split('\n') {
+    for (key, value) in links {
+        if let Some(value) = value {
+            out.push_str(&format!("- {key}: {value}{eol}"));
+        }
+    }
+    out.push_str(&format!("{ORIGINAL_ID_PREFIX} {id}{eol}{eol}"));
+    for line in body.split('\n') {
         out.push_str(line);
         out.push_str(eol);
     }
@@ -210,8 +266,8 @@ fn has_decisions_heading(text: &str) -> bool {
 }
 
 /// `true` when `existing` already holds an entry for `id` with exactly this
-/// decision text (what an earlier, half-failed resolve of the same call wrote).
-fn has_entry(existing: &str, id: &str, decision_text: &str) -> bool {
+/// entry body (what an earlier, half-failed resolve of the same call wrote).
+fn has_entry(existing: &str, id: &str, entry_body: &str) -> bool {
     index_sections(existing)
         .iter()
         .filter(|s| s.id.as_deref() == Some(id))
@@ -222,7 +278,7 @@ fn has_entry(existing: &str, id: &str, decision_text: &str) -> bool {
                 .position(|l| l.starts_with(ORIGINAL_ID_PREFIX))
                 .map(|at| {
                     let stored: Vec<&str> = section.lines().skip(at + 1).collect();
-                    stored.join("\n").trim() == decision_text
+                    stored.join("\n").trim() == entry_body
                 })
                 .unwrap_or(false)
         })
@@ -290,6 +346,136 @@ mod tests {
         assert!(dec.contains("\nUse two columns\n"), "{dec}");
         assert!(!board(&h).contains("rb-id: R-001"));
         assert!(board(&h).contains("## 設計判断"));
+    }
+
+    /// An item with a decision-style body, as `handoff_review_add` writes it.
+    fn add_rich(h: &Path) -> String {
+        let item = NewReviewItem {
+            title: "Pick store",
+            category: "設計判断",
+            item_type: Some("decision"),
+            task_id: Some("t-9"),
+            doc_id: Some("doc-4"),
+            body: Some(
+                "Which store?\n\n- [x] **A** files\n- [ ] **B** sqlite\n- [X] **C** both\n\n```\n- [x] fenced\n```",
+            ),
+            ..Default::default()
+        };
+        add_item(h, &item, d("2026-11-10")).unwrap().id
+    }
+
+    fn answer(h: &Path, memo: &str) {
+        let text = board(h).replace("メモ:\n", &format!("メモ: {memo}\n"));
+        std::fs::write(board_path(h), text).unwrap();
+    }
+
+    #[test]
+    fn entry_links_back_to_task_and_doc_and_keeps_memo_and_selected_choices() {
+        let (_d, h) = setup();
+        let id = add_rich(&h);
+        answer(&h, "go with A\nbut keep C as fallback");
+        let out = resolve_item(&h, &id, "Use files", d("2026-11-17")).unwrap();
+        assert_eq!(out.task_id.as_deref(), Some("t-9"));
+        assert_eq!(out.doc_id.as_deref(), Some("doc-4"));
+        assert_eq!(out.memo, "go with A\nbut keep C as fallback");
+        assert_eq!(out.selected_choices, vec!["**A** files", "**C** both"]);
+
+        let dec = decisions(&h);
+        let expected = "\
+### Pick store <!-- rb-id: R-001 -->
+- date: 2026-11-17
+- item_type: decision
+- task_id: t-9
+- doc_id: doc-4
+- original_id: R-001
+
+Use files
+
+**Selected choices:**
+- [x] **A** files
+- [x] **C** both
+
+**Memo:**
+> go with A
+> but keep C as fallback
+";
+        assert!(dec.contains(expected), "{dec}");
+        // The entry is one section whose id the reservation sees.
+        assert_eq!(index_sections(&dec).len(), 1);
+        assert_eq!(heading_id_numbers(&dec), vec![1]);
+    }
+
+    #[test]
+    fn task_linked_item_without_item_type_yields_no_selected_choices() {
+        // An auto-synced Task Review item lists the task's done_criteria as
+        // task-list lines; a pre-checked criterion is not a user selection.
+        let (_d, h) = setup();
+        let item = NewReviewItem {
+            title: "Task review",
+            category: "Task Review",
+            task_id: Some("t-9"),
+            body: Some("Task t-9: x\n\n- [x] already verified\n- [ ] open"),
+            ..Default::default()
+        };
+        let id = add_item(&h, &item, d("2026-11-10")).unwrap().id;
+        let out = resolve_item(&h, &id, "done", d("2026-11-17")).unwrap();
+        assert!(out.selected_choices.is_empty());
+        assert!(
+            !decisions(&h).contains("Selected choices"),
+            "{}",
+            decisions(&h)
+        );
+    }
+
+    #[test]
+    fn entry_without_optional_parts_stays_in_the_original_shape() {
+        let (_d, h) = setup();
+        let id = add(&h, "Plain", "X");
+        let out = resolve_item(&h, &id, "ok", d("2026-11-17")).unwrap();
+        assert_eq!(out.task_id, None);
+        assert!(out.memo.is_empty() && out.selected_choices.is_empty());
+        assert_eq!(
+            decisions(&h),
+            "# Decisions\n\n### Plain <!-- rb-id: R-001 -->\n- date: 2026-11-17\n- original_id: R-001\n\nok\n"
+        );
+    }
+
+    #[test]
+    fn a_memo_with_fenced_headings_cannot_split_the_archive() {
+        let (_d, h) = setup();
+        let a = add(&h, "A", "X");
+        let b = add(&h, "B", "X");
+        // On the board the headings sit inside a closed code fence, so they
+        // are memo text; in the archive they must stay plain quoted text.
+        let text = board(&h).replacen(
+            "メモ:\n",
+            "メモ: first\n```\n## Evil\n### Worse <!-- rb-id: R-77 -->\n```\n",
+            1,
+        );
+        std::fs::write(board_path(&h), text).unwrap();
+        let out = resolve_item(&h, &a, "ok", d("2026-11-17")).unwrap();
+        assert!(out.memo.contains("## Evil"), "{out:?}");
+        resolve_item(&h, &b, "ok", d("2026-11-17")).unwrap();
+        let dec = decisions(&h);
+        assert_eq!(index_sections(&dec).len(), 2, "{dec}");
+        assert_eq!(heading_id_numbers(&dec), vec![2, 1]);
+        assert!(dec.contains("\n> ## Evil\n"), "{dec}");
+    }
+
+    #[test]
+    fn retry_after_a_board_write_failure_does_not_duplicate_a_rich_entry() {
+        let (_d, h) = setup();
+        let id = add_rich(&h);
+        answer(&h, "memo");
+        let _ = resolve_item_with(&h, &id, "ok", d("2026-11-17"), &|path, bytes| {
+            if path == board_path(&h) {
+                bail!("nope");
+            }
+            super::super::atomic_write(path, bytes)
+        });
+        let out = resolve_item(&h, &id, "ok", d("2026-11-18")).unwrap();
+        assert!(out.entry_already_present);
+        assert_eq!(decisions(&h).matches("original_id: R-001").count(), 1);
     }
 
     #[test]

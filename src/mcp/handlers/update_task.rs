@@ -1150,7 +1150,7 @@ fn handle_update(
                 status_changed && requested_status == Some("done"),
                 &mut msg,
             );
-            append_review_board_sync(handoff_dir, task_id, review_transition, &mut msg);
+            append_review_board_sync(handoff_dir, tasks_dir, task_id, review_transition, &mut msg);
             Ok(msg)
         })();
         let _ = fs2::FileExt::unlock(&lock_file);
@@ -1196,7 +1196,7 @@ fn handle_update(
         status_changed && requested_status == Some("done"),
         &mut msg,
     );
-    append_review_board_sync(handoff_dir, task_id, review_transition, &mut msg);
+    append_review_board_sync(handoff_dir, tasks_dir, task_id, review_transition, &mut msg);
 
     Ok(msg)
 }
@@ -1208,6 +1208,7 @@ fn handle_update(
 /// line instead of failing (and inviting a retry of) the update.
 fn append_review_board_sync(
     handoff_dir: &std::path::Path,
+    tasks_dir: &std::path::Path,
     task_id: &str,
     transition: Option<ReviewTransition>,
     msg: &mut String,
@@ -1215,11 +1216,13 @@ fn append_review_board_sync(
     let Some(t) = transition else {
         return;
     };
+    let (task, enrich_warnings) = review_task_for(handoff_dir, tasks_dir, task_id, &t);
+    for warning in &enrich_warnings {
+        msg.push_str(&format!("\nWarning: review board: {warning}"));
+    }
     match crate::storage::review_autosync::on_status_change(
         handoff_dir,
-        task_id,
-        &t.title,
-        &t.done_criteria,
+        &task,
         &t.from,
         &t.to,
         Utc::now().date_naive(),
@@ -1230,6 +1233,47 @@ fn append_review_board_sync(
             }
         }
         Err(e) => msg.push_str(&format!("\nWarning: review board auto-sync failed: {e:#}")),
+    }
+}
+
+/// The task as the Review Board item needs it (FR-RB-101). A task entering
+/// `review` is read back from disk, so requirement links applied by this very
+/// call are included; when it cannot be read, the title and criteria captured
+/// under the task lock still make a (less rich) item, with a warning. A task
+/// leaving `review` only needs its id.
+fn review_task_for(
+    handoff_dir: &std::path::Path,
+    tasks_dir: &std::path::Path,
+    task_id: &str,
+    t: &ReviewTransition,
+) -> (crate::storage::review_autosync::ReviewTask, Vec<String>) {
+    use crate::storage::review_autosync::ReviewTask;
+    let captured = || ReviewTask {
+        id: task_id.to_string(),
+        title: t.title.clone(),
+        done_criteria: t.done_criteria.clone(),
+        ..Default::default()
+    };
+    if t.to != "review" {
+        return (captured(), Vec::new());
+    }
+    let read = find_task_dir_by_id(tasks_dir, task_id)
+        .and_then(|dir| dir.map(|d| read_task(&d)).transpose())
+        .map(Option::flatten);
+    match read {
+        Ok(Some((data, _))) => ReviewTask::from_task(handoff_dir, &data),
+        Ok(None) => (
+            captured(),
+            vec![format!(
+                "task {task_id} could not be re-read; item has no notes, links or files"
+            )],
+        ),
+        Err(e) => (
+            captured(),
+            vec![format!(
+                "task {task_id} could not be re-read ({e:#}); item has no notes, links or files"
+            )],
+        ),
     }
 }
 
@@ -4470,7 +4514,7 @@ mod review_board_sync_tests {
     }
 
     #[test]
-    fn moving_to_review_creates_the_board_and_adds_an_item_with_unchecked_criteria() {
+    fn moving_to_review_creates_the_board_and_adds_an_item_with_the_criteria_checklist() {
         let tmp = tempfile::tempdir().unwrap();
         make_task(
             tmp.path(),
@@ -4486,8 +4530,8 @@ mod review_board_sync_tests {
         let text = board(tmp.path());
         assert!(text.contains("### Sync me <!-- rb-id: R-001 -->"), "{text}");
         assert!(text.contains("- task_id: t1"));
-        assert!(text.contains("- open item"));
-        assert!(!text.contains("closed item"));
+        assert!(text.contains("- [ ] open item"), "{text}");
+        assert!(text.contains("- [x] closed item"), "{text}");
     }
 
     #[test]

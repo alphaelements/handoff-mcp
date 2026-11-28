@@ -855,6 +855,16 @@ fn dashboard_roadmap_milestone_fallback_has_metadata_progress_and_depends_on() {
         row["progress"],
         json!({ "done": 4, "total": 8, "rate": 0.5 })
     );
+
+    // t472: the rows carry their tasks, so a plan-less project can be drawn.
+    assert_eq!(empty["tasks"], json!([]));
+    let tasks = row["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 8, "tasks: {tasks:?}");
+    assert_eq!(tasks.iter().filter(|t| t["status"] == "done").count(), 4);
+    assert!(tasks.iter().all(|t| t["start_date"].is_null()
+        && t["due_date"].is_null()
+        && t["id"].is_string()
+        && t["title"].is_string()));
 }
 
 /// SPEC-RBFIX-012 (FR-RM-001): a plan document with SubItems wins; one without

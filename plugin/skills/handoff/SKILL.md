@@ -51,7 +51,12 @@ description: "Session handoff — load context at start, save at end, track task
    - `checklist`: at minimum, one item noting session establishment
    This ensures that if the conversation is interrupted, the session state
    (what was being worked on, inherited decisions, file pointers) survives.
-5. Review the returned context:
+5. **Reflect answered Review Board items** — when `review_board.answered_items`
+   is non-empty, apply each answer to its target by `item_type`, then
+   `handoff_review_resolve` it and pass the returned decision to `add_decision`;
+   on failure do NOT call `handoff_review_resolve` and record a `caution` note.
+   Procedure: [references/review-board.md](references/review-board.md#reflecting-answered-items).
+6. Review the returned context:
    - **Suggestions first**: `suggestion` handoff_notes (from current session
      or `previous_session`) are the previous session's recommended next
      actions. Unless the user's request contradicts them, start executing
@@ -69,7 +74,7 @@ description: "Session handoff — load context at start, save at end, track task
      structured warnings (e.g. `DIAG-R001`). `has_data: false` (and
      `suspect_summary: null`) means the V-model is not in use yet — see the `handoff-trace` skill's
      "First-time setup" if the user wants it.
-6. Briefly summarize the current state to the user and start working
+7. Briefly summarize the current state to the user and start working
    immediately from the suggestion — do not repeat completed verification.
 
 ## During Work
@@ -319,19 +324,9 @@ Before assigning dates to tasks, check available capacity:
 - `depends_on` lists the milestones that must finish first. A name that is undefined or the milestone itself is saved with a warning.
 - **Release guard**: with `[onboarding] release_guard = "warn"` or `"block"`, `handoff_update_milestone(status: "released")` consults the items of `handoff_release_check` without running a command (`tests_pass` / `smoke_pass` / `dependencies_audited` come from the last recorded result; no record means not verified). `warn` releases and returns one `Warning: release check: <id> [<status>] <detail>` line per item that did not pass (show them to the user); `block` rejects the call unless `force: true` (pass it only when the user decided to release anyway). Run `handoff_release_check` and report fresh results first; with `off` (the default) nothing is checked. Details: [references/onboarding.md](references/onboarding.md).
 
-#### Reading the Dashboard Milestones section
+#### Dashboard milestones, Roadmap gap and workflow
 
-`handoff_dashboard` adds a `milestones` array to a project that defines milestones (omitted otherwise), ordered by `order`. Each row has `name`, `version`, `status`, `due`, `tasks: {done, total}` (tasks whose `schedule.milestone` is this milestone) and `requirement_coverage: {total, covered, coverage_percent}` (`covered` = requirement at `implemented` or beyond; `coverage_percent` is `null`, not 0, when the milestone has no requirements). Use it to spot a frozen milestone with low task progress, or an `active` one past its `due`.
-
-#### Milestone workflow
-
-1. At release planning, create each milestone as `planning` (`handoff_add_milestone`, with `date`/`version`).
-2. Set `depends_on` for ordering constraints between milestones.
-3. When scope is settled, move it to `active`.
-4. When scope is locked, move it to `frozen`; later task additions warn.
-5. Before shipping, run `handoff_release_check(milestone)` until `ok` is true. After shipping, move it to `released` (see Release guard above).
-6. Run `handoff_auto_schedule` (dry run) and check `milestone_summary` for overdue milestones; fix any `depends_on` cycle it reports.
-7. Generate the milestone report with `handoff_report(action="generate", report_type="milestone", scope={milestone: "<name>"})`.
+The dashboard `milestones` rows, the Roadmap visibility gap and the 7-step milestone workflow (create as `planning`, set `depends_on`, `active`, `frozen`, release check, auto-schedule, report): [references/milestones.md](references/milestones.md).
 
 ### Project Calendar, Labels & Start
 

@@ -79,6 +79,7 @@ pub fn handle_add(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         assignee: optional_str(arguments, "assignee")?,
         task_id: optional_str(arguments, "task_id")?,
         doc_id: optional_str(arguments, "doc_id")?,
+        item_type: optional_str(arguments, "item_type")?,
         expected_image: optional_str(arguments, "expected_image")?,
         actual_image: optional_str(arguments, "actual_image")?,
         diff_image: optional_str(arguments, "diff_image")?,
