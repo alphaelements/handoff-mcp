@@ -818,6 +818,8 @@ fn dashboard_roadmap_milestone_fallback_has_metadata_progress_and_depends_on() {
     let proj = dashboard_project(scan_dir.path(), "rm");
     let roadmap = &proj["roadmap"];
     assert_eq!(roadmap["source"], "milestone_fallback");
+    // FR-PLA-022: a plan document would switch the roadmap to plan_subitems.
+    assert_eq!(roadmap["migration_available"], json!(true));
     assert!(roadmap.get("plan_doc_id").is_none());
     let rows = roadmap["milestones"].as_array().unwrap();
     assert_eq!(rows.len(), 2, "rows: {rows:?}");
@@ -888,6 +890,10 @@ fn dashboard_roadmap_plan_with_subitems_takes_priority() {
         dashboard_project(scan_dir.path(), "rm-plan")["roadmap"]["source"],
         "milestone_fallback"
     );
+    assert_eq!(
+        dashboard_project(scan_dir.path(), "rm-plan")["roadmap"]["migration_available"],
+        json!(true)
+    );
 
     // A plan without layer / SubItems does not count.
     ok_call(
@@ -924,6 +930,8 @@ fn dashboard_roadmap_plan_with_subitems_takes_priority() {
     let proj = dashboard_project(scan_dir.path(), "rm-plan");
     assert_eq!(proj["roadmap"]["source"], "plan_subitems");
     assert_eq!(proj["roadmap"]["plan_slug"], "real-plan");
+    // FR-PLA-022: the key is omitted once the plan has switched the mode.
+    assert!(proj["roadmap"].get("migration_available").is_none());
     assert!(proj["roadmap"]["plan_doc_id"]
         .as_str()
         .is_some_and(|id| id.starts_with("doc-")));

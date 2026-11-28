@@ -3712,6 +3712,161 @@ fn doc_save_plan_doc_level_milestone_silences_d004_and_save_is_not_blocked() {
     assert_eq!(payload(&got)["body"], bad_body);
 }
 
+/// The `seq` of the section whose heading starts with `prefix`.
+fn section_seq(dir: &std::path::Path, doc_id: &Value, prefix: &str) -> u64 {
+    let meta = payload(&call(
+        dir,
+        "handoff_doc_get",
+        json!({ "doc_id": doc_id, "format": "meta" }),
+    ));
+    meta["sections"]
+        .as_array()
+        .expect("sections")
+        .iter()
+        .find(|s| s["heading"].as_str().is_some_and(|h| h.starts_with(prefix)))
+        .unwrap_or_else(|| panic!("no section starting with {prefix:?}: {meta}"))["seq"]
+        .as_u64()
+        .unwrap()
+}
+
+/// t478 / SPEC-PLA-003: `handoff_doc_update_section` on a plan document
+/// returns DIAG-D004 for an item that lost its `order`, and stays silent once
+/// the edit gives it back; the edit itself is never blocked.
+#[test]
+fn doc_update_section_plan_item_without_order_warns_diag_d004() {
+    let (_tmp, dir) = setup_project();
+    let body = "# P\n\n## PL-001 A\n\n- order: 1\n- milestone: m1\n\nA.\n";
+    let saved = save_with_body(&dir, "d004-upd", plan_args(body, json!({})));
+    assert!(d004_warnings(&saved).is_empty(), "{saved}");
+    let seq = section_seq(&dir, &saved["doc_id"], "PL-001");
+
+    let bad = call(
+        &dir,
+        "handoff_doc_update_section",
+        json!({ "doc_id": saved["doc_id"], "seq": seq,
+                "new_content": "## PL-001 A\n\n- milestone: m1\n\nEdited.\n" }),
+    );
+    assert!(!is_error(&bad), "{}", payload_text(&bad));
+    let bad = payload(&bad);
+    let ws = d004_warnings(&bad);
+    assert_eq!(ws.len(), 1, "{bad}");
+    assert_eq!(ws[0]["severity"], "warning");
+    assert!(
+        ws[0]["message"].as_str().unwrap().contains("order"),
+        "{bad}"
+    );
+    assert_eq!(ws[0]["affected_items"], json!(["PL-001"]));
+    let got = payload(&call(
+        &dir,
+        "handoff_doc_get",
+        json!({ "doc_id": saved["doc_id"] }),
+    ));
+    assert!(got["body"].as_str().unwrap().contains("Edited."), "{got}");
+
+    let good = payload(&call(
+        &dir,
+        "handoff_doc_update_section",
+        json!({ "doc_id": saved["doc_id"], "seq": seq,
+                "new_content": "## PL-001 A\n\n- order: 1\n- milestone: m1\n\nFixed.\n" }),
+    ));
+    assert!(d004_warnings(&good).is_empty(), "{good}");
+}
+
+/// t478: a document-level milestone satisfies the milestone check on
+/// `update_section` as it does on `doc_save`, and a non-plan document never
+/// gets DIAG-D004 from `update_section`.
+#[test]
+fn doc_update_section_d004_respects_doc_level_milestone_and_doc_type() {
+    let (_tmp, dir) = setup_project();
+    let body = "# P\n\n## PL-001 A\n\n- order: 1\n\nA.\n";
+    let saved = save_with_body(
+        &dir,
+        "d004-upd-ms",
+        plan_args(body, json!({ "milestone": "m1" })),
+    );
+    let seq = section_seq(&dir, &saved["doc_id"], "PL-001");
+    let upd = payload(&call(
+        &dir,
+        "handoff_doc_update_section",
+        json!({ "doc_id": saved["doc_id"], "seq": seq,
+                "new_content": "## PL-001 A\n\n- order: 1\n\nEdited.\n" }),
+    ));
+    assert!(d004_warnings(&upd).is_empty(), "{upd}");
+
+    let spec = save_with_body(
+        &dir,
+        "spec-upd",
+        json!({ "doc_type": "spec", "layer": "basic_spec",
+                "body": "# S\n\n## SPEC-001 A\n\nA.\n" }),
+    );
+    let seq = section_seq(&dir, &spec["doc_id"], "SPEC-001");
+    let upd = payload(&call(
+        &dir,
+        "handoff_doc_update_section",
+        json!({ "doc_id": spec["doc_id"], "seq": seq,
+                "new_content": "## SPEC-001 A\n\nEdited.\n" }),
+    ));
+    assert!(d004_warnings(&upd).is_empty(), "{upd}");
+}
+
+/// FR-PLA-021 / SPEC-PLA-016 AC1+AC2: the migration procedure names the tools
+/// in order, and its skeleton (one `PL-` H2 per milestone with `order` and
+/// `milestone` lines and a task list) is what AC3 saves.
+fn migration_procedure() -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("skills/handoff/references/plan-migration.md");
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+#[test]
+fn plan_migration_procedure_names_the_tools_in_order_and_is_mirrored() {
+    let text = migration_procedure();
+    let mut from = 0;
+    for tool in [
+        "handoff_list_milestones",
+        "handoff_list_tasks",
+        "handoff_doc_save",
+        "requirement_ids",
+        "handoff_auto_schedule",
+    ] {
+        let at = text[from..]
+            .find(tool)
+            .unwrap_or_else(|| panic!("{tool} missing or out of order after byte {from}"));
+        from += at + tool.len();
+    }
+    assert!(text.contains("## PL-<NUMBER> <milestone name>"), "{text}");
+    assert!(text.contains("- order: ") && text.contains("- milestone: "));
+    let mirror = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("plugin/skills/handoff/references/plan-migration.md");
+    assert_eq!(std::fs::read_to_string(mirror).unwrap(), text);
+}
+
+/// SPEC-PLA-016 AC3: a plan written as the procedure's skeleton saves without
+/// DIAG-D004, every milestone becomes a SubItem, and a task title with a
+/// colon in the task list is not read as an attribute.
+#[test]
+fn plan_built_from_the_migration_procedure_saves_without_d004() {
+    let (_tmp, dir) = setup_project();
+    let body = "# Acme Roadmap\n\n## Overview\n\nGenerated.\n\n\
+                ## PL-001 v0.1.0\n\n- order: 1\n- milestone: v0.1.0\n\nTasks:\n\
+                - t12 Implement login\n- t13 Fix: session store\n\n\
+                ## PL-002 v0.2.0\n\n- order: 2\n- milestone: v0.2.0\n\nTasks:\n- t20 Export reports\n";
+    let p = save_with_body(&dir, "migrated-plan", plan_args(body, json!({})));
+    assert!(d004_warnings(&p).is_empty(), "{p}");
+    let list = payload(&call(
+        &dir,
+        "handoff_doc_req_list",
+        json!({ "doc_id": p["doc_id"] }),
+    ));
+    let ids: Vec<&str> = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["stable_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["PL-001", "PL-002"], "{list}");
+}
+
 /// SPEC-PLA-003 AC6: non-plan documents never get DIAG-D004.
 #[test]
 fn doc_save_non_plan_items_without_order_have_no_d004() {

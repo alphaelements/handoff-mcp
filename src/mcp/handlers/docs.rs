@@ -2514,6 +2514,13 @@ pub fn handle_doc_update_section(ctx: &HandlerContext, arguments: &Value) -> Res
     let response_warnings: Vec<Warning> = warnings
         .into_iter()
         .map(Warning::from)
+        // t478: the same plan-item validation as `doc_save` (FR-PLA-003); the
+        // edit is already written, so it only informs.
+        .chain(
+            plan_item_attribute_warnings(&doc)
+                .into_iter()
+                .map(Warning::from),
+        )
         .chain(requirement_diag.warnings.into_iter().map(Warning::from))
         .collect();
     if !response_warnings.is_empty() {

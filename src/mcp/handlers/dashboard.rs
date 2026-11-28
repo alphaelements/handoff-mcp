@@ -349,6 +349,9 @@ fn ordered_milestone_names(config: &Config) -> Vec<&String> {
 /// `item_progress` = `{ total, implemented, tested }`, counted from the
 /// selected plan's `SubItem` `dev_stage`s, and its `tasks` are ordered by the
 /// `order` of the `SubItem`s they link to. `progress` stays task-count based.
+///
+/// In `milestone_fallback` mode (FR-PLA-022) the roadmap carries
+/// `migration_available: true` (omitted in `plan_subitems` mode).
 fn roadmap_summary(config: &Config, tree: &[TaskIndex], docs: &[DocMetadata]) -> Option<Value> {
     if config.milestones.is_empty() {
         return None;
@@ -390,6 +393,10 @@ fn roadmap_summary(config: &Config, tree: &[TaskIndex], docs: &[DocMetadata]) ->
         roadmap["source"] = Value::String("plan_subitems".into());
         roadmap["plan_doc_id"] = Value::String(plan.id.clone());
         roadmap["plan_slug"] = Value::String(plan.slug.clone());
+    } else {
+        // FR-PLA-022: a plan document would switch the roadmap to
+        // `plan_subitems`; the key is omitted (not `false`) once it has.
+        roadmap["migration_available"] = Value::Bool(true);
     }
     Some(roadmap)
 }
@@ -1096,6 +1103,26 @@ mod tests {
         let roadmap = roadmap_summary(&one_milestone_config(), &[], &docs).unwrap();
         assert_eq!(roadmap["source"], "milestone_fallback");
         assert!(roadmap["milestones"][0].get("item_progress").is_none());
+    }
+
+    /// SPEC-PLA-017 AC1/AC3: `migration_available` is `true` in the fallback
+    /// mode and the existing roadmap keys keep their shape.
+    #[test]
+    fn migration_available_is_true_in_milestone_fallback_mode() {
+        let docs = vec![doc(Some("m1"), vec![requirement("REQ-1", None, None)])];
+        let roadmap = roadmap_summary(&one_milestone_config(), &[], &docs).unwrap();
+        assert_eq!(roadmap["source"], "milestone_fallback");
+        assert_eq!(roadmap["migration_available"], serde_json::json!(true));
+        assert!(roadmap["milestones"].is_array());
+    }
+
+    /// SPEC-PLA-017 AC2: the key is omitted (not `false`) in `plan_subitems`.
+    #[test]
+    fn migration_available_is_absent_in_plan_subitems_mode() {
+        let docs = vec![plan(Some("m1"), vec![requirement("PL-1", None, None)])];
+        let roadmap = roadmap_summary(&one_milestone_config(), &[], &docs).unwrap();
+        assert_eq!(roadmap["source"], "plan_subitems");
+        assert!(roadmap.get("migration_available").is_none());
     }
 
     /// SPEC-PLA-007 AC3: a milestone without SubItems carries zeros.

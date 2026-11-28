@@ -201,6 +201,20 @@ impl Server {
             .unwrap_or_else(|e| panic!("handoff_doctor did not answer JSON ({e}): {text}")))
     }
 
+    /// Calls any tool; the parsed JSON of its text answer.
+    fn call_tool(&mut self, name: &str, mut arguments: Value) -> Value {
+        arguments["project_dir"] = json!(self.project.to_string_lossy());
+        let response = self.request(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        );
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{name}: no text in {response}"));
+        assert_ne!(response["result"]["isError"], json!(true), "{name}: {text}");
+        serde_json::from_str(text).unwrap_or_else(|e| panic!("{name}: not JSON ({e}): {text}"))
+    }
+
     fn diagnose(&mut self, arguments: Value) -> Value {
         self.doctor(arguments)
             .unwrap_or_else(|e| panic!("handoff_doctor failed: {e}"))
@@ -311,7 +325,7 @@ fn ac1_every_check_has_id_status_detail_and_fails_have_a_next_step() {
         assert!(item["id"].is_string(), "{item}");
         let status = item["status"].as_str().expect("status");
         assert!(
-            ["pass", "fail", "skip", "manual"].contains(&status),
+            ["pass", "fail", "skip", "manual", "warn"].contains(&status),
             "{item}"
         );
         assert!(!item["detail"].as_str().unwrap_or("").is_empty(), "{item}");
@@ -1070,4 +1084,44 @@ fn setup_help_lists_the_check_flags() {
     let output = sandbox.cli(&["setup", "--help"]);
     assert!(output.stdout.contains("--check --run"), "{}", output.stdout);
     assert!(output.stdout.contains("--json"), "{}", output.stdout);
+}
+
+// FR-PLA-020 / SPEC-PLA-015 / SPEC-PLA-018: `plan_exists` through the real
+// server and the real terminal command.
+#[test]
+fn plan_exists_follows_milestones_and_plan_documents_and_never_lowers_ready() {
+    // No milestone: skip.
+    let sandbox = Sandbox::ready("[commands]\ntest = \"true\"\n");
+    let (report, _) = sandbox.check_json(&[]);
+    assert_eq!(status(&report, "plan_exists"), "skip");
+
+    // A milestone and no plan document: warn, with a next step, still ready.
+    sandbox.write_config("[commands]\ntest = \"true\"\n\n[milestones.m1]\n");
+    let mut server = sandbox.server();
+    let report = server.diagnose(json!({ "checks": ["plan_exists"] }));
+    let plan = check(&report, "plan_exists");
+    assert_eq!(plan["status"], json!("warn"), "{report}");
+    let next = plan["next_step"].as_str().unwrap_or_default();
+    assert!(
+        next.contains("handoff_doc_save") && next.contains("plan"),
+        "{plan}"
+    );
+    assert_eq!(report["ready"], json!(true), "{report}");
+    let (cli_report, code) = sandbox.check_json(&[]);
+    assert_eq!(status(&cli_report, "plan_exists"), "warn");
+    assert_eq!(cli_report["ready"], json!(true), "{cli_report}");
+    assert_eq!(code, 0);
+    let text = sandbox.cli(&["setup", "--check"]).stdout;
+    assert!(text.contains("[warn] plan_exists"), "{text}");
+
+    // A plan document: pass.
+    server.call_tool(
+        "handoff_doc_save",
+        json!({ "slug": "the-plan", "title": "Plan", "doc_type": "plan",
+                "body": "# Plan\n\nBody.\n" }),
+    );
+    let report = server.diagnose(json!({ "checks": ["plan_exists"] }));
+    assert_eq!(status(&report, "plan_exists"), "pass", "{report}");
+    let (cli_report, _) = sandbox.check_json(&[]);
+    assert_eq!(status(&cli_report, "plan_exists"), "pass");
 }
