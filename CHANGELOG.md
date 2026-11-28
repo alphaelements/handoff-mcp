@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.50.0] - 2026-11-29
+
+### Added
+
+- **Review Board rich autosync** (FR-RB-101): `handoff_update_task` auto-sync now writes full context into `review_board.md` — task title, body, done criteria, choices and memos — instead of bare flags. Items carry an `item_type` field (e.g. `task_done_criteria`, `session_checklist`, `spec_reconciler`) for downstream routing.
+- **Decision archive** (FR-RB-103): `handoff_review_resolve` archives resolved items with their resolution text and timestamp into a `## Decisions` section of `review_board.md`. Archived decisions persist across board reinitializations.
+- **`answered_items` in `load_context`** (FR-RB-104): `handoff_load_context` returns recently archived review board items in `review_board.answered_items`, enabling session continuity for confirmation workflows.
+- **Answer reflection workflow** (FR-RB-105): session-loop skill (Step 0a) reflects answered review board items back into task state — ticking done criteria, recording decisions, and routing rework.
+- **`escalate` parameter** (NFR-RB-102): `handoff_review_resolve` accepts `escalate: true` to create a user-action task for items that cannot be resolved by the AI, with the decision text as the task's notes.
+- **Dashboard `milestone_fallback`**: `handoff_dashboard` roadmap section now works without a plan document by falling back to milestone-based task aggregation.
+
+### Fixed
+
+- **Roadmap tab empty** (t472): dashboard no longer returns an empty roadmap when the project has milestones but no plan document.
+
+### Internal
+
+- Tool coexistence: `handoff_review_resolve` schema updated for forward compatibility with existing `review_*` tools.
+- Skill docs: Review Board reference and milestone workflow extracted to `references/` to stay within the 500-line skill size budget.
+
 ## [0.49.1] - 2026-11-24
 
 ### Added
