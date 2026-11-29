@@ -85,6 +85,12 @@ The user types `/requirement-loop`. The loop finds the brainstorm report by itse
 
 Done when: `handoff_next_step` answers `ready_tasks`.
 
+### Optional after step 6: a plan document
+
+The requirements and their tasks can also be laid out as a roadmap: a plan document whose items (headed PL-001, PL-002, ...) carry an order and a milestone, so the Roadmap and the task order follow it. This is optional, and `/session-loop` in step 7 runs without a plan document, so skip it for a first round of one requirement and one task.
+
+`/requirement-loop` already writes a plan document at the end of its roadmap phase. A project that has milestones but no plan creates one by hand: follow the [plan document procedure](../handoff/references/milestones.md#plan-document-procedure) of the `handoff` skill, and the heading structure and attribute lines in the [plan authoring guide](../handoff-docs/references/plan-authoring.md) of the `handoff-docs` skill.
+
 ## Step 7: `/session-loop`
 
 **What happens:** Claude picks the tasks that are ready, shows a plan and, once you approve it, has agents implement and test each task, writing the test first. A task whose done criteria are all met becomes `done`.

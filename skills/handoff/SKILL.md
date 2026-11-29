@@ -326,7 +326,7 @@ Before assigning dates to tasks, check available capacity:
 
 #### Dashboard milestones, Roadmap gap and workflow
 
-The dashboard `milestones` rows, the Roadmap visibility gap and the 7-step milestone workflow (create as `planning`, set `depends_on`, `active`, `frozen`, release check, auto-schedule, report): [references/milestones.md](references/milestones.md).
+The dashboard `milestones` rows, the Roadmap visibility gap and the 7-step milestone workflow (create as `planning`, set `depends_on`, `active`, `frozen`, release check, auto-schedule, report): [references/milestones.md](references/milestones.md); migrating an existing milestone and its tasks to a plan document: [references/plan-migration.md](references/plan-migration.md).
 
 ### Project Calendar, Labels & Start
 

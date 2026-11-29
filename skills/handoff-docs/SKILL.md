@@ -11,6 +11,8 @@ document, indexed by section, searchable, linked to tasks and to each other.
 - Per-tool parameters: [references/doc-tools.md](references/doc-tools.md)
 - Section verification matrix and `doc_req_*` requirements:
   [references/verification-matrix.md](references/verification-matrix.md)
+- Writing a `plan` document (heading structure, attribute lines, lifecycle,
+  notifications): [references/plan-authoring.md](references/plan-authoring.md)
 - V-model layer documents (requirements → specs → tests with coverage,
   suspects, approval): the `handoff-trace` skill (overview, setup) and the
   `handoff-requirements` skill (how to write items)
@@ -45,7 +47,8 @@ If the project uses the V-model (`[trace] profile` is set — check
 `handoff_get_config`), save specs and designs **with a `layer`**, or enable
 `[trace] auto_layer` so `doc_save` infers one: `spec` → `requirement`,
 `design` → `detailed_spec`, `plan` → `detailed_spec` (override with
-`[trace] plan_default_layer`); `adr` / `guide` / `note` never get one. An
+`[trace] plan_default_layer`; a plan whose `PL-` items the Roadmap should read
+is saved with `layer="requirement"` — see the plan authoring guide); `adr` / `guide` / `note` never get one. An
 explicit `layer` always wins (`""` clears it and suppresses inference for that
 call). For layers the table does not cover (`basic_spec`, `acceptance`, …),
 always pass `layer` explicitly.
@@ -151,6 +154,18 @@ gives an ordered root-to-leaf chain.
   `handoff_get_task` → `task_links` for a task's targets. There is no
   "tasks linking to this document" filter — scan `task_links` yourself.
 
+## Plan authoring
+
+A plan document is the roadmap: H1 title, one H2 overview, then one H2 per
+`PL-<NUMBER>` Phase/Item with `order` / `milestone` / `priority` attribute
+lines. `dev_stage` and `depends_on` are **not** body attribute lines (`dev_stage`
+is set by task completion propagation and `doc_verify`; `depends_on` is reserved
+for a future feature). It is written at the end of `/requirement-loop`, after
+`/brainstorm-loop` and the optional `/spec-loop`, and `/session-loop` works
+without one. Full guide with example, `doc_save` call and role comparison with
+requirement and spec documents:
+[references/plan-authoring.md](references/plan-authoring.md).
+
 ## Plan lifecycle notifications
 
 Saving a `plan` document (or changing a task linked to plan requirements)
@@ -158,6 +173,7 @@ returns suggestion fields — nothing is applied automatically:
 
 | field | returned by | meaning | do |
 |---|---|---|---|
+| `DIAG-D004` (structured warning) | `doc_save` (plan documents) | a `PL-` item has no `order`, or no milestone (own or document-level); `affected_items` lists the ids | add the missing attribute line; the save is never blocked |
 | `scaffold_suggestions` | `doc_save` (plan documents) | requirement items no task links to yet, `[{stable_id, title}]` | link an existing task or create one with `requirement_ids` |
 | `schedule_stale` | `doc_save` (task links changed), `update_task` (status, dependencies, dates changed) | dates should be recomputed | `handoff_auto_schedule(dry_run: true)`, then apply |
 | `orphaned_tasks` | `doc_save` that removed requirement items | tasks that lost all requirement links, `[{task_id, title}]` | re-link, or close/skip if the requirement was dropped on purpose |

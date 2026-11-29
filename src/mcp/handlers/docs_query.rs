@@ -1685,6 +1685,7 @@ pub(super) fn layer_unset_no_matrix_warning(
                     .to_string(),
             ),
             affected_doc_ids,
+            affected_items: Vec::new(),
         }
         .into(),
     )
@@ -1880,6 +1881,7 @@ pub fn handle_doc_req_list(ctx: &HandlerContext, arguments: &Value) -> Result<St
                         .to_string(),
                 ),
                 affected_doc_ids: Vec::new(),
+                affected_items: Vec::new(),
             }
             .into(),
         );

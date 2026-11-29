@@ -1,0 +1,138 @@
+# Plan authoring guide
+
+How to write a `doc_type: plan` document that the Roadmap, `handoff_dashboard`
+and `handoff_auto_schedule` can read. A plan answers WHEN and in what ORDER the
+work is done; it refers to requirement and spec ids instead of restating them.
+
+## Where a plan comes from (lifecycle)
+
+The order is fixed:
+
+1. `/brainstorm-loop` — what to build and for whom (brainstorm report)
+2. `/spec-loop` — optional; only when behaviour needs a specification first
+3. `/requirement-loop` — requirements, tasks, and **the plan document** (written
+   at the end of its roadmap phase, Phase 5)
+4. plan document — read by `/session-loop` Step 2e to order tasks
+
+`/session-loop` works without a plan document: when `handoff_doc_list(doc_type="plan")`
+is empty, Step 2e is skipped and tasks are ordered by their own `schedule.order`
+and dependencies. A project that has milestones but never ran `/requirement-loop`
+can still create a plan by hand with the procedure in
+[milestones.md](../../handoff/references/milestones.md#plan-document-procedure).
+
+## Plan vs requirement vs spec
+
+| document | one-sentence role | typical items |
+|---|---|---|
+| requirement (`spec` doc, layer `requirement`) | defines WHAT must be true: functional and non-functional requirements with acceptance criteria | `FR-001`, `NFR-001` |
+| spec (`basic_spec` / `detailed_spec`) | makes a requirement concrete: how it behaves externally (interfaces, behaviour) | `SPEC-001` |
+| plan (`plan`) | the implementation roadmap: phases, order, milestones and the split into tasks | `PL-001` |
+
+A plan item points at requirement/spec ids in its text; it never copies their
+acceptance criteria.
+
+## Recommended heading structure
+
+| level | content |
+|---|---|
+| H1 | plan title (one per document) |
+| H2 | overview: purpose and scope (exactly one, no id) |
+| H2 | one per Phase/Item, heading starts with `PL-<NUMBER>`: `## PL-001 Phase 1: <name>` |
+| H3 | under each item: `### Content` (what is done) and `### Completion criteria` |
+
+The `PL-` prefix is a built-in requirement-layer id prefix. A heading that
+starts with `PL-<NUMBER>` becomes a SubItem with a `stable_id`; the dashboard
+`plan_subitems` Roadmap mode needs exactly that. A plan without such headings
+leaves the Roadmap in `milestone_fallback` mode.
+
+## Attribute lines
+
+Write `- <name>: <value>` lines directly under the `PL-` heading, before any H3:
+
+| line | value | purpose |
+|---|---|---|
+| `- order: 1` | number | display order in the Roadmap; `handoff_auto_schedule` propagates it to the linked tasks as their priority order |
+| `- milestone: v0.51.0` | string | a `[milestones.<name>]` key of config.toml. Set it once for the whole document with the `milestone` argument of `doc_save`, or per item |
+| `- priority: P1` | `P0` / `P1` / `P2` | priority of the phase |
+
+**`dev_stage` and `depends_on` are NOT body attribute lines.** Do not write them
+under a heading:
+
+- `dev_stage` (`not_started` / `in_progress` / `implemented` / `tested` /
+  `verified`) is not authored. It advances by task completion propagation (a
+  linked task with role `implements` moving to done) and by
+  `handoff_doc_verify(action="set_dev_stage")`. The Roadmap `item_progress`
+  counts are derived from it.
+- `depends_on` (stable_ids an item waits for) is reserved for a future feature.
+  It cannot be written in the body yet; express ordering with `order` (and task
+  `dependencies`).
+
+## Example
+
+```markdown
+# Release 0.51 Roadmap
+
+## Overview
+
+Ship plan management. Scope: PL- items, dashboard progress, skills.
+Refines FR-PLA-001..013.
+
+## PL-001 Phase 1: Server foundations
+- order: 1
+- milestone: v0.51.0
+- priority: P0
+
+### Content
+PL- prefix, DIAG-D004 validation, dashboard `item_progress` (FR-PLA-001..005).
+
+### Completion criteria
+`handoff_dashboard` reports `roadmap.source = plan_subitems`.
+
+## PL-002 Phase 2: Skills and migration
+- order: 2
+- milestone: v0.51.0
+- priority: P1
+
+### Content
+Plan authoring guide, milestones procedure, doctor check (FR-PLA-010..021).
+
+### Completion criteria
+`scripts/sync-plugin-skills.sh --check` exits 0.
+```
+
+## Saving it
+
+```
+handoff_doc_save(
+  slug="release-0-51-roadmap",
+  title="Release 0.51 Roadmap",
+  doc_type="plan",
+  layer="requirement",
+  milestone="v0.51.0",        # optional: document-level default for items without a milestone line
+  body="# Release 0.51 Roadmap\n\n## Overview\n...\n## PL-001 Phase 1: ...\n- order: 1\n..."
+)
+```
+
+Pass `layer="requirement"` explicitly: the `PL-` ids are requirement-layer ids,
+and `auto_layer` alone would infer `detailed_spec` for a plan (default
+`[trace] plan_default_layer`). Save a layer-less plan only if you do not need
+the Roadmap to read it (it then adds `DIAG-D003`).
+
+## Notifications from a plan save
+
+Nothing is applied automatically; each is a suggestion:
+
+| field | meaning | do |
+|---|---|---|
+| `scaffold_suggestions` | `PL-` items no task links to yet | link an existing task, or create one with `requirement_ids` |
+| `schedule_stale` | task links changed; dates should be recomputed | `handoff_auto_schedule(dry_run: true)`, then apply |
+| `DIAG-D004` (warning, with `affected_items`) | a plan item has no `order`, or no milestone (own or document-level) | add the missing line (or the `milestone` argument); the save is never blocked |
+
+`orphaned_tasks` is also returned when a save removed items that tasks were
+linked to. See "Plan lifecycle notifications" in the `handoff-docs` skill.
+
+## After saving
+
+Link tasks with `handoff_update_task(task={id, requirement_ids: ["PL-001"]})`,
+run `handoff_auto_schedule`, and check `handoff_dashboard` (`roadmap.source`
+should be `plan_subitems`). Full steps: [milestones.md](../../handoff/references/milestones.md#plan-document-procedure).

@@ -449,11 +449,11 @@ fn spec050_ac5_ac6_the_audit_is_skipped_until_reported_and_fails_on_a_nonzero_ex
 }
 
 // ===========================================================================
-// handoff_doctor: all 13 checks (SPEC-ONB-002), audit handed out and judged
+// handoff_doctor: all 14 checks (SPEC-ONB-002, FR-PLA-020), audit handed out and judged
 // ===========================================================================
 
 #[test]
-fn the_doctor_reports_all_thirteen_checks_and_judges_a_reported_audit() {
+fn the_doctor_reports_all_fourteen_checks_and_judges_a_reported_audit() {
     let sandbox = project("[commands]\ntest = \"true\"\naudit = \"npm audit\"\n");
     sandbox.write("CLAUDE.md", FILLED_CLAUDE_MD);
     sandbox.git(&["init", "-q"]);
@@ -475,6 +475,7 @@ fn the_doctor_reports_all_thirteen_checks_and_judges_a_reported_audit() {
             "smoke_defined",
             "secrets_untracked",
             "dependencies_audited",
+            "plan_exists",
         ]
     );
     assert_eq!(status_of(&report["checks"], "secrets_untracked"), "pass");
@@ -505,7 +506,7 @@ fn the_doctor_reports_all_thirteen_checks_and_judges_a_reported_audit() {
         .contains("1 critical vulnerability"));
     assert_eq!(judged["ready"], json!(false));
 
-    // The terminal gives the same thirteen.
+    // The terminal gives the same fourteen.
     let cli = sandbox.cli(&["setup", "--check", "--json"]).json();
     assert_eq!(ids(&cli["checks"]), ids(&report["checks"]));
 }

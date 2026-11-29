@@ -157,6 +157,7 @@ fn status_word(status: CheckStatus) -> &'static str {
         CheckStatus::Fail => "fail",
         CheckStatus::Skip => "skip",
         CheckStatus::Manual => "manual",
+        CheckStatus::Warn => "warn",
     }
 }
 

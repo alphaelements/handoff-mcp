@@ -62,7 +62,7 @@ pub const BUILTIN_LAYERS: &[LayerDef] = &[
         side: LayerSide::Left,
         level: 1,
         pair: "acceptance",
-        default_id_prefixes: &["REQ", "FR", "NFR"],
+        default_id_prefixes: &["REQ", "FR", "NFR", "PL"],
     },
     LayerDef {
         id: "basic_spec",
@@ -506,7 +506,7 @@ mod tests {
         assert_eq!(requirement.side, LayerSide::Left);
         assert_eq!(requirement.level, 1);
         assert_eq!(requirement.pair, "acceptance");
-        assert_eq!(requirement.default_id_prefixes, &["REQ", "FR", "NFR"]);
+        assert_eq!(requirement.default_id_prefixes, &["REQ", "FR", "NFR", "PL"]);
 
         let unit_test = builtin_layer("unit_test").unwrap();
         assert_eq!(unit_test.side, LayerSide::Right);
@@ -545,6 +545,16 @@ mod tests {
     }
 
     #[test]
+    fn id_prefixes_for_does_not_duplicate_pl_when_config_lists_it() {
+        // FR-PLA-001: `PL` is a built-in `requirement` prefix; a project that
+        // already lists it in `[trace.id_prefixes]` must not see it twice.
+        let mut config = HashMap::new();
+        config.insert("requirement".to_string(), vec!["PL".to_string()]);
+        let prefixes = id_prefixes_for("requirement", &config);
+        assert_eq!(prefixes.iter().filter(|p| *p == "PL").count(), 1);
+    }
+
+    #[test]
     fn builtin_layer_returns_none_for_unknown_id() {
         assert!(builtin_layer("nonexistent").is_none());
     }
@@ -552,7 +562,7 @@ mod tests {
     #[test]
     fn id_prefixes_for_builtin_layer_with_no_config_returns_defaults_only() {
         let prefixes = id_prefixes_for("requirement", &HashMap::new());
-        assert_eq!(prefixes, vec!["REQ", "FR", "NFR"]);
+        assert_eq!(prefixes, vec!["REQ", "FR", "NFR", "PL"]);
     }
 
     #[test]
@@ -564,7 +574,7 @@ mod tests {
         );
         let prefixes = id_prefixes_for("requirement", &config);
         // "REQ" already a default, must not be duplicated; "UC" is appended.
-        assert_eq!(prefixes, vec!["REQ", "FR", "NFR", "UC"]);
+        assert_eq!(prefixes, vec!["REQ", "FR", "NFR", "PL", "UC"]);
     }
 
     #[test]

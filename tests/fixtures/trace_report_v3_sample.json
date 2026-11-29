@@ -15,7 +15,8 @@
       "id_prefixes": [
         "REQ",
         "FR",
-        "NFR"
+        "NFR",
+        "PL"
       ],
       "builtin": true
     },

@@ -31,10 +31,12 @@ use serde_json::Value as JsonValue;
 
 use super::scaffold::{missing_sections, SCAFFOLD_SECTIONS, TODO_MARKER};
 use super::secrets::{check_secrets_untracked, SECRETS_UNTRACKED};
+use crate::mcp::handlers::plan_links::PLAN_DOC_TYPE;
 use crate::storage::config::{
     read_config, CommandsConfig, Config, COMMAND_KEYS, DEFAULT_COMMAND_TIMEOUT_SEC,
     DEFAULT_SECRET_FILE_PATTERNS,
 };
+use crate::storage::docs::read_all_docs;
 
 /// Name the handoff MCP server is registered under by `handoff-mcp setup` and
 /// the plugins.
@@ -60,6 +62,10 @@ const COMMANDS_DEFINED: &str = "commands_defined";
 /// (SPEC-ONB-050).
 pub const DEPENDENCIES_AUDITED: &str = "dependencies_audited";
 
+/// Id of the check that reports whether a project with milestones has a plan
+/// document (FR-PLA-020).
+pub const PLAN_EXISTS: &str = "plan_exists";
+
 /// `[commands]` key of the dependency audit. Its output is quoted even when
 /// the command succeeds: what an audit tool prints on success (advisories it
 /// was told to ignore, how many packages it looked at) is the evidence.
@@ -70,7 +76,9 @@ const DEFINE_TEST_NEXT_STEP: &str = "Define the test command: \
 
 /// Outcome of one check. `skip` means the check was not carried out (nothing
 /// to judge, or no result was given); it is never counted as a pass.
-/// `manual` means a person has to confirm the item.
+/// `manual` means a person has to confirm the item. `warn` is a finding worth
+/// acting on that does not make the project unready: it never lowers `ready`
+/// (FR-PLA-020).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CheckStatus {
@@ -78,6 +86,7 @@ pub enum CheckStatus {
     Fail,
     Skip,
     Manual,
+    Warn,
 }
 
 /// Who ran a command whose result was judged.
@@ -182,6 +191,7 @@ pub const CHECK_IDS: &[&str] = &[
     "smoke_defined",
     SECRETS_UNTRACKED,
     DEPENDENCIES_AUDITED,
+    PLAN_EXISTS,
 ];
 
 /// Checks that judge a command's result, with their `[commands]` key.
@@ -274,6 +284,7 @@ pub fn diagnose(request: &DoctorRequest<'_>) -> Result<DoctorReport> {
             COMMANDS_DEFINED => check_commands_defined(commands, run_without_test),
             "smoke_defined" => check_smoke_defined(commands),
             SECRETS_UNTRACKED => check_secrets_untracked(request.project_dir, &secret_patterns),
+            PLAN_EXISTS => check_plan_exists(request.project_dir, &config),
             command_check => {
                 let key = command_key(command_check)
                     .ok_or_else(|| anyhow::anyhow!("no check named '{command_check}'"))?;
@@ -478,6 +489,63 @@ fn check_initialized(config: &std::result::Result<Config, String>) -> Check {
              `handoff-mcp init --project-name <name>` in the project directory. If \
              `.handoff/config.toml` exists, repair what the detail names instead.",
         ),
+    }
+}
+
+/// FR-PLA-020: a project that defines milestones should also have a plan
+/// document (`doc_type` `plan`, whatever its layer or content), or its Roadmap
+/// has no per-item order or progress. `skip` without milestones (nothing to
+/// plan) or when the answer cannot be read; `warn` — never `fail`, so `ready`
+/// is untouched — when milestones exist and no plan does.
+fn check_plan_exists(project_dir: &Path, config: &std::result::Result<Config, String>) -> Check {
+    let skipped = |reason: String| {
+        base_check(
+            PLAN_EXISTS,
+            CheckStatus::Skip,
+            format!("not checked: {reason}"),
+        )
+    };
+    let Ok(config) = config else {
+        return skipped("the project is not usable by handoff (see `handoff_initialized`)".into());
+    };
+    let milestones = config.milestones.len();
+    if milestones == 0 {
+        return skipped(
+            "no milestone is defined in config.toml, so a plan document is not needed".into(),
+        );
+    }
+    let Some(handoff_dir) = locate_handoff_dir(project_dir) else {
+        return skipped("no .handoff/ directory was found".into());
+    };
+    let docs = match read_all_docs(&handoff_dir) {
+        Ok(docs) => docs,
+        Err(e) => return skipped(single_line(&format!("documents could not be read: {e:#}"))),
+    };
+    let plans = docs.iter().filter(|d| d.doc_type == PLAN_DOC_TYPE).count();
+    if plans > 0 {
+        return base_check(
+            PLAN_EXISTS,
+            CheckStatus::Pass,
+            format!("{plans} plan document(s) found for {milestones} milestone(s)"),
+        );
+    }
+    Check {
+        next_step: Some(
+            "Create a plan document with `handoff_doc_save` (doc_type: \"plan\", layer: \
+             \"requirement\") whose `PL-<NUMBER>` headings carry `- order:` and `- milestone:` \
+             lines. To build one from the existing milestones and tasks, follow the migration \
+             procedure in the handoff skill (references/plan-migration.md; see also \
+             references/milestones.md)."
+                .to_string(),
+        ),
+        ..base_check(
+            PLAN_EXISTS,
+            CheckStatus::Warn,
+            format!(
+                "{milestones} milestone(s) are defined but the project has no plan document, \
+                 so the Roadmap has no per-item order or progress"
+            ),
+        )
     }
 }
 
@@ -875,6 +943,7 @@ pub fn render_text(report: &DoctorReport) -> String {
             CheckStatus::Fail => "fail",
             CheckStatus::Skip => "skip",
             CheckStatus::Manual => "manual",
+            CheckStatus::Warn => "warn",
         };
         let mut detail_lines = check.detail.lines();
         text.push_str(&format!(
@@ -1055,9 +1124,13 @@ mod tests {
             CheckStatus::Fail,
             CheckStatus::Skip,
             CheckStatus::Manual,
+            CheckStatus::Warn,
         ])
         .unwrap();
-        assert_eq!(json, serde_json::json!(["pass", "fail", "skip", "manual"]));
+        assert_eq!(
+            json,
+            serde_json::json!(["pass", "fail", "skip", "manual", "warn"])
+        );
         assert_eq!(
             serde_json::to_value([ResultSource::Executed, ResultSource::Reported]).unwrap(),
             serde_json::json!(["executed", "reported"])
@@ -1927,9 +2000,9 @@ mod tests {
         );
     }
 
-    // SPEC-ONB-002: all 13 checks, in the documented order.
+    // SPEC-ONB-002 + FR-PLA-020: all 14 checks, in the documented order.
     #[test]
-    fn the_report_has_the_thirteen_documented_checks_in_order() {
+    fn the_report_has_the_fourteen_documented_checks_in_order() {
         assert_eq!(
             CHECK_IDS,
             [
@@ -1946,6 +2019,7 @@ mod tests {
                 "smoke_defined",
                 "secrets_untracked",
                 "dependencies_audited",
+                "plan_exists",
             ]
         );
         let report = Project::empty().diagnose();
@@ -2316,6 +2390,109 @@ mod tests {
         assert_eq!(snapshot(project.root.path()), before);
         assert!(!project.dir.join("ran-test").exists());
         assert!(!project.dir.join("ran-build").exists());
+    }
+
+    // --- plan_exists (FR-PLA-020, SPEC-PLA-015, SPEC-PLA-018) ---
+
+    impl Project {
+        /// A ready project whose config defines the milestone `m1`.
+        fn with_milestone() -> Self {
+            let project = Self::ready("test = \"true\"\n");
+            project.write_config(
+                "[project]\nname = \"demo\"\n\n[commands]\ntest = \"true\"\n\n[milestones.m1]\n",
+            );
+            project
+        }
+
+        /// Saves a document through the real handler.
+        fn save_doc(&self, slug: &str, doc_type: &str) {
+            let ctx = crate::mcp::handlers::HandlerContext {
+                agent_id: None,
+                project_dir: self.dir.clone(),
+                handoff_dir: self.dir.join(".handoff"),
+            };
+            let out = crate::mcp::handlers::docs::handle_doc_save(
+                &ctx,
+                &serde_json::json!({ "slug": slug, "title": "T", "doc_type": doc_type,
+                                     "body": "# T\n\nBody.\n" }),
+            )
+            .unwrap();
+            assert!(!out.contains("\"error\""), "{out}");
+        }
+    }
+
+    // SPEC-PLA-015 AC1 + AC2
+    #[test]
+    fn plan_exists_is_skipped_without_milestones() {
+        let project = Project::ready("test = \"true\"\n");
+        let report = project.diagnose();
+        assert_eq!(status(&report, "plan_exists"), CheckStatus::Skip);
+        assert!(check(&report, "plan_exists").detail.contains("milestone"));
+        project.save_doc("the-plan", "plan");
+        assert_eq!(
+            status(&project.diagnose(), "plan_exists"),
+            CheckStatus::Skip
+        );
+    }
+
+    // SPEC-PLA-015 AC3
+    #[test]
+    fn plan_exists_passes_with_milestones_and_a_plan_document() {
+        let project = Project::with_milestone();
+        project.save_doc("the-plan", "plan");
+        let report = project.diagnose();
+        assert_eq!(status(&report, "plan_exists"), CheckStatus::Pass);
+        assert_eq!(check(&report, "plan_exists").next_step, None);
+    }
+
+    // SPEC-PLA-015 AC4/AC5 + SPEC-PLA-018 AC1/AC2
+    #[test]
+    fn plan_exists_warns_with_milestones_and_no_plan_and_keeps_ready() {
+        let project = Project::with_milestone();
+        project.save_doc("the-spec", "spec");
+        let report = project.diagnose();
+        let plan = check(&report, "plan_exists");
+        assert_eq!(plan.status, CheckStatus::Warn);
+        assert!(plan.detail.contains("no plan document"), "{}", plan.detail);
+        let next = plan.next_step.as_deref().unwrap_or_default();
+        assert!(
+            next.contains("handoff_doc_save")
+                && next.contains("plan")
+                && next.contains("milestones.md"),
+            "{next}"
+        );
+        assert!(report.ready, "a warn must not lower ready: {report:?}");
+        assert!(failed_ids(&report).is_empty());
+        assert!(report.commands_to_run.iter().all(|c| c.id != "plan_exists"));
+    }
+
+    #[test]
+    fn plan_exists_is_skipped_when_the_project_is_not_initialized() {
+        let report = Project::empty().diagnose();
+        assert_eq!(status(&report, "plan_exists"), CheckStatus::Skip);
+    }
+
+    #[test]
+    fn plan_exists_can_be_selected_alone() {
+        let project = Project::with_milestone();
+        let checks = vec!["plan_exists".to_string()];
+        let mut request = project.request(&[]);
+        request.checks = Some(&checks);
+        let report = diagnose(&request).unwrap();
+        assert_eq!(report.checks.len(), 1);
+        assert_eq!(report.checks[0].status, CheckStatus::Warn);
+    }
+
+    #[test]
+    fn warn_renders_and_serializes_as_its_own_word() {
+        assert_eq!(
+            serde_json::to_value(CheckStatus::Warn).unwrap(),
+            serde_json::json!("warn")
+        );
+        let report = Project::with_milestone().diagnose();
+        let text = render_text(&report);
+        assert!(text.contains("[warn] plan_exists"), "{text}");
+        assert!(text.contains("Ready: yes"), "{text}");
     }
 
     // --- text rendering ---

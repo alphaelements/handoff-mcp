@@ -524,8 +524,10 @@ applies in that case:
 
 ### 2e. Consult the roadmap (plan document, if one exists)
 
-`/requirement-loop` leaves a plan document (`doc_type: "plan"`) whose SubItem `order` is the
-intended implementation sequence. Use it as a tie-breaker for task priority.
+The plan document (`doc_type: "plan"`) is created by `/requirement-loop` (Phase 5, roadmap) or by
+hand following the `handoff` skill's `references/milestones.md`; its `PL-` SubItem `order` is the
+intended implementation sequence. Use it as a tie-breaker for task priority. The plan is optional:
+without one the loop proceeds with the milestone/task ordering alone.
 
 1. `handoff_doc_list(doc_type="plan")` — deterministic discovery by document type (do **not**
    use `handoff_doc_query`: it BM25-ranks sections of every document and has no `doc_type`

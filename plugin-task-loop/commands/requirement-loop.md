@@ -867,12 +867,19 @@ Phase 3 applies unchanged: independently verify the trees and lint counts yourse
      `handoff_auto_schedule(dry_run=false)` — **after the last task change**.
    **Note**: `auto_schedule` uses raw `estimate_hours` directly. The `settings.ai_estimate_multiplier`
    is applied only in `handoff_get_metrics` / `handoff_get_capacity` reports, never during scheduling.
-5. **Roadmap document**:
+5. **Roadmap document** (the plan document — an output of this loop; lifecycle: brainstorm-loop,
+   optional spec-loop, requirement-loop, plan document, then `/session-loop`):
    ```
-   handoff_doc_save(doc_type="plan", slug="<project>-roadmap", title="<Project> Roadmap", body="...")
+   handoff_doc_save(doc_type="plan", layer="requirement", slug="<project>-roadmap", title="<Project> Roadmap", body="...")
    ```
-   (`layer` is inferred from `doc_type` when `[trace] auto_layer` / `plan_default_layer` is set;
-   otherwise pass the layer the project's profile uses for plans, or leave it out.)
+   Structure (details and a full example: the `handoff-docs` skill's `references/plan-authoring.md`):
+   H1 title, one H2 overview, then one H2 per phase headed `PL-<NUMBER> <name>` with the attribute
+   lines `- order: <n>`, `- milestone: <name>` (a `[milestones.<name>]` key, or the `milestone`
+   argument once for the whole document) and `- priority: P0|P1|P2` directly under the heading, and
+   H3 content / completion criteria below. Do not write `dev_stage` or `depends_on` lines — they are
+   not body attributes. Pass `layer="requirement"` so the Roadmap can read the `PL-` items (a
+   layer inferred from `plan_default_layer` is `detailed_spec`); a `DIAG-D004` warning in the response
+   names items still missing `order` or a milestone — fix them before Gate #5.
    **Never hard-code the task count.** Fetch it with `handoff_list_tasks(parent_id=<parent_task_id>)` and
    write it into the plan document as `Auto-computed: N tasks total (X todo, Y done)`. A hand-typed
    number drifts from the real task list and causes inconsistencies.

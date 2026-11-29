@@ -6,6 +6,7 @@ use chrono::Utc;
 use serde_json::Value;
 
 use super::lineage::{self, Previous};
+use super::plan_links::PLAN_DOC_TYPE;
 use super::save_context::{
     ambiguous_message, append_session_event, append_session_event_with_detail, entry_for,
 };
@@ -656,6 +657,20 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     result["requirements_health"] = requirements_health;
     result["docs_health"] = docs_health;
 
+    // FR-PLA-005: milestones are defined but no plan document backs them.
+    match plan_migration_hint(handoff, config.milestones.len()) {
+        Ok(Some(hint)) => result["migration_hint"] = hint,
+        Ok(None) => {}
+        // Documents that cannot be listed must not cost the caller its
+        // context, and must not yield a hint that may be wrong: say so.
+        Err(e) => push_warning(
+            &mut result,
+            format!(
+                "migration_hint could not be determined: {e:#}. Fix the documents and call again."
+            ),
+        ),
+    }
+
     // RB-007: answers the user left on the review board since the last
     // session. Read-only; `null` when the project has no board.
     match review_board_summary(
@@ -697,6 +712,28 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     }
 
     serde_json::to_string_pretty(&result).context("Failed to serialize context")
+}
+
+/// FR-PLA-005: the `migration_hint` of the response — `Some` exactly when the
+/// project defines at least one milestone (`milestone_count > 0`) and no
+/// document has `doc_type` `plan`, whatever its layer or content. Documents
+/// are only read for a project that has milestones, so every other project
+/// pays nothing.
+fn plan_migration_hint(handoff: &Path, milestone_count: usize) -> Result<Option<Value>> {
+    if milestone_count == 0 {
+        return Ok(None);
+    }
+    let docs = crate::storage::docs::read_all_docs(handoff).context("Failed to read documents")?;
+    if docs.iter().any(|d| d.doc_type == PLAN_DOC_TYPE) {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::json!({
+        "message": "Milestones are defined in config.toml but the project has no plan document, \
+                    so the Roadmap has no per-item order or progress to show.",
+        "action": "Create a plan document with handoff_doc_save (doc_type=\"plan\", \
+                   layer=\"requirement\") whose PL-<NUMBER> headings carry `- order:` and \
+                   `- milestone:` lines; see the handoff_doc_save description for the structure.",
+    })))
 }
 
 /// Most answered items the compact `review_board` lists (NFR-RB-101 AC1).
@@ -1210,6 +1247,7 @@ fn history_limit_deprecation_warning(history_limit: Option<u32>) -> Option<Struc
                 .to_string(),
         ),
         affected_doc_ids: vec![],
+        affected_items: Vec::new(),
     })
 }
 
@@ -1248,6 +1286,7 @@ fn incomplete_tasks_warning(
         ),
         fix_hint: Some("Review these tasks and mark them done or blocked.".to_string()),
         affected_doc_ids: vec![],
+        affected_items: Vec::new(),
     })
 }
 
@@ -1728,5 +1767,87 @@ mod suspect_summary_tests {
         let out = load(&ctx);
         assert!(out["review_board"].is_null());
         assert!(out["warnings"].to_string().contains("review_board"));
+    }
+
+    fn add_milestone(ctx: &HandlerContext) {
+        let out =
+            crate::mcp::handlers::milestones::handle_add(ctx, &json!({ "name": "m1" })).unwrap();
+        assert!(!out.contains("\"error\""), "{out}");
+    }
+
+    fn save_doc(ctx: &HandlerContext, slug: &str, doc_type: &str) {
+        let out = crate::mcp::handlers::docs::handle_doc_save(
+            ctx,
+            &json!({ "slug": slug, "title": "T", "doc_type": doc_type,
+                     "body": "# T\n\nBody.\n" }),
+        )
+        .unwrap();
+        assert!(!out.contains("\"error\""), "{out}");
+    }
+
+    /// FR-PLA-005 / SPEC-PLA-005 AC1: milestones and no plan document.
+    #[test]
+    fn migration_hint_is_returned_for_milestones_without_a_plan_document() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = init_project(&tmp);
+        add_milestone(&ctx);
+        let hint = &load(&ctx)["migration_hint"];
+        assert!(
+            hint["message"].as_str().is_some_and(|m| !m.is_empty()),
+            "{hint}"
+        );
+        let action = hint["action"].as_str().unwrap_or_default();
+        assert!(
+            action.contains("handoff_doc_save") && action.contains("plan"),
+            "{hint}"
+        );
+    }
+
+    /// AC2: a plan document (any layer, any content) silences the hint.
+    #[test]
+    fn migration_hint_is_absent_when_a_plan_document_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = init_project(&tmp);
+        add_milestone(&ctx);
+        save_doc(&ctx, "the-plan", "plan");
+        assert!(load(&ctx).get("migration_hint").is_none());
+    }
+
+    /// AC3 + AC4: no milestone -> no hint, with or without a plan.
+    #[test]
+    fn migration_hint_is_absent_without_milestones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = init_project(&tmp);
+        assert!(load(&ctx).get("migration_hint").is_none());
+        save_doc(&ctx, "the-plan", "plan");
+        assert!(load(&ctx).get("migration_hint").is_none());
+    }
+
+    /// AC5: other document types do not count as a plan.
+    #[test]
+    fn migration_hint_is_returned_when_only_non_plan_documents_exist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = init_project(&tmp);
+        add_milestone(&ctx);
+        save_doc(&ctx, "a-spec", "spec");
+        assert!(load(&ctx).get("migration_hint").is_some());
+    }
+
+    /// Unreadable documents must not cost the caller its context, and must not
+    /// produce a false hint: the failure is reported as a warning instead.
+    #[test]
+    fn unreadable_docs_dir_warns_and_gives_no_migration_hint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = init_project(&tmp);
+        add_milestone(&ctx);
+        let docs = ctx.handoff_dir.join("docs");
+        let _ = std::fs::remove_dir_all(&docs);
+        std::fs::write(&docs, "not a directory").unwrap();
+        let out = load(&ctx);
+        assert!(out.get("migration_hint").is_none());
+        assert!(
+            out["warnings"].to_string().contains("migration_hint"),
+            "{out}"
+        );
     }
 }

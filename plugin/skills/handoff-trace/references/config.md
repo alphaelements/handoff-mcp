@@ -519,7 +519,7 @@ auto_layer = true                    # spec -> requirement, design/plan -> layer
 plan_default_layer = "basic_spec"
 
 [trace.id_prefixes]
-requirement = ["UC", "SYS"]          # added to REQ/FR/NFR
+requirement = ["UC", "SYS"]          # added to REQ/FR/NFR/PL
 system_test = ["E2E"]                # added to ST
 
 # A custom left/right pair. Both halves must point at each other.
