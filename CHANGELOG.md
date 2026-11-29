@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.51.0] - 2026-11-29
+
+### Added
+
+- **Roadmap in `handoff_get_metrics`**: the single-project metrics tool now includes a `roadmap` section (same schema as `handoff_dashboard`'s per-project roadmap) when the project defines milestones. This gives VSCode and other single-project consumers a fast, single-call API for roadmap + metrics data without the multi-project scan overhead of `handoff_dashboard`. The `roadmap` key is a project-level view and is not scoped by `plan_id` or `assignee` filters.
+
 ## [0.50.1] - 2026-11-29
 
 ### Added
