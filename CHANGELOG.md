@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.50.1] - 2026-11-29
+
+### Added
+
+- **PL- prefix** for plan documents: `PL` is now a built-in requirement-layer ID prefix, so plan documents can use `### PL-001 ...` headings for SubItems.
+- **DIAG-D004 validation**: `handoff_doc_save` and `handoff_doc_update_section` warn when plan SubItems lack `order` or `milestone` attributes needed for roadmap display.
+- **Dashboard `item_progress`**: roadmap rows in `plan_subitems` mode now carry `item_progress: {total, implemented, tested}` from SubItem `dev_stage`, and tasks are sorted by linked SubItem order.
+- **`migration_hint` in `load_context`**: projects with milestones but no plan document receive a migration hint guiding agents to create one.
+- **`migration_available` in dashboard**: roadmap in `milestone_fallback` mode carries `migration_available: true`.
+- **Doctor `plan_exists` check**: `handoff_doctor` warns (not fails) when milestones are defined but no plan document exists.
+- **Plan authoring guide**: new `references/plan-authoring.md` in the handoff-docs skill with heading structure, attribute lines, and plan vs requirement vs spec policy.
+- **Plan migration guide**: new `references/plan-migration.md` in the handoff skill with step-by-step legacy project migration procedure.
+- **Lifecycle integration**: brainstorm → plan → requirement lifecycle documented in requirement-loop and session-loop skills.
+- **Getting-started plan step**: optional plan creation step added to the getting-started skill.
+
+### Changed
+
+- `handoff_doc_save` tool description now includes plan document authoring guidance.
+- `milestones.md` reference rewritten with step-by-step plan creation procedure.
+- `StructuredWarning` gains an `affected_items` field (used by DIAG-D004; skipped when empty for backward compatibility).
+
 ## [0.50.0] - 2026-11-29
 
 ### Added
