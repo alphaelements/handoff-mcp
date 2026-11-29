@@ -5,10 +5,12 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use serde_json::{json, Value};
 
+use super::dashboard::roadmap_summary;
 use super::HandlerContext;
 use crate::storage::atomic_write;
 use crate::storage::config::read_config;
-use crate::storage::docs::{find_doc_by_id, read_doc};
+use crate::storage::docs::model::DocMetadata;
+use crate::storage::docs::{find_doc_by_id, read_all_docs, read_doc};
 use crate::storage::metrics_snapshots::{flatten_tasks, get_snapshot_at, SNAPSHOT_DIR};
 use crate::storage::tasks::{build_task_index, is_terminal_status, TaskIndex};
 
@@ -151,10 +153,13 @@ fn compute_metrics(
 
     let budget = read_budget(handoff);
 
+    let config = read_config(&handoff.join("config.toml")).ok();
+
     // AI-effort multiplier: the raw estimate is the human-effort estimate;
     // multiplying by ai_estimate_multiplier yields the expected AI-effort hours.
     // Raw estimates are preserved; only the adjusted view is derived here.
-    let multiplier = read_config(&handoff.join("config.toml"))
+    let multiplier = config
+        .as_ref()
         .map(|c| c.settings.ai_estimate_multiplier)
         .unwrap_or(0.2);
 
@@ -176,7 +181,15 @@ fn compute_metrics(
         })
         .collect();
 
-    Ok(json!({
+    let roadmap = config.as_ref().and_then(|cfg| {
+        if cfg.milestones.is_empty() {
+            return None;
+        }
+        let docs: Vec<DocMetadata> = read_all_docs(handoff).unwrap_or_default();
+        roadmap_summary(cfg, &tree, &docs)
+    });
+
+    let mut result = json!({
         "total": acc.total,
         "by_status": acc.by_status,
         "completion_percent": (completion_percent * 10.0).round() / 10.0,
@@ -189,7 +202,11 @@ fn compute_metrics(
         "overdue_tasks": acc.overdue_tasks,
         "budget": budget,
         "milestones": milestone_list,
-    }))
+    });
+    if let Some(roadmap) = roadmap {
+        result["roadmap"] = roadmap;
+    }
+    Ok(result)
 }
 
 /// `stable_id -> dev_stage` for every requirement (non-`check`) item in
@@ -624,6 +641,52 @@ mod tests {
         .unwrap();
         let m = compute_metrics(&f.handoff, None, None).unwrap();
         assert_eq!(milestone(&m, "m1")["requirement_coverage"]["total"], 0);
+    }
+
+    fn write_config(handoff: &Path, toml: &str) {
+        std::fs::write(handoff.join("config.toml"), toml).unwrap();
+    }
+
+    #[test]
+    fn metrics_includes_roadmap_when_milestones_defined() {
+        let f = fixture();
+        write_config(
+            &f.handoff,
+            "[project]\nname = \"test\"\n[milestones.v1]\ndate = \"2027-01-01\"\norder = 1\n",
+        );
+        let tasks = f.handoff.join("tasks");
+        add_task(&tasks, "t1", "done", None, Some("v1"), &[]);
+        add_task(&tasks, "t2", "todo", None, Some("v1"), &[]);
+
+        let m = compute_metrics(&f.handoff, None, None).unwrap();
+        let roadmap = &m["roadmap"];
+        assert!(!roadmap.is_null(), "roadmap should be present");
+        assert_eq!(roadmap["source"], "milestone_fallback");
+        assert_eq!(roadmap["migration_available"], true);
+        let ms = &roadmap["milestones"][0];
+        assert_eq!(ms["name"], "v1");
+        assert_eq!(ms["progress"]["done"], 1);
+        assert_eq!(ms["progress"]["total"], 2);
+    }
+
+    #[test]
+    fn metrics_omits_roadmap_when_no_milestones() {
+        let f = fixture();
+        write_config(&f.handoff, "[project]\nname = \"test\"\n");
+        let tasks = f.handoff.join("tasks");
+        add_task(&tasks, "t1", "todo", None, None, &[]);
+
+        let m = compute_metrics(&f.handoff, None, None).unwrap();
+        assert!(m.get("roadmap").is_none(), "roadmap should be absent");
+    }
+
+    #[test]
+    fn metrics_omits_roadmap_when_no_config() {
+        let f = fixture();
+        add_task(&f.handoff.join("tasks"), "t1", "todo", None, None, &[]);
+
+        let m = compute_metrics(&f.handoff, None, None).unwrap();
+        assert!(m.get("roadmap").is_none(), "roadmap should be absent");
     }
 
     #[test]

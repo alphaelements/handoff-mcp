@@ -50,6 +50,7 @@ mod load_context_review_board_fallback_e2e;
 mod m2_15_link_api_unification_e2e;
 mod mcp_protocol;
 mod memory_read_no_write_e2e;
+mod metrics_roadmap_e2e;
 mod metrics_snapshot;
 mod milestone_lifecycle_e2e;
 mod next_step_e2e;

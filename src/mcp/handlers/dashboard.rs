@@ -352,7 +352,11 @@ fn ordered_milestone_names(config: &Config) -> Vec<&String> {
 ///
 /// In `milestone_fallback` mode (FR-PLA-022) the roadmap carries
 /// `migration_available: true` (omitted in `plan_subitems` mode).
-fn roadmap_summary(config: &Config, tree: &[TaskIndex], docs: &[DocMetadata]) -> Option<Value> {
+pub(crate) fn roadmap_summary(
+    config: &Config,
+    tree: &[TaskIndex],
+    docs: &[DocMetadata],
+) -> Option<Value> {
     if config.milestones.is_empty() {
         return None;
     }
