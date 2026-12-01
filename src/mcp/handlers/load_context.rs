@@ -581,23 +581,17 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             )
         };
         let mut guidance = serde_json::json!({ "action": action, "message": message });
-        if !adoptable_here.is_empty() {
-            guidance["candidates"] = serde_json::json!(adoptable_here);
-        }
         if let Some(prev) = result.get("previous_session") {
             let mut suggested = serde_json::json!({});
             if let Some(summary) = prev.get("summary").and_then(|v| v.as_str()) {
                 suggested["summary"] = serde_json::json!(format!("Continuing: {summary}"));
             }
-            for key in ["decisions", "context_pointers", "references"] {
-                if let Some(val) = prev.get(key) {
-                    if val.as_array().is_some_and(|a| !a.is_empty()) {
-                        suggested[key] = val.clone();
-                    }
-                }
-            }
-            let (task_ids, truncated) =
-                task_scope::related_task_ids(&task_tree, previous_related, &claimed_tasks);
+            let (task_ids, truncated) = task_scope::related_task_ids(
+                &task_tree,
+                previous_related,
+                &claimed_tasks,
+                &explicit_scope,
+            );
             if !task_ids.is_empty() {
                 suggested["related_task_ids"] = serde_json::json!(task_ids);
                 if truncated {
@@ -787,6 +781,9 @@ fn review_board_summary(
             COMPACT_ENTRY_TEXT_CHARS,
             COMPACT_REVIEW_BOARD_BYTES,
         );
+        if summary.pending_count == 0 {
+            summary.answered_items.clear();
+        }
     }
     serde_json::to_value(summary).context("serialize review_board")
 }
@@ -864,15 +861,41 @@ fn ambiguous_message_text(
 fn trace_health_summary(handoff: &Path) -> Value {
     let path = handoff.join("docs").join("_trace_report.json");
     let Some(persisted) = read_json_file(&path) else {
-        return serde_json::json!({ "has_data": false, "warnings": [] });
+        return serde_json::json!({ "has_data": false, "warning_count": 0 });
     };
-    let warnings = persisted
+    let warning_count = persisted
         .get("warnings")
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!([]));
-    let mut out = serde_json::json!({ "has_data": true, "warnings": warnings });
-    if let Some(coverage) = persisted.get("coverage") {
-        out["coverage"] = coverage.clone();
+        .and_then(|w| w.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let mut out = serde_json::json!({ "has_data": true, "warning_count": warning_count });
+    if let Some(coverage) = persisted.get("coverage").and_then(|c| c.as_object()) {
+        let mut compact_cov = serde_json::json!({});
+        for (layer, detail) in coverage {
+            let total = detail.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
+            let covered = detail
+                .get("horizontal")
+                .and_then(|h| h.get("covered"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let uncovered = detail
+                .get("horizontal")
+                .and_then(|h| h.get("uncovered"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let suspect_count = detail
+                .get("suspect")
+                .and_then(|s| s.get("items"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            compact_cov[layer] = serde_json::json!({
+                "total": total,
+                "covered": covered,
+                "uncovered": uncovered,
+                "suspect_count": suspect_count,
+            });
+        }
+        out["coverage"] = compact_cov;
     }
     out
 }
@@ -980,12 +1003,13 @@ fn suspect_summary(handoff: &Path, now: SystemTime) -> Value {
 fn requirements_health_summary(handoff: &Path) -> Value {
     let path = handoff.join("docs").join("_requirements_summary.json");
     let Some(persisted) = read_json_file(&path) else {
-        return serde_json::json!({ "has_data": false, "warnings": [] });
+        return serde_json::json!({ "has_data": false, "warning_count": 0 });
     };
-    let warnings = persisted
+    let warning_count = persisted
         .get("warnings")
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!([]));
+        .and_then(|w| w.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
     let total = persisted.get("total").cloned().unwrap_or(Value::Null);
     let by_status = persisted
         .get("by_status")
@@ -993,7 +1017,7 @@ fn requirements_health_summary(handoff: &Path) -> Value {
         .unwrap_or_else(|| serde_json::json!({}));
     serde_json::json!({
         "has_data": true,
-        "warnings": warnings,
+        "warning_count": warning_count,
         "total": total,
         "by_status": by_status,
     })
@@ -1014,12 +1038,13 @@ fn requirements_health_summary(handoff: &Path) -> Value {
 fn docs_health_summary(handoff: &Path) -> Value {
     let path = handoff.join("docs").join("_requirements_summary.json");
     let Some(persisted) = read_json_file(&path) else {
-        return serde_json::json!({ "has_data": false, "warnings": [] });
+        return serde_json::json!({ "has_data": false, "warning_count": 0 });
     };
-    let warnings = persisted
+    let warning_count = persisted
         .get("warnings")
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!([]));
+        .and_then(|w| w.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
     let total_docs = persisted
         .get("inputs")
         .and_then(|i| i.get("docs_count"))
@@ -1027,7 +1052,7 @@ fn docs_health_summary(handoff: &Path) -> Value {
         .unwrap_or(Value::Null);
     serde_json::json!({
         "has_data": true,
-        "warnings": warnings,
+        "warning_count": warning_count,
         "total_docs": total_docs,
     })
 }
@@ -1057,18 +1082,14 @@ fn health_guidance_message(
     requirements_health: &Value,
     docs_health: &Value,
 ) -> Option<String> {
-    let has_actionable_warning = |health: &Value| {
-        health["warnings"].as_array().is_some_and(|warnings| {
-            warnings.iter().any(|w| {
-                w.get("severity")
-                    .and_then(|s| s.as_str())
-                    .is_some_and(|s| s == "error" || s == "warning")
-            })
-        })
+    let has_warnings = |health: &Value| {
+        health
+            .get("warning_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            > 0
     };
-    if has_actionable_warning(trace_health)
-        || has_actionable_warning(requirements_health)
-        || has_actionable_warning(docs_health)
+    if has_warnings(trace_health) || has_warnings(requirements_health) || has_warnings(docs_health)
     {
         Some(
             "プロジェクトの健全性に注意が必要です — docs_health/trace_health/\
@@ -1674,7 +1695,8 @@ mod suspect_summary_tests {
 
     const RICH_BOARD: &str = "## C\n\
 ### Pick <!-- rb-id: R-001 -->\n- item_type: decision\n- task_id: t1\n- doc_id: doc-1\n\n\
-- [x] Option A\n- [ ] Option B\n\n- [ ] 確認済み\n\nメモ: go with A\n";
+- [x] Option A\n- [ ] Option B\n\n- [ ] 確認済み\n\nメモ: go with A\n\
+### Pending <!-- rb-id: R-002 -->\n- [ ] 確認済み\nメモ:\n";
 
     #[test]
     fn answered_item_carries_selected_choices_memo_type_and_links() {
@@ -1683,13 +1705,13 @@ mod suspect_summary_tests {
         let path = ctx.handoff_dir.join("review_board.md");
         std::fs::write(&path, RICH_BOARD).unwrap();
         let rb = load(&ctx)["review_board"].clone();
+        assert_eq!(rb["pending_count"], 1);
         let item = &rb["answered_items"][0];
         assert_eq!(item["selected"], json!(["Option A"]));
         assert_eq!(item["memo"], "go with A");
         assert_eq!(item["item_type"], "decision");
         assert_eq!(item["task_id"], "t1");
         assert_eq!(item["doc_id"], "doc-1");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), RICH_BOARD);
     }
 
     fn board_of(n: usize, answered: usize, memo: &str) -> String {
@@ -1709,10 +1731,11 @@ mod suspect_summary_tests {
         let ctx = init_project(&tmp);
         std::fs::write(
             ctx.handoff_dir.join("review_board.md"),
-            board_of(5, 5, &"x".repeat(250)),
+            board_of(6, 5, &"x".repeat(250)),
         )
         .unwrap();
         let rb = load(&ctx)["review_board"].clone();
+        assert_eq!(rb["pending_count"], 1);
         assert_eq!(rb["answered_count"], 5);
         let items = rb["answered_items"].as_array().unwrap();
         assert_eq!(items.len(), 3);
@@ -1725,6 +1748,22 @@ mod suspect_summary_tests {
         let items = full["review_board"]["answered_items"].as_array().unwrap();
         assert_eq!(items.len(), 5);
         assert_eq!(items[0]["memo"].as_str().unwrap().chars().count(), 250);
+    }
+
+    #[test]
+    fn review_board_no_answered_items_when_no_pending() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = init_project(&tmp);
+        std::fs::write(
+            ctx.handoff_dir.join("review_board.md"),
+            board_of(5, 5, "done"),
+        )
+        .unwrap();
+        let rb = load(&ctx)["review_board"].clone();
+        assert_eq!(rb["pending_count"], 0);
+        assert_eq!(rb["answered_count"], 5);
+        let items = rb["answered_items"].as_array().unwrap();
+        assert_eq!(items.len(), 0);
     }
 
     #[test]

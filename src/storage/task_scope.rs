@@ -9,8 +9,14 @@
 //!
 //! Selection rules (SPEC-V0473-102, DS-V0473-102), applied in this order:
 //!
-//! 1. `in_progress` / `blocked` / `review` tasks (`active`) and the subtrees of
-//!    `task_scope` (`scope`). Never counted against the limit.
+//! 1. `in_progress` tasks (`active`) and the subtrees of `task_scope`
+//!    (`scope`). Never counted against the limit. `blocked` tasks are not
+//!    exempt: they scale with the project, so they come in only through a
+//!    scope subtree, a dependency (rule 1c) or a later rule.
+//!    1b. `review` tasks need the user's attention but count against the
+//!    limit (`review`).
+//!    1c. Unfinished first-order dependencies of the tasks of rule 1, so a
+//!    blocker of the work in hand is visible (`dependency`). Counted too.
 //! 2. The previous session's `related_task_ids`, not finished
 //!    (`previous_session`, at most [`PREVIOUS_SESSION_MAX`]).
 //! 3. Their siblings, [`SIBLINGS_PER_PARENT_MAX`] per parent (`sibling`).
@@ -21,7 +27,7 @@
 //! 7. `todo` tasks without a milestone, by priority then newest id
 //!    (`priority`).
 //!
-//! Rules 2-7 share one budget (`compact_task_limit`). Ancestors of selected
+//! Rules 1b-7 share one budget (`compact_task_limit`). Ancestors of selected
 //! tasks are kept so the tree stays a tree; they are not counted.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -44,6 +50,8 @@ pub const RELATED_TASK_IDS_MAX: usize = 20;
 /// Reasons a task is in the compact tree (`scope_reason`).
 pub const REASON_ACTIVE: &str = "active";
 pub const REASON_SCOPE: &str = "scope";
+pub const REASON_REVIEW: &str = "review";
+pub const REASON_DEPENDENCY: &str = "dependency";
 pub const REASON_PREVIOUS_SESSION: &str = "previous_session";
 pub const REASON_SIBLING: &str = "sibling";
 pub const REASON_UNBLOCKED: &str = "unblocked";
@@ -72,7 +80,7 @@ pub struct ScopeRequest<'a> {
     pub branch_ids: &'a BTreeSet<String>,
     /// The milestone rule 6 selects from.
     pub current_milestone: Option<&'a str>,
-    /// `compact_task_limit`: the budget of rules 2-7.
+    /// `compact_task_limit`: the budget of rules 1b-7.
     pub limit: usize,
 }
 
@@ -84,8 +92,18 @@ pub struct CompactView {
     pub unknown_scope: Vec<String>,
 }
 
-/// Statuses of work that is under way: always part of the compact tree.
-const ACTIVE_STATUSES: [&str; 3] = ["in_progress", "blocked", "review"];
+/// Statuses of work that is under way: always part of the compact tree,
+/// outside the budget. `blocked` is not one of them: a mature project has
+/// dozens, and they would crowd the budget out.
+const ACTIVE_STATUSES: [&str; 1] = ["in_progress"];
+
+/// Statuses `session_guidance.suggested_fields.related_task_ids` treats as
+/// work in flight (capped at [`RELATED_TASK_IDS_MAX`], so `blocked` cannot
+/// flood it).
+const IN_FLIGHT_STATUSES: [&str; 3] = ["in_progress", "blocked", "review"];
+
+/// Rule 1b: the status taken with a budget, for the user's attention.
+const REVIEW_STATUS: &str = "review";
 
 /// Statuses of a task that still has work to do (everything but `done` and
 /// `skipped`).
@@ -185,7 +203,7 @@ fn priority_rank(priority: Option<&str>) -> u8 {
 struct Selector<'i, 'a> {
     index: &'i Index<'a>,
     reason: Vec<Option<&'static str>>,
-    /// Tasks taken by rules 2-7.
+    /// Tasks taken by rules 1b-7.
     used: usize,
     limit: usize,
     truncated: bool,
@@ -207,7 +225,7 @@ impl<'i, 'a> Selector<'i, 'a> {
         self.reason[position].get_or_insert(reason);
     }
 
-    /// Rules 2-7: counted once, and only while the budget lasts. A task an
+    /// Rules 1b-7: counted once, and only while the budget lasts. A task an
     /// earlier rule took is left as it is.
     fn take(&mut self, position: usize, reason: &'static str) {
         if self.reason[position].is_some() {
@@ -257,6 +275,37 @@ impl<'i, 'a> Selector<'i, 'a> {
             }
         }
         unknown
+    }
+
+    /// Rule 1b.
+    fn review(&mut self) {
+        for position in self.positions_where(|_, t| t.status == REVIEW_STATUS) {
+            self.take(position, REASON_REVIEW);
+        }
+    }
+
+    /// Rule 1c: the unfinished first-order dependencies of every task rule 1
+    /// took, in tree order. A dependency the index does not list is finished
+    /// (see rule 4) and has nothing to show.
+    fn dependencies_of_scope(&mut self) {
+        let index = self.index;
+        let mut candidates: Vec<usize> = Vec::new();
+        for position in 0..index.nodes.len() {
+            if !matches!(self.reason[position], Some(REASON_ACTIVE | REASON_SCOPE)) {
+                continue;
+            }
+            for dep in &index.task(position).dependencies {
+                if let Some(dep) = index.find(dep).filter(|&d| !index.is_finished(d)) {
+                    if !candidates.contains(&dep) {
+                        candidates.push(dep);
+                    }
+                }
+            }
+        }
+        candidates.sort_unstable();
+        for position in candidates {
+            self.take(position, REASON_DEPENDENCY);
+        }
     }
 
     /// Rules 2 and 3.
@@ -415,6 +464,8 @@ pub fn compact_view(
     let index = Index::new(tree);
     let mut selector = Selector::new(&index, request.limit);
     let unknown_scope = selector.active_and_scope(request.explicit_scope);
+    selector.review();
+    selector.dependencies_of_scope();
     selector.previous_session_and_siblings(request.previous_related);
     selector.unblocked();
     selector.named_by_git(request.branch_ids);
@@ -524,10 +575,36 @@ pub fn related_task_ids(
     tree: &[TaskIndex],
     previous_related: &[String],
     claimed: &[String],
+    explicit_scope: &[String],
 ) -> (Vec<String>, bool) {
     let index = Index::new(tree);
+
+    let scope_set: BTreeSet<String> = if explicit_scope.is_empty() {
+        BTreeSet::new()
+    } else {
+        let mut set = BTreeSet::new();
+        for id in explicit_scope {
+            if let Some(root) = index.find(id) {
+                let mut pending = vec![root];
+                while let Some(pos) = pending.pop() {
+                    set.insert(index.task(pos).id.clone());
+                    pending.extend(index.nodes[pos].children.iter().rev());
+                }
+            }
+            set.insert(id.clone());
+        }
+        for pos in 0..index.nodes.len() {
+            if set.contains(&index.task(pos).id) {
+                for dep in &index.task(pos).dependencies {
+                    set.insert(dep.clone());
+                }
+            }
+        }
+        set
+    };
+
     let in_flight = (0..index.nodes.len())
-        .filter(|&p| ACTIVE_STATUSES.contains(&index.task(p).status.as_str()))
+        .filter(|&p| IN_FLIGHT_STATUSES.contains(&index.task(p).status.as_str()))
         .map(|p| index.task(p).id.clone());
     let previous = previous_related
         .iter()
@@ -543,6 +620,7 @@ pub fn related_task_ids(
         .chain(previous)
         .chain(claimed)
         .filter(|id| seen.insert(id.clone()))
+        .filter(|id| explicit_scope.is_empty() || scope_set.contains(id))
         .collect();
     let truncated = ids.len() > RELATED_TASK_IDS_MAX;
     ids.truncate(RELATED_TASK_IDS_MAX);
@@ -704,23 +782,126 @@ mod tests {
     // --- rule 1 -----------------------------------------------------------
 
     #[test]
-    fn active_tasks_are_all_included_and_ignore_the_limit() {
+    fn in_progress_tasks_are_all_included_and_ignore_the_limit() {
         let tree: Vec<TaskIndex> = (1..=50)
             .map(|i| task(&format!("t{i}"), "in_progress"))
-            .chain([
-                task("t51", "blocked"),
-                task("t52", "review"),
-                task("t53", "todo"),
-            ])
+            .chain([task("t51", "todo")])
             .collect();
-        // 52 active tasks against a budget of 40: all of them are in, and the
-        // budget of the other rules is not reduced by them (40 remain).
+        // 50 in_progress tasks against a budget of 40: all of them are in, and
+        // the budget of the other rules is not reduced by them (40 remain).
         let view = Req::new(40).run(&tree);
-        assert_eq!(count_reason(&view, REASON_ACTIVE), 52);
-        assert_eq!(reason_of(&view, "t53").as_deref(), Some("priority"));
+        assert_eq!(count_reason(&view, REASON_ACTIVE), 50);
+        assert_eq!(reason_of(&view, "t51").as_deref(), Some("priority"));
         let view = Req::new(0).run(&tree);
-        assert_eq!(count_reason(&view, REASON_ACTIVE), 52);
-        assert_eq!(reason_of(&view, "t53"), None, "an unrelated todo stays out");
+        assert_eq!(count_reason(&view, REASON_ACTIVE), 50);
+        assert_eq!(reason_of(&view, "t51"), None, "an unrelated todo stays out");
+    }
+
+    #[test]
+    fn blocked_and_review_tasks_are_not_budget_exempt() {
+        let tree = vec![
+            task("t1", "in_progress"),
+            task("t2", "blocked"),
+            task("t3", "review"),
+        ];
+        let view = Req::new(0).run(&tree);
+        assert_eq!(ids(&view), vec!["t1".to_string()]);
+        assert_eq!(view.meta["truncated"], true);
+    }
+
+    #[test]
+    fn large_project_blocked_tasks_respect_budget() {
+        // aelm-scale: 60 blocked tasks and a 4-task scope.
+        let mut tree: Vec<TaskIndex> = (1..=60)
+            .map(|i| task(&format!("t{i}"), "blocked"))
+            .collect();
+        tree.push(parent(
+            task("t100", "todo"),
+            (1..=3)
+                .map(|i| task(&format!("t100.{i}"), "todo"))
+                .collect(),
+        ));
+        let mut req = Req::new(10);
+        req.scope = strings(&["t100"]);
+        let view = req.run(&tree);
+        assert!(
+            ids(&view).len() <= 15,
+            "{} tasks in the tree",
+            ids(&view).len()
+        );
+        assert_eq!(count_reason(&view, REASON_SCOPE), 4);
+        assert_eq!(count_reason(&view, REASON_ACTIVE), 0);
+    }
+
+    #[test]
+    fn review_tasks_consume_budget() {
+        let tree = vec![
+            task("t1", "review"),
+            task("t2", "review"),
+            task("t3", "review"),
+            task("t4", "todo"),
+        ];
+        let view = Req::new(2).run(&tree);
+        assert_eq!(count_reason(&view, REASON_REVIEW), 2);
+        assert_eq!(reason_of(&view, "t3"), None, "the budget of 2 is spent");
+        assert_eq!(reason_of(&view, "t4"), None);
+        assert_eq!(view.meta["truncated"], true);
+        // Review comes before the previous-session rule.
+        let mut req = Req::new(1);
+        req.previous = strings(&["t4"]);
+        let view = req.run(&tree);
+        assert_eq!(reason_of(&view, "t1").as_deref(), Some("review"));
+        assert_eq!(reason_of(&view, "t4"), None);
+    }
+
+    #[test]
+    fn scope_blocked_dependencies_included() {
+        let tree = vec![
+            task("t1", "blocked"),
+            task("t2", "blocked"),
+            task("t3", "done"),
+            deps(task("t4", "in_progress"), &["t1", "t3"]),
+            parent(
+                task("t5", "todo"),
+                vec![deps(task("t5.1", "todo"), &["t2", "t404"])],
+            ),
+            task("t6", "blocked"),
+        ];
+        let mut req = Req::new(10);
+        req.scope = strings(&["t5"]);
+        let view = req.run(&tree);
+        assert_eq!(reason_of(&view, "t1").as_deref(), Some("dependency"));
+        assert_eq!(reason_of(&view, "t2").as_deref(), Some("dependency"));
+        assert_eq!(
+            reason_of(&view, "t3"),
+            None,
+            "a done dependency is left out"
+        );
+        assert_eq!(reason_of(&view, "t6"), None, "unrelated blocked stays out");
+        assert_eq!(reason_of(&view, "t4").as_deref(), Some("active"));
+    }
+
+    #[test]
+    fn dependency_walk_is_first_order_and_budgeted() {
+        let tree = vec![
+            task("t1", "blocked"),
+            deps(task("t2", "blocked"), &["t1"]),
+            deps(task("t3", "in_progress"), &["t2"]),
+        ];
+        let view = Req::new(10).run(&tree);
+        assert_eq!(reason_of(&view, "t2").as_deref(), Some("dependency"));
+        assert_eq!(
+            reason_of(&view, "t1"),
+            None,
+            "only first-order dependencies"
+        );
+        let view = Req::new(0).run(&tree);
+        assert_eq!(
+            reason_of(&view, "t2"),
+            None,
+            "dependencies spend the budget"
+        );
+        assert_eq!(view.meta["truncated"], true);
     }
 
     #[test]
@@ -1166,9 +1347,11 @@ mod tests {
         let mut tight = Req::new(1);
         tight.previous = Vec::new();
         let view = tight.run(&tree);
-        // t1, t4, t5 are active and always kept; budget 1 keeps one todo.
+        // t1 is active and always kept; budget 1 goes to the review task t5.
+        // The open t4 (blocked) and t6 (todo) are left out; done/skipped are
+        // not counted.
         let omitted_open = view.meta["omitted_without_milestone"].as_u64().unwrap();
-        assert_eq!(omitted_open, 0, "done/skipped must not be counted");
+        assert_eq!(omitted_open, 2, "done/skipped must not be counted");
     }
 
     #[test]
@@ -1354,6 +1537,7 @@ mod tests {
             &tree,
             &strings(&["t2", "t3", "t404", "t1"]),
             &strings(&["t2", "t5", "t404"]),
+            &[],
         );
         assert_eq!(ids, strings(&["t1", "t6", "t2", "t5"]));
         assert!(!truncated);
@@ -1364,13 +1548,13 @@ mod tests {
         let tree: Vec<TaskIndex> = (1..=25)
             .map(|i| task(&format!("t{i}"), "in_progress"))
             .collect();
-        let (ids, truncated) = related_task_ids(&tree, &[], &[]);
+        let (ids, truncated) = related_task_ids(&tree, &[], &[], &[]);
         assert_eq!(ids.len(), 20);
         assert!(truncated);
         let tree: Vec<TaskIndex> = (1..=20)
             .map(|i| task(&format!("t{i}"), "in_progress"))
             .collect();
-        let (ids, truncated) = related_task_ids(&tree, &[], &[]);
+        let (ids, truncated) = related_task_ids(&tree, &[], &[], &[]);
         assert_eq!(ids.len(), 20);
         assert!(!truncated);
     }
@@ -1379,7 +1563,7 @@ mod tests {
     fn a_polluted_previous_session_cannot_flood_the_related_ids() {
         let tree: Vec<TaskIndex> = (1..=260).map(|i| task(&format!("t{i}"), "todo")).collect();
         let previous: Vec<String> = (1..=260).map(|i| format!("t{i}")).collect();
-        let (ids, truncated) = related_task_ids(&tree, &previous, &[]);
+        let (ids, truncated) = related_task_ids(&tree, &previous, &[], &[]);
         assert_eq!(ids.len(), 20);
         assert!(truncated);
     }
@@ -1387,8 +1571,32 @@ mod tests {
     #[test]
     fn plain_todos_are_not_related() {
         let tree = vec![task("t1", "todo"), task("t2", "todo")];
-        let (ids, truncated) = related_task_ids(&tree, &[], &[]);
+        let (ids, truncated) = related_task_ids(&tree, &[], &[], &[]);
         assert!(ids.is_empty());
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn related_task_ids_filtered_by_scope() {
+        let tree = vec![
+            task("t1", "in_progress"),
+            task("t2", "in_progress"),
+            parent(task("t5", "in_progress"), vec![task("t5.1", "todo")]),
+        ];
+        let scope = strings(&["t5"]);
+        let (ids, truncated) = related_task_ids(&tree, &[], &[], &scope);
+        assert!(ids.contains(&"t5".to_string()));
+        assert!(!ids.contains(&"t1".to_string()));
+        assert!(!ids.contains(&"t2".to_string()));
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn related_task_ids_unfiltered_when_no_scope() {
+        let tree = vec![task("t1", "in_progress"), task("t2", "in_progress")];
+        let (ids, truncated) = related_task_ids(&tree, &[], &[], &[]);
+        assert!(ids.contains(&"t1".to_string()));
+        assert!(ids.contains(&"t2".to_string()));
         assert!(!truncated);
     }
 }
