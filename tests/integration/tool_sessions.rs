@@ -2062,16 +2062,27 @@ fn load_context_session_guidance_includes_previous_session_fields() {
         "should suggest summary from previous session"
     );
     assert!(
-        suggested.get("decisions").is_some(),
-        "should include decisions from previous session"
+        suggested.get("decisions").is_none(),
+        "decisions should not be duplicated in suggested_fields (read from previous_session)"
     );
     assert!(
-        suggested.get("context_pointers").is_some(),
-        "should include context_pointers from previous session"
+        suggested.get("context_pointers").is_none(),
+        "context_pointers should not be duplicated in suggested_fields (read from previous_session)"
     );
     assert!(
-        suggested.get("references").is_some(),
-        "should include references from previous session"
+        suggested.get("references").is_none(),
+        "references should not be duplicated in suggested_fields (read from previous_session)"
+    );
+    let prev = parsed
+        .get("previous_session")
+        .expect("should have previous_session");
+    assert!(
+        prev.get("decisions").is_some(),
+        "decisions should be in previous_session"
+    );
+    assert!(
+        prev.get("context_pointers").is_some(),
+        "context_pointers should be in previous_session"
     );
 }
 

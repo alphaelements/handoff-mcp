@@ -497,9 +497,12 @@ fn compact_selects_active_and_previous_session_tasks_and_labels_them() {
     let mut p = small_project();
     let got = p.load(json!({}));
     let tree = &got["task_tree"];
-    for id in ["t1", "t1.2", "t1.2.2", "t1.3", "t2.6"] {
+    for id in ["t1", "t1.2", "t2.6"] {
         assert_eq!(reason_of(tree, id).as_deref(), Some("active"), "{id}");
     }
+    // `review` spends the budget; `blocked` is not exempt from it either.
+    assert_eq!(reason_of(tree, "t1.2.2").as_deref(), Some("review"));
+    assert_ne!(reason_of(tree, "t1.3").as_deref(), Some("active"));
     assert_eq!(reason_of(tree, "t2.1").as_deref(), Some("previous_session"));
     assert_eq!(reason_of(tree, "t2.2").as_deref(), Some("previous_session"));
     // A done task is only ever an ancestor.

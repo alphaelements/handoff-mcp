@@ -92,9 +92,9 @@ fn load_context_reports_no_data_when_neither_derived_file_exists() {
          {parsed}"
     );
     assert_eq!(
-        parsed["trace_health"]["warnings"],
-        json!([]),
-        "trace_health.warnings must be empty when there is no data: {parsed}"
+        parsed["trace_health"]["warning_count"],
+        json!(0),
+        "trace_health.warning_count must be 0 when there is no data: {parsed}"
     );
     assert_eq!(
         parsed["requirements_health"]["has_data"],
@@ -103,9 +103,9 @@ fn load_context_reports_no_data_when_neither_derived_file_exists() {
          exist yet: {parsed}"
     );
     assert_eq!(
-        parsed["requirements_health"]["warnings"],
-        json!([]),
-        "requirements_health.warnings must be empty when there is no data: {parsed}"
+        parsed["requirements_health"]["warning_count"],
+        json!(0),
+        "requirements_health.warning_count must be 0 when there is no data: {parsed}"
     );
     assert_eq!(
         parsed["docs_health"]["has_data"],
@@ -114,9 +114,9 @@ fn load_context_reports_no_data_when_neither_derived_file_exists() {
          yet: {parsed}"
     );
     assert_eq!(
-        parsed["docs_health"]["warnings"],
-        json!([]),
-        "docs_health.warnings must be empty when there is no data: {parsed}"
+        parsed["docs_health"]["warning_count"],
+        json!(0),
+        "docs_health.warning_count must be 0 when there is no data: {parsed}"
     );
 }
 
@@ -139,16 +139,12 @@ fn load_context_surfaces_trace_report_warnings_and_flags_session_guidance() {
         json!(true),
         "trace_health.has_data must be true once _trace_report.json exists: {parsed}"
     );
-    let warnings = parsed["trace_health"]["warnings"]
-        .as_array()
-        .expect("trace_health.warnings must be an array");
-    let codes: Vec<&str> = warnings
-        .iter()
-        .filter_map(|w| w.get("code").and_then(|c| c.as_str()))
-        .collect();
     assert!(
-        codes.contains(&"DIAG-T001"),
-        "expected DIAG-T001 to surface in trace_health.warnings, got: {codes:?}"
+        parsed["trace_health"]["warning_count"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0,
+        "trace_health.warning_count must be > 0 once trace_report persists warnings: {parsed}"
     );
 
     let guidance_message = parsed["session_guidance"]["message"]
@@ -185,9 +181,9 @@ fn load_context_reports_healthy_trace_data_with_coverage() {
 
     assert_eq!(parsed["trace_health"]["has_data"], json!(true));
     assert_eq!(
-        parsed["trace_health"]["warnings"],
-        json!([]),
-        "a healthy project must have no trace_health warnings: {parsed}"
+        parsed["trace_health"]["warning_count"],
+        json!(0),
+        "a healthy project must have warning_count=0: {parsed}"
     );
     assert!(
         parsed["trace_health"]["coverage"].is_object(),
@@ -276,16 +272,9 @@ fn load_context_reports_docs_health_with_layer_unset_warning() {
     let parsed = load_context(&pd);
 
     assert_eq!(parsed["docs_health"]["has_data"], json!(true));
-    let warnings = parsed["docs_health"]["warnings"]
-        .as_array()
-        .expect("docs_health.warnings must be an array");
-    let codes: Vec<&str> = warnings
-        .iter()
-        .filter_map(|w| w.get("code").and_then(|c| c.as_str()))
-        .collect();
     assert!(
-        codes.contains(&"DIAG-R001"),
-        "expected DIAG-R001 to surface in docs_health.warnings, got: {codes:?}"
+        parsed["docs_health"]["warning_count"].as_u64().unwrap_or(0) > 0,
+        "docs_health.warning_count must be > 0 when DIAG-R001 is present: {parsed}"
     );
     assert!(
         parsed["docs_health"]["total_docs"].as_u64().is_some(),
@@ -377,17 +366,15 @@ fn load_context_docs_health_warning_flags_session_guidance() {
     let parsed = load_context(&pd);
 
     assert!(
-        parsed["docs_health"]["warnings"]
-            .as_array()
-            .is_some_and(|w| !w.is_empty()),
-        "expected docs_health.warnings to be non-empty: {parsed}"
+        parsed["docs_health"]["warning_count"].as_u64().unwrap_or(0) > 0,
+        "expected docs_health.warning_count > 0: {parsed}"
     );
     let guidance_message = parsed["session_guidance"]["message"]
         .as_str()
         .unwrap_or_default();
     assert!(
         !guidance_message.is_empty(),
-        "session_guidance.message must mention project health when docs_health has a \
-         warning-severity entry: {parsed}"
+        "session_guidance.message must mention project health when docs_health has warnings: \
+         {parsed}"
     );
 }
