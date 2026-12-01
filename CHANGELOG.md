@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.51.1] - 2026-12-02
+
+### Changed
+
+- **`load_context` response size reduced by 64%** for mature projects (measured on a 579-task project: 54 KB → 20 KB). Six targeted changes:
+  - `blocked` tasks no longer bypass the compact task limit — only `in_progress` tasks are budget-exempt (Rule 1). `review` tasks consume budget as new Rule 1b; first-order dependencies of scope tasks as Rule 1c.
+  - `affected_doc_ids` in health warnings compressed to `affected_count` + `affected_sample` (first 3 IDs).
+  - Structural duplication removed: `suggested_fields` no longer clones `context_pointers`/`references`/`decisions` from `previous_session`; `session_guidance.candidates` removed (use `adoptable_sessions`).
+  - Health sections (`trace_health`, `requirements_health`, `docs_health`) return `warning_count` instead of the full `warnings` array; `trace_health.coverage` flattened to `{total, covered, uncovered, suspect_count}` per layer.
+  - `review_board.answered_items` cleared when `pending_count=0` in compact mode.
+  - `related_task_ids` filtered to `task_scope` intersection when scope is specified.
+
+### Added
+
+- New `scope_reason` values: `review` (tasks in review status, budget-consuming) and `dependency` (first-order deps of scope/active tasks, budget-consuming).
+
 ## [0.51.0] - 2026-11-29
 
 ### Added
