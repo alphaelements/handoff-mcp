@@ -8,8 +8,9 @@
 //! `crate::storage::tasks::sync_doc_task_links`. See
 //! `wiki/130-document-management.md` §5.1-§5.3 for the spec.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result};
@@ -52,7 +53,8 @@ use crate::storage::docs::{
 use crate::storage::tasks::{
     find_task_dir_by_id, read_modify_write_task, read_task, sync_doc_task_links, TaskLink,
 };
-use crate::trace::dev_stage::{dev_stage_change, LinkedTask};
+use crate::trace::dev_stage::{dev_stage_change, recorded_dev_stage, LinkedTask};
+use crate::trace::lint::DevStageDrift;
 use crate::trace::tree_validate::{validate_tree_edits, TreeEdit, TreeNodePrevious, TreeWritePath};
 
 /// What [`validate_layer_tree`] needs to know about a layer document's
@@ -5624,8 +5626,7 @@ pub(crate) struct FullRebuildOutcome {
     /// (no task has changed since the fingerprint recorded in the dedicated
     /// last-full-rebuild fingerprint file, [`read_task_ids_rebuild_fingerprint`])
     /// — `sub_items_changed`/`docs_changed`/`doc_task_ids_appended` are `0` in
-    /// that case. Always `true` when `force: true` was passed (the explicit
-    /// repair tool).
+    /// that case. Always `true` for the explicit repair, which has no gate.
     pub(crate) ran: bool,
     pub(crate) sub_items_changed: usize,
     pub(crate) docs_changed: usize,
@@ -5638,15 +5639,18 @@ pub(crate) struct FullRebuildOutcome {
     pub(crate) doc_task_ids_appended: usize,
 }
 
+/// Every task that declares a requirement link, per linked stable_id and then
+/// task id, with what the dev_stage derivation needs to know about it.
+pub(crate) type RequirementTasks = HashMap<String, BTreeMap<String, Rc<LinkedTask>>>;
+
 /// Recursively scans every task under `tasks_dir` and folds each
-/// `link_type == "requirement"` `task_links` entry into `by_stable_id`
-/// (stable_id -> the set of task ids that currently declare it) —
+/// `link_type == "requirement"` `task_links` entry into `by_stable_id` —
 /// `TaskData.task_links` is the source of truth (D3, wiki/220 §2.5), so this
 /// is the authoritative membership every requirement `SubItem.task_ids`
-/// should mirror.
-pub(crate) fn collect_requirement_task_links(
+/// should mirror, and the task set its `dev_stage` derives from.
+pub(crate) fn collect_requirement_tasks(
     tasks_dir: &Path,
-    by_stable_id: &mut HashMap<String, std::collections::BTreeSet<String>>,
+    by_stable_id: &mut RequirementTasks,
 ) -> Result<()> {
     if !tasks_dir.exists() {
         return Ok(());
@@ -5659,21 +5663,60 @@ pub(crate) fn collect_requirement_task_links(
             continue;
         }
         let task_dir = entry.path();
-        if let Some((data, _status)) = read_task(&task_dir)? {
-            for link in &data.task_links {
+        if let Some((data, status)) = read_task(&task_dir)? {
+            let task = Rc::new(LinkedTask {
+                status,
+                task_links: data.task_links,
+            });
+            for link in &task.task_links {
                 if link.link_type == "requirement" {
                     if let Some(label) = &link.label {
                         by_stable_id
                             .entry(label.clone())
                             .or_default()
-                            .insert(data.id.clone());
+                            .insert(data.id.clone(), Rc::clone(&task));
                     }
                 }
             }
         }
-        collect_requirement_task_links(&task_dir, by_stable_id)?;
+        collect_requirement_tasks(&task_dir, by_stable_id)?;
     }
     Ok(())
+}
+
+/// [`collect_requirement_tasks`] reduced to the task ids, for the callers
+/// that only rebuild `SubItem.task_ids`.
+pub(crate) fn collect_requirement_task_links(
+    tasks_dir: &Path,
+    by_stable_id: &mut HashMap<String, BTreeSet<String>>,
+) -> Result<()> {
+    let mut tasks = RequirementTasks::new();
+    collect_requirement_tasks(tasks_dir, &mut tasks)?;
+    for (stable_id, linked) in tasks {
+        by_stable_id
+            .entry(stable_id)
+            .or_default()
+            .extend(linked.into_keys());
+    }
+    Ok(())
+}
+
+/// The `dev_stage` correction `sub` needs, or `None`. Lint and repair both ask
+/// here, so what is reported is what gets rewritten.
+pub(crate) fn sub_item_dev_stage_drift(
+    doc_slug: &str,
+    sub: &SubItem,
+    tasks: &RequirementTasks,
+) -> Option<DevStageDrift> {
+    let stable_id = sub.stable_id.as_deref()?;
+    let linked = tasks.get(stable_id)?;
+    let to = dev_stage_change(sub, linked.values().map(Rc::as_ref))?;
+    Some(DevStageDrift {
+        stable_id: stable_id.to_string(),
+        doc_slug: doc_slug.to_string(),
+        from: recorded_dev_stage(sub).to_string(),
+        to: to.to_string(),
+    })
 }
 
 /// Recursively scans every task under `tasks_dir` and folds each
@@ -5787,161 +5830,232 @@ fn write_task_ids_rebuild_fingerprint(handoff: &Path, inputs: &DerivedInputs) ->
 /// memory of the id once it was dropped), so this rescan is what
 /// reconnects the two from the surviving task-side links.
 ///
-/// Reserved for two callers: `trace_report`'s self-repair (t360.10, `force:
-/// false`) and the explicit `handoff_doc_repair_task_ids` tool (`force:
-/// true`) — never a live link-change path.
+/// This is `trace_report`'s self-repair (t360.10) — never a live link-change
+/// path, and `task_ids` only: the explicit `handoff_doc_repair_task_ids` tool
+/// ([`repair_task_ids_and_dev_stage`]) runs the same rebuild without the gate
+/// below and also derives `dev_stage`.
 ///
-/// `force: false` (self-repair) is gated on the §4.3 `tasks_*` input
-/// fingerprint (`tasks_max_mtime_ns`/`tasks_count` from
-/// [`compute_derived_inputs`]) against the fingerprint recorded by the last
-/// full rebuild ([`read_task_ids_rebuild_fingerprint`] — a dedicated derived
-/// file, t360.42 B1, deliberately *not* `_requirements_summary.json`; see
-/// that function's doc comment for why). An unchanged fingerprint means no
-/// task has changed since the corpus was last fully rescanned, making
-/// another full rescan redundant: `ran: false` and a no-op in that case.
-/// `force: true` (the explicit repair tool) always rescans regardless of the
-/// fingerprint — "explicit repair tool runs unconditionally" per wiki/220
-/// §2.5, since a caller reaching for it has already decided drift is
-/// suspected and wants a guaranteed rescan, not a best-effort one.
+/// It is gated on the §4.3 `tasks_*` input fingerprint
+/// (`tasks_max_mtime_ns`/`tasks_count` from [`compute_derived_inputs`])
+/// against the fingerprint recorded by the last full rebuild
+/// ([`read_task_ids_rebuild_fingerprint`] — a dedicated derived file, t360.42
+/// B1, deliberately *not* `_requirements_summary.json`; see that function's
+/// doc comment for why). An unchanged fingerprint means no task has changed
+/// since the corpus was last fully rescanned, making another full rescan
+/// redundant: `ran: false` and a no-op in that case.
 ///
-/// Either way, once run this rescans every task once, corrects every
-/// `SubItem.task_ids` that has drifted from that scan's result, rewrites the
-/// summary (only when something actually changed — `write_requirements_summary`
-/// already no-ops on unchanged content), and always records the fresh
-/// fingerprint to the dedicated rebuild-fingerprint file.
-pub(crate) fn rebuild_item_task_ids_full(
-    handoff: &Path,
-    force: bool,
-) -> Result<FullRebuildOutcome> {
+/// Once run this rescans every task once, corrects every `SubItem.task_ids`
+/// that has drifted from that scan's result, rewrites the summary (only when
+/// something actually changed — `write_requirements_summary` already no-ops
+/// on unchanged content), and records the fresh fingerprint to the dedicated
+/// rebuild-fingerprint file.
+pub(crate) fn rebuild_item_task_ids_full(handoff: &Path) -> Result<FullRebuildOutcome> {
     let current_inputs = compute_derived_inputs(handoff)?;
-    if !force {
-        if let Some(persisted) = read_task_ids_rebuild_fingerprint(handoff)? {
-            if persisted.tasks_max_mtime_ns == current_inputs.tasks_max_mtime_ns
-                && persisted.tasks_count == current_inputs.tasks_count
-            {
-                return Ok(FullRebuildOutcome {
-                    ran: false,
-                    sub_items_changed: 0,
-                    docs_changed: 0,
-                    doc_task_ids_appended: 0,
-                });
-            }
+    if let Some(persisted) = read_task_ids_rebuild_fingerprint(handoff)? {
+        if persisted.tasks_max_mtime_ns == current_inputs.tasks_max_mtime_ns
+            && persisted.tasks_count == current_inputs.tasks_count
+        {
+            return Ok(FullRebuildOutcome {
+                ran: false,
+                sub_items_changed: 0,
+                docs_changed: 0,
+                doc_task_ids_appended: 0,
+            });
         }
     }
 
-    let mut by_stable_id: HashMap<String, std::collections::BTreeSet<String>> = HashMap::new();
-    collect_requirement_task_links(&handoff.join("tasks"), &mut by_stable_id)?;
-    // M2-15 (wiki/260 §4.8/FR-601): the document-level counterpart of
-    // `by_stable_id` above — `DocMetadata.task_ids`'s source of truth.
-    let mut by_doc_id: HashMap<String, std::collections::BTreeSet<String>> = HashMap::new();
-    collect_doc_task_links(&handoff.join("tasks"), &mut by_doc_id)?;
+    let sources = TaskIdSources::load(handoff)?;
 
-    let (doc_set, (sub_items_changed, docs_changed, doc_task_ids_appended)) =
+    let (doc_set, changes) =
         crate::storage::docs::load_mutate_flush_with_retry(handoff, |doc_set| {
-            let doc_ids: Vec<String> = doc_set.docs().iter().map(|d| d.id.clone()).collect();
-            let mut sub_items_changed = 0usize;
-            let mut docs_changed = 0usize;
-            let mut doc_task_ids_appended = 0usize;
-            for doc_id in doc_ids {
-                let Some(doc) = doc_set.get_mut(&doc_id) else {
-                    continue;
-                };
-
-                let mut doc_changed = false;
-
-                // M2-15: document-level `task_ids` self-repair — append-only
-                // (§4.8: "文書単位の自己修復は追加だけ"). Runs for every
-                // document (not gated on having a verification matrix,
-                // unlike the per-SubItem pass below), since any document can
-                // carry `doc_save(task_ids=...)` links. An id present in
-                // `doc.task_ids` with no matching `TaskLink{doc}` is left in
-                // place — never removed here — only reported by
-                // `trace_lint`'s `task_ids_drift` rule (the read-only E6
-                // counterpart, `trace_readonly::load_trace_input_fully_read_only`,
-                // computes the identical union in memory for that purpose).
-                if let Some(derived) = by_doc_id.get(&doc.id) {
-                    let mut current_sorted = doc.task_ids.clone();
-                    current_sorted.sort();
-                    current_sorted.dedup();
-                    let mut union_sorted = current_sorted.clone();
-                    for id in derived {
-                        if let Err(pos) = union_sorted.binary_search(id) {
-                            union_sorted.insert(pos, id.clone());
-                        }
-                    }
-                    if union_sorted != current_sorted {
-                        doc.task_ids = union_sorted;
-                        doc_task_ids_appended += 1;
-                        doc_changed = true;
-                    }
-                }
-
-                if let Some(v) = doc.verification.as_mut() {
-                    let mut items_changed = false;
-                    for item in v.items.iter_mut() {
-                        for sub in item.sub_items.iter_mut() {
-                            let Some(stable_id) = sub.stable_id.as_deref() else {
-                                continue;
-                            };
-                            let expected: Vec<String> = by_stable_id
-                                .get(stable_id)
-                                .map(|ids| ids.iter().cloned().collect())
-                                .unwrap_or_default();
-                            // t360.42 S5 (M1 adversarial review): compare as a
-                            // *set*, not an order-sensitive `Vec` `!=`. `expected`
-                            // is always sorted (built from a `BTreeSet`), but
-                            // `sub.task_ids` may have been appended to in
-                            // insertion order by the differential apply path
-                            // (`rebuild_item_task_ids`) — a membership-identical
-                            // but differently-ordered `task_ids` must not be
-                            // treated as drift (which would falsely mark the
-                            // document dirty and rewrite it on every self-repair
-                            // call). Once corrected, `sub.task_ids` is left in
-                            // `expected`'s sorted, deduped form, which the
-                            // differential path's sorted-insertion (see
-                            // `rebuild_item_task_ids`) is written to preserve.
-                            let mut current_sorted = sub.task_ids.clone();
-                            current_sorted.sort();
-                            current_sorted.dedup();
-                            if current_sorted != expected {
-                                sub.task_ids = expected;
-                                sub_items_changed += 1;
-                                items_changed = true;
-                            }
-                        }
-                    }
-                    if items_changed {
-                        v.updated_at = chrono::Utc::now().to_rfc3339();
-                        v.status = recompute_verification_status(&v.items);
-                        doc_changed = true;
-                    }
-                }
-
-                if doc_changed {
-                    doc_set.mark_dirty(&doc_id);
-                    docs_changed += 1;
-                }
-            }
-            Ok((sub_items_changed, docs_changed, doc_task_ids_appended))
+            Ok(rebuild_in_doc_set(doc_set, &sources, DevStage::Keep))
         })?;
 
-    // Refresh the summary from the post-rescan `DocSet` (`write_requirements_summary`
-    // already no-ops when nothing actually changed, P-M4).
+    write_full_rebuild_derived(handoff, &doc_set, &current_inputs)?;
+
+    Ok(changes.outcome)
+}
+
+/// What a full rebuild reads from the task side.
+struct TaskIdSources {
+    requirement: RequirementTasks,
+    /// M2-15 (wiki/260 §4.8/FR-601): `DocMetadata.task_ids`'s source of truth.
+    doc: HashMap<String, BTreeSet<String>>,
+}
+
+impl TaskIdSources {
+    fn load(handoff: &Path) -> Result<Self> {
+        let mut requirement = RequirementTasks::new();
+        collect_requirement_tasks(&handoff.join("tasks"), &mut requirement)?;
+        let mut doc = HashMap::new();
+        collect_doc_task_links(&handoff.join("tasks"), &mut doc)?;
+        Ok(Self { requirement, doc })
+    }
+}
+
+/// Whether a full rebuild also brings `dev_stage` in line with the tasks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DevStage {
+    Keep,
+    Derive,
+}
+
+struct FullRebuildChanges {
+    outcome: FullRebuildOutcome,
+    /// Sorted by stable_id; empty under [`DevStage::Keep`].
+    dev_stage: Vec<DevStageDrift>,
+}
+
+/// The in-memory half of a full rebuild: corrects `doc_set` and marks the
+/// changed documents dirty. `task_ids` is corrected first and `dev_stage`
+/// derived from the same task set. A preview runs exactly this and never
+/// flushes.
+fn rebuild_in_doc_set(
+    doc_set: &mut DocSet,
+    sources: &TaskIdSources,
+    dev_stage: DevStage,
+) -> FullRebuildChanges {
+    let doc_ids: Vec<String> = doc_set.docs().iter().map(|d| d.id.clone()).collect();
+    let mut sub_items_changed = 0usize;
+    let mut docs_changed = 0usize;
+    let mut doc_task_ids_appended = 0usize;
+    let mut dev_stage_changes: Vec<DevStageDrift> = Vec::new();
+    for doc_id in doc_ids {
+        let Some(doc) = doc_set.get_mut(&doc_id) else {
+            continue;
+        };
+
+        let mut doc_changed = false;
+
+        // M2-15: document-level `task_ids` self-repair — append-only
+        // (§4.8: "文書単位の自己修復は追加だけ"). Runs for every
+        // document (not gated on having a verification matrix,
+        // unlike the per-SubItem pass below), since any document can
+        // carry `doc_save(task_ids=...)` links. An id present in
+        // `doc.task_ids` with no matching `TaskLink{doc}` is left in
+        // place — never removed here — only reported by
+        // `trace_lint`'s `task_ids_drift` rule (the read-only E6
+        // counterpart, `trace_readonly::load_trace_input_fully_read_only`,
+        // computes the identical union in memory for that purpose).
+        if let Some(derived) = sources.doc.get(&doc.id) {
+            let mut current_sorted = doc.task_ids.clone();
+            current_sorted.sort();
+            current_sorted.dedup();
+            let mut union_sorted = current_sorted.clone();
+            for id in derived {
+                if let Err(pos) = union_sorted.binary_search(id) {
+                    union_sorted.insert(pos, id.clone());
+                }
+            }
+            if union_sorted != current_sorted {
+                doc.task_ids = union_sorted;
+                doc_task_ids_appended += 1;
+                doc_changed = true;
+            }
+        }
+
+        if let Some(v) = doc.verification.as_mut() {
+            let mut items_changed = false;
+            for item in v.items.iter_mut() {
+                for sub in item.sub_items.iter_mut() {
+                    let Some(stable_id) = sub.stable_id.as_deref() else {
+                        continue;
+                    };
+                    let expected: Vec<String> = sources
+                        .requirement
+                        .get(stable_id)
+                        .map(|tasks| tasks.keys().cloned().collect())
+                        .unwrap_or_default();
+                    // t360.42 S5 (M1 adversarial review): compare as a
+                    // *set*, not an order-sensitive `Vec` `!=`. `expected`
+                    // is always sorted (built from a `BTreeSet`), but
+                    // `sub.task_ids` may have been appended to in
+                    // insertion order by the differential apply path
+                    // (`rebuild_item_task_ids`) — a membership-identical
+                    // but differently-ordered `task_ids` must not be
+                    // treated as drift (which would falsely mark the
+                    // document dirty and rewrite it on every self-repair
+                    // call). Once corrected, `sub.task_ids` is left in
+                    // `expected`'s sorted, deduped form, which the
+                    // differential path's sorted-insertion (see
+                    // `rebuild_item_task_ids`) is written to preserve.
+                    let mut current_sorted = sub.task_ids.clone();
+                    current_sorted.sort();
+                    current_sorted.dedup();
+                    if current_sorted != expected {
+                        sub.task_ids = expected;
+                        sub_items_changed += 1;
+                        items_changed = true;
+                    }
+                    if dev_stage == DevStage::Derive {
+                        if let Some(drift) =
+                            sub_item_dev_stage_drift(&doc.slug, sub, &sources.requirement)
+                        {
+                            sub.dev_stage = Some(drift.to.clone());
+                            dev_stage_changes.push(drift);
+                            items_changed = true;
+                        }
+                    }
+                }
+            }
+            if items_changed {
+                v.updated_at = chrono::Utc::now().to_rfc3339();
+                v.status = recompute_verification_status(&v.items);
+                doc_changed = true;
+            }
+        }
+
+        if doc_changed {
+            doc_set.mark_dirty(&doc_id);
+            docs_changed += 1;
+        }
+    }
+    dev_stage_changes.sort_by(|a, b| (&a.stable_id, &a.doc_slug).cmp(&(&b.stable_id, &b.doc_slug)));
+    FullRebuildChanges {
+        outcome: FullRebuildOutcome {
+            ran: true,
+            sub_items_changed,
+            docs_changed,
+            doc_task_ids_appended,
+        },
+        dev_stage: dev_stage_changes,
+    }
+}
+
+/// The derived files a full rebuild refreshes after its documents are written.
+fn write_full_rebuild_derived(
+    handoff: &Path,
+    doc_set: &DocSet,
+    inputs: &DerivedInputs,
+) -> Result<()> {
+    // `write_requirements_summary` already no-ops when nothing changed (P-M4).
     write_requirements_summary(handoff, doc_set.docs())?;
 
-    // Record this scan's `tasks_*` fingerprint to the dedicated rebuild
-    // fingerprint file (t360.42 B1) — unconditionally, since a full rescan
-    // just ran (whether or not it found any drift to correct) and no task
-    // file was touched by this function itself, so `current_inputs`'
-    // `tasks_*` fields are still accurate as of "just after this rescan".
-    write_task_ids_rebuild_fingerprint(handoff, &current_inputs)?;
+    // Recorded to the dedicated rebuild fingerprint file (t360.42 B1) whether
+    // or not any drift was found: a full rescan just ran, and it touched no
+    // task file, so `inputs`' `tasks_*` fields still describe it.
+    write_task_ids_rebuild_fingerprint(handoff, inputs)
+}
 
-    Ok(FullRebuildOutcome {
-        ran: true,
-        sub_items_changed,
-        docs_changed,
-        doc_task_ids_appended,
-    })
+/// The explicit repair behind `handoff_doc_repair_task_ids`: an ungated full
+/// rebuild of `task_ids` that then derives `dev_stage`, which also covers the
+/// requirements a layer sync or a failed document write left stale.
+/// `dry_run` reports the same changes and writes nothing at all.
+fn repair_task_ids_and_dev_stage(handoff: &Path, dry_run: bool) -> Result<FullRebuildChanges> {
+    let current_inputs = compute_derived_inputs(handoff)?;
+    let sources = TaskIdSources::load(handoff)?;
+
+    if dry_run {
+        let mut doc_set = DocSet::load_without_migration(handoff)?;
+        return Ok(rebuild_in_doc_set(&mut doc_set, &sources, DevStage::Derive));
+    }
+
+    let (doc_set, changes) =
+        crate::storage::docs::load_mutate_flush_with_retry(handoff, |doc_set| {
+            Ok(rebuild_in_doc_set(doc_set, &sources, DevStage::Derive))
+        })?;
+    write_full_rebuild_derived(handoff, &doc_set, &current_inputs)?;
+    Ok(changes)
 }
 
 /// `handoff_doc_verify` — generate/check/skip/sync/set_refs a document's
@@ -7169,27 +7283,33 @@ fn find_sub_item_mut_by_id<'a>(
     }
 }
 
-/// `handoff_doc_repair_task_ids` — the explicit-repair entry point for
-/// [`rebuild_item_task_ids_full`] (t360.7, wiki/220 §2.5 / §4.3 r3). Every
+/// `handoff_doc_repair_task_ids` — the explicit-repair entry point
+/// ([`repair_task_ids_and_dev_stage`], t360.7, wiki/220 §2.5 / §4.3 r3). Every
 /// live link-change path (`handoff_update_task(requirement_ids=...)`,
 /// `handoff_doc_verify(action="link_task")`) and layer sync already keep
 /// `SubItem.task_ids` in sync differentially as they run; this tool exists
-/// for the rare case that state has drifted anyway (manual edits, a bug, a
-/// corpus imported from elsewhere) and a caller wants to force a full,
-/// all-tasks-scanning resync across every document. t360.42 B1 (M1
-/// adversarial review): unlike `trace_report`'s self-repair, this explicit
-/// tool passes `force: true` — it always runs a full rescan unconditionally,
-/// with no fingerprint gate, since a caller reaching for it has already
-/// decided a repair is needed and wants a guaranteed rescan rather than a
-/// best-effort one that might report a no-op if the corpus happens to look
-/// unchanged; takes no arguments beyond the standard `project_dir`.
-pub fn handle_doc_repair_task_ids(ctx: &HandlerContext, _arguments: &Value) -> Result<String> {
-    let outcome = rebuild_item_task_ids_full(&ctx.handoff_dir, true)?;
+/// for the case that state has drifted anyway (manual edits, a bug, a corpus
+/// imported from elsewhere). Unlike `trace_report`'s self-repair it always
+/// runs a full rescan, with no fingerprint gate (t360.42 B1): a caller
+/// reaching for it wants a guaranteed rescan. `dry_run` (default `false`)
+/// previews the changes without writing.
+pub fn handle_doc_repair_task_ids(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
+    // Anything but a boolean is an error: falling back to `false` would turn a
+    // mistyped preview into a real run.
+    let dry_run = match arguments.get("dry_run") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(other) => anyhow::bail!("dry_run: must be a boolean, got {other}"),
+    };
+    let FullRebuildChanges { outcome, dev_stage } =
+        repair_task_ids_and_dev_stage(&ctx.handoff_dir, dry_run)?;
     Ok(to_json(&json!({
         "ran": outcome.ran,
+        "dry_run": dry_run,
         "sub_items_changed": outcome.sub_items_changed,
         "docs_changed": outcome.docs_changed,
         "doc_task_ids_appended": outcome.doc_task_ids_appended,
+        "dev_stage_changes": dev_stage,
     })))
 }
 
@@ -10708,9 +10828,8 @@ mod apply_requirement_links_tests {
 
 /// t360.7 (wiki/220 §2.5 full rebuild / §4.3 r3): `rebuild_item_task_ids_full`
 /// is the expensive, all-tasks-scanning repair reserved for `trace_report`
-/// self-repair and the explicit `handoff_doc_repair_task_ids` tool — gated on
-/// the `tasks_*` input fingerprint so calling it twice in a row with no task
-/// changes in between is a no-op.
+/// self-repair — gated on the `tasks_*` input fingerprint so calling it twice
+/// in a row with no task changes in between is a no-op.
 #[cfg(test)]
 mod full_rebuild_tests {
     use super::*;
@@ -10825,7 +10944,7 @@ mod full_rebuild_tests {
             vec!["ghost".to_string()],
         );
 
-        let outcome = rebuild_item_task_ids_full(&handoff, false).unwrap();
+        let outcome = rebuild_item_task_ids_full(&handoff).unwrap();
 
         assert!(outcome.ran, "must run when no prior fingerprint exists");
         assert_eq!(outcome.sub_items_changed, 1);
@@ -10864,10 +10983,10 @@ mod full_rebuild_tests {
         make_task_with_links(&handoff, "t1", &[("doc-a", "REQ-A")]);
         make_doc_with_sub_item(&handoff, "doc-a", "req-a", "REQ-A", Vec::new());
 
-        let first = rebuild_item_task_ids_full(&handoff, false).unwrap();
+        let first = rebuild_item_task_ids_full(&handoff).unwrap();
         assert!(first.ran);
 
-        let second = rebuild_item_task_ids_full(&handoff, false).unwrap();
+        let second = rebuild_item_task_ids_full(&handoff).unwrap();
         assert!(
             !second.ran,
             "a second call with no task changes must be a no-op"
@@ -10896,7 +11015,7 @@ mod full_rebuild_tests {
         make_task_with_links(&handoff, "t2", &[]);
         make_doc_with_sub_item(&handoff, "doc-a", "req-a", "REQ-A", Vec::new());
 
-        let first = rebuild_item_task_ids_full(&handoff, false).unwrap();
+        let first = rebuild_item_task_ids_full(&handoff).unwrap();
         assert!(first.ran);
         assert_eq!(sub_item_task_ids(&handoff, "req-a"), vec!["t1".to_string()]);
 
@@ -10914,7 +11033,7 @@ mod full_rebuild_tests {
         );
         assert_eq!(after.1, before.1 - 1, "tasks_count must drop by one");
 
-        let second = rebuild_item_task_ids_full(&handoff, false).unwrap();
+        let second = rebuild_item_task_ids_full(&handoff).unwrap();
         assert!(
             second.ran,
             "tasks_count alone changed (max_mtime unchanged); a full rebuild must still run"
@@ -10935,13 +11054,13 @@ mod full_rebuild_tests {
         make_task_with_links(&handoff, "t1", &[("doc-a", "REQ-A")]);
         make_doc_with_sub_item(&handoff, "doc-a", "req-a", "REQ-A", Vec::new());
 
-        let first = rebuild_item_task_ids_full(&handoff, false).unwrap();
+        let first = rebuild_item_task_ids_full(&handoff).unwrap();
         assert!(first.ran);
         assert_eq!(sub_item_task_ids(&handoff, "req-a"), vec!["t1".to_string()]);
 
         // A new task linking the same requirement changes tasks_count.
         make_task_with_links(&handoff, "t2", &[("doc-a", "REQ-A")]);
-        let second = rebuild_item_task_ids_full(&handoff, false).unwrap();
+        let second = rebuild_item_task_ids_full(&handoff).unwrap();
         assert!(second.ran, "tasks_count changed; must run again");
         let ids = sub_item_task_ids(&handoff, "req-a");
         assert_eq!(ids.len(), 2);
@@ -10973,7 +11092,7 @@ mod full_rebuild_tests {
             vec!["t2".to_string(), "t1".to_string()],
         );
 
-        let outcome = rebuild_item_task_ids_full(&handoff, false).unwrap();
+        let outcome = rebuild_item_task_ids_full(&handoff).unwrap();
 
         assert!(outcome.ran, "must run when no prior fingerprint exists");
         assert_eq!(
@@ -11055,7 +11174,7 @@ mod full_rebuild_tests {
             vec!["manual-extra".to_string()],
         );
 
-        let outcome = rebuild_item_task_ids_full(&handoff, false).unwrap();
+        let outcome = rebuild_item_task_ids_full(&handoff).unwrap();
 
         assert!(outcome.ran);
         assert_eq!(
@@ -11080,7 +11199,7 @@ mod full_rebuild_tests {
         make_task_with_doc_link(&handoff, "t1", "doc-a");
         make_plain_doc(&handoff, "doc-a", "plain-a", vec!["t1".to_string()]);
 
-        let outcome = rebuild_item_task_ids_full(&handoff, false).unwrap();
+        let outcome = rebuild_item_task_ids_full(&handoff).unwrap();
 
         assert!(outcome.ran);
         assert_eq!(outcome.doc_task_ids_appended, 0);

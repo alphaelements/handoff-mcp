@@ -27,7 +27,7 @@ use anyhow::Result;
 
 use super::{
     doc_body_path, list_doc_slugs, read_doc_with_stamp, write_doc, DocCacheStamp, DocMetadata,
-    UnreadableDoc,
+    LegacyDocs, UnreadableDoc,
 };
 
 /// `(len, mtime_ns)` snapshot of one document's `_doc.<slug>.md` file at the
@@ -138,6 +138,17 @@ impl DocSet {
     /// silently baking that write into "what `load()` saw" even though the
     /// in-memory `DocMetadata` for it is unaffected.
     pub fn load(handoff_dir: &Path) -> Result<Self> {
+        Self::load_with(handoff_dir, LegacyDocs::Migrate)
+    }
+
+    /// [`DocSet::load`] that changes nothing on disk: an old-format document
+    /// is read as it is instead of being migrated. For previews; the set is
+    /// not meant to be flushed.
+    pub fn load_without_migration(handoff_dir: &Path) -> Result<Self> {
+        Self::load_with(handoff_dir, LegacyDocs::ReadOnly)
+    }
+
+    fn load_with(handoff_dir: &Path, legacy: LegacyDocs) -> Result<Self> {
         #[cfg(test)]
         io_counts::record(handoff_dir, |c| c.loads += 1);
         let mut docs = Vec::new();
@@ -146,7 +157,7 @@ impl DocSet {
         for slug in list_doc_slugs(handoff_dir)? {
             #[cfg(test)]
             test_hooks::run_load_hook(&slug);
-            match read_doc_with_stamp(handoff_dir, &slug) {
+            match read_doc_with_stamp(handoff_dir, &slug, legacy) {
                 Ok(Some((doc, stamp))) => {
                     snapshot.insert(doc.id.clone(), stamp_from_cache(stamp));
                     docs.push(doc);

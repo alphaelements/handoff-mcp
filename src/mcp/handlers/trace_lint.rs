@@ -314,6 +314,7 @@ fn handle_lint(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         item_meta: &item_meta,
         unreadable: &read_only.unreadable,
         task_ids_drift: &read_only.task_ids_drift,
+        dev_stage_drift: &read_only.dev_stage_drift,
         per_doc_sync_warnings: &read_only.per_doc_sync_warnings,
         resynced_doc_slugs: &read_only.resynced_doc_slugs,
         tree_text: &tree_text,

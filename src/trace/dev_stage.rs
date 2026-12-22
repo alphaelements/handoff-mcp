@@ -52,11 +52,16 @@ pub(crate) fn dev_stage_change<'a>(
     if sub.category == "check" {
         return None;
     }
-    let current = sub.dev_stage.as_deref().unwrap_or(NOT_STARTED);
+    let current = recorded_dev_stage(sub);
     if matches!(current, "tested" | "verified") {
         return None;
     }
     derive_dev_stage(sub.stable_id.as_deref()?, tasks).filter(|derived| *derived != current)
+}
+
+/// The stage `sub` records; an unset value means `not_started`.
+pub(crate) fn recorded_dev_stage(sub: &SubItem) -> &str {
+    sub.dev_stage.as_deref().unwrap_or(NOT_STARTED)
 }
 
 const NOT_STARTED: &str = "not_started";

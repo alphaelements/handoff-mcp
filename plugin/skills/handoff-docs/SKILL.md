@@ -97,7 +97,7 @@ Use documents as part of normal work, not only on request:
 | `handoff_doc_analyze` → `handoff_doc_import` | bulk import: read-only scan, review, atomic write |
 | `handoff_doc_verify` / `handoff_doc_verify_status` | section verification matrix |
 | `handoff_doc_req_import` / `_list` / `_status` / `_scan` / `_impact` | individually tracked requirements |
-| `handoff_doc_repair_task_ids` / `handoff_doc_repair_frontmatter` | repair drifted task links / malformed frontmatter |
+| `handoff_doc_repair_task_ids` / `handoff_doc_repair_frontmatter` | repair drifted task links and `dev_stage` / malformed frontmatter |
 
 Details for each: [references/doc-tools.md](references/doc-tools.md) and
 [references/verification-matrix.md](references/verification-matrix.md).

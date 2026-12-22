@@ -330,6 +330,34 @@ pub fn delete_doc_body(handoff_dir: &Path, slug: &str) -> Result<bool> {
 /// [`DocMetadata`] (with `sections` still empty — the caller computes those
 /// fresh, same as any other read).
 fn migrate_legacy_doc(handoff_dir: &Path, slug: &str) -> Result<DocMetadata> {
+    let (doc, body) = read_legacy_doc(handoff_dir, slug)?;
+    let json_path = doc_meta_path(handoff_dir, slug);
+
+    // `write_doc_with_body` (rather than `frontmatter::write_frontmatter_doc`
+    // directly) so a legacy JSON sidecar with no `content_hash` key at all
+    // (deserializes to `None` via `#[serde(default)]`) still gets a real
+    // hash computed against `body` before it reaches disk — P-M1, t370.8:
+    // the on-disk field is never left empty/absent.
+    write_doc_with_body(handoff_dir, &doc, &body)?;
+    std::fs::remove_file(&json_path).with_context(|| {
+        format!(
+            "Failed to delete legacy document metadata after migration: {}",
+            json_path.display()
+        )
+    })?;
+
+    eprintln!(
+        "handoff-mcp: migrated document '{slug}' (id={}) from JSON+MD sidecar format to \
+         frontmatter MD",
+        doc.id
+    );
+
+    Ok(doc)
+}
+
+/// The metadata and body of an old-format document, read without changing
+/// anything on disk.
+fn read_legacy_doc(handoff_dir: &Path, slug: &str) -> Result<(DocMetadata, String)> {
     let json_path = doc_meta_path(handoff_dir, slug);
     let json_content = std::fs::read_to_string(&json_path).with_context(|| {
         format!(
@@ -356,26 +384,7 @@ fn migrate_legacy_doc(handoff_dir: &Path, slug: &str) -> Result<DocMetadata> {
         )
     })?;
 
-    // `write_doc_with_body` (rather than `frontmatter::write_frontmatter_doc`
-    // directly) so a legacy JSON sidecar with no `content_hash` key at all
-    // (deserializes to `None` via `#[serde(default)]`) still gets a real
-    // hash computed against `body` before it reaches disk — P-M1, t370.8:
-    // the on-disk field is never left empty/absent.
-    write_doc_with_body(handoff_dir, &doc, &body)?;
-    std::fs::remove_file(&json_path).with_context(|| {
-        format!(
-            "Failed to delete legacy document metadata after migration: {}",
-            json_path.display()
-        )
-    })?;
-
-    eprintln!(
-        "handoff-mcp: migrated document '{slug}' (id={}) from JSON+MD sidecar format to \
-         frontmatter MD",
-        doc.id
-    );
-
-    Ok(doc)
+    Ok((doc, body))
 }
 
 // -- P-M1 process-wide read cache (wiki/240-performance-design.md §4) --
@@ -652,7 +661,7 @@ pub(crate) fn hash_compute_count(path: &Path) -> usize {
 /// fails to parse (corrupt frontmatter — a genuine error, not a migration
 /// signal), or when a legacy JSON sidecar exists but fails to parse/migrate.
 pub fn read_doc(handoff_dir: &Path, slug: &str) -> Result<Option<DocMetadata>> {
-    Ok(read_doc_impl(handoff_dir, slug, false)?.map(|(doc, _stamp)| doc))
+    Ok(read_doc_impl(handoff_dir, slug, false, LegacyDocs::Migrate)?.map(|(doc, _stamp)| doc))
 }
 
 /// Like [`read_doc`], but guarantees `doc.content_hash` and every section's
@@ -661,7 +670,7 @@ pub fn read_doc(handoff_dir: &Path, slug: &str) -> Result<Option<DocMetadata>> {
 /// need a trustworthy hash: staleness/drift checks, `doc_get` output,
 /// `doc_query`'s injection-suppression tracking.
 pub fn read_doc_hashed(handoff_dir: &Path, slug: &str) -> Result<Option<DocMetadata>> {
-    Ok(read_doc_impl(handoff_dir, slug, true)?.map(|(doc, _stamp)| doc))
+    Ok(read_doc_impl(handoff_dir, slug, true, LegacyDocs::Migrate)?.map(|(doc, _stamp)| doc))
 }
 
 /// Like [`read_doc`], but also returns the filesystem stamp [`read_doc_impl`]
@@ -685,8 +694,18 @@ pub fn read_doc_hashed(handoff_dir: &Path, slug: &str) -> Result<Option<DocMetad
 fn read_doc_with_stamp(
     handoff_dir: &Path,
     slug: &str,
+    legacy: LegacyDocs,
 ) -> Result<Option<(DocMetadata, Option<DocCacheStamp>)>> {
-    read_doc_impl(handoff_dir, slug, false)
+    read_doc_impl(handoff_dir, slug, false, legacy)
+}
+
+/// What reading does with an old-format `.json` + `.md` document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LegacyDocs {
+    /// Rewrite it in the current format (t123.3).
+    Migrate,
+    /// Read it and leave both files alone, for a preview that must not write.
+    ReadOnly,
 }
 
 /// Shared implementation behind [`read_doc`]/[`read_doc_hashed`]/
@@ -707,6 +726,7 @@ fn read_doc_impl(
     handoff_dir: &Path,
     slug: &str,
     need_hash: bool,
+    legacy: LegacyDocs,
 ) -> Result<Option<(DocMetadata, Option<DocCacheStamp>)>> {
     let body_path = doc_body_path(handoff_dir, slug);
     let json_path = doc_meta_path(handoff_dir, slug);
@@ -731,6 +751,9 @@ fn read_doc_impl(
     }
 
     let parsed = frontmatter::read_frontmatter_doc(&body_path, slug)?;
+    // A legacy document left unmigrated must not be cached: a later read
+    // would take the hit and never migrate it.
+    let mut cacheable = true;
     let (mut doc, body) = match parsed {
         Some((doc, body)) => (doc, body),
         None => {
@@ -745,9 +768,17 @@ fn read_doc_impl(
                 );
                 return Ok(None);
             }
-            let migrated = migrate_legacy_doc(handoff_dir, slug)?;
-            let body = read_doc_body(handoff_dir, slug)?.unwrap_or_default();
-            (migrated, body)
+            match legacy {
+                LegacyDocs::Migrate => {
+                    let migrated = migrate_legacy_doc(handoff_dir, slug)?;
+                    let body = read_doc_body(handoff_dir, slug)?.unwrap_or_default();
+                    (migrated, body)
+                }
+                LegacyDocs::ReadOnly => {
+                    cacheable = false;
+                    read_legacy_doc(handoff_dir, slug)?
+                }
+            }
         }
     };
 
@@ -759,7 +790,7 @@ fn read_doc_impl(
     }
     recompute_sections_and_hash(&mut doc, &body, need_hash);
 
-    if let Some(stamp) = pre_read_stamp {
+    if let Some(stamp) = pre_read_stamp.filter(|_| cacheable) {
         cache_doc(body_path, stamp, doc.clone());
     }
 
@@ -1033,7 +1064,7 @@ fn scan_all_docs(
     let mut docs = Vec::new();
     let mut unreadable = Vec::new();
     for slug in list_doc_slugs(handoff_dir)? {
-        match read_doc_impl(handoff_dir, &slug, need_hash) {
+        match read_doc_impl(handoff_dir, &slug, need_hash, LegacyDocs::Migrate) {
             Ok(Some((doc, _stamp))) => docs.push(doc),
             Ok(None) => {}
             Err(e) => unreadable.push(describe_unreadable(slug, &e)),

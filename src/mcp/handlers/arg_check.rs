@@ -34,6 +34,8 @@ const OTHER_CHECKED_TOOLS: &[&str] = &[
     "handoff_doctor",
     "handoff_release_check",
     "handoff_next_step",
+    // A dropped `dryrun` would turn a preview into a writing repair.
+    "handoff_doc_repair_task_ids",
 ];
 
 fn is_checked(tool: &str) -> bool {

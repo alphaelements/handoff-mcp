@@ -64,9 +64,16 @@ Every rule can be re-leveled or switched off in `[trace.lint.rules]`.
 | `task_link_dangling` | warning | a task links an item ID that does not exist | fix or remove the task's `requirement_ids` entry |
 | `attribute_after_body` | warning | an attribute line (`- priority:` etc.) comes after body text and was ignored | move it into the first bullet block right after the heading |
 | `task_ids_drift` | info | an item's or document's stored task ids disagree with the task side | item-level: run `trace_report`/`trace_slice`, which repair it from the task side. Document-level: set the list explicitly with `doc_save(task_ids=...)` |
+| `dev_stage_drift` | warning | a requirement's recorded `dev_stage` differs from the value derived from its non-`skipped` `implements` tasks (every item with a stable ID except verification items, layer or no layer). Not reported for `tested`/`verified`, or when no such task exists. Typical causes: task files edited by another tool, a requirement moved to another document, a failed document write | preview with `handoff_doc_repair_task_ids(dry_run=true)`, then run it without `dry_run` |
 | `orphaned_legacy` | info | an item ended up under "(orphaned legacy items)" because its section heading no longer exists | restore the heading or remove the item |
 | `orphan_run` | info | a recorded test run refers to an item ID that no longer exists | ignore it, or re-record under the new ID |
 | `id_like_heading` | info | a heading looks like an ID but uses a prefix the layer does not allow (for example `HTTP-2`, or `RB2-001` when only `RB` is registered), so it was left as a plain heading | add the prefix in `[trace.id_prefixes]` or reword the heading |
+
+### Tasks versus results
+
+| rule | default | fires when | how to fix |
+|---|---|---|---|
+| `done_not_run` | info | a `basic_spec`, `acceptance`, `system_test` or `unit_test` item has at least one directly linked non-`skipped` task, all of them `done`, its state is `not_run` and it has no recorded result. `review` tasks do not count as `done` here | record what was actually run with `trace_record`, `trace_ingest` or `trace_test_run`. Finishing a task records no result. For a `basic_spec` item, record results for the items that verify it: a result on the item itself counts only when it has `- method:` or `- test:` |
 
 ### Tasks outside traceability
 

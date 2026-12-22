@@ -1069,7 +1069,7 @@ pub fn print_group_help(group: &str) {
             ("reassemble", "Reassemble document from sections (--doc-id)"),
             ("export", "Export documents as PDF (--doc-id <id> | --doc-ids a,b,c, --format pdf, --output-dir, --template, --include-toc, --cover-version/--cover-status/--cover-organization, --bundle [--bundle-title <t>] to merge --doc-ids into one PDF, --enrich false for plain output without requirement meta blocks)"),
             ("repair-frontmatter", "Repair document frontmatter (--doc-id)"),
-            ("repair-task-ids", "Repair task ID references (--doc-id)"),
+            ("repair-task-ids", "Repair requirement task_ids and dev_stage (--dry-run previews without writing)"),
         ],
         "trace" => &[
             ("report", "Rebuild and write _trace_report.json, print the result (--layers, --gap-kinds, --limit, --include-items)"),

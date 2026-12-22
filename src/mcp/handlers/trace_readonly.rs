@@ -35,13 +35,13 @@ use std::path::Path;
 use anyhow::Result;
 
 use super::docs::{
-    collect_doc_task_links, collect_requirement_task_links, plain_requirement_messages_read_only,
-    sync_layer_items_local, unreadable_doc_warnings,
+    collect_doc_task_links, collect_requirement_tasks, plain_requirement_messages_read_only,
+    sub_item_dev_stage_drift, sync_layer_items_local, unreadable_doc_warnings, RequirementTasks,
 };
 use super::trace::{load_trace_input_from_docs, LoadedTrace};
 use crate::storage::docs::{read_doc_body, DocSet, UnreadableDoc};
 use crate::storage::runs;
-use crate::trace::lint::TaskIdsDrift;
+use crate::trace::lint::{DevStageDrift, TaskIdsDrift};
 
 /// Full result of [`load_trace_input_fully_read_only`].
 pub(super) struct ReadOnlyTraceLoad {
@@ -55,6 +55,9 @@ pub(super) struct ReadOnlyTraceLoad {
     pub(super) warnings: Vec<String>,
     pub(super) unreadable: Vec<UnreadableDoc>,
     pub(super) task_ids_drift: Vec<TaskIdsDrift>,
+    /// Over the documents as stored (before the in-memory resync), i.e. what
+    /// `handoff_doc_repair_task_ids` would rewrite.
+    pub(super) dev_stage_drift: Vec<DevStageDrift>,
     /// Every in-memory resync warning, attributed to the document slug it
     /// came from — `handoff_trace_lint`'s `id_like_heading`/
     /// `unlabeled_acceptance`/`invalid_waiver`/`attribute_after_body` rules
@@ -92,7 +95,7 @@ pub(super) fn dedup_preserve_order(items: &mut Vec<String>) {
 /// `rebuild_item_task_ids_full` — by construction: every document mutation
 /// below only ever touches the in-memory `DocSet` this function itself drops
 /// at the end, and the two owning-system reads it does (`runs::
-/// load_latest_readonly`, `collect_requirement_task_links`) are themselves
+/// load_latest_readonly`, `collect_requirement_tasks`) are themselves
 /// read-only.
 pub(super) fn load_trace_input_fully_read_only(
     handoff: &Path,
@@ -105,6 +108,21 @@ pub(super) fn load_trace_input_fully_read_only(
     let mut doc_set = DocSet::load(handoff)?;
     let unreadable = doc_set.unreadable().to_vec();
     warnings.extend(unreadable_doc_warnings(&unreadable));
+
+    let mut requirement_tasks = RequirementTasks::new();
+    collect_requirement_tasks(&handoff.join("tasks"), &mut requirement_tasks)?;
+    let mut dev_stage_drift: Vec<DevStageDrift> = doc_set
+        .docs()
+        .iter()
+        .flat_map(|doc| {
+            doc.verification
+                .iter()
+                .flat_map(|v| &v.items)
+                .flat_map(|i| &i.sub_items)
+                .filter_map(|sub| sub_item_dev_stage_drift(&doc.slug, sub, &requirement_tasks))
+        })
+        .collect();
+    dev_stage_drift.sort_by(|a, b| (&a.stable_id, &a.doc_slug).cmp(&(&b.stable_id, &b.doc_slug)));
 
     // E6 (1): memory-only resync of every directly-edited (or
     // sync-affecting-config-changed, E7) layer document.
@@ -186,8 +204,6 @@ pub(super) fn load_trace_input_fully_read_only(
     // E6 (3): `SubItem.task_ids` resolved from the task side (the
     // authority, D3) rather than self-repaired on disk — any disagreement is
     // reported as drift, not silently corrected.
-    let mut derived_task_ids: HashMap<String, std::collections::BTreeSet<String>> = HashMap::new();
-    collect_requirement_task_links(&handoff.join("tasks"), &mut derived_task_ids)?;
     let mut task_ids_drift: Vec<TaskIdsDrift> = Vec::new();
     let doc_ids: Vec<String> = doc_set.docs().iter().map(|d| d.id.clone()).collect();
     for doc_id in &doc_ids {
@@ -202,9 +218,9 @@ pub(super) fn load_trace_input_fully_read_only(
                 let Some(id) = sub.stable_id.clone() else {
                     continue;
                 };
-                let derived: Vec<String> = derived_task_ids
+                let derived: Vec<String> = requirement_tasks
                     .get(&id)
-                    .map(|s| s.iter().cloned().collect())
+                    .map(|tasks| tasks.keys().cloned().collect())
                     .unwrap_or_default();
                 let mut stored_sorted = sub.task_ids.clone();
                 stored_sorted.sort();
@@ -273,6 +289,7 @@ pub(super) fn load_trace_input_fully_read_only(
         warnings,
         unreadable,
         task_ids_drift,
+        dev_stage_drift,
         per_doc_sync_warnings,
         resynced_doc_slugs,
     })

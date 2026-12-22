@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`dry_run` for `handoff_doc_repair_task_ids`** (CLI: `doc repair-task-ids --dry-run`): previews what the repair would change without writing anything. The response now also carries `dry_run` and `dev_stage_changes` (`[{stable_id, from, to}]`). Unknown arguments to this tool are now rejected.
+- **`dev_stage_drift` lint rule** (warning): reports requirements whose recorded `dev_stage` differs from what their tasks imply.
+- **`done_not_run` lint rule** (info): reports basic-spec and verification items whose linked tasks are all done but that have no recorded result.
+- **Documentation of task IDs and parent-child relations**: how `parent_id` relates to dot-form task IDs is now described in the README and in the `handoff_update_task` tool description.
+- README and skills now explain that `dev_stage` comes from tasks while verification state comes from recorded run results.
+
+### Changed
+
+- **`plan_update_needed` lists only plan items whose derived `dev_stage` is `implemented`.**
+- **`handoff_doc_repair_task_ids` now also repairs `dev_stage`**, after repairing `task_ids`.
+
+### Fixed
+
+- **`dev_stage` no longer lags behind the tasks.** It is derived from the non-skipped tasks linked with role `implements` (all done/review: `implemented`; all todo/blocked: `not_started`; otherwise `in_progress`), and is recomputed when links or roles change and on bulk update, claim, release and reclaim. Verification (`executes`) tasks no longer count. `tested` and `verified` are never overwritten.
+
 ## [0.51.1] - 2026-12-02
 
 ### Changed

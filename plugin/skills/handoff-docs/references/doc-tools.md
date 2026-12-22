@@ -230,13 +230,20 @@ re-read the disk.
 
 ## `handoff_doc_repair_task_ids`
 
-No arguments besides `project_dir`. Forces a full rebuild of every requirement
-SubItem's `task_ids` from the tasks' `task_links` (the source of truth), and
-appends missing document-level `task_ids` from `link_type: "doc"` links
-(append-only — a stale id is reported by `trace_lint`'s `task_ids_drift`
-instead of removed). Always runs. Returns `{ran, sub_items_changed,
-docs_changed, doc_task_ids_appended}`. Normal link changes keep these in sync
-already — use this only after manual edits or imports.
+`handoff_doc_repair_task_ids(dry_run?: false)` (CLI: `doc repair-task-ids
+[--dry-run]`). Forces a full rebuild of every requirement SubItem's `task_ids`
+from the tasks' `task_links` (the source of truth), and appends missing
+document-level `task_ids` from `link_type: "doc"` links (append-only — a stale
+id is reported by `trace_lint`'s `task_ids_drift` instead of removed). It then
+sets each requirement's `dev_stage` to the value its `implements` tasks derive
+(`tested`/`verified` and requirements without such a task are left alone),
+which clears `trace_lint`'s `dev_stage_drift`. Always runs. Returns `{ran,
+dry_run, sub_items_changed, docs_changed, doc_task_ids_appended,
+dev_stage_changes: [{stable_id, from, to}]}`. `dry_run: true` reports exactly
+what a real run would change and writes nothing. Normal changes made through
+handoff-mcp keep both values up to date — use this after task files were edited
+by another tool, a requirement moved between documents, a failed document
+write, or an import.
 
 ## `handoff_doc_repair_frontmatter`
 

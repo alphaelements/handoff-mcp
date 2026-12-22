@@ -874,8 +874,29 @@ the rule off with `[trace.lint.rules] task_orphan = "off"`.
 |-----------|---------|---------|
 | `task_orphan` | warning | a task with no requirement link (see above) |
 | `task_unlinked` | warning | a task that links a layer document but none of its items |
+| `dev_stage_drift` | warning | a requirement whose recorded `dev_stage` differs from what its tasks derive (see below) |
+| `done_not_run` | info | a basic-spec or verification item whose linked tasks are all `done` but that has no recorded result (see below) |
 
 The full rule table is in the `handoff-trace` skill (`references/lint-rules.md`).
+
+**`dev_stage` and verification state.** The two are recorded separately:
+
+- `dev_stage` comes from tasks: the non-`skipped` tasks linked with role
+  `implements`. All `done` / `review` is `implemented`, all `todo` / `blocked`
+  is `not_started`, anything else is `in_progress`. `review` also counts as
+  `implemented`. `tested` and `verified` are set by hand and never overwritten.
+- Verification state comes from run results, recorded with
+  `handoff_trace_record`, `handoff_trace_ingest` or `handoff_trace_test_run`.
+  Finishing a task records no result, so an item stays `not_run` until one is
+  recorded. `done_not_run` lists the basic-spec, acceptance, system-test and
+  unit-test items in that situation.
+
+Status and link changes made through handoff-mcp keep `dev_stage` up to date.
+Task files edited by another tool, a requirement moved to another document, or
+a failed document write can leave it behind: `dev_stage_drift` reports that,
+and `handoff_doc_repair_task_ids` fixes it. Preview first with `dry_run: true`
+(CLI: `handoff-mcp doc repair-task-ids --dry-run`), which returns the
+`dev_stage_changes` a real run would make and writes nothing.
 
 `[trace] orphan_guard` decides what happens when such a task is moved to
 `review` or `done` with `handoff_update_task` or `handoff_bulk_update_tasks`:
@@ -931,6 +952,18 @@ tasks/
 ```
 
 Statuses: `todo` | `in_progress` | `review` | `done` | `blocked` | `skipped`
+
+**Task IDs and parent-child relations** (`handoff_update_task`):
+
+- A task created with `parent_id` may be given any `id`; it does not have to be
+  in dot form (`t1.2`).
+- For the parent-child relation the directory nesting is the source of truth,
+  not the ID. `move_to` moves a task and keeps its ID.
+- `parent_id` given and `id` omitted produces a dot-form id under that parent
+  (`t1.1`, `t1.2`, ...).
+- A dot-form id that disagrees with `parent_id` is rejected.
+- A dot-form id without `parent_id` is created under the parent its name
+  indicates, and rejected when that parent does not exist.
 
 Each task can have:
 - **Assignee** — team member key (matches `[assignees.<key>]` in config.toml)

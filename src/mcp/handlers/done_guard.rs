@@ -143,6 +143,7 @@ fn missing_profile_layer_items(
         item_meta: &item_meta,
         unreadable: &[],
         task_ids_drift: &[],
+        dev_stage_drift: &[],
         per_doc_sync_warnings: &[],
         resynced_doc_slugs: &resynced,
         tree_text: &tree_text,

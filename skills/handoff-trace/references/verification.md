@@ -29,6 +29,15 @@ from another. A requirement can be `approved` while still `failing`, or
 | `state` | `passing`, `failing`, `blocked`, `not_run`, `uncovered` | recorded runs, coverage, and the states of children and verifiers |
 | `approval` | `draft`, `review`, `approved` | explicit `handoff_trace_update` `set` ops, automatic reset on definition change |
 
+Where each value comes from is worth keeping apart:
+
+- `dev_stage` comes from tasks. `review` also counts as `implemented`.
+- Verification state comes from run results, recorded with
+  `handoff_trace_record`, `handoff_trace_ingest` or `handoff_trace_test_run`.
+  Finishing a task records no result, so a verification item stays `not_run`
+  until one is recorded. The `done_not_run` lint rule (info) lists the
+  basic-spec and verification items whose tasks are all `done` without one.
+
 ### 1.1 `dev_stage`
 
 `dev_stage` is derived from the tasks that link the item with role
@@ -48,8 +57,11 @@ It is recomputed, in both directions, whenever a link or a role changes
 a task's status changes (`handoff_update_task`, `handoff_bulk_update_tasks`,
 `handoff_claim_task`, `handoff_release_task`, `handoff_reclaim_task`). A
 `set` op that gives `dev_stage` in the same `handoff_trace_update` call as a
-link change wins. An expired claim lease being reverted, and task files edited
-outside handoff-mcp, do not recompute it until the next such change.
+link change wins. An expired claim lease being reverted, task files edited
+outside handoff-mcp, a requirement moved to another document and a failed
+document write can leave it behind. The `dev_stage_drift` lint rule reports
+that, and `handoff_doc_repair_task_ids` repairs it (`dry_run: true` returns
+the `dev_stage_changes` and writes nothing).
 
 - `tested` and `verified` are manual-only. Set them with
   `handoff_trace_update` `{"op":"set","item":"REQ-003","dev_stage":"tested"}`.

@@ -1020,7 +1020,7 @@ fn rebuild_trace_graph(
 
     resync_direct_edited_layer_docs(handoff, &mut warnings)?;
 
-    let rebuild_outcome = rebuild_item_task_ids_full(handoff, false)?;
+    let rebuild_outcome = rebuild_item_task_ids_full(handoff)?;
     if rebuild_outcome.ran && rebuild_outcome.sub_items_changed > 0 {
         warnings.push(format!(
             "self-repair: rebuilt task_ids for {} SubItem(s) across {} document(s) (drifted from \
@@ -2219,7 +2219,7 @@ mod write_trace_report_fingerprint_race_tests {
         // be injected at the exact seam under test.
         let mut warnings = Vec::new();
         resync_direct_edited_layer_docs(&handoff_dir, &mut warnings).unwrap();
-        rebuild_item_task_ids_full(&handoff_dir, false).unwrap();
+        rebuild_item_task_ids_full(&handoff_dir).unwrap();
         let report_inputs = compute_derived_inputs(&handoff_dir).unwrap();
 
         // Deterministic "race": an external write lands strictly after the
