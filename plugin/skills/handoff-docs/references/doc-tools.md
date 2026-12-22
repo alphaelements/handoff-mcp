@@ -260,7 +260,17 @@ Tools that rewrite documents wait at most 20 seconds
 (`HANDOFF_DOCS_LOCK_TIMEOUT_MS`) for `.handoff/docs.lock` and then fail without
 writing: stop the stuck `handoff-mcp` process and retry (do not delete the lock
 file). Status changes are saved anyway and report `dev_stage propagation failed`
-as a warning.
+as a warning. `trace_report` and `trace_slice` fail the same way when they have
+something to write. `doc_req_status` waits at most 5 seconds and then answers
+with a `DIAG-R003` warning instead of refreshing its summary file.
+
+A program that cannot lock files can hold the lock with the CLI
+`handoff-mcp doc lock --hold [--max-hold-ms N]` (no MCP tool): it prints
+`{"locked":true,"path":...}`, then releases when its stdin is closed (exit 0).
+Exit 1: never held. Exit 3: the maximum hold time (default 15000 ms) passed and
+the lock was taken back. While holding it, do not call any command or tool that
+writes documents, task status or link updates included: it would wait for your
+own lock, and this is not supported.
 
 ## `handoff_doc_repair_frontmatter`
 

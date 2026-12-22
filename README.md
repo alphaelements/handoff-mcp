@@ -543,6 +543,19 @@ first, so in that case it succeeds with a `dev_stage propagation failed`
 warning, and `handoff_doc_repair_task_ids` recomputes `dev_stage` afterwards. A
 call that also changes requirement links fails without writing anything.
 
+Two reads can fail this way too: `handoff_trace_report` and `handoff_trace_slice`
+wait for the lock when they have something to write (a layer document edited by
+hand to sync, for example) and fail if it stays held; with nothing to write they
+do not take it. `handoff_doc_req_status` never fails for the lock: it waits at
+most 5 seconds (less if `HANDOFF_DOCS_LOCK_TIMEOUT_MS` is lower) to refresh
+`docs/_requirements_summary.json`, and otherwise answers anyway with a
+`DIAG-R003` warning saying that the file was not refreshed. A
+`HANDOFF_DOCS_LOCK_TIMEOUT_MS` that is not a number is reported once on standard
+error and the 20-second default is used.
+
+A program that cannot lock files itself can hold this lock through
+[`handoff-mcp doc lock --hold`](#holding-the-documents-lock-from-another-program).
+
 ```gitignore
 # Lock files used to serialize concurrent writers (tasks, agents, test runs, brainstorm).
 *.lock
@@ -1724,12 +1737,45 @@ handoff-mcp dashboard
 **Available groups:** `init`, `task`, `session`, `config`, `memory`,
 `referral`, `assignee`, `milestone`, `release-check`, `calendar`, `labels`,
 `project`, `metrics`, `capacity`, `schedule`, `dashboard`, `next-step`,
-`timer`, `trace`.
+`timer`, `doc`, `trace`.
 
 Run `handoff-mcp --help` to see all groups, or `handoff-mcp <group> --help`
 for actions within a group. See the
 [CLI API Reference](https://github.com/alphaelements/handoff-mcp/wiki/CLI-API-Reference)
 on the wiki for the full command list.
+
+### Holding the documents lock from another program
+
+A program that writes files under `.handoff/` itself, and has no `flock` (a
+Node.js editor extension, for example), can keep other handoff-mcp processes out
+while it writes:
+
+```bash
+handoff-mcp doc lock --hold [--max-hold-ms 15000] [--project-dir <path>]
+```
+
+1. Start it with standard input and output as pipes.
+2. Wait for the one line it prints once it holds the lock:
+   `{"locked":true,"path":"/path/to/.handoff/docs.lock"}`. Nothing else goes to
+   standard output; errors go to standard error.
+3. Write your files.
+4. Close its standard input and wait for it to exit. Data written to standard
+   input is ignored; only closing it releases the lock. It is also closed when
+   your process is killed.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Standard input was closed and the lock was released |
+| 1 | The lock was never held: another process kept it longer than `HANDOFF_DOCS_LOCK_TIMEOUT_MS` (20000), there is no `.handoff/`, the lock file cannot be created, or the command line is wrong |
+| 3 | `--max-hold-ms` (default 15000, counted from taking the lock) passed with standard input still open. The lock was released, so treat what you wrote after that as unprotected |
+
+Check the exit code: 0 is the only one that says the lock was yours until you
+let go.
+
+While you hold the lock, do not call any handoff-mcp command or MCP tool that
+writes documents, including task updates that change a status or requirement
+links. That call would wait for your own lock. Nested use like this is not
+supported. There is no MCP tool for holding the lock.
 
 ## MCP Resources
 

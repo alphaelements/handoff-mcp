@@ -230,7 +230,7 @@ visible.
 `doc_*` tools may return structured warnings `{severity, code, message,
 fix_hint?, affected_doc_ids?}` — handle them per the `handoff` skill's
 "Diagnostics & Warnings Handling". Codes `DIAG-R001`, `DIAG-R002`,
-`DIAG-D001` are explained in
+`DIAG-R003`, `DIAG-D001` are explained in
 [references/verification-matrix.md](references/verification-matrix.md#diagnostics).
 An empty `doc_req_list` with a warning is a setup issue, not "no
 requirements".

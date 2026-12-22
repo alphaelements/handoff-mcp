@@ -8,6 +8,8 @@ use serde_json::{json, Value};
 
 use crate::mcp::handlers;
 
+mod doc_lock;
+
 /// Entry point called from `main()` when `args[1]` matches a known CLI group.
 /// Returns the exit code — 0 = success, 1 = error, **except** for `trace
 /// lint` (wiki/260-vmodel-m2-design.md §4.3/§5.3, M2-08), which returns its
@@ -36,6 +38,12 @@ pub fn run(args: &[String]) -> i32 {
     // so it does not go through the generic flag-to-tool mapping.
     if args.first().map(String::as_str) == Some(RELEASE_CHECK_COMMAND) {
         return crate::release::cli::run(&args[1..]);
+    }
+    // `doc lock` runs until its caller lets go and has no MCP tool.
+    if args.first().map(String::as_str) == Some("doc")
+        && args.get(1).map(String::as_str) == Some(doc_lock::ACTION)
+    {
+        return doc_lock::run(&args[2..]);
     }
     let is_trace = args.first().map(String::as_str) == Some("trace");
     let action = args.get(1).map(String::as_str);
@@ -948,7 +956,7 @@ pub const GROUPS: &[(&str, &str)] = &[
     ("timer", "Timer coordination (start, stop, get)"),
     (
         "doc",
-        "Document management (save, get, list, query, tree, verify, verify-status, req-list, req-scan, req-status, req-impact, req-import, import, delete, analyze, graph, update-section, reassemble, export, repair-frontmatter, repair-task-ids)",
+        "Document management (save, get, list, query, tree, verify, verify-status, req-list, req-scan, req-status, req-impact, req-import, import, delete, analyze, graph, update-section, reassemble, export, repair-frontmatter, repair-task-ids, lock)",
     ),
     (
         "report",
@@ -1109,6 +1117,7 @@ pub fn print_group_help(group: &str) {
             ("export", "Export documents as PDF (--doc-id <id> | --doc-ids a,b,c, --format pdf, --output-dir, --template, --include-toc, --cover-version/--cover-status/--cover-organization, --bundle [--bundle-title <t>] to merge --doc-ids into one PDF, --enrich false for plain output without requirement meta blocks)"),
             ("repair-frontmatter", "Repair document frontmatter (--doc-id)"),
             ("repair-task-ids", "Repair requirement task_ids and dev_stage (--dry-run previews without writing; --task-id t1,t2 only recomputes the dev_stage of the requirements those tasks link)"),
+            (doc_lock::ACTION, doc_lock::HELP_SUMMARY),
         ],
         "trace" => &[
             ("report", "Rebuild and write _trace_report.json, print the result (--layers, --gap-kinds, --limit, --include-items)"),

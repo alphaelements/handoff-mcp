@@ -73,7 +73,7 @@ use anyhow::{bail, Context, Result};
 #[cfg(test)]
 pub(crate) use docset::io_counts as doc_set_io_counts;
 pub use docset::{load_mutate_flush_with_retry, DocSet, DocSetConflict};
-pub use lock::{lock_documents, DocsLock};
+pub use lock::{lock_documents, lock_documents_within, lock_file_path, DocsLock, LockTimeout};
 pub use model::{
     CodeRef, DocMetadata, DocRelation, DocSource, SectionIndex, SubItem, Verification,
     VerificationItem,
