@@ -203,10 +203,14 @@ test('the hung child process is actually terminated, not just abandoned', async 
     `,
   );
 
-  await assert.rejects(() => runViaCodex('do a thing', { codexBin: bin, cwd: dir, hangTimeoutMs: 200 }));
+  // Long enough for the child to register its SIGTERM handler on a loaded
+  // machine; killed before that, it could not write the marker.
+  await assert.rejects(() => runViaCodex('do a thing', { codexBin: bin, cwd: dir, hangTimeoutMs: 3000 }));
 
   // Give the SIGTERM handler a moment to run and write the marker.
-  await new Promise((r) => setTimeout(r, 500));
+  for (let i = 0; i < 100 && !existsSync(markerPath); i++) {
+    await new Promise((r) => setTimeout(r, 50));
+  }
   assert.ok(existsSync(markerPath), 'adapter must SIGTERM the hung child, not merely stop listening');
 });
 

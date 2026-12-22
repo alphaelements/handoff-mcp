@@ -49,6 +49,9 @@ struct Session {
 impl Session {
     fn spawn() -> Self {
         let mut child = Command::new(BINARY)
+            // A PDF export runs mmdc and Chrome; on a loaded machine that can
+            // exceed the server's 30s default request timeout.
+            .env("HANDOFF_MCP_REQUEST_TIMEOUT_SECS", "900")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -84,6 +87,7 @@ impl Session {
             "tools/call",
             json!({ "name": name, "arguments": arguments }),
         );
+        assert!(resp.get("error").is_none(), "{name} JSON-RPC error: {resp}");
         let is_error = resp["result"]["isError"].as_bool().unwrap_or(false);
         let text = resp["result"]["content"][0]["text"]
             .as_str()
