@@ -138,6 +138,8 @@ impl DocSet {
     /// silently baking that write into "what `load()` saw" even though the
     /// in-memory `DocMetadata` for it is unaffected.
     pub fn load(handoff_dir: &Path) -> Result<Self> {
+        #[cfg(test)]
+        io_counts::record(handoff_dir, |c| c.loads += 1);
         let mut docs = Vec::new();
         let mut snapshot = HashMap::new();
         let mut unreadable = Vec::new();
@@ -249,6 +251,9 @@ impl DocSet {
             return Err(DocSetConflict { doc_ids: conflicts }.into());
         }
 
+        #[cfg(test)]
+        io_counts::record(&self.handoff_dir, |c| c.writing_flushes += 1);
+
         for id in std::mem::take(&mut self.dirty) {
             if let Some(&i) = self.index_by_id.get(&id) {
                 write_doc(&self.handoff_dir, &self.docs[i])?;
@@ -303,6 +308,42 @@ where
                 return Err(e);
             }
         }
+    }
+}
+
+/// Test-only per-project counters of [`DocSet::load`] calls and of
+/// [`DocSet::flush`] calls that wrote something, so a test can assert that one
+/// operation reads and writes the corpus once.
+#[cfg(test)]
+pub(crate) mod io_counts {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
+
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct DocSetIo {
+        pub(crate) loads: usize,
+        pub(crate) writing_flushes: usize,
+    }
+
+    static COUNTS: OnceLock<Mutex<HashMap<PathBuf, DocSetIo>>> = OnceLock::new();
+
+    fn counts() -> &'static Mutex<HashMap<PathBuf, DocSetIo>> {
+        COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(super) fn record(handoff_dir: &Path, add: impl FnOnce(&mut DocSetIo)) {
+        let mut counts = counts().lock().expect("doc set io counts poisoned");
+        add(counts.entry(handoff_dir.to_path_buf()).or_default());
+    }
+
+    pub(crate) fn of(handoff_dir: &Path) -> DocSetIo {
+        counts()
+            .lock()
+            .expect("doc set io counts poisoned")
+            .get(handoff_dir)
+            .copied()
+            .unwrap_or_default()
     }
 }
 

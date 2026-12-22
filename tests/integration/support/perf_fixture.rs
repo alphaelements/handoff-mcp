@@ -128,7 +128,7 @@ impl FixtureOpts {
 #[derive(Debug, Clone)]
 pub struct FixtureMeta {
     /// Leaf task linked to up to 10 requirement SubItems across docs 0/1;
-    /// its co-linked tasks are forced to `done` so toggling its status
+    /// its co-linked tasks are forced to `todo` so toggling its status
     /// changes derived `dev_stage` on every call (worst realistic path).
     pub hot_req_task: String,
     pub hot_req_ids: Vec<String>,
@@ -146,7 +146,7 @@ pub struct FixtureMeta {
     /// Every other task id `hot_req_task` shares a `SubItem.task_ids` entry
     /// with (deduped) — `propagate_dev_stage_for_task`
     /// (`src/mcp/handlers/docs.rs`) must read each of these tasks' own
-    /// status file too (min-of-linked-tasks dev_stage computation), not just
+    /// status file too (linked-tasks dev_stage computation), not just
     /// `hot_req_task`'s, so `io_budget_bytes` (PR-8, t370.12) budgets for
     /// their bytes as well.
     pub hot_colinked_tasks: Vec<String>,
@@ -861,10 +861,12 @@ pub fn generate(proj_dir: &Path, opts: &FixtureOpts) -> Result<FixtureMeta> {
         write_task(&dir, "todo", &data)?;
     }
 
-    // Co-linked tasks of hot subitems -> done, so toggling `hot` changes
-    // derived dev_stage on every call (mirrors gen_fixture.py).
+    // Co-linked tasks of hot subitems -> todo, so toggling `hot` changes the
+    // derived dev_stage on every call (`not_started` while it is `todo` too,
+    // `in_progress` once it leaves `todo`): the status-change budgets measure
+    // the document write path, not a no-op recompute.
     for t in &hot_colinked {
-        status_of.insert(t.clone(), "done");
+        status_of.insert(t.clone(), "todo");
     }
     hot_colinked.sort();
     hot_colinked.dedup();
@@ -1121,7 +1123,7 @@ mod tests {
 
     /// t370.12 rework (MAJOR follow-up, integration feedback round 1):
     /// `propagate_dev_stage_for_task` reads every co-linked task's status
-    /// file (min-of-linked-tasks dev_stage computation), not just
+    /// file (linked-tasks dev_stage computation), not just
     /// `hot_req_task`'s own — `hot_colinked_tasks` must actually be
     /// populated (not silently empty) for `io_budget_bytes` to budget for
     /// that I/O.

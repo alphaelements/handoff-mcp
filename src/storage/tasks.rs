@@ -528,14 +528,22 @@ pub fn read_task(task_dir: &Path) -> Result<Option<(TaskData, String)>> {
 /// remaining key into an internal `Content` tree" parse path — paid on
 /// every field, not just the flattened ones.
 ///
-/// Used by `docs::task_status_from_dir` (`propagate_dev_stage_for_task`'s
-/// per-co-linked-task status lookup, wiki/240-performance-design.md §4
-/// P-M5) — a status-only `handoff_update_task` call on a task with
+/// Used where only the status matters (e.g. report generation). Originally
+/// added for wiki/240-performance-design.md §4 P-M5, where a status-only
+/// `handoff_update_task` call on a task with
 /// requirement links previously paid a full `TaskData` parse per distinct
 /// linked task id just to read a string that was sitting in the directory
 /// listing already.
 pub fn task_status_only(task_dir: &Path) -> Result<Option<String>> {
     Ok(find_task_file(task_dir)?.map(|(_, status)| status))
+}
+
+/// Status and typed links of the task in `task_dir`, served by the same
+/// cached narrow parse as the task index — what the requirement `dev_stage`
+/// derivation needs from each linked task.
+pub fn task_status_and_links(task_dir: &Path) -> Result<Option<(String, Vec<TaskLink>)>> {
+    Ok(read_task_index_fields_with_children(task_dir)?
+        .map(|(fields, status, _child_dirs)| (status, fields.task_links)))
 }
 
 /// Minimal per-task fields needed to build the task index / summary / lease
@@ -976,19 +984,21 @@ where
 /// `handoff_dir` is the project's `.handoff/` directory (the parent of
 /// `tasks/`), used only to append a `task.claimed` event to
 /// `events.jsonl` (spec 3.6, 6.6) on success.
+///
+/// Returns the task as written and whether its status changed.
 pub fn claim_task(
     task_dir: &Path,
     agent_id: &str,
     session_id: &str,
     lease_ttl: u64,
     handoff_dir: &Path,
-) -> Result<TaskData> {
+) -> Result<(TaskData, bool)> {
     let lock_file = open_lock_file(task_dir)?;
     lock_file
         .lock_exclusive()
         .with_context(|| format!("Failed to acquire flock on {}", task_dir.display()))?;
 
-    let result = (|| -> Result<TaskData> {
+    let result = (|| -> Result<(TaskData, bool)> {
         let (mut data, status) = read_task(task_dir)?
             .ok_or_else(|| anyhow::anyhow!("Task not found in {}", task_dir.display()))?;
 
@@ -1025,17 +1035,18 @@ pub fn claim_task(
             status.clone()
         };
 
-        if new_status != status {
+        let status_changed = new_status != status;
+        if status_changed {
             change_status(task_dir, &new_status)?;
         }
         write_task(task_dir, &new_status, &data)?;
 
-        Ok(data)
+        Ok((data, status_changed))
     })();
 
     let _ = fs2::FileExt::unlock(&lock_file);
 
-    if let Ok(ref data) = result {
+    if let Ok((ref data, _)) = result {
         // Best-effort: a failure to log the event must not undo (or even
         // fail) an already-committed claim.
         let _ = crate::storage::events::append_event(
@@ -1070,18 +1081,20 @@ pub fn claim_task(
 ///
 /// `handoff_dir` is the project's `.handoff/` directory, used only to append
 /// a `task.released` event to `events.jsonl` on success.
+///
+/// Returns the task as written and whether its status changed.
 pub fn release_task(
     task_dir: &Path,
     agent_id: &str,
     revert_status: &str,
     handoff_dir: &Path,
-) -> Result<()> {
+) -> Result<(TaskData, bool)> {
     let lock_file = open_lock_file(task_dir)?;
     lock_file
         .lock_exclusive()
         .with_context(|| format!("Failed to acquire flock on {}", task_dir.display()))?;
 
-    let result = (|| -> Result<String> {
+    let result = (|| -> Result<(TaskData, bool)> {
         let (mut data, status) = read_task(task_dir)?
             .ok_or_else(|| anyhow::anyhow!("Task not found in {}", task_dir.display()))?;
 
@@ -1116,7 +1129,8 @@ pub fn release_task(
         data.lock = None;
         data.updated_at = Some(Utc::now().to_rfc3339());
 
-        if revert_status != status {
+        let status_changed = revert_status != status;
+        if status_changed {
             if !is_valid_status(revert_status) {
                 anyhow::bail!("Invalid status: {revert_status}");
             }
@@ -1124,12 +1138,13 @@ pub fn release_task(
         }
         write_task(task_dir, revert_status, &data)?;
 
-        Ok(data.id)
+        Ok((data, status_changed))
     })();
 
     let _ = fs2::FileExt::unlock(&lock_file);
 
-    if let Ok(ref task_id) = result {
+    if let Ok((ref data, _)) = result {
+        let task_id = &data.id;
         let _ = crate::storage::events::append_event(
             handoff_dir,
             crate::storage::events::EventRecord {
@@ -1148,7 +1163,7 @@ pub fn release_task(
         let _ = crate::storage::agents::remove_claimed_task(handoff_dir, agent_id, task_id);
     }
 
-    result.map(|_| ())
+    result
 }
 
 /// Recursively scan `tasks_dir` for tasks whose `lock.lease_expires_at` has

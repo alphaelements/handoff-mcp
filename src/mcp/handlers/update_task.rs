@@ -130,7 +130,10 @@ const DEFAULT_NEW_TASK_STATUS: &str = "todo";
 
 /// Applies `task.requirement_ids` (t330.1) right after a brand-new task has
 /// been written to disk, for both creation paths (`handle_create` and
-/// `handle_upsert_create`). Non-fatal: any warnings returned by
+/// `handle_upsert_create`). The link write also recomputes each linked
+/// requirement's dev_stage from the task's initial status; a new task has no
+/// other requirement link, so creation needs no further propagation.
+/// Non-fatal: any warnings returned by
 /// `apply_requirement_links` (e.g. unresolved stable_ids) are appended to
 /// the handler's plain confirmation message rather than failing the create.
 ///
@@ -310,21 +313,21 @@ fn compute_requirement_diff(
 /// call.
 ///
 /// P-M3 (wiki/240 §4, review round 2 MAJOR fix): `to_add` and `to_remove` are
-/// both passed to a single `apply_requirement_links` call rather than to the
-/// add-only/remove-only helpers separately — a `requirement_ids` update that
-/// both adds and removes stable_ids in the same `handoff_update_task` call
-/// (the common "swap one requirement for another" case) must not pay for two
-/// `DocSet` loads, two summary writes, and two task read-modify-writes when
-/// one of each does the whole job.
+/// both passed to a single `apply_requirement_diff_and_propagate` call rather
+/// than to the add-only/remove-only helpers separately — a `requirement_ids`
+/// update that both adds and removes stable_ids in the same
+/// `handoff_update_task` call (the common "swap one requirement for another"
+/// case) must not pay for two `DocSet` loads, two summary writes, and two task
+/// read-modify-writes when one of each does the whole job.
 ///
 /// t360.7 (wiki/220 §2.5): `task.requirement_roles` supplies an explicit role
 /// (`"implements"` | `"executes"`) per stable_id in `to_add`; omitted
-/// stable_ids get their role inferred by `apply_requirement_links` from the
-/// resolved SubItem's effective-layer side. A stable_id whose membership is
-/// *unchanged* (present in both the old and new `requirement_ids`) but whose
-/// requested role differs from its current one is handled separately, as a
-/// role-only update (`apply_requirement_role_changes`) — no doc-side mutation
-/// needed, since `role` lives only on the task's own `task_links`.
+/// stable_ids get their role inferred from the resolved SubItem's
+/// effective-layer side. A stable_id whose membership is *unchanged* (present
+/// in both the old and new `requirement_ids`) but whose requested role differs
+/// from its current one goes through the same call as a role change: the role
+/// itself lives only on the task's own `task_links`, but the requirement's
+/// `dev_stage` is recomputed from it (FR-V0512-001).
 ///
 /// t370.10: used only when this same `handoff_update_task` call does **not**
 /// also change `status` — see [`apply_requirement_updates_and_propagate`]
@@ -343,14 +346,6 @@ fn apply_requirement_ids_diff(
         return Ok(());
     };
 
-    if !diff.role_changes.is_empty() {
-        crate::mcp::handlers::docs::apply_requirement_role_changes(
-            handoff_dir,
-            task_id,
-            &diff.role_changes,
-        )?;
-    }
-
     if !diff.unchanged_role_none.is_empty() {
         crate::mcp::handlers::docs::backfill_missing_requirement_link_roles(
             handoff_dir,
@@ -360,22 +355,26 @@ fn apply_requirement_ids_diff(
         )?;
     }
 
-    if diff.to_add.is_empty() && diff.to_remove.is_empty() {
-        return Ok(());
-    }
-
-    let warnings = crate::mcp::handlers::docs::apply_requirement_links(
+    let warnings = crate::mcp::handlers::docs::apply_requirement_diff_and_propagate(
         handoff_dir,
         task_id,
         &diff.to_add,
         &diff.to_remove,
         &diff.roles,
+        &diff.role_changes,
+        &[],
     )?;
     for warning in &warnings {
         msg.push_str(&format!("\n{warning}"));
     }
 
     Ok(())
+}
+
+/// The stable_ids named by `role_changes`: their `dev_stage` has to be
+/// recomputed even though their link membership is unchanged.
+fn role_changed_ids(role_changes: &[(String, String)]) -> Vec<String> {
+    role_changes.iter().map(|(id, _)| id.clone()).collect()
 }
 
 /// Clones `links`, overriding the `role` of any `"requirement"`-type entry
@@ -450,7 +449,7 @@ fn effective_requirement_links_after_diff(
 /// dev_stage propagation happen for an existing-task update. Its
 /// `requirement_ids`-diffing side (`apply_requirement_ids_diff` /
 /// `apply_requirement_diff_and_propagate`) *does* mutate the task's own
-/// `task_links` — through `apply_reverse_links_for_outcome`'s call to
+/// `task_links` — through `apply_requirement_reverse_links`'s call to
 /// `read_modify_write_task` (optimistic-retry, not this task's flock) — so
 /// it must run *inside* `handle_update`'s flock whenever `task_val` carries
 /// `requirement_ids` (round-3 rework, review round 2 MAJOR): otherwise two
@@ -501,28 +500,21 @@ fn apply_requirement_updates_and_propagate(
         );
     }
 
+    let warn_on_blockers = done_guard == "warn" && transitioning_to_guarded_status;
     let Some(diff) = compute_requirement_diff(task_val, existing_task_links, msg) else {
         if let Err(e) = propagate_and_check_done_guard(
             handoff_dir,
             task_id,
             existing_task_links,
+            &[],
             preloaded_doc_set,
-            done_guard,
-            transitioning_to_guarded_status,
+            warn_on_blockers,
             msg,
         ) {
             msg.push_str(&format!("\nWarning: dev_stage propagation failed: {e}"));
         }
         return Ok(());
     };
-
-    if !diff.role_changes.is_empty() {
-        crate::mcp::handlers::docs::apply_requirement_role_changes(
-            handoff_dir,
-            task_id,
-            &diff.role_changes,
-        )?;
-    }
 
     if !diff.unchanged_role_none.is_empty() {
         crate::mcp::handlers::docs::backfill_missing_requirement_link_roles(
@@ -536,14 +528,21 @@ fn apply_requirement_updates_and_propagate(
     // status_changed: propagate must run regardless of whether to_add/to_remove
     // is empty.
     if diff.to_add.is_empty() && diff.to_remove.is_empty() {
+        // No link write follows on this path, and the propagation reads the
+        // roles from the task file.
+        crate::mcp::handlers::docs::apply_requirement_role_changes(
+            handoff_dir,
+            task_id,
+            &diff.role_changes,
+        )?;
         let effective_links = apply_role_changes_in_memory(existing_task_links, &diff.role_changes);
         if let Err(e) = propagate_and_check_done_guard(
             handoff_dir,
             task_id,
             &effective_links,
+            &role_changed_ids(&diff.role_changes),
             preloaded_doc_set,
-            done_guard,
-            transitioning_to_guarded_status,
+            warn_on_blockers,
             msg,
         ) {
             msg.push_str(&format!("\nWarning: dev_stage propagation failed: {e}"));
@@ -552,35 +551,19 @@ fn apply_requirement_updates_and_propagate(
     }
 
     // Both a link diff and a status change in the same call: single combined
-    // DocSet pass (t370.10). `retained_requirement_stable_ids` is every
-    // "implements"-role requirement stable_id this task stays linked to
-    // across the update (present in both old and new `requirement_ids`,
-    // already reflecting `diff.role_changes`) — combined inside
-    // `apply_requirement_diff_and_propagate` with `to_add`'s own roles to
-    // form the complete propagation set.
-    let to_remove_set: std::collections::HashSet<&str> =
-        diff.to_remove.iter().map(String::as_str).collect();
-    let retained_requirement_stable_ids: Vec<String> = existing_task_links
-        .iter()
-        .filter(|l| l.link_type == "requirement")
-        .filter_map(|l| {
-            l.label
-                .as_deref()
-                .map(|label| (label.to_string(), l.role.clone()))
-        })
-        .filter(|(label, _)| !to_remove_set.contains(label.as_str()))
-        .map(|(label, role)| {
-            let effective_role = diff
-                .role_changes
-                .iter()
-                .find(|(s, _)| *s == label)
-                .map(|(_, r)| r.clone())
-                .unwrap_or_else(|| role.unwrap_or_else(|| "implements".to_string()));
-            (label, effective_role)
-        })
-        .filter(|(_, role)| role != "executes")
-        .map(|(label, _)| label)
-        .collect();
+    // DocSet pass (t370.10). Besides the added and removed links, the status
+    // change affects every `implements` link the task keeps.
+    let retained: Vec<TaskLink> =
+        apply_role_changes_in_memory(existing_task_links, &diff.role_changes)
+            .into_iter()
+            .filter(|l| {
+                !l.label
+                    .as_ref()
+                    .is_some_and(|id| diff.to_remove.contains(id))
+            })
+            .collect();
+    let retained_requirement_stable_ids =
+        crate::mcp::handlers::docs::status_dependent_requirement_ids(&retained);
 
     let warnings = crate::mcp::handlers::docs::apply_requirement_diff_and_propagate(
         handoff_dir,
@@ -588,6 +571,7 @@ fn apply_requirement_updates_and_propagate(
         &diff.to_add,
         &diff.to_remove,
         &diff.roles,
+        &diff.role_changes,
         &retained_requirement_stable_ids,
     )?;
     for warning in &warnings {
@@ -604,7 +588,7 @@ fn apply_requirement_updates_and_propagate(
     // corpus) to get the post-diff `task_links`, then pays its own
     // `DocSet::load` inside `append_done_guard_warning`. `preloaded_doc_set`
     // is intentionally left unused on this path.
-    if done_guard == "warn" && transitioning_to_guarded_status {
+    if warn_on_blockers {
         let post_diff_links = find_task_dir_by_id(&handoff_dir.join("tasks"), task_id)
             .ok()
             .flatten()
@@ -864,17 +848,6 @@ pub(super) fn handle_create(
         msg.push_str(&format!("\n{warning}"));
     }
 
-    if status != "todo" && status != "blocked" {
-        let task_data = read_task(&task_dir)?
-            .map(|(d, _)| d.task_links)
-            .unwrap_or_default();
-        if let Err(e) =
-            crate::mcp::handlers::docs::propagate_dev_stage_for_task(handoff_dir, &task_data)
-        {
-            msg.push_str(&format!("\nWarning: dev_stage propagation failed: {e}"));
-        }
-    }
-
     Ok((new_id, msg))
 }
 
@@ -1003,17 +976,6 @@ fn handle_upsert_create(
     );
     if let Some(warning) = orphan_warning {
         msg.push_str(&format!("\n{warning}"));
-    }
-
-    if status != "todo" && status != "blocked" {
-        let task_data = read_task(&task_dir)?
-            .map(|(d, _)| d.task_links)
-            .unwrap_or_default();
-        if let Err(e) =
-            crate::mcp::handlers::docs::propagate_dev_stage_for_task(handoff_dir, &task_data)
-        {
-            msg.push_str(&format!("\nWarning: dev_stage propagation failed: {e}"));
-        }
     }
 
     Ok(msg)
@@ -1289,11 +1251,11 @@ fn append_schedule_stale(handoff_dir: &std::path::Path, schedule_stale: bool, ms
 
 /// SPEC-SI-008: when this call moved the task to `done`, appends a
 /// `plan_update_needed: [{doc_id, stable_id, current_dev_stage,
-/// suggested_dev_stage}]` line naming every plan-document `SubItem` the task
-/// is linked to. Reads the task's links as they stand *after* the update, so
+/// suggested_dev_stage}]` line naming the plan-document `SubItem`s the task
+/// is linked to whose implementing tasks are all finished. Reads the task's links as they stand *after* the update, so
 /// a link added by this same call counts. Notification only: a failure here
 /// must not fail the already-committed status change, so it is reported as a
-/// warning line instead. No line when the task links to no plan `SubItem`.
+/// warning line instead. No line when there is no such `SubItem`.
 fn append_plan_update_needed(
     handoff_dir: &std::path::Path,
     tasks_dir: &std::path::Path,
@@ -1371,7 +1333,7 @@ struct UpdateLockedResult {
     schedule_stale: bool,
     /// M2-13 done guard `block` mode's own pre-write `DocSet` (wiki/260
     /// §3.4), carried out so `handle_update` can hand it to
-    /// `propagate_dev_stage_for_task_from` instead of loading a second one.
+    /// `recompute_requirement_dev_stages` instead of loading a second one.
     /// `None` under `warn`/`off`, when this call isn't transitioning into
     /// `review`/`done`, or when the task has no requirement link at all.
     preloaded_doc_set: Option<crate::storage::docs::DocSet>,
@@ -1540,7 +1502,7 @@ fn handle_update_locked(
     // disk changed when it finds a blocker, so it has to decide first. Loads
     // its own `DocSet` here (§3.4: "RMW の前に DocSet を1回読み込み") and
     // carries it out via `UpdateLockedResult::preloaded_doc_set` so the
-    // caller's subsequent `propagate_dev_stage_for_task_from` call (the
+    // caller's subsequent `recompute_requirement_dev_stages` call (the
     // common "no `requirement_ids` in this call" path) reuses it instead of
     // loading a second one. `warn`/`off` never load anything here.
     //
@@ -1887,7 +1849,7 @@ pub(super) fn log_direct_actual_hours_change(
 /// wrong outcomes that produced.
 ///
 /// Returns the loaded `DocSet` alongside the view so the caller can pass it
-/// to `propagate_dev_stage_for_task_from` afterward instead of loading a
+/// to `recompute_requirement_dev_stages` afterward instead of loading a
 /// second one — safe even when `diff.to_add` was resolved against it here,
 /// since that resolution ([`crate::mcp::handlers::docs::preview_added_requirement_links`])
 /// is read-only and never mutates the `DocSet`. `None` when this call's
@@ -1917,25 +1879,36 @@ pub(super) fn load_done_guard_block_check(
         return Ok(None);
     }
     let doc_set = crate::storage::docs::DocSet::load(handoff_dir)?;
+    let effective_links = match diff {
+        Some(d) => effective_requirement_links_after_diff(existing_task_links, d, doc_set.docs()),
+        None => existing_task_links.to_vec(),
+    };
+    let findings = done_guard_findings(handoff_dir, doc_set.docs(), task_id, &effective_links)?;
+    Ok(findings.map(|f| (doc_set, f)))
+}
+
+/// `task_id`'s requirement-link blockers for `task_links` over an already
+/// loaded corpus.
+pub(super) fn done_guard_findings(
+    handoff_dir: &std::path::Path,
+    docs: &[crate::storage::docs::DocMetadata],
+    task_id: &str,
+    task_links: &[TaskLink],
+) -> Result<Option<super::done_guard::DoneGuardFindings>> {
     let trace_config = read_config(&handoff_dir.join("config.toml"))
         .map(|c| c.trace)
         .unwrap_or_default();
     let registry = crate::storage::docs::layer::LayerRegistry::build(&trace_config.layer);
     let runs_cache = crate::storage::runs::load_latest_readonly(handoff_dir)?;
-    let effective_links = match diff {
-        Some(d) => effective_requirement_links_after_diff(existing_task_links, d, doc_set.docs()),
-        None => existing_task_links.to_vec(),
-    };
-    let findings = super::done_guard::compute_findings(
-        doc_set.docs(),
+    Ok(super::done_guard::compute_findings(
+        docs,
         &registry,
         &trace_config,
         &runs_cache,
         handoff_dir,
         task_id,
-        &effective_links,
-    );
-    Ok(findings.map(|f| (doc_set, f)))
+        task_links,
+    ))
 }
 
 /// Renders a human-readable one-line summary of `findings` when anything
@@ -1974,20 +1947,7 @@ fn append_done_guard_warning(
             owned_doc_set.docs()
         }
     };
-    let trace_config = read_config(&handoff_dir.join("config.toml"))
-        .map(|c| c.trace)
-        .unwrap_or_default();
-    let registry = crate::storage::docs::layer::LayerRegistry::build(&trace_config.layer);
-    let runs_cache = crate::storage::runs::load_latest_readonly(handoff_dir)?;
-    let Some(findings) = super::done_guard::compute_findings(
-        docs,
-        &registry,
-        &trace_config,
-        &runs_cache,
-        handoff_dir,
-        task_id,
-        task_links,
-    ) else {
+    let Some(findings) = done_guard_findings(handoff_dir, docs, task_id, task_links)? else {
         return Ok(());
     };
     if let Some(blocker_msg) = done_guard_blocker_message(task_id, &findings) {
@@ -1996,30 +1956,33 @@ fn append_done_guard_warning(
     Ok(())
 }
 
-/// M2-13 (wiki/260 §3.4): runs dev_stage propagation — reusing `preloaded`
-/// via `propagate_dev_stage_for_task_from` when given (the done-guard
-/// `block`-mode path's own pre-write `DocSet`), else the plain
-/// `propagate_dev_stage_for_task` — and then, only when this call is
-/// transitioning into `review`/`done` and `done_guard == "warn"`, appends a
-/// blocker warning computed from whichever `DocSet` propagation itself used.
+/// M2-13 (wiki/260 §3.4): recomputes the dev_stage of the requirements a
+/// status change affects (`task_links`' non-`"executes"` ones, plus
+/// `also_recompute`) — on `preloaded`, the done-guard `block`-mode path's own
+/// pre-write `DocSet`, when given — and then, when `warn_on_blockers` (a
+/// `warn`-mode done guard and a transition into `review`/`done`), appends a
+/// blocker warning computed from that same `DocSet`.
 fn propagate_and_check_done_guard(
     handoff_dir: &std::path::Path,
     task_id: &str,
     task_links: &[TaskLink],
+    also_recompute: &[String],
     preloaded: Option<crate::storage::docs::DocSet>,
-    done_guard: &str,
-    transitioning_to_guarded_status: bool,
+    warn_on_blockers: bool,
     msg: &mut String,
 ) -> Result<()> {
-    let propagated = match preloaded {
-        Some(doc_set) => crate::mcp::handlers::docs::propagate_dev_stage_for_task_from(
-            handoff_dir,
-            doc_set,
-            task_links,
-        )?,
-        None => crate::mcp::handlers::docs::propagate_dev_stage_for_task(handoff_dir, task_links)?,
-    };
-    if done_guard == "warn" && transitioning_to_guarded_status {
+    let mut affected = crate::mcp::handlers::docs::status_dependent_requirement_ids(task_links);
+    affected.extend_from_slice(also_recompute);
+    let propagation = crate::mcp::handlers::docs::recompute_requirement_dev_stages(
+        handoff_dir,
+        preloaded,
+        &affected,
+    )?;
+    for warning in &propagation.warnings {
+        msg.push_str(&format!("\n{warning}"));
+    }
+    let propagated = propagation.doc_set;
+    if warn_on_blockers {
         // Reported under its own label, not folded into the caller's
         // "dev_stage propagation failed" warning (propagation itself
         // already succeeded by this point).
@@ -3966,11 +3929,11 @@ mod done_guard_tests {
 
     /// Review round 2 MAJOR rework (c): the `preloaded_doc_set` a `block`-
     /// mode pass-through allowance carries out of `load_done_guard_block_check`
-    /// must actually get reused by `propagate_dev_stage_for_task_from` — this
+    /// must actually get reused by `recompute_requirement_dev_stages` — this
     /// was the one write path through `block` mode with no prior test
     /// coverage. A `todo` -> `review` transition with no blockers implies
-    /// dev_stage ord 2 ("implemented", `dev_stage_from_ord`); REQ-001 starts
-    /// with no `dev_stage` at all (defaults to `"not_started"`).
+    /// dev_stage "implemented"; REQ-001 starts with no `dev_stage` at all
+    /// (defaults to `"not_started"`).
     #[test]
     fn block_mode_allowed_transition_actually_propagates_dev_stage() {
         let tmp = tempfile::tempdir().unwrap();

@@ -52,6 +52,7 @@ use crate::storage::docs::{
 use crate::storage::tasks::{
     find_task_dir_by_id, read_modify_write_task, read_task, sync_doc_task_links, TaskLink,
 };
+use crate::trace::dev_stage::{dev_stage_change, LinkedTask};
 use crate::trace::tree_validate::{validate_tree_edits, TreeEdit, TreeNodePrevious, TreeWritePath};
 
 /// What [`validate_layer_tree`] needs to know about a layer document's
@@ -424,7 +425,11 @@ fn unlink_removed_requirements(
     }
 
     for (task_id, labels) in &gone_by_task {
-        if !apply_requirement_reverse_links(handoff, task_id, &[], labels)? {
+        let changes = TaskLinkChanges {
+            remove_labels: labels.clone(),
+            ..Default::default()
+        };
+        if !apply_requirement_reverse_links(handoff, task_id, &changes)? {
             // The task vanished between the scan and the write; nothing to unlink.
             continue;
         }
@@ -4578,7 +4583,7 @@ pub(crate) fn collect_all_stable_ids(
 /// `add_item` action and `handoff_doc_req_import` — the two places that mint
 /// or reuse a `stable_id` for a single document without already holding a
 /// whole-corpus `DocSet` (contrast `apply_requirement_links`/
-/// `propagate_dev_stage_for_task`, which already load one and pass
+/// `recompute_requirement_dev_stages`, which already load one and pass
 /// `doc_set.docs()` into `collect_all_stable_ids` directly with no
 /// additional read).
 pub(crate) fn cross_document_collision_warning(
@@ -4610,7 +4615,7 @@ pub(crate) fn cross_document_collision_warning(
 /// `stable_ids` against it — see [`resolve_stable_ids_in`]. Every production
 /// call site holds a loaded [`DocSet`] for the request already (P-M3:
 /// `link_requirements_to_task` / `unlink_requirements_from_task` /
-/// `propagate_dev_stage_for_task` all call [`resolve_stable_ids_in`]
+/// `recompute_dev_stages_in_doc_set` all call [`resolve_stable_ids_in`]
 /// directly so the corpus isn't read twice) — this wrapper survives only as
 /// a test convenience for cases that don't need a `DocSet`.
 #[cfg(test)]
@@ -4643,33 +4648,85 @@ fn infer_role_from_category(category: &str) -> &'static str {
 // own equivalent append/remove logic via the function below
 // (`apply_requirement_reverse_links`/`mutate_requirement_link_diff`).
 
-/// One read-modify-write of `task_id`'s own task file that applies every
-/// `link_requirements_to_task` or `unlink_requirements_from_task` call
-/// (t370.3 / wiki/240 §4 P-M3: those two used to open+rewrite the same task
-/// file once per resolved `stable_id`/document instead of once per call).
-/// Returns `false` (with nothing applied) when `task_id` doesn't resolve to
-/// a task directory; `to_add`/`to_remove` being simultaneously empty is a
-/// no-op success (nothing to do, task existence isn't even checked).
+/// What one requirement-link call changes on a task's own `task_links`. The
+/// same value is applied in memory (for the dev_stage derivation, which runs
+/// before the task file is written) and to the task file itself.
+///
 /// t360.7 (wiki/220 §2.5): `label` (the stable_id) is the join key for a
-/// requirement `task_links` entry — `target` (the owning document id) is
-/// only a hint, refreshed opportunistically on add but never part of the
-/// match. `to_add` carries the `role` (`"implements"` | `"executes"`,
-/// already resolved by the caller — explicit `requirement_roles` override or
-/// inferred from the SubItem's effective-layer side) to stamp onto each
-/// added/refreshed entry, plus (M2-04, wiki/260 §2.3/§3.2) the resolved
-/// item's current `def_hash` — stamped onto `TaskLink::baseline_hash` only
-/// when this call actually *creates* a new `task_links` entry, never when it
-/// re-touches an existing one (§2.5: "role 変更では保持"). `to_remove_labels`
-/// matches purely by label so a stable_id whose owning `SubItem` no longer
-/// resolves (deleted item) can still be unlinked — see
-/// [`apply_requirement_links`]'s `unresolved_remove` handling.
+/// requirement `task_links` entry — `target` (the owning document id) is only
+/// a hint, refreshed opportunistically on add but never part of the match.
+#[derive(Default)]
+struct TaskLinkChanges<'a> {
+    /// `(doc_id, stable_id, role, def_hash)`, the role already resolved by
+    /// the caller (explicit `requirement_roles` override or inferred from the
+    /// SubItem's effective-layer side). `def_hash` (M2-04, wiki/260
+    /// §2.3/§3.2) is stamped onto `TaskLink::baseline_hash` only when a new
+    /// entry is created, never when an existing one is re-touched (§2.5:
+    /// "role 変更では保持").
+    add: Vec<(&'a str, &'a str, &'a str, Option<&'a str>)>,
+    /// Matched purely by label, so a stable_id whose owning `SubItem` no
+    /// longer resolves (deleted item) can still be unlinked — see
+    /// [`apply_requirement_links`]'s `unresolved_remove` handling.
+    remove_labels: Vec<&'a str>,
+    /// `(stable_id, role)` for links whose membership is unchanged.
+    role_changes: &'a [(String, String)],
+}
+
+impl TaskLinkChanges<'_> {
+    fn is_empty(&self) -> bool {
+        self.add.is_empty() && self.remove_labels.is_empty() && self.role_changes.is_empty()
+    }
+
+    fn apply(&self, task_links: &mut Vec<TaskLink>) {
+        for (stable_id, role) in self.role_changes {
+            for link in task_links.iter_mut() {
+                if link.link_type == "requirement"
+                    && link.label.as_deref() == Some(stable_id.as_str())
+                {
+                    link.role = Some(role.clone());
+                }
+            }
+        }
+        for (doc_id, stable_id, role, def_hash) in &self.add {
+            match task_links
+                .iter_mut()
+                .find(|l| l.link_type == "requirement" && l.label.as_deref() == Some(*stable_id))
+            {
+                Some(existing) => {
+                    existing.target = (*doc_id).to_string();
+                    existing.role = Some((*role).to_string());
+                }
+                None => task_links.push(TaskLink {
+                    target: (*doc_id).to_string(),
+                    link_type: "requirement".to_string(),
+                    label: Some((*stable_id).to_string()),
+                    role: Some((*role).to_string()),
+                    baseline_hash: def_hash.map(str::to_string),
+                }),
+            }
+        }
+        if !self.remove_labels.is_empty() {
+            task_links.retain(|l| {
+                !(l.link_type == "requirement"
+                    && l.label
+                        .as_deref()
+                        .is_some_and(|lbl| self.remove_labels.contains(&lbl)))
+            });
+        }
+    }
+}
+
+/// One read-modify-write of `task_id`'s own task file that applies all of
+/// `changes` (t370.3 / wiki/240 §4 P-M3: once per call, not once per
+/// stable_id). Returns `false` (with nothing applied) when `task_id` doesn't
+/// resolve to a task directory; empty `changes` are a no-op success (the task
+/// is not even looked up).
 fn apply_requirement_reverse_links(
     handoff: &Path,
     task_id: &str,
-    to_add: &[(&str, &str, &str, Option<&str>)],
-    to_remove_labels: &[&str],
+    changes: &TaskLinkChanges,
 ) -> Result<bool> {
-    if to_add.is_empty() && to_remove_labels.is_empty() {
+    if changes.is_empty() {
         return Ok(true);
     }
     let tasks_dir = handoff.join("tasks");
@@ -4677,39 +4734,7 @@ fn apply_requirement_reverse_links(
         return Ok(false);
     };
     read_modify_write_task(&task_dir, |data, status| {
-        for (doc_id, stable_id, role, def_hash) in to_add {
-            match data
-                .task_links
-                .iter_mut()
-                .find(|l| l.link_type == "requirement" && l.label.as_deref() == Some(*stable_id))
-            {
-                Some(existing) => {
-                    existing.target = (*doc_id).to_string();
-                    existing.role = Some((*role).to_string());
-                    // M2 (wiki/260 §2.5: "role 変更では保持"): a link this
-                    // call re-touches (already present on the task side)
-                    // never has its `baseline_hash` overwritten here — only
-                    // a brand-new link (the `None` arm below) ever sets it.
-                }
-                None => {
-                    data.task_links.push(TaskLink {
-                        target: (*doc_id).to_string(),
-                        link_type: "requirement".to_string(),
-                        label: Some((*stable_id).to_string()),
-                        role: Some((*role).to_string()),
-                        baseline_hash: def_hash.map(str::to_string),
-                    });
-                }
-            }
-        }
-        if !to_remove_labels.is_empty() {
-            data.task_links.retain(|l| {
-                !(l.link_type == "requirement"
-                    && l.label
-                        .as_deref()
-                        .is_some_and(|lbl| to_remove_labels.contains(&lbl)))
-            });
-        }
+        changes.apply(&mut data.task_links);
         data.updated_at = Some(chrono::Utc::now().to_rfc3339());
         Ok(status.to_string())
     })?;
@@ -4720,33 +4745,19 @@ fn apply_requirement_reverse_links(
 /// `requirement_ids` membership is unchanged (t360.7, wiki/220 §2.5): updates
 /// only the `role` field of the matching `task_links` entry — no `DocSet`
 /// load, no `SubItem.task_ids` mutation, since `role` lives only on the task
-/// side. A no-op (no task read-modify-write at all) when `role_changes` is
-/// empty or `task_id` doesn't resolve to a task directory.
+/// side. A no-op when `role_changes` is empty or `task_id` doesn't resolve to
+/// a task directory.
 pub(crate) fn apply_requirement_role_changes(
     handoff: &Path,
     task_id: &str,
     role_changes: &[(String, String)],
 ) -> Result<()> {
-    if role_changes.is_empty() {
-        return Ok(());
-    }
-    let tasks_dir = handoff.join("tasks");
-    let Some(task_dir) = find_task_dir_by_id(&tasks_dir, task_id)? else {
-        return Ok(());
+    let changes = TaskLinkChanges {
+        role_changes,
+        ..Default::default()
     };
-    read_modify_write_task(&task_dir, |data, status| {
-        for (stable_id, role) in role_changes {
-            for link in data.task_links.iter_mut() {
-                if link.link_type == "requirement"
-                    && link.label.as_deref() == Some(stable_id.as_str())
-                {
-                    link.role = Some(role.clone());
-                }
-            }
-        }
-        data.updated_at = Some(chrono::Utc::now().to_rfc3339());
-        Ok(status.to_string())
-    })
+    apply_requirement_reverse_links(handoff, task_id, &changes)?;
+    Ok(())
 }
 
 /// Resolves each of `stable_ids`' current SubItem `category` from `docs` —
@@ -4979,17 +4990,14 @@ fn unresolved_prefix_hint_from_config(handoff: &Path, unresolved: &[String]) -> 
     unresolved_prefix_hint(unresolved, &registry, &trace_config.id_prefixes)
 }
 
-/// The `DocSet`-mutation core of a `requirement_ids` add/remove diff —
-/// extracted from [`apply_requirement_links`] (t370.10) so the combined
-/// diff+propagate path ([`apply_requirement_diff_and_propagate`]) can run it
-/// against the *same* `DocSet` snapshot a subsequent
-/// [`propagate_dev_stage_within_doc_set`] call also mutates, instead of each
-/// paying for its own `DocSet::load`/`flush`. Resolves `to_add`/`to_remove`
-/// stable_ids against `doc_set`, mutates each resolved `SubItem.task_ids`
-/// (marking the owning document dirty), and returns the resolution outcome
-/// — it does **not** touch the task's own `task_links` (that is
-/// [`apply_reverse_links_for_outcome`]'s job) or write the summary (the
-/// caller decides that once, after whatever else it also did to `doc_set`).
+/// The `DocSet`-mutation core of a `requirement_ids` add/remove diff, run by
+/// [`apply_requirement_diff_and_propagate`] against the same `DocSet`
+/// snapshot the following dev_stage recompute mutates (t370.10). Resolves
+/// `to_add`/`to_remove` stable_ids against `doc_set`, mutates each resolved
+/// `SubItem.task_ids` (marking the owning document dirty), and returns the
+/// resolution outcome — it does **not** touch the task's own `task_links`
+/// (see [`link_changes_for_outcome`]) or write the summary (the caller
+/// decides that once, after whatever else it also did to `doc_set`).
 ///
 /// `own_doc_id` (t360.20.34, M2-S10 reviewer proposal 2): `Some` narrows
 /// `to_add`/`to_remove` stable_id resolution to that one document via
@@ -5175,21 +5183,14 @@ fn compute_add_roles(
         .collect()
 }
 
-/// Mirrors a resolved [`LinkMutationOutcome`] onto `task_id`'s own
-/// `task_links` in a single `read_modify_write_task` call (t360.7's
-/// `apply_requirement_reverse_links`) and returns the accumulated warnings.
-/// Deliberately does **not** write `_requirements_summary.json` — callers
-/// decide that themselves once, after whatever else they also did to the
-/// `DocSet` this outcome came from (t370.10: the combined diff+propagate
-/// path must write it at most once per call, not once per sub-step).
-fn apply_reverse_links_for_outcome(
-    handoff: &Path,
-    task_id: &str,
-    outcome: &LinkMutationOutcome,
-    to_add_roles: &[String],
-) -> Result<Vec<String>> {
-    let mut warnings = outcome.warnings.clone();
-    let to_add_entries: Vec<(&str, &str, &str, Option<&str>)> = outcome
+/// The task-side counterpart of a resolved [`LinkMutationOutcome`].
+/// `to_add_roles` is [`compute_add_roles`]'s result for the same outcome.
+fn link_changes_for_outcome<'a>(
+    outcome: &'a LinkMutationOutcome,
+    to_add_roles: &'a [String],
+    role_changes: &'a [(String, String)],
+) -> TaskLinkChanges<'a> {
+    let add = outcome
         .resolved_add
         .iter()
         .zip(to_add_roles.iter())
@@ -5207,44 +5208,22 @@ fn apply_reverse_links_for_outcome(
         })
         .collect();
     // t360.7: unresolved removes (item deleted) are unlinked on the task
-    // side too, by label, even though there is no SubItem left to touch —
-    // see `apply_requirement_reverse_links`'s doc comment ("key is label").
-    let to_remove_labels: Vec<&str> = outcome
+    // side too, by label, even though there is no SubItem left to touch.
+    let remove_labels = outcome
         .resolved_remove
         .iter()
         .map(|r| r.stable_id.as_str())
         .chain(outcome.unresolved_remove.iter().map(String::as_str))
         .collect();
-    if !apply_requirement_reverse_links(handoff, task_id, &to_add_entries, &to_remove_labels)? {
-        // `task_id` is the caller's own task (already resolved by
-        // update_task before calling this function), so this should never
-        // happen — surfaced as a warning rather than silently dropped in
-        // case of a race with a concurrent task deletion.
-        warnings.push(format!(
-            "Could not resolve task id {task_id} while updating reverse requirement links"
-        ));
+    TaskLinkChanges {
+        add,
+        remove_labels,
+        role_changes,
     }
-    Ok(warnings)
 }
 
-/// `handoff_update_task(task.requirement_ids=[...], task.requirement_roles={...})`.
-/// `roles` maps a stable_id in `to_add` to an explicit `"implements"` |
-/// `"executes"` override (t360.7, wiki/220 §2.5); a stable_id in `to_add`
-/// with no entry here has its role inferred from its SubItem's effective
-/// layer side once resolved (`add_categories`, right -> `"executes"`,
-/// otherwise -> `"implements"`). Stable_ids in `to_remove` are ignored by
-/// `roles` — a removed link carries no role.
-///
-/// Used when this call does **not** also change the task's `status` in the
-/// same request — see [`apply_requirement_diff_and_propagate`] for the
-/// combined path used when it does (t370.10).
-///
-/// Whole-corpus stable_id resolution (`own_doc_id: None` in
-/// [`apply_requirement_links_scoped`]). `handoff_doc_verify(action="link_task")`
-/// (removed at the M3 release, wiki/270-vmodel-m3-design.md §4.8) used to
-/// have its own doc-scoped sibling entry point here
-/// (`apply_requirement_links_for_doc`); every remaining caller goes through
-/// this whole-corpus path.
+/// `handoff_update_task(task.requirement_ids=[...], task.requirement_roles={...})`:
+/// [`apply_requirement_diff_and_propagate`] with nothing extra to recompute.
 pub(crate) fn apply_requirement_links(
     handoff: &Path,
     task_id: &str,
@@ -5252,45 +5231,7 @@ pub(crate) fn apply_requirement_links(
     to_remove: &[String],
     roles: &HashMap<String, String>,
 ) -> Result<Vec<String>> {
-    apply_requirement_links_scoped(handoff, task_id, None, to_add, to_remove, roles)
-}
-
-/// Shared core behind [`apply_requirement_links`] (`own_doc_id: None`,
-/// the only caller since `handoff_doc_verify(action="link_task")`'s
-/// doc-scoped sibling was removed at the M3 release) — see
-/// [`mutate_requirement_link_diff`]'s own doc comment for what `own_doc_id`
-/// changes about resolution.
-fn apply_requirement_links_scoped(
-    handoff: &Path,
-    task_id: &str,
-    own_doc_id: Option<&str>,
-    to_add: &[String],
-    to_remove: &[String],
-    roles: &HashMap<String, String>,
-) -> Result<Vec<String>> {
-    if to_add.is_empty() && to_remove.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // P-M7 (wiki/240 §4, NFR-007): retries the whole
-    // load-resolve-mutate-flush cycle against a freshly reloaded `DocSet` if
-    // `flush()` detects another process wrote one of these documents in
-    // between (wiki/240 §3 C9 "link/unlink/propagate の文書 RMW には楽観ロッ
-    // クがない").
-    let (doc_set, outcome) =
-        crate::storage::docs::load_mutate_flush_with_retry(handoff, |doc_set| {
-            mutate_requirement_link_diff(handoff, doc_set, own_doc_id, task_id, to_add, to_remove)
-        })?;
-
-    let to_add_roles = compute_add_roles(&outcome.resolved_add, &outcome.add_categories, roles);
-    let has_add_or_remove = !outcome.resolved_add.is_empty() || !outcome.resolved_remove.is_empty();
-    let warnings = apply_reverse_links_for_outcome(handoff, task_id, &outcome, &to_add_roles)?;
-
-    if has_add_or_remove {
-        write_requirements_summary(handoff, doc_set.docs())?;
-    }
-
-    Ok(warnings)
+    apply_requirement_diff_and_propagate(handoff, task_id, to_add, to_remove, roles, &[], &[])
 }
 
 /// M2-13 rework (review round 2 MAJOR, wiki/260 §3.4): read-only preview of
@@ -5386,178 +5327,121 @@ pub(crate) fn unlink_requirements_from_task(
     apply_requirement_links(handoff, task_id, &[], removed_stable_ids, &HashMap::new())
 }
 
-/// Maps a task status to an implied `dev_stage` ordinal for the
-/// min-of-linked-tasks computation. Higher = further along.
-/// `skipped` returns `None` — excluded from the computation.
-fn implied_dev_stage_ord(task_status: &str) -> Option<u8> {
-    match task_status {
-        "todo" | "blocked" => Some(0),
-        "in_progress" => Some(1),
-        "review" | "done" => Some(2),
-        _ => None,
-    }
+/// Outcome of one dev_stage recompute pass.
+#[derive(Default)]
+pub(crate) struct DevStagePropagation {
+    /// The `DocSet` the pass loaded (or was handed) and flushed; `None` when
+    /// there was nothing to recompute and none was handed in. The done guard
+    /// reuses it instead of loading a second one.
+    pub(crate) doc_set: Option<DocSet>,
+    /// One line per requirement that could not be derived.
+    pub(crate) warnings: Vec<String>,
 }
 
-fn dev_stage_from_ord(ord: u8) -> &'static str {
-    match ord {
-        0 => "not_started",
-        1 => "in_progress",
-        _ => "implemented",
-    }
+/// The requirements whose `dev_stage` a status change of the task holding
+/// `task_links` can move: every requirement link but the `"executes"` ones (a
+/// verification task finishing must never move the requirement it *tests*).
+pub(crate) fn status_dependent_requirement_ids(task_links: &[TaskLink]) -> Vec<String> {
+    task_links
+        .iter()
+        .filter(|l| l.link_type == "requirement")
+        .filter(|l| l.role.as_deref() != Some("executes"))
+        .filter_map(|l| l.label.clone())
+        .collect()
 }
 
-/// Propagates task-status changes to the `dev_stage` of linked requirement
-/// SubItems using a min-of-linked-tasks strategy: the SubItem's `dev_stage`
-/// is set to the minimum implied `dev_stage` across all non-skipped linked
-/// tasks. If a SubItem's current `dev_stage` is `"tested"` or `"verified"`,
-/// it is protected (those stages are manual-only).
-///
-/// Called from `update_task` after a status transition.
-///
-/// P-M3/P-M5 (wiki/240 §4): loads a single [`DocSet`] instead of resolving
-/// stable_ids via a fresh `read_all_docs` and then re-reading each touched
-/// document again, writes back only documents whose `dev_stage` actually
-/// changed, recomputes the summary from that same in-memory `DocSet`, and
-/// memoizes each co-linked task's status the first time it's looked up
-/// rather than re-reading the same task file once per `SubItem` that happens
-/// to share it.
-///
-/// Returns the `DocSet` this call actually loaded and flushed, or `None`
-/// when it never loaded one at all (no `"implements"`-role requirement link
-/// to propagate — the PR-2 "リンクなし" fast path). M2-13's `update_task`
-/// done-guard `warn` mode reuses this return value to compute blockers
-/// without a second `DocSet::load` (wiki/260 §3.4: "`warn` は、状態変更後に
-/// `propagate_dev_stage_for_task` がすでに読み込む DocSet を使う") — see
-/// [`propagate_dev_stage_for_task_from`] for the `block`-mode counterpart,
-/// which instead *supplies* an already-loaded `DocSet` to reuse.
+/// Recomputes `dev_stage` (FR-V0512-003, [`crate::trace::dev_stage`]) after
+/// the status of the task holding `task_links` changed. Call it once the task
+/// write has committed.
 pub(crate) fn propagate_dev_stage_for_task(
     handoff: &Path,
     task_links: &[TaskLink],
-) -> Result<Option<DocSet>> {
-    // t360.7 (wiki/220 §2.5): restricted to `role == "implements"` links —
-    // `None` (pre-M1 links, and any link a caller never re-inferred a role
-    // for) is treated as `"implements"` for backward compatibility; only an
-    // explicit `"executes"` role is excluded. A verification/test-execution
-    // task completing must never move the requirement it *tests*.
-    let requirement_stable_ids: Vec<String> = task_links
-        .iter()
-        .filter(|l| l.link_type == "requirement")
-        .filter(|l| l.role.as_deref() != Some("executes"))
-        .filter_map(|l| l.label.clone())
-        .collect();
-    if requirement_stable_ids.is_empty() {
-        return Ok(None);
+) -> Result<DevStagePropagation> {
+    recompute_requirement_dev_stages(handoff, None, &status_dependent_requirement_ids(task_links))
+}
+
+/// Recomputes the `dev_stage` of `stable_ids` from the committed task files in
+/// a single `DocSet` load/flush, writing the summary only when a value
+/// changed. `preloaded` (a `DocSet` the caller already holds, e.g. the done
+/// guard's) is used for the first attempt; a concurrent document write makes
+/// the pass start over on a freshly loaded one. Nothing is loaded when
+/// `stable_ids` is empty.
+pub(crate) fn recompute_requirement_dev_stages(
+    handoff: &Path,
+    preloaded: Option<DocSet>,
+    stable_ids: &[String],
+) -> Result<DevStagePropagation> {
+    if stable_ids.is_empty() {
+        return Ok(DevStagePropagation {
+            doc_set: preloaded,
+            warnings: Vec::new(),
+        });
     }
 
     let tasks_dir = handoff.join("tasks");
+    let recompute = |doc_set: &mut DocSet| {
+        let mut warnings = Vec::new();
+        let changed = recompute_dev_stages_in_doc_set(
+            doc_set,
+            &tasks_dir,
+            stable_ids,
+            HashMap::new(),
+            &mut warnings,
+        )?;
+        Ok((changed, warnings))
+    };
 
-    // P-M7 (wiki/240 §4, NFR-007): retries the whole load-resolve-mutate-
-    // flush cycle against a freshly reloaded `DocSet` if `flush()` detects a
-    // concurrent external write (wiki/240 §3 C9).
-    let (doc_set, any_changed) =
-        crate::storage::docs::load_mutate_flush_with_retry(handoff, |doc_set| {
-            propagate_dev_stage_within_doc_set(doc_set, &tasks_dir, &requirement_stable_ids)
-        })?;
+    if let Some(mut doc_set) = preloaded {
+        let (changed, warnings) = recompute(&mut doc_set)?;
+        match doc_set.flush() {
+            Ok(()) => {
+                if changed {
+                    write_requirements_summary(handoff, doc_set.docs())?;
+                }
+                return Ok(DevStagePropagation {
+                    doc_set: Some(doc_set),
+                    warnings,
+                });
+            }
+            Err(e)
+                if e.downcast_ref::<crate::storage::docs::DocSetConflict>()
+                    .is_some() => {}
+            Err(e) => return Err(e),
+        }
+    }
 
-    if any_changed {
+    // P-M7 (wiki/240 §4, NFR-007): retries against a freshly reloaded
+    // `DocSet` if `flush()` detects a concurrent external write (§3 C9).
+    let (doc_set, (changed, warnings)) =
+        crate::storage::docs::load_mutate_flush_with_retry(handoff, recompute)?;
+    if changed {
         write_requirements_summary(handoff, doc_set.docs())?;
     }
-
-    Ok(Some(doc_set))
+    Ok(DevStagePropagation {
+        doc_set: Some(doc_set),
+        warnings,
+    })
 }
 
-/// M2-13 (wiki/260 §3.4): the `block`-mode counterpart to
-/// [`propagate_dev_stage_for_task`] — identical propagation logic, except
-/// the *first* attempt reuses `initial` (a `DocSet` the caller already
-/// loaded, e.g. `update_task`'s done-guard `block` check, which must load
-/// one *before* the status write to decide whether to reject the call at
-/// all) instead of a fresh `DocSet::load` (wiki/260 §3.4: "`block` は...
-/// タスクの RMW の前に DocSet を1回読み込み、それを propagate にも渡す" — one
-/// load total, not two). Falls back to the normal fresh-reload retry loop
-/// ([`crate::storage::docs::load_mutate_flush_with_retry`]) if `initial`'s
-/// flush hits a [`crate::storage::docs::DocSetConflict`] (another process
-/// wrote to the project between the done-guard's load and this flush) — the
-/// shared `DocSet` is purely a performance optimization, never a
-/// correctness dependency; `initial` is otherwise simply dropped unused on
-/// that (rare) path, as a fresh `DocSet` replaces it entirely.
-///
-/// Returns `None` (dropping `initial` unused) when `task_links` has no
-/// `"implements"`-role requirement link — same fast path as
-/// `propagate_dev_stage_for_task`.
-pub(crate) fn propagate_dev_stage_for_task_from(
-    handoff: &Path,
-    initial: DocSet,
-    task_links: &[TaskLink],
-) -> Result<Option<DocSet>> {
-    let requirement_stable_ids: Vec<String> = task_links
-        .iter()
-        .filter(|l| l.link_type == "requirement")
-        .filter(|l| l.role.as_deref() != Some("executes"))
-        .filter_map(|l| l.label.clone())
-        .collect();
-    if requirement_stable_ids.is_empty() {
-        return Ok(None);
-    }
-
-    let tasks_dir = handoff.join("tasks");
-    let mut doc_set = initial;
-    let any_changed =
-        propagate_dev_stage_within_doc_set(&mut doc_set, &tasks_dir, &requirement_stable_ids)?;
-
-    match doc_set.flush() {
-        Ok(()) => {
-            if any_changed {
-                write_requirements_summary(handoff, doc_set.docs())?;
-            }
-            Ok(Some(doc_set))
-        }
-        Err(e)
-            if e.downcast_ref::<crate::storage::docs::DocSetConflict>()
-                .is_some() =>
-        {
-            let (doc_set, any_changed) =
-                crate::storage::docs::load_mutate_flush_with_retry(handoff, |doc_set| {
-                    propagate_dev_stage_within_doc_set(doc_set, &tasks_dir, &requirement_stable_ids)
-                })?;
-            if any_changed {
-                write_requirements_summary(handoff, doc_set.docs())?;
-            }
-            Ok(Some(doc_set))
-        }
-        Err(e) => Err(e),
-    }
-}
-
-/// The `DocSet`-mutation core of dev_stage propagation — extracted from
-/// [`propagate_dev_stage_for_task`] (t370.10) so
-/// [`apply_requirement_diff_and_propagate`] can run it against the *same*
-/// `DocSet` snapshot a preceding [`mutate_requirement_link_diff`] call also
-/// mutated in the same request, instead of each paying for its own
-/// `DocSet::load`/`flush`/summary write. `requirement_stable_ids` must
-/// already be filtered by the caller to the `role != "executes"` set
-/// (§2.5) — this function applies no role filtering of its own beyond the
-/// belt-and-suspenders `category == "check"` skip below. Returns whether
-/// anything actually changed (the caller's summary-write gate).
-fn propagate_dev_stage_within_doc_set(
+/// The `DocSet`-mutation core of a dev_stage recompute, shared by
+/// [`recompute_requirement_dev_stages`] and
+/// [`apply_requirement_diff_and_propagate`]. `tasks` holds the ones the
+/// caller already knows, used instead of their files; every other listed task
+/// is read once per pass. A requirement with a listed task that cannot be read keeps its
+/// value (a partial task set could derive the wrong one) and is reported in
+/// `warnings`; a listed task that no longer exists simply does not count.
+/// Returns whether anything changed.
+fn recompute_dev_stages_in_doc_set(
     doc_set: &mut DocSet,
     tasks_dir: &Path,
-    requirement_stable_ids: &[String],
+    stable_ids: &[String],
+    mut tasks: HashMap<String, Option<LinkedTask>>,
+    warnings: &mut Vec<String>,
 ) -> Result<bool> {
-    if requirement_stable_ids.is_empty() {
-        return Ok(false);
-    }
-
-    let (resolved, _unresolved, _ambiguous) =
-        resolve_stable_ids_in(doc_set.docs(), requirement_stable_ids);
-    if resolved.is_empty() {
-        return Ok(false);
-    }
-
-    // P-M5: build the task_id -> status map lazily, once per distinct
-    // task_id per attempt, instead of re-reading the same task file
-    // for every SubItem that happens to share it (wiki/240 §4).
-    let mut status_cache: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
+    let mut unique = stable_ids.to_vec();
+    unique.sort();
+    unique.dedup();
+    let (resolved, _unresolved, _ambiguous) = resolve_stable_ids_in(doc_set.docs(), &unique);
 
     let mut by_doc: std::collections::BTreeMap<String, Vec<&ResolvedSubItem>> =
         std::collections::BTreeMap::new();
@@ -5576,55 +5460,39 @@ fn propagate_dev_stage_within_doc_set(
         };
 
         let mut doc_changed = false;
-        for r in &items {
-            // FR-806 (§4.1): resolve by stable_id (freeform-aware)
-            // rather than assuming `Some(fragment_seq)` — missing
-            // item/sub_item is treated the same defensive way as
-            // before (skip, don't fail the whole propagate call).
-            let sub = match resolved_sub_item_mut(v, r, &doc_id) {
-                Ok(s) => s,
-                Err(_) => continue,
+        'items: for r in &items {
+            // FR-806 (§4.1): resolve by stable_id (freeform-aware) rather
+            // than assuming `Some(fragment_seq)`; a missing item/sub_item is
+            // skipped rather than failing the whole pass.
+            let Ok(sub) = resolved_sub_item_mut(v, r, &doc_id) else {
+                continue;
             };
 
-            // §2.5: belt-and-suspenders alongside the caller's `role` filter
-            // — a right-side (`category == "check"`) verification item
-            // never gets its dev_stage propagated even if some link into it
-            // was (incorrectly) tagged `role: "implements"`.
-            if sub.category == "check" {
-                continue;
-            }
-
-            let current = sub.dev_stage.as_deref().unwrap_or("not_started");
-            if current == "tested" || current == "verified" {
-                continue;
-            }
-
-            let mut min_ord: Option<u8> = None;
-            for tid in &sub.task_ids {
-                let status = match status_cache.get(tid) {
-                    Some(s) => s.clone(),
-                    None => match task_status_from_dir(tasks_dir, tid) {
-                        Ok(s) => {
-                            status_cache.insert(tid.clone(), s.clone());
-                            s
-                        }
-                        Err(_) => continue,
-                    },
-                };
-                if let Some(ord) = implied_dev_stage_ord(&status) {
-                    min_ord = Some(match min_ord {
-                        Some(m) => m.min(ord),
-                        None => ord,
-                    });
+            for task_id in &sub.task_ids {
+                if tasks.contains_key(task_id) {
+                    continue;
+                }
+                match read_linked_task(tasks_dir, task_id) {
+                    Ok(task) => {
+                        tasks.insert(task_id.clone(), task);
+                    }
+                    Err(e) => {
+                        warnings.push(format!(
+                            "dev_stage of {} was not recomputed: {e:#}",
+                            r.stable_id
+                        ));
+                        continue 'items;
+                    }
                 }
             }
 
-            if let Some(ord) = min_ord {
-                let new_stage = dev_stage_from_ord(ord);
-                if current != new_stage {
-                    sub.dev_stage = Some(new_stage.to_string());
-                    doc_changed = true;
-                }
+            let linked = sub
+                .task_ids
+                .iter()
+                .filter_map(|id| tasks.get(id).and_then(Option::as_ref));
+            if let Some(stage) = dev_stage_change(sub, linked) {
+                sub.dev_stage = Some(stage.to_string());
+                doc_changed = true;
             }
         }
 
@@ -5639,94 +5507,114 @@ fn propagate_dev_stage_within_doc_set(
     Ok(any_changed)
 }
 
-/// `handoff_update_task` when a single call changes **both** `status` and
-/// `requirement_ids` (t370.10, wiki/240 §6 PR-8 revision "1 request, 1 file,
-/// at most once"). Before this function existed, such a call ran
-/// [`apply_requirement_links`] (its own `DocSet::load`/`flush` and its own
-/// `_requirements_summary.json` write) followed by
-/// [`propagate_dev_stage_for_task`] (a second, independent `DocSet::load`/
-/// `flush` and a second summary write) as two fully separate passes —
-/// measured `writes=2` in M-S7. `update_task.rs` now calls this instead
-/// whenever both change in the same request: one `DocSet::load`, the
-/// link-diff mutation ([`mutate_requirement_link_diff`]) and the dev_stage
-/// propagation ([`propagate_dev_stage_within_doc_set`]) applied to that
-/// *same* in-memory snapshot in sequence (mutate first, so a stable_id
-/// added by this same call already carries `task_id` in its `task_ids` by
-/// the time propagation reads it), one `flush`, and — only if either step
-/// actually changed something — exactly one summary write.
+/// Status and typed links of one task; `Ok(None)` when it does not exist.
+pub(crate) fn read_linked_task(tasks_dir: &Path, task_id: &str) -> Result<Option<LinkedTask>> {
+    let Some(task_dir) = find_task_dir_by_id(tasks_dir, task_id)? else {
+        return Ok(None);
+    };
+    Ok(crate::storage::tasks::task_status_and_links(&task_dir)?
+        .map(|(status, task_links)| LinkedTask { status, task_links }))
+}
+
+/// The one path that writes a task's requirement links
+/// (`handoff_update_task(requirement_ids=...)` on create and update, and
+/// `handoff_trace_update`'s `link`/`unlink` ops): one `DocSet` load, the
+/// link diff ([`mutate_requirement_link_diff`]) applied to the documents, the
+/// dev_stage recompute on that same snapshot, one `flush`, then one write of
+/// the task's `task_links` and at most one summary write (t370.10, "1
+/// request, 1 file, at most once").
 ///
-/// `retained_requirement_stable_ids` is the caller-computed set of
-/// `"implements"`-role requirement stable_ids this task stays linked to
-/// across the update (present in both the old and new `requirement_ids`,
-/// already reflecting any `requirement_roles` change applied via
-/// `apply_requirement_role_changes` before this call, and already excluding
-/// `role == "executes"` links) — combined here with `to_add`'s own
-/// (explicit-or-inferred) roles to form the complete propagation set,
-/// matching exactly what two separate calls to `apply_requirement_links` +
-/// `propagate_dev_stage_for_task` would have covered between them. Removed
-/// stable_ids are never propagated, in either the old two-call path or
-/// this one — a task that just unlinked from a requirement no longer
-/// affects that requirement's dev_stage.
+/// The documents are written before the task file on purpose: callers compute
+/// their diff from `task_links`, so after a failed document write the same
+/// call yields the same diff again and repairs both sides.
+///
+/// `roles` maps a stable_id in `to_add` to an explicit `"implements"` |
+/// `"executes"` role (t360.7, wiki/220 §2.5); without an entry the role is
+/// inferred from the SubItem's effective-layer side (right -> `"executes"`,
+/// otherwise `"implements"`). A removed link carries no role. `role_changes`
+/// are new roles for links the task keeps.
+///
+/// Every requirement whose link or role this call touches is recomputed
+/// (FR-V0512-001). `also_recompute` names the others the caller's change
+/// affects: when the call also changes the task's status, the links it keeps.
+///
+/// Whole-corpus stable_id resolution (`own_doc_id: None` in
+/// [`mutate_requirement_link_diff`]).
 pub(crate) fn apply_requirement_diff_and_propagate(
     handoff: &Path,
     task_id: &str,
     to_add: &[String],
     to_remove: &[String],
     roles: &HashMap<String, String>,
-    retained_requirement_stable_ids: &[String],
+    role_changes: &[(String, String)],
+    also_recompute: &[String],
 ) -> Result<Vec<String>> {
+    if to_add.is_empty()
+        && to_remove.is_empty()
+        && role_changes.is_empty()
+        && also_recompute.is_empty()
+    {
+        return Ok(Vec::new());
+    }
     let tasks_dir = handoff.join("tasks");
 
-    let (doc_set, (outcome, to_add_roles, dev_stage_changed)) =
+    // P-M7 (wiki/240 §4, NFR-007): retries the whole
+    // load-resolve-mutate-flush cycle against a freshly reloaded `DocSet` if
+    // `flush()` detects another process wrote one of these documents in
+    // between (wiki/240 §3 C9).
+    let (doc_set, (outcome, to_add_roles, mut warnings, dev_stage_changed)) =
         crate::storage::docs::load_mutate_flush_with_retry(handoff, |doc_set| {
             let outcome =
                 mutate_requirement_link_diff(handoff, doc_set, None, task_id, to_add, to_remove)?;
             let to_add_roles =
                 compute_add_roles(&outcome.resolved_add, &outcome.add_categories, roles);
+            let mut warnings = outcome.warnings.clone();
 
-            let mut propagate_ids: Vec<String> = retained_requirement_stable_ids.to_vec();
-            propagate_ids.extend(
-                outcome
-                    .resolved_add
-                    .iter()
-                    .zip(to_add_roles.iter())
-                    .filter(|(_, role)| role.as_str() != "executes")
-                    .map(|(r, _)| r.stable_id.clone()),
-            );
+            // The task file is not written yet, so the derivation is given
+            // this task's links as they are going to be.
+            let mut tasks = HashMap::new();
+            if let Some(mut task) = read_linked_task(&tasks_dir, task_id)? {
+                link_changes_for_outcome(&outcome, &to_add_roles, role_changes)
+                    .apply(&mut task.task_links);
+                tasks.insert(task_id.to_string(), Some(task));
+            }
 
-            let dev_stage_changed =
-                propagate_dev_stage_within_doc_set(doc_set, &tasks_dir, &propagate_ids)?;
+            let affected: Vec<String> = outcome
+                .resolved_add
+                .iter()
+                .chain(outcome.resolved_remove.iter())
+                .map(|r| r.stable_id.clone())
+                .chain(role_changes.iter().map(|(id, _)| id.clone()))
+                .chain(also_recompute.iter().cloned())
+                .collect();
+            let dev_stage_changed = recompute_dev_stages_in_doc_set(
+                doc_set,
+                &tasks_dir,
+                &affected,
+                tasks,
+                &mut warnings,
+            )?;
 
-            Ok((outcome, to_add_roles, dev_stage_changed))
+            Ok((outcome, to_add_roles, warnings, dev_stage_changed))
         })?;
 
-    let has_add_or_remove = !outcome.resolved_add.is_empty() || !outcome.resolved_remove.is_empty();
-    let warnings = apply_reverse_links_for_outcome(handoff, task_id, &outcome, &to_add_roles)?;
+    let changes = link_changes_for_outcome(&outcome, &to_add_roles, role_changes);
+    if !apply_requirement_reverse_links(handoff, task_id, &changes)? {
+        // `task_id` is the caller's own task (already resolved by
+        // update_task before calling this function), so this should never
+        // happen — surfaced as a warning rather than silently dropped in
+        // case of a race with a concurrent task deletion.
+        warnings.push(format!(
+            "Could not resolve task id {task_id} while updating reverse requirement links"
+        ));
+    }
 
+    let has_add_or_remove = !outcome.resolved_add.is_empty() || !outcome.resolved_remove.is_empty();
     if has_add_or_remove || dev_stage_changed {
         write_requirements_summary(handoff, doc_set.docs())?;
     }
 
     Ok(warnings)
-}
-
-/// Reads the current status of a task by its id. Returns the status string
-/// (e.g. "done", "in_progress").
-///
-/// t360.20.24 (perf_budget JA regression follow-up): uses
-/// `tasks::task_status_only` rather than `read_task` — this call's only
-/// output is the status string, which is already encoded in the task's
-/// filename (`_task.<status>.json`), so the full `TaskData` file
-/// read+parse `read_task` pays (including the slow `#[serde(flatten)]`
-/// extra catch-all path) is pure waste here. Called once per distinct
-/// co-linked task id per `propagate_dev_stage_for_task` invocation
-/// (memoized by `status_cache` in the caller) — see that function's own
-/// dev-report note for the measured before/after.
-fn task_status_from_dir(tasks_dir: &Path, task_id: &str) -> Result<String> {
-    let task_dir = find_task_dir_by_id(tasks_dir, task_id)?
-        .ok_or_else(|| anyhow::anyhow!("Task not found: {task_id}"))?;
-    crate::storage::tasks::task_status_only(&task_dir)?
-        .ok_or_else(|| anyhow::anyhow!("Task file not found: {task_id}"))
 }
 
 /// Outcome of one [`rebuild_item_task_ids_full`] call.
@@ -9624,17 +9512,17 @@ mod propagate_dev_stage_tests {
     }
 
     fn make_task(handoff: &std::path::Path, id: &str, status: &str, req_links: &[&str]) {
+        make_task_with_links(handoff, id, status, task_links_for(req_links));
+    }
+
+    fn make_task_with_links(
+        handoff: &std::path::Path,
+        id: &str,
+        status: &str,
+        task_links: Vec<TaskLink>,
+    ) {
         let task_dir = handoff.join("tasks").join(id);
         std::fs::create_dir_all(&task_dir).unwrap();
-        let task_links: Vec<TaskLink> = req_links
-            .iter()
-            .map(|stable_id| TaskLink {
-                target: "doc-1".to_string(),
-                link_type: "requirement".to_string(),
-                label: Some(stable_id.to_string()),
-                ..Default::default()
-            })
-            .collect();
         let data = TaskData {
             id: id.to_string(),
             title: format!("Task {id}"),
@@ -9836,7 +9724,7 @@ mod propagate_dev_stage_tests {
     }
 
     #[test]
-    fn multi_task_min_strategy_one_todo() {
+    fn done_and_todo_implements_tasks_are_in_progress() {
         let tmp = tempfile::tempdir().unwrap();
         let handoff = setup_handoff(tmp.path());
 
@@ -9857,8 +9745,75 @@ mod propagate_dev_stage_tests {
 
         assert_eq!(
             read_sub_item_dev_stage(&handoff, 0),
-            Some("not_started".to_string()),
-            "min of done + todo = not_started"
+            Some("in_progress".to_string()),
+            "done + todo = in_progress"
+        );
+    }
+
+    /// FR-V0512-003 AC1 (S4): the role is looked up on each co-linked task,
+    /// not only on the task whose change triggered the recompute.
+    #[test]
+    fn co_linked_executes_task_is_not_counted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let handoff = setup_handoff(tmp.path());
+
+        make_task(&handoff, "t1", "done", &["REQ-1"]);
+        make_task_with_links(
+            &handoff,
+            "t2",
+            "todo",
+            vec![task_link_with_role("REQ-1", "executes")],
+        );
+        make_doc_with_sub_items(
+            &handoff,
+            vec![SubItem {
+                index: 0,
+                description: "req 1".to_string(),
+                stable_id: Some("REQ-1".to_string()),
+                task_ids: vec!["t1".to_string(), "t2".to_string()],
+                ..Default::default()
+            }],
+        );
+
+        propagate_dev_stage_for_task(&handoff, &task_links_for(&["REQ-1"])).unwrap();
+
+        assert_eq!(
+            read_sub_item_dev_stage(&handoff, 0),
+            Some("implemented".to_string())
+        );
+    }
+
+    #[test]
+    fn unreadable_co_linked_task_leaves_the_value_and_warns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let handoff = setup_handoff(tmp.path());
+
+        make_task(&handoff, "t1", "done", &["REQ-1"]);
+        let broken = handoff.join("tasks").join("t2");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join("_task.todo.json"), "{ not json").unwrap();
+        make_doc_with_sub_items(
+            &handoff,
+            vec![SubItem {
+                index: 0,
+                description: "req 1".to_string(),
+                stable_id: Some("REQ-1".to_string()),
+                task_ids: vec!["t1".to_string(), "t2".to_string()],
+                dev_stage: Some("in_progress".to_string()),
+                ..Default::default()
+            }],
+        );
+
+        let out = propagate_dev_stage_for_task(&handoff, &task_links_for(&["REQ-1"])).unwrap();
+
+        assert_eq!(
+            read_sub_item_dev_stage(&handoff, 0),
+            Some("in_progress".to_string())
+        );
+        assert!(
+            out.warnings.iter().any(|w| w.contains("REQ-1")),
+            "warnings={:?}",
+            out.warnings
         );
     }
 
@@ -10002,7 +9957,7 @@ mod propagate_dev_stage_tests {
         assert_eq!(
             read_sub_item_dev_stage(&handoff, 0),
             Some("in_progress".to_string()),
-            "min of done + in_progress = in_progress"
+            "done + in_progress is in_progress"
         );
     }
 
@@ -10234,13 +10189,20 @@ mod freeform_sub_item_resolution_tests {
             }],
         );
         make_task(&handoff, "t1", "done");
-
         let task_links = vec![TaskLink {
             target: "doc-1".to_string(),
             link_type: "requirement".to_string(),
             label: Some("FREEFORM-1".to_string()),
             ..Default::default()
         }];
+        // The derivation reads each listed task's own link to the item.
+        let task_dir = handoff.join("tasks").join("t1");
+        let (mut data, status) = crate::storage::tasks::read_task(&task_dir)
+            .unwrap()
+            .unwrap();
+        data.task_links = task_links.clone();
+        write_task(&task_dir, &status, &data).unwrap();
+
         propagate_dev_stage_for_task(&handoff, &task_links).unwrap();
 
         let sub = read_freeform_sub_item(&handoff);

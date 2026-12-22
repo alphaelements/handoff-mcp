@@ -2593,8 +2593,15 @@ fn apply_link_ops(
         }
     }
     for (task_id, (to_add, to_remove, roles)) in &by_task {
-        let w =
-            apply_requirement_diff_and_propagate(handoff, task_id, to_add, to_remove, roles, &[])?;
+        let w = apply_requirement_diff_and_propagate(
+            handoff,
+            task_id,
+            to_add,
+            to_remove,
+            roles,
+            &[],
+            &[],
+        )?;
         warnings.extend(w);
     }
     for p in plans {

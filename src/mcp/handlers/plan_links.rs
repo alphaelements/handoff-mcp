@@ -1,7 +1,8 @@
 //! Task -> plan-document `SubItem` lookups shared by two cascades:
 //!
 //! - SPEC-SI-008: `handoff_update_task` reports `plan_update_needed` when a
-//!   task moving to `done` is linked to a plan `SubItem`.
+//!   task moving to `done` is linked to a plan `SubItem` whose derived
+//!   `dev_stage` ([`crate::trace::dev_stage`]) is `implemented`.
 //! - SPEC-SI-009: `handoff_auto_schedule` takes a plan `SubItem`'s `order`
 //!   as the execution order of the tasks linked to it.
 //!
@@ -18,14 +19,12 @@ use serde_json::{json, Value};
 use crate::storage::docs::model::{DocMetadata, UNSET_DEV_STAGE};
 use crate::storage::docs::DocSet;
 use crate::storage::tasks::TaskLink;
+use crate::trace::dev_stage::{derive_dev_stage, LinkedTask, IMPLEMENTED};
 
-use super::docs::resolve_stable_ids_from;
+use super::docs::{read_linked_task, resolve_stable_ids_from};
 
 /// `doc_type` of an implementation-plan document.
 pub(crate) const PLAN_DOC_TYPE: &str = "plan";
-
-/// The `dev_stage` a finished task suggests for its plan `SubItem`.
-const SUGGESTED_DEV_STAGE_ON_DONE: &str = "implemented";
 
 /// The `dev_stage` a `SubItem` is treated as having when none is recorded
 /// (matches dev_stage propagation's own default).
@@ -37,6 +36,8 @@ pub(crate) struct PlanSubItem {
     pub(crate) doc_id: String,
     pub(crate) stable_id: String,
     pub(crate) dev_stage: Option<String>,
+    /// The tasks the item records as linked to it.
+    pub(crate) task_ids: Vec<String>,
     /// The item's `- order: <n>` key; with only per-parent keys
     /// (`- order@<parent>: <n>`) the smallest of them.
     pub(crate) order: Option<u32>,
@@ -86,6 +87,7 @@ pub(crate) fn resolve_plan_sub_items(
                 doc_id: r.doc_id,
                 stable_id: r.stable_id,
                 dev_stage: sub.dev_stage.clone(),
+                task_ids: sub.task_ids.clone(),
                 order: sub.plan_order(),
             })
         })
@@ -93,25 +95,40 @@ pub(crate) fn resolve_plan_sub_items(
 }
 
 /// SPEC-SI-008: the `plan_update_needed` entries for a task that just moved
-/// to `done` — one per plan `SubItem` it links to. Empty (and no document is
-/// loaded) when the task has no requirement link.
+/// to `done` — one per plan `SubItem` it links to whose `dev_stage`, derived
+/// from all its implementing tasks, is `implemented`, so a suggestion never
+/// contradicts the derived value. Empty (and no document is loaded) when the
+/// task has no requirement link.
 pub(crate) fn plan_update_needed(handoff_dir: &Path, links: &[TaskLink]) -> Result<Vec<Value>> {
     let stable_ids = linked_stable_ids(links, false);
     if stable_ids.is_empty() {
         return Ok(Vec::new());
     }
     let doc_set = DocSet::load(handoff_dir).context("Failed to load documents")?;
-    Ok(resolve_plan_sub_items(doc_set.docs(), &stable_ids)
-        .into_iter()
-        .map(|item| {
-            json!({
-                "doc_id": item.doc_id,
-                "stable_id": item.stable_id,
-                "current_dev_stage": item.dev_stage.as_deref().unwrap_or(DEFAULT_DEV_STAGE),
-                "suggested_dev_stage": SUGGESTED_DEV_STAGE_ON_DONE,
-            })
-        })
-        .collect())
+    let tasks_dir = handoff_dir.join("tasks");
+    let mut tasks: HashMap<String, Option<LinkedTask>> = HashMap::new();
+    let mut needed = Vec::new();
+    for item in resolve_plan_sub_items(doc_set.docs(), &stable_ids) {
+        for task_id in &item.task_ids {
+            if !tasks.contains_key(task_id) {
+                tasks.insert(task_id.clone(), read_linked_task(&tasks_dir, task_id)?);
+            }
+        }
+        let linked = item
+            .task_ids
+            .iter()
+            .filter_map(|id| tasks.get(id).and_then(Option::as_ref));
+        if derive_dev_stage(&item.stable_id, linked) != Some(IMPLEMENTED) {
+            continue;
+        }
+        needed.push(json!({
+            "doc_id": item.doc_id,
+            "stable_id": item.stable_id,
+            "current_dev_stage": item.dev_stage.as_deref().unwrap_or(DEFAULT_DEV_STAGE),
+            "suggested_dev_stage": IMPLEMENTED,
+        }));
+    }
+    Ok(needed)
 }
 
 /// Result of [`plan_orders`]: the orders found plus anything that kept the
@@ -249,6 +266,7 @@ mod tests {
                 doc_id: "d-plan".to_string(),
                 stable_id: "P-1".to_string(),
                 dev_stage: Some("in_progress".to_string()),
+                task_ids: Vec::new(),
                 order: Some(4),
             }]
         );

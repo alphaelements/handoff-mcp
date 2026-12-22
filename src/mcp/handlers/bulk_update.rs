@@ -2,15 +2,17 @@ use anyhow::Result;
 use chrono::Utc;
 use serde_json::{json, Value};
 
+use super::docs::{recompute_requirement_dev_stages, status_dependent_requirement_ids};
 use super::milestones::{
     frozen_assignment_warning, requested_task_milestone, unknown_milestone_warnings,
 };
 use super::update_task::{
-    done_guard_blocker_message, done_task_overwrite_warnings, load_done_guard_block_check,
+    done_guard_blocker_message, done_guard_findings, done_task_overwrite_warnings,
     log_direct_actual_hours_change, non_empty, resolve_done_guard,
 };
 use super::HandlerContext;
 use crate::storage::config::read_config;
+use crate::storage::docs::DocSet;
 use crate::storage::tasks::*;
 
 /// Keys of one `updates[]` entry that `apply_single_update` actually applies
@@ -82,6 +84,21 @@ fn unsupported_fields(update: &Value) -> Vec<String> {
     fields
 }
 
+/// One bulk call: the settings every update shares, and the requirement-side
+/// state accumulated over them so the documents are read and written once
+/// however many tasks it updates.
+struct BulkCall<'a> {
+    handoff_dir: &'a std::path::Path,
+    require_estimate_hours: bool,
+    agent_id: Option<&'a str>,
+    done_guard: &'a str,
+    force: bool,
+    /// Loaded by the first done-guard check, reused by the recompute.
+    doc_set: Option<DocSet>,
+    /// Requirements whose `dev_stage` the committed status changes affect.
+    affected: Vec<String>,
+}
+
 pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let handoff = &ctx.handoff_dir;
 
@@ -106,6 +123,15 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let mut applied: u32 = 0;
     let mut errors: Vec<Value> = Vec::new();
     let mut warnings: Vec<Value> = Vec::new();
+    let mut call = BulkCall {
+        handoff_dir: handoff,
+        require_estimate_hours,
+        agent_id: ctx.agent_id.as_deref(),
+        done_guard: &done_guard,
+        force,
+        doc_set: None,
+        affected: Vec::new(),
+    };
 
     for update in updates {
         let task_id = match resolve_update_task_id(update) {
@@ -137,15 +163,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
 
         // A rejected update is reported per task and the rest still land: that is
         // this tool's established `applied` + `errors[]` contract.
-        match apply_single_update(
-            handoff,
-            task_id,
-            update,
-            require_estimate_hours,
-            ctx.agent_id.as_deref(),
-            &done_guard,
-            force,
-        ) {
+        match apply_single_update(&mut call, task_id, update) {
             Ok(warning) => {
                 applied += 1;
                 if let Some(warning) = warning {
@@ -156,13 +174,25 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         }
     }
 
+    // FR-V0512-002: one recompute after every task write, so tasks sharing a
+    // requirement are judged in their final statuses. The writes have landed,
+    // so a failure here is a warning rather than a failed call.
+    let propagation = recompute_requirement_dev_stages(handoff, call.doc_set, &call.affected)
+        .map(|p| p.warnings)
+        .unwrap_or_else(|e| vec![format!("Warning: dev_stage propagation failed: {e:#}")]);
+    warnings.extend(
+        propagation
+            .into_iter()
+            .map(|warning| json!({"task_id": null, "warning": warning})),
+    );
+
     let mut result = json!({
         "applied": applied,
         "errors": errors,
     });
     // Present only when a `warn`-mode guard, an actual_hours log failure, a
-    // frozen-milestone assignment, an undefined milestone name or a notes
-    // overwrite of a finished task produced one, so the response shape for
+    // frozen-milestone assignment, an undefined milestone name, a notes
+    // overwrite of a finished task or a dev_stage recompute produced one, so the response shape for
     // every other call is unchanged.
     if !warnings.is_empty() {
         result["warnings"] = Value::Array(warnings);
@@ -172,14 +202,18 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
 }
 
 fn apply_single_update(
-    handoff_dir: &std::path::Path,
+    call: &mut BulkCall<'_>,
     task_id: &str,
     update: &Value,
-    require_estimate_hours: bool,
-    agent_id: Option<&str>,
-    done_guard: &str,
-    force: bool,
 ) -> Result<Option<String>> {
+    let BulkCall {
+        handoff_dir,
+        require_estimate_hours,
+        agent_id,
+        done_guard,
+        force,
+        ..
+    } = *call;
     let tasks_dir = &handoff_dir.join("tasks");
     let task_dir = find_task_dir_by_id(tasks_dir, task_id)?
         .ok_or_else(|| anyhow::anyhow!("{}", suggest_task_id(tasks_dir, task_id)))?;
@@ -280,9 +314,17 @@ fn apply_single_update(
     let mut guard_warning = None;
     let transitioning_to_guarded_status =
         (new_status == "review" || new_status == "done") && new_status != current_status;
-    if transitioning_to_guarded_status && done_guard != "off" && !(done_guard == "block" && force) {
-        if let Some((_, findings)) =
-            load_done_guard_block_check(handoff_dir, task_id, &data.task_links, None)?
+    if transitioning_to_guarded_status
+        && done_guard != "off"
+        && !(done_guard == "block" && force)
+        && data.task_links.iter().any(|l| l.link_type == "requirement")
+    {
+        let doc_set = match &mut call.doc_set {
+            Some(doc_set) => doc_set,
+            empty => empty.insert(DocSet::load(handoff_dir)?),
+        };
+        if let Some(findings) =
+            done_guard_findings(handoff_dir, doc_set.docs(), task_id, &data.task_links)?
         {
             if let Some(blocker_msg) = done_guard_blocker_message(task_id, &findings) {
                 if done_guard == "block" {
@@ -341,6 +383,10 @@ fn apply_single_update(
     // t374/t375: write-then-remove, never remove-then-write — see
     // `write_task_transition`'s doc comment (src/storage/tasks.rs).
     write_task_transition(&task_dir, &current_status, new_status, &data)?;
+    if new_status != current_status {
+        call.affected
+            .extend(status_dependent_requirement_ids(&data.task_links));
+    }
 
     // FR-502: record the committed transition. Best-effort — the write has
     // landed, so a log failure must not turn this update into an error.
@@ -385,6 +431,10 @@ fn apply_single_update(
 mod tests {
     use super::*;
     use crate::mcp::handlers::HandlerContext;
+    use crate::storage::docs::{
+        doc_set_io_counts, read_doc, write_doc, DocMetadata, SubItem, Verification,
+        VerificationItem,
+    };
     use std::collections::HashMap;
 
     fn ctx(handoff_dir: std::path::PathBuf) -> HandlerContext {
@@ -663,5 +713,133 @@ mod tests {
         reader.join().unwrap();
 
         assert!(read_task(&task_dir).unwrap().is_some());
+    }
+
+    /// A todo task linked (role `implements`) to each of `requirements`.
+    fn make_linked_task(handoff_dir: &std::path::Path, id: &str, requirements: &[&str]) {
+        let task_dir = handoff_dir.join("tasks").join(format!("{id}-test"));
+        make_todo_task(&task_dir, id);
+        let (mut data, status) = read_task(&task_dir).unwrap().unwrap();
+        data.task_links = requirements
+            .iter()
+            .map(|r| TaskLink {
+                target: "doc-1".to_string(),
+                link_type: "requirement".to_string(),
+                label: Some(r.to_string()),
+                ..Default::default()
+            })
+            .collect();
+        write_task(&task_dir, &status, &data).unwrap();
+    }
+
+    fn make_requirement_doc(handoff_dir: &std::path::Path, items: &[(&str, &[&str])]) {
+        let mut doc = DocMetadata::new(
+            "doc-1".to_string(),
+            "reqs".to_string(),
+            "Reqs".to_string(),
+            "spec".to_string(),
+            Utc::now().to_rfc3339(),
+        );
+        doc.verification = Some(Verification {
+            status: "pending".to_string(),
+            created_at: Utc::now().to_rfc3339(),
+            updated_at: Utc::now().to_rfc3339(),
+            items: vec![VerificationItem {
+                fragment_seq: Some(1),
+                heading: "Section".to_string(),
+                status: "pending".to_string(),
+                impl_refs: Vec::new(),
+                test_refs: Vec::new(),
+                reviewer: None,
+                verified_at: None,
+                notes: String::new(),
+                content_hash_at_verify: None,
+                category: "section".to_string(),
+                sub_items: items
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (id, task_ids))| SubItem {
+                        index,
+                        stable_id: Some(id.to_string()),
+                        task_ids: task_ids.iter().map(|t| t.to_string()).collect(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                label: None,
+            }],
+        });
+        std::fs::create_dir_all(handoff_dir.join("docs")).unwrap();
+        write_doc(handoff_dir, &doc).unwrap();
+    }
+
+    fn dev_stages(handoff_dir: &std::path::Path) -> Vec<Option<String>> {
+        let doc = read_doc(handoff_dir, "reqs").unwrap().unwrap();
+        doc.verification.unwrap().items[0]
+            .sub_items
+            .iter()
+            .map(|s| s.dev_stage.clone())
+            .collect()
+    }
+
+    fn finish_both(done_guard: &str) {
+        let tmp = tempfile::tempdir().unwrap();
+        let handoff_dir = tmp.path().join(".handoff");
+        make_linked_task(&handoff_dir, "t1", &["REQ-1"]);
+        make_linked_task(&handoff_dir, "t2", &["REQ-1", "REQ-2"]);
+        make_requirement_doc(
+            &handoff_dir,
+            &[("REQ-1", &["t1", "t2"]), ("REQ-2", &["t2"])],
+        );
+        std::fs::write(
+            handoff_dir.join("config.toml"),
+            format!("[trace]\ndone_guard = \"{done_guard}\"\n"),
+        )
+        .unwrap();
+        let before = doc_set_io_counts::of(&handoff_dir);
+
+        handle(
+            &ctx(handoff_dir.clone()),
+            &json!({"updates": [
+                {"task_id": "t1", "status": "done"},
+                {"task_id": "t2", "status": "done"},
+            ]}),
+        )
+        .unwrap();
+
+        let after = doc_set_io_counts::of(&handoff_dir);
+        assert_eq!(
+            dev_stages(&handoff_dir),
+            vec![Some("implemented".to_string()); 2]
+        );
+        assert_eq!(after.loads - before.loads, 1, "one DocSet load per call");
+        assert_eq!(after.writing_flushes - before.writing_flushes, 1);
+    }
+
+    #[test]
+    fn bulk_update_propagates_with_one_doc_set_read_and_write() {
+        finish_both("off");
+    }
+
+    /// The done guard's `DocSet` is the one propagation reuses.
+    #[test]
+    fn bulk_update_shares_the_done_guard_doc_set_with_propagation() {
+        finish_both("warn");
+    }
+
+    #[test]
+    fn bulk_update_without_a_status_change_loads_no_documents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let handoff_dir = tmp.path().join(".handoff");
+        make_linked_task(&handoff_dir, "t1", &["REQ-1"]);
+        make_requirement_doc(&handoff_dir, &[("REQ-1", &["t1"])]);
+        let before = doc_set_io_counts::of(&handoff_dir);
+
+        handle(
+            &ctx(handoff_dir.clone()),
+            &json!({"updates": [{"task_id": "t1", "priority": "low", "status": "todo"}]}),
+        )
+        .unwrap();
+
+        assert_eq!(doc_set_io_counts::of(&handoff_dir), before);
     }
 }

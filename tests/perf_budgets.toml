@@ -229,7 +229,7 @@ ms = 50
 # (`load_done_guard_block_check`, `src/mcp/handlers/update_task.rs`) loads
 # its own `DocSet` *before* the status write (§3.4: "block は...タスクの RMW
 # の前に DocSet を1回読み込み"), then hands it to
-# `propagate_dev_stage_for_task_from` so propagation reuses it rather than
+# `recompute_requirement_dev_stages` so propagation reuses it rather than
 # loading a second one — one `DocSet::load` total, same as `warn` mode's one
 # (post-write) load.
 
@@ -565,7 +565,7 @@ ms = 100
 # (`src/mcp/handlers/docs.rs`) legitimately touches more than that on every
 # call: (1) `hot_req_task`'s requirement links deliberately span two docs
 # (`FixtureMeta::hot_req_task`'s doc comment — docs 0/1), so both get
-# read/written, and (2) its min-of-linked-tasks dev_stage computation reads
+# read/written, and (2) its linked-tasks dev_stage computation reads
 # every *co-linked* task's own status file too
 # (`FixtureMeta::hot_colinked_tasks`), not just `hot_req_task`'s. Fixed
 # `io_budget_bytes` to sum bytes for every doc in `hot_req_doc_slugs` and

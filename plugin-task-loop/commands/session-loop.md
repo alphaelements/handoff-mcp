@@ -942,7 +942,9 @@ The `handoff_update_task` response for a task moving to `done` may end with a
 returns it as `plan_updates` in `closer_report`; when the manager closes a task itself
 (`express` / `passed: false` recovery / closer warning), parse the response and apply each entry
 the same way (`handoff_doc_verify(doc_id, action="set_dev_stage", sub_item_id=<stable_id>,
-dev_stage=<suggested_dev_stage>)`). Remember whether any response carried
+dev_stage=<suggested_dev_stage>)`), skipping any whose `current_dev_stage` is already at or
+beyond the suggestion. The server derives `dev_stage` from the implementing tasks, and the line
+names only items whose implementing tasks are all finished; write no stage for any other item. Remember whether any response carried
 `schedule_stale: true` (or the closer reported `schedule_stale`) for Step 7. Absent lines →
 nothing to do.
 

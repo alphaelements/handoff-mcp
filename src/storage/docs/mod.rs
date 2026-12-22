@@ -69,6 +69,8 @@ use std::sync::{Mutex, OnceLock};
 
 use anyhow::{bail, Context, Result};
 
+#[cfg(test)]
+pub(crate) use docset::io_counts as doc_set_io_counts;
 pub use docset::{load_mutate_flush_with_retry, DocSet, DocSetConflict};
 pub use model::{
     CodeRef, DocMetadata, DocRelation, DocSource, SectionIndex, SubItem, Verification,

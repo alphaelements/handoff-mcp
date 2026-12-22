@@ -31,17 +31,31 @@ from another. A requirement can be `approved` while still `failing`, or
 
 ### 1.1 `dev_stage`
 
-When a task's status changes through `handoff_update_task`, each item it
-links with role `implements` gets a new `dev_stage`: the minimum over all
-tasks linked to that item, where `todo`/`blocked` imply `not_started`,
-`in_progress` implies `in_progress`, and `review`/`done` imply
-`implemented`. `skipped` tasks are ignored.
+`dev_stage` is derived from the tasks that link the item with role
+`implements` (a link without a role counts as `implements`). `skipped` tasks
+are not counted.
+
+| counting tasks | `dev_stage` |
+|---|---|
+| all `done` / `review` | `implemented` |
+| all `todo` / `blocked` | `not_started` |
+| anything else (including a mix of finished and unstarted) | `in_progress` |
+| none | unchanged |
+
+It is recomputed, in both directions, whenever a link or a role changes
+(`handoff_update_task` `requirement_ids` / `requirement_roles`,
+`handoff_trace_update` `link` / `unlink`, `handoff_trace_tasks`) and whenever
+a task's status changes (`handoff_update_task`, `handoff_bulk_update_tasks`,
+`handoff_claim_task`, `handoff_release_task`, `handoff_reclaim_task`). A
+`set` op that gives `dev_stage` in the same `handoff_trace_update` call as a
+link change wins. An expired claim lease being reverted, and task files edited
+outside handoff-mcp, do not recompute it until the next such change.
 
 - `tested` and `verified` are manual-only. Set them with
   `handoff_trace_update` `{"op":"set","item":"REQ-003","dev_stage":"tested"}`.
   Once an item is at `tested` or `verified`, task propagation never moves it.
-- Links with role `executes` never move `dev_stage`. Verification-layer items
-  (right side) never receive a propagated `dev_stage`.
+- Tasks linked with role `executes` are never counted. Verification-layer
+  items (right side) never receive a derived `dev_stage`.
 - `dev_stage` feeds `handoff_trace_next` (`create_task` targets
   `not_started` items; `rerun` targets verifiers of items at `implemented` or
   later) and the `dev_stage` filter of `handoff_trace_tasks`.

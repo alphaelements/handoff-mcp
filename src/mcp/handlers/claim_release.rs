@@ -14,7 +14,7 @@ use chrono::Utc;
 use serde_json::Value;
 
 use super::HandlerContext;
-use crate::storage::tasks::UNKNOWN_IDENTITY;
+use crate::storage::tasks::{TaskLink, UNKNOWN_IDENTITY};
 
 /// Default lease TTL (seconds) applied when `lease_ttl` is omitted: 30 minutes.
 const DEFAULT_LEASE_TTL_SECONDS: u64 = 1800;
@@ -52,7 +52,7 @@ pub fn handle_claim(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
 
     let task_dir = crate::storage::tasks::find_task_dir(&tasks_dir, task_id)?;
 
-    let data = crate::storage::tasks::claim_task(
+    let (data, status_changed) = crate::storage::tasks::claim_task(
         &task_dir,
         agent_id,
         session_id,
@@ -73,6 +73,12 @@ pub fn handle_claim(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let mut response = serde_json::to_value(&data)?;
     if !warnings.is_empty() {
         response["warnings"] = serde_json::to_value(&warnings)?;
+    }
+    if status_changed {
+        let dev_stage_warnings = propagate_dev_stage(&ctx.handoff_dir, &data.task_links);
+        if !dev_stage_warnings.is_empty() {
+            response["dev_stage_warnings"] = serde_json::to_value(&dev_stage_warnings)?;
+        }
     }
 
     serde_json::to_string_pretty(&response).map_err(Into::into)
@@ -101,11 +107,17 @@ pub fn handle_release(ctx: &HandlerContext, arguments: &Value) -> Result<String>
 
     let task_dir = crate::storage::tasks::find_task_dir(&tasks_dir, task_id)?;
 
-    crate::storage::tasks::release_task(&task_dir, agent_id, revert_status, &ctx.handoff_dir)?;
+    let (data, status_changed) =
+        crate::storage::tasks::release_task(&task_dir, agent_id, revert_status, &ctx.handoff_dir)?;
 
     let mut msg = format!("Task {task_id} released successfully.");
     if let Some(r) = reason {
         msg.push_str(&format!(" Reason: {r}"));
+    }
+    if status_changed {
+        for warning in propagate_dev_stage(&ctx.handoff_dir, &data.task_links) {
+            msg.push_str(&format!("\n{warning}"));
+        }
     }
     Ok(msg)
 }
@@ -133,7 +145,8 @@ pub fn handle_reclaim(ctx: &HandlerContext, arguments: &Value) -> Result<String>
     fs2::FileExt::lock_exclusive(&lock_file)
         .with_context(|| format!("Failed to acquire flock on {}", task_dir.display()))?;
 
-    let result = (|| -> Result<Option<String>> {
+    // The previous owner, and the task's links when its status changed.
+    let result = (|| -> Result<(String, Option<Vec<TaskLink>>)> {
         let (mut data, status) = crate::storage::tasks::read_task(&task_dir)?
             .ok_or_else(|| anyhow::anyhow!("Task not found in {}", task_dir.display()))?;
 
@@ -150,12 +163,13 @@ pub fn handle_reclaim(ctx: &HandlerContext, arguments: &Value) -> Result<String>
         }
         crate::storage::tasks::write_task(&task_dir, "todo", &data)?;
 
-        Ok(Some(previous_owner))
+        let changed_links = (status != "todo").then_some(data.task_links);
+        Ok((previous_owner, changed_links))
     })();
 
     let _ = fs2::FileExt::unlock(&lock_file);
 
-    let previous_owner = result?;
+    let (previous_owner, changed_links) = result?;
 
     // Mirror of the update in claim_task/release_task (storage::tasks): a
     // forced reclaim also ends the previous owner's claim, so their
@@ -164,9 +178,7 @@ pub fn handle_reclaim(ctx: &HandlerContext, arguments: &Value) -> Result<String>
     // holds after being reclaimed out from under it. Best-effort, same as
     // the event log below: the task's own lock (already cleared above) is
     // the source of truth for ownership, not this bookkeeping.
-    if let Some(ref owner) = previous_owner {
-        let _ = crate::storage::agents::remove_claimed_task(&ctx.handoff_dir, owner, task_id);
-    }
+    let _ = crate::storage::agents::remove_claimed_task(&ctx.handoff_dir, &previous_owner, task_id);
 
     let detail = match reason {
         Some(r) => format!("reason: {r}"),
@@ -184,14 +196,26 @@ pub fn handle_reclaim(ctx: &HandlerContext, arguments: &Value) -> Result<String>
         },
     );
 
-    let mut msg = format!(
-        "Task {task_id} reclaimed successfully (previous owner: {}).",
-        previous_owner.unwrap_or_default()
-    );
+    let mut msg =
+        format!("Task {task_id} reclaimed successfully (previous owner: {previous_owner}).");
     if let Some(r) = reason {
         msg.push_str(&format!(" Reason: {r}"));
     }
+    if let Some(task_links) = changed_links {
+        for warning in propagate_dev_stage(&ctx.handoff_dir, &task_links) {
+            msg.push_str(&format!("\n{warning}"));
+        }
+    }
     Ok(msg)
+}
+
+/// FR-V0512-002: recomputes the linked requirements' dev_stage after a status
+/// change that has already committed, so a failure is returned as a warning
+/// line rather than failing the call.
+fn propagate_dev_stage(handoff_dir: &std::path::Path, task_links: &[TaskLink]) -> Vec<String> {
+    super::docs::propagate_dev_stage_for_task(handoff_dir, task_links)
+        .map(|p| p.warnings)
+        .unwrap_or_else(|e| vec![format!("Warning: dev_stage propagation failed: {e:#}")])
 }
 
 #[cfg(test)]

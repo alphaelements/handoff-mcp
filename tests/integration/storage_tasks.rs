@@ -1255,7 +1255,7 @@ fn claim_task_sets_lock_and_moves_to_in_progress() {
     fs::create_dir_all(&task_dir).unwrap();
     write_task(&task_dir, "todo", &make_task("t1", "Test")).unwrap();
 
-    let data = claim_task(&task_dir, "agent-1", "session-1", 1800, dir.path()).unwrap();
+    let (data, _) = claim_task(&task_dir, "agent-1", "session-1", 1800, dir.path()).unwrap();
 
     assert!(data.lock.is_some());
     let lock = data.lock.unwrap();
@@ -1296,7 +1296,7 @@ fn claim_task_with_expired_lease_is_overwritten() {
     });
     write_task(&task_dir, "in_progress", &data).unwrap();
 
-    let claimed = claim_task(&task_dir, "agent-new", "session-new", 1800, dir.path()).unwrap();
+    let (claimed, _) = claim_task(&task_dir, "agent-new", "session-new", 1800, dir.path()).unwrap();
     assert_eq!(claimed.lock.unwrap().agent_id, "agent-new");
 }
 

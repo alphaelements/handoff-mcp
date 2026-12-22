@@ -7,6 +7,7 @@
 
 pub mod adapter;
 pub mod baseline;
+pub(crate) mod dev_stage;
 pub mod engine;
 pub mod layer_status;
 pub mod lint;

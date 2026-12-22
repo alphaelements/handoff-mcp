@@ -1378,7 +1378,7 @@ fn run_ops(
 /// deliberately span two docs (`FixtureMeta::hot_req_task`'s doc comment —
 /// docs 0/1), so `propagate_dev_stage_for_task` legitimately reads/writes
 /// both when the task's status/requirement_ids change; (2)
-/// `propagate_dev_stage_for_task`'s min-of-linked-tasks dev_stage
+/// `propagate_dev_stage_for_task`'s linked-tasks dev_stage
 /// computation reads every co-linked task's own status file too
 /// (`hot_colinked_tasks`), not just `hot_req_task`'s. Both are
 /// budget-formula/fixture-linkage mismatches, not redundant reads of the
@@ -1556,7 +1556,7 @@ mod io_budget_bytes_tests {
 
     /// t370.12 rework (MAJOR follow-up, integration feedback round 1):
     /// `propagate_dev_stage_for_task` reads every co-linked task's status
-    /// file too (min-of-linked-tasks dev_stage computation over
+    /// file too (linked-tasks dev_stage computation over
     /// `SubItem.task_ids`, `src/mcp/handlers/docs.rs`), not just
     /// `hot_req_task`'s own — `io_budget_bytes` must budget for
     /// `hot_colinked_tasks` bytes as well, or the formula still undercounts

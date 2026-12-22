@@ -798,7 +798,12 @@ stage (`not_started` → `in_progress` → `implemented` → `tested` → `verif
 and code/test references. Link a task to requirements with
 `handoff_update_task(task={id, requirement_ids: [...]})`; the link is recorded on
 both sides (with an `implements`/`executes` role), and the development stage
-follows the linked `implements` tasks' status automatically. Progress is
+follows the linked `implements` tasks' status automatically: all of them
+`done`/`review` gives `implemented`, all `todo`/`blocked` gives `not_started`,
+and any mix gives `in_progress`. `skipped` tasks and `executes` links are not
+counted. The stage moves in both directions whenever a link, a role or a task
+status changes through an MCP tool or the CLI; a requirement with no counting
+task keeps its value, and `tested`/`verified` are only set by hand. Progress is
 summarized in `.handoff/docs/_requirements_summary.json`, which the VS Code
 extension reads.
 
