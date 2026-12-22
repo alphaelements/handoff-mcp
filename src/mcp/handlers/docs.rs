@@ -45,11 +45,11 @@ use crate::storage::docs::split::{
     compose_doc_hash, compute_sections, compute_sections_after_splice, split,
 };
 use crate::storage::docs::{
-    delete_doc, delete_doc_body, docs_dir, ensure_docs_dir, find_doc_by_id, lock_documents,
-    read_all_docs, read_all_docs_with_unreadable, read_doc, read_doc_body, read_doc_hashed,
-    read_doc_with_body_hashed, validate_slug, write_doc, write_doc_body, write_doc_with_body,
-    CodeRef, DocMetadata, DocRelation, DocSet, DocSetConflict, SubItem, UnreadableDoc,
-    Verification, VerificationItem,
+    delete_doc, delete_doc_body, docs_dir, ensure_docs_dir, find_doc_by_id, find_doc_by_id_fresh,
+    lock_documents, read_all_docs, read_all_docs_with_unreadable, read_doc, read_doc_body,
+    read_doc_hashed, read_doc_with_body_hashed, validate_slug, write_doc, write_doc_body,
+    write_doc_with_body, CodeRef, DocMetadata, DocRelation, DocSet, DocSetConflict, SubItem,
+    UnreadableDoc, Verification, VerificationItem,
 };
 use crate::storage::tasks::{
     find_task_dir_by_id, read_modify_write_task, read_task, scan_task_links, sync_doc_task_links,
@@ -1663,8 +1663,8 @@ fn resolve_doc_for_verify(
 /// Only `"check"`/`"check_all"` read a section's `content_hash` (to record
 /// `content_hash_at_verify`, see [`resolve_doc_for_verify`]'s doc comment).
 /// Every other currently-known action only mutates `SubItem`/
-/// `VerificationItem` metadata fields (`"generate"`, `"skip"`, `"sync"`,
-/// `"set_refs"`, `"set_dev_stage"`, `"set_priority"`, `"add_item"`,
+/// `VerificationItem` metadata fields (`"generate"`, `"skip"`, `"uncheck"`,
+/// `"sync"`, `"set_refs"`, `"set_dev_stage"`, `"set_priority"`, `"add_item"`,
 /// `"backfill_stable_ids"`) or reads no document state at all
 /// (`"suggest_refs"`).
 fn action_needs_content_hash(action: &str) -> bool {
@@ -1672,6 +1672,7 @@ fn action_needs_content_hash(action: &str) -> bool {
         action,
         "generate"
             | "skip"
+            | "uncheck"
             | "sync"
             | "set_refs"
             | "set_dev_stage"
@@ -1743,11 +1744,118 @@ fn unregistered_milestone_warning(subject: &str, name: &str) -> String {
     format!("{subject}: milestone {name:?} has no [milestones.{name}] definition in config.toml")
 }
 
+/// The `doc_save` arguments that replace a stored list. A value of another
+/// shape must be an error: read as an empty list it would clear the list (and,
+/// for `task_ids`, unlink every task).
+fn check_replacing_lists(arguments: &Value) -> Result<()> {
+    for key in ["task_ids", "tags", "scope_paths"] {
+        let Some(value) = arguments.get(key) else {
+            continue;
+        };
+        let is_string_list = value.as_array().is_some_and(|items| {
+            items.iter().all(|item| {
+                item.as_str()
+                    .is_some_and(|s| key != "task_ids" || !s.is_empty())
+            })
+        });
+        if !is_string_list {
+            anyhow::bail!(
+                "'{key}' must be an array of strings (got {value}); omit it to keep the \
+                 stored value, pass [] to clear it"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `add_task_ids` / `remove_task_ids` of `doc_save`: a change to single members
+/// of the stored `task_ids`, unlike `task_ids`, which replaces the whole set and
+/// so can drop a link another process has just added.
+struct TaskIdDelta {
+    add: Vec<String>,
+    remove: Vec<String>,
+}
+
+impl TaskIdDelta {
+    /// `None` when the call carries neither argument. Every error is raised
+    /// before the call reads or writes anything.
+    fn from_arguments(arguments: &Value) -> Result<Option<Self>> {
+        if arguments.get("add_task_ids").is_none() && arguments.get("remove_task_ids").is_none() {
+            return Ok(None);
+        }
+        if arguments.get("task_ids").is_some() {
+            anyhow::bail!(
+                "'task_ids' cannot be combined with 'add_task_ids' / 'remove_task_ids': \
+                 'task_ids' replaces the whole set"
+            );
+        }
+        let ids = |key: &str| -> Result<Vec<String>> {
+            let Some(value) = arguments.get(key) else {
+                return Ok(Vec::new());
+            };
+            value
+                .as_array()
+                .and_then(|items| {
+                    items
+                        .iter()
+                        .map(|item| item.as_str().filter(|id| !id.is_empty()).map(String::from))
+                        .collect()
+                })
+                .ok_or_else(|| anyhow::anyhow!("'{key}' must be an array of task id strings"))
+        };
+        let delta = Self {
+            add: ids("add_task_ids")?,
+            remove: ids("remove_task_ids")?,
+        };
+        let both: Vec<&str> = delta
+            .add
+            .iter()
+            .filter(|id| delta.remove.contains(id))
+            .map(String::as_str)
+            .collect();
+        if !both.is_empty() {
+            anyhow::bail!(
+                "task id(s) given in both 'add_task_ids' and 'remove_task_ids': {}",
+                both.join(", ")
+            );
+        }
+        Ok(Some(delta))
+    }
+
+    /// `current` without the removed ids, then each added id it lacks.
+    fn apply(&self, current: &[String]) -> Vec<String> {
+        let mut result: Vec<String> = current
+            .iter()
+            .filter(|id| !self.remove.contains(id))
+            .cloned()
+            .collect();
+        for id in &self.add {
+            if !result.contains(id) {
+                result.push(id.clone());
+            }
+        }
+        result
+    }
+}
+
+/// Whether the call asks for nothing but a `task_ids` delta on one document.
+fn is_task_id_delta_only(arguments: &Value) -> bool {
+    arguments.as_object().is_some_and(|map| {
+        map.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "doc_id" | "add_task_ids" | "remove_task_ids" | "project_dir"
+            )
+        })
+    })
+}
+
 /// `handoff_doc_save` — create or update a document from a full Markdown
 /// body: split into in-memory sections, persist the body + metadata as a
 /// slug-named pair, and sync the task<->doc bidirectional link.
 pub fn handle_doc_save(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let handoff = &ctx.handoff_dir;
+    check_replacing_lists(arguments)?;
     ensure_docs_dir(handoff)?;
 
     let body_arg = arguments.get("body").and_then(|v| v.as_str());
@@ -1762,11 +1870,18 @@ pub fn handle_doc_save(ctx: &HandlerContext, arguments: &Value) -> Result<String
             "'append_body' requires 'doc_id' (appending to a new document is not meaningful)"
         );
     }
+    let task_id_delta = TaskIdDelta::from_arguments(arguments)?;
     let existing = match doc_id {
-        Some(id) => Some(
-            find_doc_by_id(handoff, id)?
-                .ok_or_else(|| anyhow::anyhow!("Document not found: {id}"))?,
-        ),
+        Some(id) => {
+            // A delta is applied to the set as it is now, under the lock the
+            // dispatcher holds, never to an earlier cached copy.
+            let found = if task_id_delta.is_some() {
+                find_doc_by_id_fresh(handoff, id)?
+            } else {
+                find_doc_by_id(handoff, id)?
+            };
+            Some(found.ok_or_else(|| anyhow::anyhow!("Document not found: {id}"))?)
+        }
         None => None,
     };
 
@@ -2048,8 +2163,13 @@ pub fn handle_doc_save(ctx: &HandlerContext, arguments: &Value) -> Result<String
         }
     }
 
-    doc.has_bom = split_doc.has_bom;
-    doc.line_ending = split_doc.line_ending.to_string();
+    // A metadata-only update leaves the body file alone, and the stored body
+    // text no longer carries its byte-order mark, so neither value can be
+    // re-derived from it.
+    if !is_metadata_only {
+        doc.has_bom = split_doc.has_bom;
+        doc.line_ending = split_doc.line_ending.to_string();
+    }
     doc.split_level = split_level;
     doc.updated_at = now.clone();
 
@@ -2122,13 +2242,17 @@ pub fn handle_doc_save(ctx: &HandlerContext, arguments: &Value) -> Result<String
     );
     let layer_synced = def_changed.is_some();
 
-    let new_task_ids = arguments
-        .get("task_ids")
-        .map(string_array_value)
-        .unwrap_or_else(|| doc.task_ids.clone());
+    let new_task_ids = match &task_id_delta {
+        Some(delta) => delta.apply(&doc.task_ids),
+        None => arguments
+            .get("task_ids")
+            .map(string_array_value)
+            .unwrap_or_else(|| doc.task_ids.clone()),
+    };
+    let stored_task_ids = doc.task_ids.clone();
     let task_ids_before: BTreeSet<String> = doc.task_ids.iter().cloned().collect();
 
-    if arguments.get("task_ids").is_some() {
+    if arguments.get("task_ids").is_some() || task_id_delta.is_some() {
         let (link_ids, unlink_ids) = if doc_id.is_some() {
             let previous: Vec<String> = doc.task_ids.clone();
             let link: Vec<String> = new_task_ids
@@ -2183,7 +2307,15 @@ pub fn handle_doc_save(ctx: &HandlerContext, arguments: &Value) -> Result<String
         };
     }
 
-    write_doc(handoff, &doc)?;
+    // A delta that changes nothing (adding a present id, removing an absent
+    // one) leaves the document file as it is.
+    let unchanged_delta = task_id_delta.is_some()
+        && is_task_id_delta_only(arguments)
+        && !layer_synced
+        && doc.task_ids == stored_task_ids;
+    if !unchanged_delta {
+        write_doc(handoff, &doc)?;
+    }
 
     // Keep the family tree's `children` list in sync with `parent_id`: if the
     // parent changed (including unset -> set on first save), push this doc's
@@ -2271,6 +2403,9 @@ pub fn handle_doc_save(ctx: &HandlerContext, arguments: &Value) -> Result<String
         "scaffold_suggestions": scaffold_suggestions(&doc),
         "schedule_stale": schedule_stale,
     });
+    if task_id_delta.is_some() {
+        out["task_ids"] = json!(doc.task_ids);
+    }
     if let Some(si) = suspect_introduced {
         out["suspect_introduced"] = si;
     }
@@ -6449,14 +6584,16 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
     // `VerificationItem` status, which the trace model ignores), and warn so
     // the caller knows nothing was approved.
     let layer_doc = doc.layer.is_some();
-    if layer_doc && (action == "check" || action == "check_all") {
+    if layer_doc && matches!(action, "check" | "check_all" | "uncheck") {
         warnings.push(
-            "doc_verify check/check_all does not feed layer aggregation on a layer \
-             document — SubItem status/approval were left unchanged; approve items with \
-             handoff_trace_update(set approval=...)"
+            "doc_verify check/check_all/uncheck does not feed layer aggregation on a layer \
+             document — SubItem status/approval were left unchanged; set an item's approval \
+             with handoff_trace_update(set approval=...)"
                 .to_string(),
         );
     }
+    // Set by an action that found nothing to change, so nothing is written.
+    let mut unchanged = false;
     // t373: set by the layer "sync" arm once it has already written `doc`
     // and run `refresh_after_layer_sync` itself (which needs `doc` on disk
     // first so the fresh `DocSet::load` it does internally sees this sync's
@@ -6538,17 +6675,7 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
             // of fragment_seqs for. When `fragment_seq` IS given (with or
             // without `sub_item_id`), behavior is unchanged from before this
             // task: batch over the given fragment_seq(s).
-            let fragment_seqs: Vec<Option<usize>> = if arguments.get("fragment_seq").is_some() {
-                required_fragment_seqs(arguments)?.into_iter().map(Some).collect()
-            } else if sub_item_id.is_some() {
-                vec![None]
-            } else {
-                // No fragment_seq and no sub_item_id: surface the original
-                // required-fragment_seq error instead of silently no-op-ing.
-                required_fragment_seqs(arguments)?.into_iter().map(Some).collect()
-            };
-
-            for fragment_seq in fragment_seqs {
+            for fragment_seq in addressed_fragment_seqs(arguments, sub_item_id.as_deref())? {
                 let section_hash = fragment_seq.and_then(|seq| {
                     doc.sections
                         .iter()
@@ -6595,6 +6722,71 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
                 v.updated_at = now.clone();
                 v.status = recompute_verification_status(&v.items);
             }
+        }
+        "uncheck" => {
+            let sub_item_id = arguments.get("sub_item_id").and_then(|v| v.as_str());
+            let sub_item_index = arguments
+                .get("sub_item_index")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
+            let mut changed = false;
+
+            let label = freeform_label(arguments)?;
+            let fragment_seqs = match label {
+                Some(_) => Vec::new(),
+                None => addressed_fragment_seqs(arguments, sub_item_id)?,
+            };
+            let v = verification_mut(&mut doc, doc_id)?;
+            if let Some(label) = label {
+                let mut matched = 0usize;
+                for item in v
+                    .items
+                    .iter_mut()
+                    .filter(|i| i.fragment_seq.is_none() && i.label.as_deref() == Some(label))
+                {
+                    matched += 1;
+                    changed |= uncheck_item(item);
+                }
+                if matched == 0 {
+                    anyhow::bail!("No freeform item with label {label:?} in document {doc_id}");
+                }
+                if matched > 1 {
+                    warnings.push(format!(
+                        "{matched} freeform items have the label {label:?}; all of them were \
+                         addressed"
+                    ));
+                }
+            }
+            for fragment_seq in fragment_seqs {
+                let item = locate_item_for_sub_item_action(v, fragment_seq, sub_item_id, doc_id)?;
+                if sub_item_id.is_some() || sub_item_index.is_some() {
+                    let (sub, warning) = find_sub_item_mut_by_id(
+                        item,
+                        sub_item_id,
+                        sub_item_index,
+                        fragment_seq,
+                        doc_id,
+                    )?;
+                    if let Some(w) = warning {
+                        warnings.push(w);
+                    }
+                    // Same rule as `check`: a layer document's SubItem status
+                    // is not a verification record, so it is left alone.
+                    if !layer_doc && sub.status != "pending" {
+                        sub.status = "pending".to_string();
+                        sub.verified_at = None;
+                        sub.reviewer = None;
+                        changed = true;
+                    }
+                } else {
+                    changed |= uncheck_item(item);
+                }
+            }
+            if changed {
+                v.updated_at = now.clone();
+                v.status = recompute_verification_status(&v.items);
+            }
+            unchanged = !changed;
         }
         "check_all" => {
             let reviewer = arguments
@@ -6998,13 +7190,14 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
                 .get("fragment_seq")
                 .and_then(|v| v.as_u64())
                 .map(|n| n as usize);
-            let priority = arguments
-                .get("priority")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("'priority' is required for set_priority"))?;
-            if !VALID_PRIORITIES.contains(&priority) {
-                anyhow::bail!("Invalid priority '{priority}'; expected one of {VALID_PRIORITIES:?}");
-            }
+            let priority = arguments.get("priority").ok_or_else(|| {
+                anyhow::anyhow!("'priority' is required for set_priority (null clears it)")
+            })?;
+            let priority = priority_update(priority).map_err(|rejected| {
+                anyhow::anyhow!(
+                    "Invalid priority {rejected}; expected one of {VALID_PRIORITIES:?} or null"
+                )
+            })?;
             let sub_item_id = arguments
                 .get("sub_item_id")
                 .and_then(|v| v.as_str())
@@ -7032,7 +7225,7 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
             if let Some(w) = warning {
                 warnings.push(w);
             }
-            sub.priority = Some(priority.to_string());
+            sub.priority = priority;
             v.updated_at = now.clone();
             v.status = recompute_verification_status(&v.items);
         }
@@ -7083,7 +7276,7 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
             })));
         }
         other => anyhow::bail!(
-            "Unknown action '{other}'; expected one of generate, check, check_all, skip, sync, set_refs, set_dev_stage, set_priority, add_item, backfill_stable_ids, suggest_refs"
+            "Unknown action '{other}'; expected one of generate, check, check_all, skip, uncheck, sync, set_refs, set_dev_stage, set_priority, add_item, backfill_stable_ids, suggest_refs"
         ),
     }
 
@@ -7092,7 +7285,7 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
     // load) so it can also run the cross-document collision check — skip
     // both here to avoid writing `doc` twice and loading the corpus twice
     // for that one action.
-    if !layer_sync_already_refreshed {
+    if !layer_sync_already_refreshed && !unchanged {
         write_doc(handoff, &doc)?;
     }
 
@@ -7110,18 +7303,19 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
     // differs from every other action's mutation-count summary. `link_task`
     // (M2-15, wiki/260 §4.8) was removed at the M3 release (wiki/270
     // §4.8) — see `handoff_update_task(requirement_ids=...)` instead.
-    const SUMMARY_REFRESH_ACTIONS: [&str; 9] = [
+    const SUMMARY_REFRESH_ACTIONS: [&str; 10] = [
         "generate",
         "check",
         "check_all",
         "skip",
+        "uncheck",
         "sync",
         "set_refs",
         "set_dev_stage",
         "set_priority",
         "add_item",
     ];
-    if SUMMARY_REFRESH_ACTIONS.contains(&action) && !layer_sync_already_refreshed {
+    if SUMMARY_REFRESH_ACTIONS.contains(&action) && !layer_sync_already_refreshed && !unchanged {
         let all_docs = read_all_docs(handoff)?;
         write_requirements_summary(handoff, &all_docs)?;
     }
@@ -7142,6 +7336,66 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
         "stale": counts.stale,
         "warnings": warnings,
     })))
+}
+
+/// Returns a section or freeform item to `pending`; `false` when it already is.
+/// Its SubItems are addressed separately and are left as they are.
+fn uncheck_item(item: &mut VerificationItem) -> bool {
+    if item.status == "pending" {
+        return false;
+    }
+    item.status = "pending".to_string();
+    item.verified_at = None;
+    item.reviewer = None;
+    item.content_hash_at_verify = None;
+    true
+}
+
+/// `uncheck`'s `label`, which addresses a freeform item (no section number).
+/// It excludes the other addressing arguments rather than being ignored.
+fn freeform_label(arguments: &Value) -> Result<Option<&str>> {
+    let Some(value) = arguments.get("label") else {
+        return Ok(None);
+    };
+    let label = value
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("'label' must be a string (got {value})"))?;
+    if ["fragment_seq", "sub_item_id", "sub_item_index"]
+        .iter()
+        .any(|key| arguments.get(key).is_some())
+    {
+        anyhow::bail!(
+            "'label' addresses a freeform item and cannot be combined with 'fragment_seq', \
+             'sub_item_id' or 'sub_item_index'"
+        );
+    }
+    Ok(Some(label))
+}
+
+/// The sections a `check`/`uncheck` call addresses: one `None` when only
+/// `sub_item_id` is given (FR-806: the SubItem is found by stable_id),
+/// otherwise the required `fragment_seq` (a single seq or a batch).
+fn addressed_fragment_seqs(
+    arguments: &Value,
+    sub_item_id: Option<&str>,
+) -> Result<Vec<Option<usize>>> {
+    if arguments.get("fragment_seq").is_none() && sub_item_id.is_some() {
+        return Ok(vec![None]);
+    }
+    Ok(required_fragment_seqs(arguments)?
+        .into_iter()
+        .map(Some)
+        .collect())
+}
+
+/// A `priority` argument: `null` clears a SubItem's priority, P0-P3 sets it.
+/// The error carries the rejected value. An absent key is the caller's concern.
+pub(crate) fn priority_update(value: &Value) -> std::result::Result<Option<String>, &Value> {
+    match value {
+        Value::Null => Ok(None),
+        Value::String(p) if VALID_PRIORITIES.contains(&p.as_str()) => Ok(Some(p.clone())),
+        other => Err(other),
+    }
 }
 
 fn required_fragment_seq(arguments: &Value) -> Result<usize> {
@@ -12014,6 +12268,7 @@ mod doc_verify_hash_reuse_tests {
         for safe in [
             "generate",
             "skip",
+            "uncheck",
             "sync",
             "set_refs",
             "set_dev_stage",
@@ -12050,6 +12305,47 @@ mod layer_sync_wiring_tests {
         let handoff = tmp.path().join(".handoff");
         std::fs::create_dir_all(handoff.join("docs")).unwrap();
         (tmp, handoff)
+    }
+
+    #[test]
+    fn a_task_id_delta_is_applied_to_the_file_not_to_a_cached_copy() {
+        let (_tmp, handoff) = setup();
+        let c = ctx(handoff.clone());
+        let task_dir = handoff.join("tasks").join("t1-task");
+        std::fs::create_dir_all(&task_dir).unwrap();
+        std::fs::write(
+            task_dir.join("_task.todo.json"),
+            r#"{"id":"t1","title":"Task"}"#,
+        )
+        .unwrap();
+        let saved: Value = serde_json::from_str(
+            &handle_doc_save(
+                &c,
+                &json!({"slug": "spec", "title": "Spec", "tags": ["aaaa"], "body": "# Spec\n"}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let doc_id = saved["doc_id"].as_str().unwrap();
+        find_doc_by_id(&handoff, doc_id).unwrap();
+
+        // Another writer: same length, same timestamp.
+        let path = handoff.join("docs").join("_doc.spec.md");
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace("- aaaa", "- bbbb")).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+
+        handle_doc_save(&c, &json!({"doc_id": doc_id, "add_task_ids": ["t1"]})).unwrap();
+
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("- bbbb"), "{written}");
+        assert!(written.contains("- t1"), "{written}");
     }
 
     /// `VALID_DOC_TYPES` is the storage-layer default vocabulary, not an

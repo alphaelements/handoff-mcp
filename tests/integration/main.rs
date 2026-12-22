@@ -27,6 +27,8 @@ mod dev_stage_derivation_e2e;
 mod dev_stage_drift_e2e;
 mod doc_migration_e2e;
 mod doc_roundtrip;
+mod doc_task_ids_delta_e2e;
+mod doc_uncheck_priority_completed_e2e;
 mod doc_verify;
 mod doc_verify_check_all_layer_warning_e2e;
 mod docs_body_missing_and_config_warning_e2e;

@@ -1229,6 +1229,21 @@ pub fn find_doc_by_id(handoff_dir: &Path, doc_id: &str) -> Result<Option<DocMeta
     Ok(docs.into_iter().find(|d| d.id == doc_id))
 }
 
+/// [`find_doc_by_id`] that parses the file again even when the cached copy
+/// still looks current. For a read-modify-write of single members: two writes
+/// of the same length can carry the same timestamp, so a copy made before the
+/// lock was taken could pass for the current one.
+pub(crate) fn find_doc_by_id_fresh(
+    handoff_dir: &Path,
+    doc_id: &str,
+) -> Result<Option<DocMetadata>> {
+    let Some(cached) = find_doc_by_id(handoff_dir, doc_id)? else {
+        return Ok(None);
+    };
+    invalidate_doc_cache(&doc_body_path(handoff_dir, &cached.slug));
+    Ok(read_doc(handoff_dir, &cached.slug)?.filter(|doc| doc.id == doc_id))
+}
+
 /// Resolve every `link_type == "doc"` entry in `task_links` to its
 /// [`DocMetadata`], in one pass over `docs/` (via [`read_all_docs`]) rather
 /// than one [`find_doc_by_id`] scan per link. `task_links[].target` holds the

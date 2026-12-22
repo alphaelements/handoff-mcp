@@ -767,7 +767,8 @@ struct PlannedSet {
     dev_stage: Option<String>,
     approval: Option<String>,
     impl_refs: Option<Vec<CodeRef>>,
-    priority: Option<String>,
+    /// `None` = leave as is, `Some(None)` = clear (an explicit `null`).
+    priority: Option<Option<String>>,
     test_refs: Option<Vec<CodeRef>>,
     waive: Option<WaiveUpdate>,
 }
@@ -2238,16 +2239,14 @@ fn plan_one_op(
             )?;
             let priority = raw_op
                 .get("priority")
-                .and_then(|v| v.as_str())
-                .map(String::from);
-            if let Some(p) = &priority {
-                if !VALID_PRIORITIES.contains(&p.as_str()) {
-                    anyhow::bail!(
-                        "ops[{op_index}]: invalid priority {p:?}; expected one of \
-                         {VALID_PRIORITIES:?}"
-                    );
-                }
-            }
+                .map(super::docs::priority_update)
+                .transpose()
+                .map_err(|rejected| {
+                    anyhow::anyhow!(
+                        "ops[{op_index}]: invalid priority {rejected}; expected one of \
+                         {VALID_PRIORITIES:?} or null"
+                    )
+                })?;
             let test_refs = parse_code_refs_arg(
                 op_index,
                 code_hash::project_root(handoff),
@@ -2762,7 +2761,7 @@ fn apply_set_ops(
                 sub.impl_refs = impl_refs.clone();
             }
             if let Some(priority) = &p.priority {
-                sub.priority = Some(priority.clone());
+                sub.priority = priority.clone();
             }
             if let Some(test_refs) = &p.test_refs {
                 sub.test_refs = test_refs.clone();

@@ -767,7 +767,7 @@ A plain Markdown file, `.handoff/review_board.md`, where the AI puts questions f
 | `handoff_doc_graph` | Visualize inter-document relationships with optional verification status |
 | `handoff_doc_trace` | Trace a document's lineage or dependency chain |
 | `handoff_doc_query` | Context injection — staged full/outline, hook-driven |
-| `handoff_doc_verify` | Verification matrix: generate, check, check_all, skip, sync, set_refs, add_item, set_dev_stage, set_priority, backfill_stable_ids |
+| `handoff_doc_verify` | Verification matrix: generate, check, check_all, skip, uncheck, sync, set_refs, add_item, set_dev_stage, set_priority, backfill_stable_ids |
 | `handoff_doc_verify_status` | Verification progress summary with optional per-section details |
 | `handoff_doc_req_status` | Requirements progress across documents (by status / priority / category, coverage, per-task coverage) |
 | `handoff_doc_req_list` | List individual requirements with filters (priority, dev_stage, category, tests, task), sorting and paging |
@@ -802,7 +802,34 @@ frontmatter + body). Large Markdown is split into sections on save;
 the agent — the same mechanism that powers the hook-driven injection described
 below. `handoff_doc_verify` provides a verification matrix for tracking
 per-section review status, implementation/test references, and staleness
-detection after spec changes.
+detection after spec changes. `action: "uncheck"` returns a verified or skipped
+section or item to `pending` (a freeform item is addressed by `label`), and `set_priority` with `priority: null` (CLI:
+`--priority null`) clears a priority:
+
+```sh
+handoff-mcp doc verify --doc-id auth-spec --action uncheck --fragment-seq 2
+handoff-mcp doc verify --doc-id auth-spec --action uncheck --label "Visual check"
+handoff-mcp doc verify --doc-id auth-spec --action set_priority --sub-item-id C01-FR-101 --priority null
+```
+
+**Task links.** `handoff_doc_save(task_ids: [...])` replaces the whole set of
+tasks a document is linked to. `add_task_ids` and `remove_task_ids` change
+single members instead and are applied to the stored set under the documents
+lock, so concurrent calls all take effect:
+
+```sh
+handoff-mcp doc save --doc-id doc-... --add-task-ids t2
+handoff-mcp doc save --doc-id doc-... --remove-task-ids t1,t3
+```
+
+They cannot be combined with `task_ids`, and the same ID in both lists is an
+error. Adding an ID that is already linked, or removing one that is not, changes
+nothing.
+
+`task_ids`, `tags` and `scope_paths` replace the stored list and must be arrays
+of strings; anything else is rejected without writing. On the CLI one value or a
+comma list works (`--task-ids t1`, `--tags a,b`), a blank value is an error, and
+`'[]'` clears the list.
 
 **Requirements traceability.** Requirement items (sub-items of the verification
 matrix) carry a stable ID (e.g. `C01-FR-101`), priority (P0–P3), development

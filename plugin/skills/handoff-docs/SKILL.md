@@ -141,6 +141,14 @@ gives an ordered root-to-leaf chain.
 | document | `doc_save(task_ids: [...])` | the document as a whole relates to these tasks (bidirectional `TaskLink{link_type: "doc"}`); removed automatically on delete |
 | requirement | `handoff_update_task(task: {id, requirement_ids: [...], requirement_roles?: {...}})` | the task implements (or executes the verification of) specific items/SubItems — this is what coverage, `dev_stage` and the VS Code Requirements Explorer use |
 
+- `doc_save(task_ids: [...])` on an existing document **replaces the set**. To
+  link or unlink single tasks use `add_task_ids` / `remove_task_ids` (CLI:
+  `doc save --doc-id <id> --add-task-ids t2`): they are applied to the stored
+  set under the documents lock, so a link another process added in the meantime
+  survives. They cannot be combined with `task_ids`, and one id may not be in
+  both lists.
+- `task_ids`, `tags` and `scope_paths` of `doc_save` must be arrays of strings
+  (omit to keep, `[]` to clear); any other value, `null` included, is rejected.
 - `requirement_ids` on an existing task **replaces the set**: new ids are
   linked, missing ones unlinked (both sides).
 - Role `implements` (default for definition items) moves the item's

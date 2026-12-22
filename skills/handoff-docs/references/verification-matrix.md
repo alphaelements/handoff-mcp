@@ -12,19 +12,19 @@ combined on one document.
 | Param | Required | Description |
 |---|---|---|
 | `doc_id` | yes | Document whose matrix to operate on |
-| `action` | yes | `generate`, `check`, `check_all`, `skip`, `sync`, `set_refs`, `set_dev_stage`, `set_priority`, `add_item`, `backfill_stable_ids`, `suggest_refs` |
-| `fragment_seq` | for section-level actions | Section number (an array is allowed for `check`). May be omitted when `sub_item_id` addresses a SubItem. For `add_item`, omit it to add a freeform item not tied to a section |
+| `action` | yes | `generate`, `check`, `check_all`, `skip`, `uncheck`, `sync`, `set_refs`, `set_dev_stage`, `set_priority`, `add_item`, `backfill_stable_ids`, `suggest_refs` |
+| `fragment_seq` | for section-level actions | Section number (an array is allowed for `check` and `uncheck`). May be omitted when `sub_item_id` addresses a SubItem. For `add_item`, omit it to add a freeform item not tied to a section |
 | `sub_item_id` | no | Address a SubItem by its `stable_id` (searched across the whole matrix, freeform items included). Preferred over `sub_item_index` |
 | `sub_item_index` | no | Address a SubItem by its 0-based index within `fragment_seq` |
 | `description` | `add_item` with `fragment_seq` | The new SubItem's text |
-| `label` | `add_item` without `fragment_seq` | The new freeform item's label |
+| `label` | `add_item` without `fragment_seq`; `uncheck` of a freeform item | The freeform item's label. For `uncheck`, give it instead of `fragment_seq` / `sub_item_id` / `sub_item_index` |
 | `category` | no | `add_item`: `requirement` (default for SubItems), `visual`, `regression`, `manual`, … |
 | `skip_seqs` | `generate` | Sections to mark skipped at creation (e.g. `[0]` for the preamble) |
 | `reviewer` | no | `ai` or `user` |
 | `notes` | no | Notes on the check |
 | `impl_refs` / `test_refs` | `set_refs` | `[{path, lines?, label?}]` |
 | `dev_stage` | `set_dev_stage` | `not_started` / `in_progress` / `implemented` / `tested` / `verified` |
-| `priority` | `set_priority` | `P0`–`P3` |
+| `priority` | `set_priority` | `P0`–`P3`, or `null` to clear it (CLI: `--priority null`) |
 
 | action | effect |
 |---|---|
@@ -32,6 +32,7 @@ combined on one document.
 | `check` | mark sections, or one SubItem, `verified` (records `verified_at`, the content hash at verification) |
 | `check_all` | mark every section and SubItem verified |
 | `skip` | mark a section or SubItem not applicable |
+| `uncheck` | return a verified or skipped section, SubItem or freeform item (by `label`) to `pending` (clears reviewer, verification time and hash; keeps notes) |
 | `sync` | rebuild after sections were added/removed; keeps statuses and freeform items. On a layer document it runs the layer body sync instead |
 | `set_refs` | attach implementation/test locations |
 | `set_dev_stage` / `set_priority` | set a SubItem's field (`sub_item_id` or `sub_item_index` required) |
@@ -42,8 +43,8 @@ combined on one document.
 **On a layer document**, `add_item`, `set_priority`, `backfill_stable_ids`
 and `set_refs` with `test_refs` are refused — those fields come from the
 Markdown body. **`check` / `check_all` do not approve layer items:** on a
-layer document they leave every SubItem's `status` / `approval` unchanged (and
-return a warning), so one call can never approve items without a human
+layer document they (and `uncheck`) leave every SubItem's `status` / `approval`
+unchanged (and return a warning), so one call can never approve items without a human
 decision. Approve layer items with `trace_update`'s `set approval` instead
 (`approved` records the item's current definition hash; `approved_hash` is
 refreshed from the body at that moment). `sync` on a layer document runs the

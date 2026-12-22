@@ -787,16 +787,26 @@ const ARRAY_FIELDS: &[&str] = &[
     "task_scope",
     // `task list --ids t75` (no comma) must still be a one-element array.
     "ids",
+    // `doc save --add-task-ids t1` / `--remove-task-ids t1` (no comma) must
+    // still be one-element arrays.
+    "add_task_ids",
+    "remove_task_ids",
+    // `doc save` REPLACES these stored lists, `memory save`, `doc list` and
+    // `doc query` read them with `as_array()`, and no tool takes them as a
+    // string, so one value must arrive as a one-element array.
+    "task_ids",
+    "tags",
+    "scope_paths",
     // `task update --requirement-ids FR-1` (no comma) must still be a
     // one-element array: it REPLACES the task's whole requirement link set.
     "requirement_ids",
 ];
 
-/// `parse_value` plus the one validation that needs the tool name: an empty
-/// `--requirement-ids` value is an error. `task.requirement_ids` REPLACES the
-/// whole link set, so a blank value (an unset shell variable, a stray comma)
-/// must not silently unlink every requirement. An explicit JSON `[]` still
-/// clears the links on purpose.
+/// `parse_value` plus the validations that need the tool name: a blank value
+/// of a flag that REPLACES a stored list (`task update --requirement-ids`,
+/// `doc save --task-ids` / `--tags` / `--scope-paths`) is an error, so an unset
+/// shell variable or a stray comma cannot silently clear the list. An explicit
+/// JSON `[]` still clears it on purpose.
 fn parse_flag_value(raw: &str, key: &str, tool_name: &str) -> anyhow::Result<Value> {
     // The one `task_id` that takes several IDs; everywhere else a comma is part
     // of the string.
@@ -807,15 +817,25 @@ fn parse_flag_value(raw: &str, key: &str, tool_name: &str) -> anyhow::Result<Val
     {
         return Ok(raw.split(',').map(str::trim).collect());
     }
+    // `priority` is a string field, so `null` needs this to reach the handler
+    // as JSON null, which clears a requirement's priority.
+    if tool_name == "handoff_doc_verify" && key == "priority" && raw == "null" {
+        return Ok(Value::Null);
+    }
     let value = parse_value(raw, key);
-    if tool_name == "handoff_update_task"
-        && key == "requirement_ids"
+    let replaces_list = match tool_name {
+        "handoff_update_task" => key == "requirement_ids",
+        "handoff_doc_save" => matches!(key, "task_ids" | "tags" | "scope_paths"),
+        _ => false,
+    };
+    if replaces_list
         && matches!(&value, Value::Array(items) if items.is_empty())
         && !raw.trim_start().starts_with('[')
     {
         anyhow::bail!(
-            "--requirement-ids needs at least one id: an empty value would remove every \
-             requirement link of the task. Pass '[]' to clear them on purpose."
+            "--{} needs at least one value: an empty one would clear the whole list. \
+             Pass '[]' to clear it on purpose.",
+            key.replace('_', "-")
         );
     }
     Ok(value)
@@ -1073,7 +1093,7 @@ pub fn print_group_help(group: &str) {
             ("list", "List documents (--layer, --tag, --limit)"),
             ("query", "Search documents (--text, --layer, --limit)"),
             ("tree", "Document hierarchy tree (--doc-id)"),
-            ("verify", "Verify a document's sections and sub-items (--doc-id, --action, --fragment-seq N[,M], --sub-item-id ID | --sub-item-index N, --notes)"),
+            ("verify", "Verify a document's sections and sub-items (--doc-id, --action check|uncheck|skip|..., --fragment-seq N[,M], --sub-item-id ID | --sub-item-index N, --priority P0..P3|null, --notes)"),
             ("verify-status", "Get verification status of a document (--doc-id)"),
             ("req-list", "List requirement items (--category, --dev-stage, --sort, --limit)"),
             ("req-scan", "Scan for requirements in a document (--doc-id)"),

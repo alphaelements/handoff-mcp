@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`done_not_run` lint rule** (info): reports basic-spec and verification items whose linked tasks are all done but that have no recorded result.
 - **Documentation of task IDs and parent-child relations**: how `parent_id` relates to dot-form task IDs is now described in the README and in the `handoff_update_task` tool description.
 - README and skills now explain that `dev_stage` comes from tasks while verification state comes from recorded run results.
+- **`uncheck` action for `handoff_doc_verify`** (CLI: `doc verify --action uncheck`): returns a verified or skipped section or item (a freeform item by its `label`) to `pending` and clears who verified it, when, and the content hash recorded at verification. Notes are kept. On a layer document it follows the same rule as `check`.
+- **A priority can be cleared**: pass `null` to `set_priority` of `handoff_doc_verify` or to the `set` op of `handoff_trace_update` (CLI: `doc verify --action set_priority --priority null`). Layer documents still take priorities only from their body.
+- **`add_task_ids` / `remove_task_ids` for `handoff_doc_save`** (CLI: `--add-task-ids`, `--remove-task-ids`): link or unlink single tasks without replacing the whole `task_ids` set, so concurrent calls no longer drop each other's links.
 
 ### Changed
 
@@ -32,6 +35,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A call no longer fails with "No such file or directory" when another process changes a task's status while it is scanning the task files.
 - `doc verify` accepts `--fragment-seq` (also as a list, `1,2`) and `--sub-item-index`; both were rejected as missing.
 - Reopening a finished task clears its `completed_at`.
+- A task created directly as `done` now gets a `completed_at`, equal to its creation time.
+- A metadata-only `doc save` no longer drops the document's byte-order-mark setting.
+- **`doc save --task-ids t1` on the CLI no longer unlinks every task.** A single value for `--task-ids`, `--tags` or `--scope-paths` was read as an empty list: `doc save` cleared the stored list, and other commands taking these flags ignored the value. It is now a one-element list, and a blank value for these `doc save` flags is an error (`'[]'` clears the list). `handoff_doc_save` also rejects a `task_ids`, `tags` or `scope_paths` that is not an array of strings, `null` included, without writing anything.
 - When a document cannot be read, a requirement ID it may also define is no longer updated in another document; the skipped `dev_stage` is reported as a warning.
 - **A requirement ID defined in several documents** is now handled the same way by `dev_stage` updates, `trace_lint` and the repair: only the document a task's link targets counts it.
 

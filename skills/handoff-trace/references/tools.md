@@ -563,7 +563,7 @@ nothing. The result reports the written `doc_id`.
 | `dev_stage` | `not_started`, `in_progress`, `implemented`, `tested`, `verified` | allowed | allowed |
 | `approval` | `draft`, `review`, `approved` | allowed | allowed |
 | `impl_refs` | non-empty array of `{path, lines?, label?}` replaces the stored list. A malformed entry (a bare string, a missing or empty `path`, a non-string `lines`/`label`) fails validation and changes nothing. `[]` is a no-op with a warning; `null` clears the list | allowed | allowed |
-| `priority` | `P0`–`P3` | **refused**: the body owns it, so edit the body or use `upsert_item` | allowed |
+| `priority` | `P0`–`P3`; `null` clears it, and leaving the key out keeps it | **refused** (`null` too): the body owns it, so edit the body or use `upsert_item` | allowed |
 | `test_refs` | same shape and rules as `impl_refs` | **refused**: the body owns it (use the `test` attribute) | allowed |
 | `waive_reason` + `waive_approved_by` | both non-empty strings, or both `null` to clear | allowed | allowed |
 

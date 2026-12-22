@@ -801,8 +801,8 @@ pub(super) fn handle_create(
             .map(String::from),
         priority: priority.map(String::from),
         created_at: Some(now.clone()),
-        updated_at: Some(now),
-        completed_at: None,
+        updated_at: Some(now.clone()),
+        completed_at: completed_at_on_create(status, &now),
         labels: extract_string_array(task_val, "labels"),
         links: extract_string_array(task_val, "links"),
         task_links: Vec::new(),
@@ -882,6 +882,11 @@ pub(super) fn handle_create(
     Ok((new_id, msg))
 }
 
+/// A task created straight as `done` was completed when it was created.
+fn completed_at_on_create(status: &str, created_at: &str) -> Option<String> {
+    (status == "done").then(|| created_at.to_string())
+}
+
 #[allow(clippy::too_many_arguments)] // established codebase convention (6 other call sites use this attribute); these parameters are independent request-shaped values, not something a struct would meaningfully group without adding indirection for its own sake.
 fn handle_upsert_create(
     tasks_dir: &std::path::Path,
@@ -937,8 +942,8 @@ fn handle_upsert_create(
             .map(String::from),
         priority: priority.map(String::from),
         created_at: Some(now.clone()),
-        updated_at: Some(now),
-        completed_at: None,
+        updated_at: Some(now.clone()),
+        completed_at: completed_at_on_create(status, &now),
         labels: extract_string_array(task_val, "labels"),
         links: extract_string_array(task_val, "links"),
         task_links: Vec::new(),

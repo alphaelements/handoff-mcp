@@ -409,7 +409,9 @@ are too large for a single memory entry, use the doc tools instead — see the
 
 `handoff_doc_save(task_ids: [...])` creates a **bidirectional** doc↔task
 link: the document gains a `task_ids` entry and each linked task gains a
-`TaskLink` in its `task_links`. Look it up from either side with
+`TaskLink` in its `task_links`. On an existing document `task_ids` replaces the
+whole set; use `add_task_ids` / `remove_task_ids` to change single links without
+dropping one that another process added. Look it up from either side with
 `handoff_doc_list(task_id: ...)` (docs linked to a task) or
 `handoff_get_task(id: ...)` (inspect `task_links` on the task record).
 Note: this is a **document-level** link. To link tasks to individual
