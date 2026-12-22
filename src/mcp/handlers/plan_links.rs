@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use crate::storage::docs::model::{DocMetadata, UNSET_DEV_STAGE};
 use crate::storage::docs::DocSet;
 use crate::storage::tasks::TaskLink;
-use crate::trace::dev_stage::{derive_dev_stage, IMPLEMENTED};
+use crate::trace::dev_stage::{derive_dev_stage, RequirementOwners, IMPLEMENTED};
 
 use super::docs::{resolve_stable_ids_from, TaskScan};
 
@@ -122,13 +122,15 @@ pub(crate) fn plan_update_needed(
             &own_scan
         }
     };
+    let owners = RequirementOwners::from_docs(doc_set.docs());
     let mut needed = Vec::new();
     for item in items {
         if let Some(reason) = scan.unreadable_among(&item.task_ids) {
             anyhow::bail!("{reason}");
         }
         let linked = scan.tasks.get(&item.stable_id).into_iter().flatten();
-        let derived = derive_dev_stage(&item.stable_id, None, linked.map(|(_, t)| t.as_ref()));
+        let scope = owners.scope(&item.stable_id, &item.doc_id);
+        let derived = derive_dev_stage(&item.stable_id, scope, linked.map(|(_, t)| t.as_ref()));
         if derived != Some(IMPLEMENTED) {
             continue;
         }

@@ -123,7 +123,7 @@ fn wait_for_lock(file: &File, path: &Path, timeout: Duration) -> Result<()> {
             bail!(
                 "timed out after {:.1}s waiting for the documents lock {}: another handoff-mcp \
                  process is holding it. Stop that process if it is stuck (do not delete the \
-                 lock file), then retry; {TIMEOUT_VAR} changes how long to wait",
+                 lock file); {TIMEOUT_VAR} changes how long to wait",
                 timeout.as_secs_f64(),
                 path.display()
             );

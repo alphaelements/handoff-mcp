@@ -534,7 +534,9 @@ appends any missing line the first time it writes the matching kind of file
 Commands that rewrite documents take `.handoff/docs.lock`, so that several
 server and CLI processes can share one `.handoff/`. The operating system releases
 it when a process exits. If it is held for longer than 20 seconds (set
-`HANDOFF_DOCS_LOCK_TIMEOUT_MS` to change that), a waiting call fails and names
+`HANDOFF_DOCS_LOCK_TIMEOUT_MS` to change that; keep it below the server's
+30-second request timeout, or a call reported as timed out may still be applied
+once the lock is free), a waiting call fails and names
 the file: stop the stuck `handoff-mcp` process and retry; do not delete the file.
 A status change (`update_task`, bulk update, claim, release, reclaim) is saved
 first, so in that case it succeeds with a `dev_stage propagation failed`

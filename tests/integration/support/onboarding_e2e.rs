@@ -350,6 +350,9 @@ pub fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
             let path = entry.unwrap().path();
             if path.is_dir() {
                 stack.push(path);
+            } else if path.file_name().is_some_and(|n| n == "docs.lock") {
+                // Always empty, and unreadable on Windows while it is held.
+                files.push((path, Vec::new()));
             } else {
                 files.push((path.clone(), std::fs::read(&path).unwrap()));
             }

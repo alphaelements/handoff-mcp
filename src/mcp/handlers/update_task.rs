@@ -46,14 +46,16 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let task_id = task_val.get("id").and_then(|v| v.as_str());
     let move_to = arguments.get("move_to").and_then(|v| v.as_str());
 
-    // A link change writes the task and documents, so the document lock is
-    // taken before anything is written (a lock timeout then changes nothing)
-    // and before the task lock (`storage::docs::lock`). A status-only update
-    // takes it after the task is saved, and reports a timeout as a warning.
-    let _docs_lock = (task_val.get("requirement_ids").is_some()
-        || task_val.get("requirement_roles").is_some())
-    .then(|| crate::storage::docs::lock_documents(handoff))
-    .transpose()?;
+    // A link change (`requirement_ids`; roles alone change nothing) writes the
+    // task and documents, so the document lock is taken before anything is
+    // written (a lock timeout then changes nothing) and before the task lock
+    // (`storage::docs::lock`). A status-only update takes it after the task is
+    // saved, and reports a timeout as a warning.
+    let _docs_lock = task_val
+        .get("requirement_ids")
+        .is_some()
+        .then(|| crate::storage::docs::lock_documents(handoff))
+        .transpose()?;
 
     if let Some(existing_id) = task_id {
         if let Some(new_parent_id) = move_to {
@@ -2015,25 +2017,29 @@ fn propagate_and_check_done_guard(
             })
             .cloned(),
     );
-    let propagation = crate::mcp::handlers::docs::recompute_requirement_dev_stages(
+    let (propagated, outcome) = match crate::mcp::handlers::docs::recompute_requirement_dev_stages(
         handoff_dir,
         preloaded,
         &affected,
-    )?;
-    for warning in &propagation.warnings {
-        msg.push_str(&format!("\n{warning}"));
-    }
-    let propagated = propagation.doc_set;
+    ) {
+        Ok(propagation) => {
+            for warning in &propagation.warnings {
+                msg.push_str(&format!("\n{warning}"));
+            }
+            (propagation.doc_set, Ok(propagation.scan))
+        }
+        // The guard only reads, so it still reports its blockers.
+        Err(e) => (None, Err(e)),
+    };
     if warn_on_blockers {
         // Reported under its own label, not folded into the caller's
-        // "dev_stage propagation failed" warning (propagation itself
-        // already succeeded by this point).
+        // "dev_stage propagation failed" warning.
         if let Err(e) = append_done_guard_warning(handoff_dir, task_id, task_links, propagated, msg)
         {
             msg.push_str(&format!("\nWarning: done_guard check failed: {e}"));
         }
     }
-    Ok(propagation.scan)
+    outcome
 }
 
 fn handle_move(tasks_dir: &std::path::Path, task_id: &str, new_parent_id: &str) -> Result<String> {

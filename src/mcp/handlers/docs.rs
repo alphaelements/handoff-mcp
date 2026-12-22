@@ -5731,6 +5731,8 @@ pub(crate) type RequirementTasks = HashMap<String, BTreeMap<String, Rc<LinkedTas
 #[derive(Default)]
 pub(crate) struct TaskScan {
     pub(crate) tasks: RequirementTasks,
+    /// Id of every task that was read, linked or not.
+    read_ids: HashSet<String>,
     /// Directory name and reason of every task file that could not be read.
     unreadable: Vec<(String, String)>,
 }
@@ -5762,6 +5764,7 @@ impl TaskScan {
 
     /// Records a task not in the scan yet.
     fn add_task(&mut self, task_id: &str, task: LinkedTask) {
+        self.read_ids.insert(task_id.to_string());
         let task = Rc::new(task);
         for link in &task.task_links {
             if link.link_type == "requirement" {
@@ -5775,14 +5778,18 @@ impl TaskScan {
         }
     }
 
-    /// Why one of `task_ids` could not be read, if one could not.
+    /// Why one of `task_ids` could not be read, if one could not. An id that
+    /// was read is never the unreadable one: `t` is also a prefix of the
+    /// directory of task `t-x`.
     pub(crate) fn unreadable_among(&self, task_ids: &[String]) -> Option<&str> {
         self.unreadable
             .iter()
             .find(|(dir, _)| {
                 task_ids.iter().any(|id| {
-                    dir.strip_prefix(id.as_str())
-                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+                    !self.read_ids.contains(id)
+                        && dir
+                            .strip_prefix(id.as_str())
+                            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
                 })
             })
             .map(|(_, reason)| reason.as_str())

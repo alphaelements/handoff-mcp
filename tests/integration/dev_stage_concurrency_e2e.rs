@@ -297,6 +297,37 @@ fn a_link_targeting_none_of_the_duplicates_is_left_alone_and_reported() {
     assert_eq!(repair["sub_items_changed"], 0, "{repair}");
 }
 
+/// The unfinished task implements the other document's `FR-1`, so it must not
+/// hold back the suggestion for the plan's.
+#[test]
+fn plan_update_needed_counts_only_tasks_linked_to_the_plans_own_item() {
+    let mut p = Project::new();
+    p.server.call(
+        "handoff_doc_save",
+        json!({ "slug": "plan", "title": "plan", "doc_type": "plan",
+                "layer": "basic_spec",
+                "body": "# plan\n\n### FR-1 Item\n\nBody.\n" }),
+    );
+    p.task("planned", "todo", Some("FR-1"));
+    let reqs = p.save_requirements("reqs", "FR-1");
+    p.task("other", "todo", None);
+    let read = |file: &Path| serde_json::from_str::<Value>(&std::fs::read_to_string(file).unwrap());
+    let mut link = read(&p.task_file("planned")).unwrap()["task_links"][0].clone();
+    link["target"] = json!(reqs);
+    let file = p.task_file("other");
+    let mut other = read(&file).unwrap();
+    other["task_links"] = json!([link]);
+    std::fs::write(&file, other.to_string()).unwrap();
+
+    let out = p.server.ok(
+        "handoff_update_task",
+        json!({ "task": { "id": "planned", "status": "done" } }),
+    );
+
+    assert_eq!(p.stage("plan"), "implemented");
+    assert!(out.contains("plan_update_needed: "), "{out}");
+}
+
 /// A unique stable_id is matched whatever the link targets: a moved item keeps
 /// working.
 #[test]
@@ -540,6 +571,41 @@ fn an_unlisted_task_counts_for_its_own_status_and_link_changes() {
     assert_eq!(p.drift(), Vec::<Value>::new());
 }
 
+/// `t` is a prefix of the unreadable task's directory name, `t-x-t-x`.
+#[test]
+fn an_unreadable_task_with_a_similar_id_does_not_stop_propagation() {
+    let mut p = Project::new();
+    p.save_requirements("reqs", "FR-1");
+    p.task("t", "todo", Some("FR-1"));
+    p.task("t-x", "todo", None);
+    std::fs::write(p.task_file("t-x"), "{ broken").unwrap();
+
+    let out = p.server.ok(
+        "handoff_update_task",
+        json!({ "task": { "id": "t", "status": "done" } }),
+    );
+
+    assert!(!out.contains("not recomputed"), "{out}");
+    assert_eq!(p.stage("reqs"), "implemented");
+}
+
+#[test]
+fn an_unreadable_linked_task_still_stops_propagation() {
+    let mut p = Project::new();
+    p.save_requirements("reqs", "FR-1");
+    p.task("t", "todo", Some("FR-1"));
+    p.task("t-x", "todo", Some("FR-1"));
+    std::fs::write(p.task_file("t-x"), "{ broken").unwrap();
+
+    let out = p.server.ok(
+        "handoff_update_task",
+        json!({ "task": { "id": "t", "status": "done" } }),
+    );
+
+    assert!(out.contains("not recomputed"), "{out}");
+    assert_eq!(p.stage("reqs"), "not_started");
+}
+
 // ---- bounded wait for the lock ----
 
 /// Holds the documents lock of `p` until dropped.
@@ -564,7 +630,6 @@ fn assert_names_the_lock(text: &str, p: &Project) {
     for part in [
         "timed out",
         p.lock_file().to_str().unwrap(),
-        "retry",
         "HANDOFF_DOCS_LOCK_TIMEOUT_MS",
     ] {
         assert!(text.contains(part), "lacks {part:?}: {text}");
@@ -655,6 +720,30 @@ fn a_status_change_is_kept_and_reported_when_propagation_times_out() {
     assert_eq!(p.stage("reqs"), "not_started");
     p.server.call(REPAIR, json!({}));
     assert_eq!(p.stage("reqs"), "in_progress");
+}
+
+/// The guard only reads, so a stuck lock must not hide its warning. Roles
+/// without `requirement_ids` change no link, so they do not need the lock.
+#[test]
+fn the_done_guard_still_warns_when_propagation_times_out() {
+    let mut p = Project::new();
+    p.sandbox.append_config("[trace]\ndone_guard = \"warn\"\n");
+    p.save_requirements("reqs", "FR-1");
+    p.task("t0", "todo", Some("FR-1"));
+    let mut server = impatient_server(&p);
+    let holder = hold_lock(&p);
+
+    let out = server.ok(
+        "handoff_update_task",
+        json!({ "task": { "id": "t0", "status": "done",
+                          "requirement_roles": { "FR-1": "implements" } } }),
+    );
+    drop(holder);
+
+    assert!(out.contains("dev_stage propagation failed"), "{out}");
+    assert!(out.contains("done_guard: task t0"), "{out}");
+    assert!(!out.contains("retry"), "{out}");
+    assert_eq!(status_file(&p, "t0"), "_task.done.json");
 }
 
 #[test]
