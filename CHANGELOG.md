@@ -22,8 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **`dev_stage` no longer lags behind the tasks.** It is derived from the non-skipped tasks linked with role `implements` (all done/review: `implemented`; all todo/blocked: `not_started`; otherwise `in_progress`), and is recomputed when links or roles change and on bulk update, claim, release and reclaim. Verification (`executes`) tasks no longer count. `tested` and `verified` are never overwritten.
-- **Several server or CLI processes sharing one `.handoff/` no longer lose each other's requirement links or `dev_stage` updates.** Operations that rewrite documents now take a lock file, `.handoff/docs.lock` (covered by the recommended `.handoff/.gitignore`), which the operating system releases when the process exits.
+- **`dev_stage` no longer lags behind the tasks.** It is derived from the non-skipped tasks linked with role `implements` (all done/review: `implemented`; all todo/blocked: `not_started`; otherwise `in_progress`), and is recomputed when links or roles change and on bulk update, claim, release and reclaim. Verification (`executes`) tasks no longer count. It follows the tasks' own links, not the `task_ids` stored on the requirement. `tested` and `verified` are never overwritten.
+- **Several server or CLI processes sharing one `.handoff/` no longer lose each other's requirement links or `dev_stage` updates.** Operations that rewrite documents now take a lock file, `.handoff/docs.lock` (covered by the recommended `.handoff/.gitignore`), which the operating system releases when the process exits. A call waits at most 20 seconds for it (`HANDOFF_DOCS_LOCK_TIMEOUT_MS`) and then fails naming the file, without writing; a status change is saved anyway and reports the skipped `dev_stage` recompute as a warning.
 - A call no longer fails with "No such file or directory" when another process changes a task's status while it is scanning the task files.
 - **A requirement ID defined in several documents** is now handled the same way by `dev_stage` updates, `trace_lint` and the repair: only the document a task's link targets counts it.
 

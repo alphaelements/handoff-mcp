@@ -52,7 +52,8 @@ use crate::storage::docs::{
     Verification, VerificationItem,
 };
 use crate::storage::tasks::{
-    find_task_dir_by_id, read_modify_write_task, read_task, sync_doc_task_links, TaskLink,
+    find_task_dir_by_id, read_modify_write_task, read_task, scan_task_links, sync_doc_task_links,
+    TaskLink,
 };
 use crate::trace::dev_stage::{
     dev_stage_change, link_counts, recorded_dev_stage, LinkedTask, RequirementOwners,
@@ -5241,6 +5242,18 @@ fn link_changes_for_outcome<'a>(
     }
 }
 
+/// What one call changes about a task's requirement links.
+pub(crate) struct LinkDiff<'a> {
+    pub(crate) to_add: &'a [String],
+    pub(crate) to_remove: &'a [String],
+    /// Explicit role per stable_id in `to_add`.
+    pub(crate) roles: &'a HashMap<String, String>,
+    /// New roles for links the task keeps.
+    pub(crate) role_changes: &'a [(String, String)],
+    /// Other requirements the caller's change affects.
+    pub(crate) also_recompute: &'a [String],
+}
+
 /// `handoff_update_task(task.requirement_ids=[...], task.requirement_roles={...})`:
 /// [`apply_requirement_diff_and_propagate`] with nothing extra to recompute.
 pub(crate) fn apply_requirement_links(
@@ -5249,8 +5262,16 @@ pub(crate) fn apply_requirement_links(
     to_add: &[String],
     to_remove: &[String],
     roles: &HashMap<String, String>,
+    scan: &mut Option<TaskScan>,
 ) -> Result<Vec<String>> {
-    apply_requirement_diff_and_propagate(handoff, task_id, to_add, to_remove, roles, &[], &[])
+    let diff = LinkDiff {
+        to_add,
+        to_remove,
+        roles,
+        role_changes: &[],
+        also_recompute: &[],
+    };
+    apply_requirement_diff_and_propagate(handoff, task_id, diff, scan)
 }
 
 /// M2-13 rework (review round 2 MAJOR, wiki/260 §3.4): read-only preview of
@@ -5324,7 +5345,14 @@ pub(crate) fn link_requirements_to_task(
     task_id: &str,
     stable_ids: &[String],
 ) -> Result<Vec<String>> {
-    apply_requirement_links(handoff, task_id, stable_ids, &[], &HashMap::new())
+    apply_requirement_links(
+        handoff,
+        task_id,
+        stable_ids,
+        &[],
+        &HashMap::new(),
+        &mut None,
+    )
 }
 
 /// One-sided wrapper over [`apply_requirement_links`] — the inverse of
@@ -5343,7 +5371,14 @@ pub(crate) fn unlink_requirements_from_task(
     task_id: &str,
     removed_stable_ids: &[String],
 ) -> Result<Vec<String>> {
-    apply_requirement_links(handoff, task_id, &[], removed_stable_ids, &HashMap::new())
+    apply_requirement_links(
+        handoff,
+        task_id,
+        &[],
+        removed_stable_ids,
+        &HashMap::new(),
+        &mut None,
+    )
 }
 
 /// Outcome of one dev_stage recompute pass.
@@ -5355,6 +5390,18 @@ pub(crate) struct DevStagePropagation {
     pub(crate) doc_set: Option<DocSet>,
     /// One line per requirement that could not be derived.
     pub(crate) warnings: Vec<String>,
+    /// The task scan the pass derived from; `None` when there was nothing to
+    /// recompute.
+    pub(crate) scan: Option<TaskScan>,
+}
+
+/// The warning of a recompute that failed after the task write had committed
+/// (lock timeout, unwritable document).
+pub(crate) fn propagation_failed_warning(error: &anyhow::Error) -> String {
+    format!(
+        "Warning: dev_stage propagation failed: {error:#} (the task change is saved; \
+         handoff_doc_repair_task_ids recomputes dev_stage)"
+    )
 }
 
 /// The requirement links whose `dev_stage` a status change of the task holding
@@ -5399,6 +5446,7 @@ pub(crate) fn recompute_requirement_dev_stages(
         return Ok(DevStagePropagation {
             doc_set: preloaded,
             warnings: Vec::new(),
+            scan: None,
         });
     }
 
@@ -5406,6 +5454,9 @@ pub(crate) fn recompute_requirement_dev_stages(
     let tasks_dir = handoff.join("tasks");
     let stable_ids: Vec<String> = links.iter().filter_map(|l| l.label.clone()).collect();
     let mut preloaded = preloaded;
+    // Task files only change hands through the document lock's holder
+    // afterwards, so one scan serves every attempt.
+    let mut scan = None;
     let mut attempt = 0u32;
     loop {
         let mut doc_set = match preloaded.take() {
@@ -5416,12 +5467,11 @@ pub(crate) fn recompute_requirement_dev_stages(
         let mut warnings = Vec::new();
         let changed = recompute_dev_stages_in_doc_set(
             &mut doc_set,
-            &tasks_dir,
+            scanned_once(&mut scan, &tasks_dir)?,
             &stable_ids,
             links,
-            HashMap::new(),
             &mut warnings,
-        )?;
+        );
         // A writer that does not take the lock (an editor, a hand edit): the
         // derived values may be stale even if none of them differed.
         let may_retry = attempt < DOC_SET_MAX_RETRIES;
@@ -5443,6 +5493,7 @@ pub(crate) fn recompute_requirement_dev_stages(
                 return Ok(DevStagePropagation {
                     doc_set: Some(doc_set),
                     warnings,
+                    scan,
                 });
             }
             Err(e) if may_retry && e.downcast_ref::<DocSetConflict>().is_some() => {}
@@ -5453,20 +5504,19 @@ pub(crate) fn recompute_requirement_dev_stages(
 
 /// The `DocSet`-mutation core of a dev_stage recompute, shared by
 /// [`recompute_requirement_dev_stages`] and
-/// [`apply_requirement_diff_and_propagate`]. `tasks` holds the ones the
-/// caller already knows, used instead of their files; every other listed task
-/// is read once per pass. A requirement with a listed task that cannot be read keeps its
-/// value (a partial task set could derive the wrong one) and is reported in
-/// `warnings`; a listed task that no longer exists simply does not count.
+/// [`apply_requirement_diff_and_propagate`]. Membership and the derived value
+/// come from the task side through [`sub_item_dev_stage_drift`], exactly as
+/// lint and repair compute them; `SubItem.task_ids` is not consulted. A
+/// requirement listing a task whose file cannot be read keeps its value (a
+/// partial task set could derive the wrong one) and is reported in `warnings`.
 /// Returns whether anything changed.
 fn recompute_dev_stages_in_doc_set(
     doc_set: &mut DocSet,
-    tasks_dir: &Path,
+    scan: &TaskScan,
     stable_ids: &[String],
     links: &[TaskLink],
-    mut tasks: HashMap<String, Option<LinkedTask>>,
     warnings: &mut Vec<String>,
-) -> Result<bool> {
+) -> bool {
     let wanted: HashSet<&str> = stable_ids.iter().map(String::as_str).collect();
     let owners = RequirementOwners::from_docs(doc_set.docs());
 
@@ -5503,41 +5553,25 @@ fn recompute_dev_stages_in_doc_set(
         let Some(doc) = doc_set.get_mut(&doc_id) else {
             continue;
         };
+        let slug = doc.slug.clone();
         let Some(v) = doc.verification.as_mut() else {
             continue;
         };
 
         let mut doc_changed = false;
-        let subs = v.items.iter_mut().flat_map(|i| i.sub_items.iter_mut());
-        'items: for sub in subs {
+        for sub in v.items.iter_mut().flat_map(|i| i.sub_items.iter_mut()) {
             let Some(stable_id) = sub.stable_id.as_deref().filter(|id| wanted.contains(id)) else {
                 continue;
             };
-
-            for task_id in &sub.task_ids {
-                if tasks.contains_key(task_id) {
-                    continue;
-                }
-                match read_linked_task(tasks_dir, task_id) {
-                    Ok(task) => {
-                        tasks.insert(task_id.clone(), task);
-                    }
-                    Err(e) => {
-                        warnings.push(format!(
-                            "dev_stage of {stable_id} was not recomputed: {e:#}"
-                        ));
-                        continue 'items;
-                    }
-                }
+            if let Some(reason) = scan.unreadable_among(&sub.task_ids) {
+                warnings.push(format!(
+                    "dev_stage of {stable_id} was not recomputed: {reason}"
+                ));
+                continue;
             }
-
-            let linked = sub
-                .task_ids
-                .iter()
-                .filter_map(|id| tasks.get(id).and_then(Option::as_ref));
-            let scope = owners.scope(stable_id, &doc_id);
-            if let Some(stage) = dev_stage_change(sub, scope, linked) {
-                sub.dev_stage = Some(stage.to_string());
+            if let Some(drift) = sub_item_dev_stage_drift(&doc_id, &slug, sub, &scan.tasks, &owners)
+            {
+                sub.dev_stage = Some(drift.to);
                 doc_changed = true;
             }
         }
@@ -5550,11 +5584,11 @@ fn recompute_dev_stages_in_doc_set(
         }
     }
 
-    Ok(any_changed)
+    any_changed
 }
 
 /// Status and typed links of one task; `Ok(None)` when it does not exist.
-pub(crate) fn read_linked_task(tasks_dir: &Path, task_id: &str) -> Result<Option<LinkedTask>> {
+fn read_linked_task(tasks_dir: &Path, task_id: &str) -> Result<Option<LinkedTask>> {
     let Some(task_dir) = find_task_dir_by_id(tasks_dir, task_id)? else {
         return Ok(None);
     };
@@ -5589,12 +5623,16 @@ pub(crate) fn read_linked_task(tasks_dir: &Path, task_id: &str) -> Result<Option
 pub(crate) fn apply_requirement_diff_and_propagate(
     handoff: &Path,
     task_id: &str,
-    to_add: &[String],
-    to_remove: &[String],
-    roles: &HashMap<String, String>,
-    role_changes: &[(String, String)],
-    also_recompute: &[String],
+    diff: LinkDiff<'_>,
+    scan: &mut Option<TaskScan>,
 ) -> Result<Vec<String>> {
+    let LinkDiff {
+        to_add,
+        to_remove,
+        roles,
+        role_changes,
+        also_recompute,
+    } = diff;
     if to_add.is_empty()
         && to_remove.is_empty()
         && role_changes.is_empty()
@@ -5621,13 +5659,13 @@ pub(crate) fn apply_requirement_diff_and_propagate(
 
             // The task file is not written yet, so the derivation is given
             // this task's links as they are going to be.
-            let mut tasks = HashMap::new();
+            let scan = scanned_once(scan, &tasks_dir)?;
             let mut links = Vec::new();
             if let Some(mut task) = read_linked_task(&tasks_dir, task_id)? {
                 link_changes_for_outcome(&outcome, &to_add_roles, role_changes)
                     .apply(&mut task.task_links);
                 links = task.task_links.clone();
-                tasks.insert(task_id.to_string(), Some(task));
+                scan.set_task(task_id, task);
             }
 
             let affected: Vec<String> = outcome
@@ -5638,14 +5676,8 @@ pub(crate) fn apply_requirement_diff_and_propagate(
                 .chain(role_changes.iter().map(|(id, _)| id.clone()))
                 .chain(also_recompute.iter().cloned())
                 .collect();
-            let dev_stage_changed = recompute_dev_stages_in_doc_set(
-                doc_set,
-                &tasks_dir,
-                &affected,
-                &links,
-                tasks,
-                &mut warnings,
-            )?;
+            let dev_stage_changed =
+                recompute_dev_stages_in_doc_set(doc_set, scan, &affected, &links, &mut warnings);
 
             Ok((outcome, to_add_roles, warnings, dev_stage_changed))
         })?;
@@ -5693,44 +5725,89 @@ pub(crate) struct FullRebuildOutcome {
 /// task id, with what the dev_stage derivation needs to know about it.
 pub(crate) type RequirementTasks = HashMap<String, BTreeMap<String, Rc<LinkedTask>>>;
 
-/// Recursively scans every task under `tasks_dir` and folds each
-/// `link_type == "requirement"` `task_links` entry into `by_stable_id` —
-/// `TaskData.task_links` is the source of truth (D3, wiki/220 §2.5), so this
-/// is the authoritative membership every requirement `SubItem.task_ids`
-/// should mirror, and the task set its `dev_stage` derives from.
+/// The task side of requirement membership: `TaskData.task_links` is the
+/// source of truth (D3, wiki/220 §2.5), so propagation, lint and repair all
+/// derive from this one scan.
+#[derive(Default)]
+pub(crate) struct TaskScan {
+    pub(crate) tasks: RequirementTasks,
+    /// Directory name and reason of every task file that could not be read.
+    unreadable: Vec<(String, String)>,
+}
+
+impl TaskScan {
+    pub(crate) fn load(tasks_dir: &Path) -> Result<Self> {
+        let mut scan = Self::default();
+        for (task_dir, task) in scan_task_links(tasks_dir)? {
+            match task {
+                Ok((id, status, task_links)) => {
+                    scan.add_task(&id, LinkedTask { status, task_links });
+                }
+                Err(e) => {
+                    let name = task_dir.file_name().unwrap_or_default().to_string_lossy();
+                    scan.unreadable.push((name.into_owned(), format!("{e:#}")));
+                }
+            }
+        }
+        Ok(scan)
+    }
+
+    /// Records `task_id` with exactly the links `task` has.
+    fn set_task(&mut self, task_id: &str, task: LinkedTask) {
+        for tasks in self.tasks.values_mut() {
+            tasks.remove(task_id);
+        }
+        self.add_task(task_id, task);
+    }
+
+    /// Records a task not in the scan yet.
+    fn add_task(&mut self, task_id: &str, task: LinkedTask) {
+        let task = Rc::new(task);
+        for link in &task.task_links {
+            if link.link_type == "requirement" {
+                if let Some(label) = &link.label {
+                    self.tasks
+                        .entry(label.clone())
+                        .or_default()
+                        .insert(task_id.to_string(), Rc::clone(&task));
+                }
+            }
+        }
+    }
+
+    /// Why one of `task_ids` could not be read, if one could not.
+    pub(crate) fn unreadable_among(&self, task_ids: &[String]) -> Option<&str> {
+        self.unreadable
+            .iter()
+            .find(|(dir, _)| {
+                task_ids.iter().any(|id| {
+                    dir.strip_prefix(id.as_str())
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+                })
+            })
+            .map(|(_, reason)| reason.as_str())
+    }
+}
+
+/// `scan`, loading it on first use so one operation reads the tasks once.
+fn scanned_once<'a>(scan: &'a mut Option<TaskScan>, tasks_dir: &Path) -> Result<&'a mut TaskScan> {
+    Ok(match scan {
+        Some(scan) => scan,
+        empty => empty.insert(TaskScan::load(tasks_dir)?),
+    })
+}
+
+/// [`TaskScan`] for the callers that must see every task: an unreadable one
+/// fails the call.
 pub(crate) fn collect_requirement_tasks(
     tasks_dir: &Path,
     by_stable_id: &mut RequirementTasks,
 ) -> Result<()> {
-    if !tasks_dir.exists() {
-        return Ok(());
+    let scan = TaskScan::load(tasks_dir)?;
+    if let Some((_, reason)) = scan.unreadable.first() {
+        anyhow::bail!("{reason}");
     }
-    for entry in std::fs::read_dir(tasks_dir)
-        .with_context(|| format!("Failed to read dir: {}", tasks_dir.display()))?
-    {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() {
-            continue;
-        }
-        let task_dir = entry.path();
-        if let Some((data, status)) = read_task(&task_dir)? {
-            let task = Rc::new(LinkedTask {
-                status,
-                task_links: data.task_links,
-            });
-            for link in &task.task_links {
-                if link.link_type == "requirement" {
-                    if let Some(label) = &link.label {
-                        by_stable_id
-                            .entry(label.clone())
-                            .or_default()
-                            .insert(data.id.clone(), Rc::clone(&task));
-                    }
-                }
-            }
-        }
-        collect_requirement_tasks(&task_dir, by_stable_id)?;
-    }
+    by_stable_id.extend(scan.tasks);
     Ok(())
 }
 
@@ -10629,6 +10706,7 @@ mod apply_requirement_links_tests {
             &["REQ-A".to_string()],
             &["REQ-B".to_string()],
             &HashMap::new(),
+            &mut None,
         )
         .unwrap();
         assert!(warnings.is_empty(), "warnings={warnings:?}");
@@ -10671,8 +10749,15 @@ mod apply_requirement_links_tests {
         let task_dir = make_task(&handoff, "t1", &[]);
         let writes_before = task_file_write_count(&task_dir);
 
-        apply_requirement_links(&handoff, "t1", &["REQ-A".to_string()], &[], &HashMap::new())
-            .unwrap();
+        apply_requirement_links(
+            &handoff,
+            "t1",
+            &["REQ-A".to_string()],
+            &[],
+            &HashMap::new(),
+            &mut None,
+        )
+        .unwrap();
 
         assert_eq!(task_file_write_count(&task_dir) - writes_before, 1);
     }
@@ -10736,8 +10821,15 @@ mod apply_requirement_links_tests {
         make_doc_with_sub_item_category(&handoff, "doc-a", "req-a", "REQ-A", "requirement");
         make_task(&handoff, "t1", &[]);
 
-        apply_requirement_links(&handoff, "t1", &["REQ-A".to_string()], &[], &HashMap::new())
-            .unwrap();
+        apply_requirement_links(
+            &handoff,
+            "t1",
+            &["REQ-A".to_string()],
+            &[],
+            &HashMap::new(),
+            &mut None,
+        )
+        .unwrap();
 
         let (data, _) = read_task(&handoff.join("tasks").join("t1"))
             .unwrap()
@@ -10763,6 +10855,7 @@ mod apply_requirement_links_tests {
             &["ST-001".to_string()],
             &[],
             &HashMap::new(),
+            &mut None,
         )
         .unwrap();
 
@@ -10786,7 +10879,15 @@ mod apply_requirement_links_tests {
 
         let mut roles = HashMap::new();
         roles.insert("REQ-A".to_string(), "executes".to_string());
-        apply_requirement_links(&handoff, "t1", &["REQ-A".to_string()], &[], &roles).unwrap();
+        apply_requirement_links(
+            &handoff,
+            "t1",
+            &["REQ-A".to_string()],
+            &[],
+            &roles,
+            &mut None,
+        )
+        .unwrap();
 
         let (data, _) = read_task(&handoff.join("tasks").join("t1"))
             .unwrap()
@@ -10816,6 +10917,7 @@ mod apply_requirement_links_tests {
             &[],
             &["GONE-1".to_string()],
             &HashMap::new(),
+            &mut None,
         )
         .unwrap();
         assert!(
@@ -10872,7 +10974,8 @@ mod apply_requirement_links_tests {
         let task_dir = make_task(&handoff, "t1", &[]);
         let writes_before = task_file_write_count(&task_dir);
 
-        let warnings = apply_requirement_links(&handoff, "t1", &[], &[], &HashMap::new()).unwrap();
+        let warnings =
+            apply_requirement_links(&handoff, "t1", &[], &[], &HashMap::new(), &mut None).unwrap();
 
         assert!(warnings.is_empty());
         assert_eq!(task_file_write_count(&task_dir) - writes_before, 0);
@@ -10939,8 +11042,15 @@ mod apply_requirement_links_tests {
         make_doc_with_def_hash(&handoff, "doc-a", "req-a", "REQ-A", Some("defhash123"));
         let task_dir = make_task(&handoff, "t1", &[]);
 
-        apply_requirement_links(&handoff, "t1", &["REQ-A".to_string()], &[], &HashMap::new())
-            .unwrap();
+        apply_requirement_links(
+            &handoff,
+            "t1",
+            &["REQ-A".to_string()],
+            &[],
+            &HashMap::new(),
+            &mut None,
+        )
+        .unwrap();
 
         let (data, _status) = read_task(&task_dir).unwrap().unwrap();
         let link = requirement_link(&data.task_links, "REQ-A");
@@ -10957,8 +11067,15 @@ mod apply_requirement_links_tests {
         make_doc_with_def_hash(&handoff, "doc-a", "req-a", "REQ-A", None);
         let task_dir = make_task(&handoff, "t1", &[]);
 
-        apply_requirement_links(&handoff, "t1", &["REQ-A".to_string()], &[], &HashMap::new())
-            .unwrap();
+        apply_requirement_links(
+            &handoff,
+            "t1",
+            &["REQ-A".to_string()],
+            &[],
+            &HashMap::new(),
+            &mut None,
+        )
+        .unwrap();
 
         let (data, _status) = read_task(&task_dir).unwrap().unwrap();
         let link = requirement_link(&data.task_links, "REQ-A");
@@ -10974,8 +11091,15 @@ mod apply_requirement_links_tests {
         let handoff = setup_handoff(tmp.path());
         make_doc_with_def_hash(&handoff, "doc-a", "req-a", "REQ-A", Some("defhash123"));
         let task_dir = make_task(&handoff, "t1", &[]);
-        apply_requirement_links(&handoff, "t1", &["REQ-A".to_string()], &[], &HashMap::new())
-            .unwrap();
+        apply_requirement_links(
+            &handoff,
+            "t1",
+            &["REQ-A".to_string()],
+            &[],
+            &HashMap::new(),
+            &mut None,
+        )
+        .unwrap();
 
         apply_requirement_role_changes(
             &handoff,
@@ -11516,9 +11640,15 @@ mod stable_id_collision_tests {
         make_doc_with_sub_item(&handoff, "doc-b", "req-b", "DUP-1");
         make_task(&handoff, "t1");
 
-        let warnings =
-            apply_requirement_links(&handoff, "t1", &["DUP-1".to_string()], &[], &HashMap::new())
-                .unwrap();
+        let warnings = apply_requirement_links(
+            &handoff,
+            "t1",
+            &["DUP-1".to_string()],
+            &[],
+            &HashMap::new(),
+            &mut None,
+        )
+        .unwrap();
 
         assert!(
             warnings

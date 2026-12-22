@@ -2,7 +2,10 @@ use anyhow::Result;
 use chrono::Utc;
 use serde_json::{json, Value};
 
-use super::docs::{recompute_requirement_dev_stages, status_dependent_requirement_links};
+use super::docs::{
+    propagation_failed_warning, recompute_requirement_dev_stages,
+    status_dependent_requirement_links,
+};
 use super::milestones::{
     frozen_assignment_warning, requested_task_milestone, unknown_milestone_warnings,
 };
@@ -179,7 +182,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     // so a failure here is a warning rather than a failed call.
     let propagation = recompute_requirement_dev_stages(handoff, call.doc_set, &call.affected)
         .map(|p| p.warnings)
-        .unwrap_or_else(|e| vec![format!("Warning: dev_stage propagation failed: {e:#}")]);
+        .unwrap_or_else(|e| vec![propagation_failed_warning(&e)]);
     warnings.extend(
         propagation
             .into_iter()

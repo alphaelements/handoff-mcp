@@ -67,7 +67,7 @@ use serde_json::{json, Value};
 use super::docs::{
     apply_requirement_diff_and_propagate, plain_requirement_messages,
     resolve_pending_cross_doc_baselines_with_bodies, suspect_introduced_summary,
-    sync_layer_items_local, write_requirements_summary, SyncChanges,
+    sync_layer_items_local, write_requirements_summary, LinkDiff, SyncChanges,
 };
 use super::trace::{current_base_layer_statuses, handle_trace_record, refresh_trace_report};
 use super::trace_suspect::handle_trace_suspect;
@@ -2592,16 +2592,16 @@ fn apply_link_ops(
             entry.1.push(p.item.clone());
         }
     }
+    let mut scan = None;
     for (task_id, (to_add, to_remove, roles)) in &by_task {
-        let w = apply_requirement_diff_and_propagate(
-            handoff,
-            task_id,
+        let diff = LinkDiff {
             to_add,
             to_remove,
             roles,
-            &[],
-            &[],
-        )?;
+            role_changes: &[],
+            also_recompute: &[],
+        };
+        let w = apply_requirement_diff_and_propagate(handoff, task_id, diff, &mut scan)?;
         warnings.extend(w);
     }
     for p in plans {

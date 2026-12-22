@@ -425,7 +425,9 @@ fn dash_prefixed_prompt_still_injects_memories() {
 }
 
 /// Run the hook with `jq` removed from `PATH`, exercising the sed + python3
-/// fallback branches that are otherwise never covered.
+/// fallback branches that are otherwise never covered. Unix only: the `PATH`
+/// without `jq` is a directory of symlinks.
+#[cfg(unix)]
 fn run_hook_without_jq(payload: &str) -> (String, String, i32) {
     use std::io::Write;
 
@@ -500,6 +502,7 @@ fn run_hook_without_jq(payload: &str) -> (String, String, i32) {
     )
 }
 
+#[cfg(unix)]
 #[test]
 fn sed_fallback_injects_when_jq_is_absent() {
     let dir = tempfile::tempdir().expect("tempdir");

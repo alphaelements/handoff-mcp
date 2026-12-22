@@ -546,6 +546,86 @@ pub fn task_status_and_links(task_dir: &Path) -> Result<Option<(String, Vec<Task
         .map(|(fields, status, _child_dirs)| (status, fields.task_links)))
 }
 
+/// What [`scan_task_links`] yields per task: id, status and typed links, or
+/// why the task file could not be read.
+pub(crate) type VisitedTask = Result<(String, String, Vec<TaskLink>)>;
+
+/// Below this many top-level task directories the walk stays on the calling
+/// thread: spawning workers would cost more than it saves.
+const SCAN_PARALLEL_MIN_TOP_LEVEL_DIRS: usize = 16;
+
+/// Every task under `tasks_dir` with its directory, in directory-name order of
+/// the top level, served by the same cached narrow parse as the task index. An
+/// unreadable task is reported as an error and the walk goes on, into its
+/// subtasks too. The top-level subtrees are independent and dominated by
+/// syscalls, so they are walked in parallel (as `stat_tasks_input` does).
+pub(crate) fn scan_task_links(tasks_dir: &Path) -> Result<Vec<(PathBuf, VisitedTask)>> {
+    let top_level = subdirectories(tasks_dir)?;
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(top_level.len());
+    let walk = |dirs: &[PathBuf]| -> Result<Vec<(PathBuf, VisitedTask)>> {
+        let mut found = Vec::new();
+        for dir in dirs {
+            walk_task_links(dir, &mut found)?;
+        }
+        Ok(found)
+    };
+    if top_level.len() < SCAN_PARALLEL_MIN_TOP_LEVEL_DIRS || workers <= 1 {
+        return walk(&top_level);
+    }
+    let chunks: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = top_level
+            .chunks(top_level.len().div_ceil(workers))
+            .map(|chunk| scope.spawn(move || walk(chunk)))
+            .collect();
+        handles.into_iter().map(|h| h.join()).collect()
+    });
+    let mut found = Vec::new();
+    for chunk in chunks {
+        found.extend(chunk.map_err(|_| anyhow::anyhow!("task scan worker panicked"))??);
+    }
+    Ok(found)
+}
+
+/// The task directories directly under `dir`, sorted; none if it is gone.
+fn subdirectories(dir: &Path) -> Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries.with_context(|| format!("Failed to read dir: {}", dir.display()))?,
+    };
+    let mut dirs = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() && !entry.file_name().to_string_lossy().starts_with('.') {
+            dirs.push(entry.path());
+        }
+    }
+    dirs.sort();
+    Ok(dirs)
+}
+
+fn walk_task_links(task_dir: &Path, found: &mut Vec<(PathBuf, VisitedTask)>) -> Result<()> {
+    let children = match read_task_index_fields_with_children(task_dir) {
+        Ok(Some((fields, status, child_dirs))) => {
+            let task = Ok((fields.id, status, fields.task_links));
+            found.push((task_dir.to_path_buf(), task));
+            // The listing is already at hand: no second `read_dir`.
+            child_dirs.into_iter().map(|entry| entry.path()).collect()
+        }
+        Ok(None) => subdirectories(task_dir)?,
+        Err(e) => {
+            found.push((task_dir.to_path_buf(), Err(e)));
+            subdirectories(task_dir)?
+        }
+    };
+    for child in children {
+        walk_task_links(&child, found)?;
+    }
+    Ok(())
+}
+
 /// Minimal per-task fields needed to build the task index / summary / lease
 /// state (`build_task_index`; list_tasks, load_context, get_metrics,
 /// dashboard — wiki/240-performance-design.md §3 C6 / §4 P-M6).

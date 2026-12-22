@@ -57,7 +57,8 @@ It is recomputed, in both directions, whenever a link or a role changes
 a task's status changes (`handoff_update_task`, `handoff_bulk_update_tasks`,
 `handoff_claim_task`, `handoff_release_task`, `handoff_reclaim_task`). A
 `set` op that gives `dev_stage` in the same `handoff_trace_update` call as a
-link change wins. An expired claim lease being reverted, task files edited
+link change wins. The value is derived from the tasks' links, never from the
+`task_ids` stored on the requirement. An expired claim lease being reverted, task files edited
 outside handoff-mcp, a requirement moved to another document and a failed
 document write can leave it behind. The `dev_stage_drift` lint rule reports
 that, and `handoff_doc_repair_task_ids` repairs it (`dry_run: true` returns
@@ -65,7 +66,9 @@ the `dev_stage_changes` and writes nothing). A moved requirement is repairable
 only if it was added to the new document before it was removed from the old
 one: removing it while no other document defines it deletes the tasks' links,
 and nothing can restore them. When several documents define the same ID, each
-counts only the tasks whose link targets it.
+counts only the tasks whose link targets it. A status change that reports
+`dev_stage propagation failed` (for example the documents lock stayed held by a
+stuck process) is saved; run the repair once the cause is gone.
 
 - `tested` and `verified` are manual-only. Set them with
   `handoff_trace_update` `{"op":"set","item":"REQ-003","dev_stage":"tested"}`.

@@ -215,7 +215,7 @@ pub fn handle_reclaim(ctx: &HandlerContext, arguments: &Value) -> Result<String>
 fn propagate_dev_stage(handoff_dir: &std::path::Path, task_links: &[TaskLink]) -> Vec<String> {
     super::docs::propagate_dev_stage_for_task(handoff_dir, task_links)
         .map(|p| p.warnings)
-        .unwrap_or_else(|e| vec![format!("Warning: dev_stage propagation failed: {e:#}")])
+        .unwrap_or_else(|e| vec![super::docs::propagation_failed_warning(&e)])
 }
 
 #[cfg(test)]

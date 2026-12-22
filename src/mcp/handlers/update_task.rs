@@ -9,6 +9,7 @@ use super::milestones::{
     frozen_assignment_warning, requested_task_milestone, unknown_milestone_warnings,
 };
 use super::HandlerContext;
+use crate::mcp::handlers::docs::TaskScan;
 use crate::storage::config::read_config;
 use crate::storage::tasks::*;
 
@@ -44,6 +45,15 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
 
     let task_id = task_val.get("id").and_then(|v| v.as_str());
     let move_to = arguments.get("move_to").and_then(|v| v.as_str());
+
+    // A link change writes the task and documents, so the document lock is
+    // taken before anything is written (a lock timeout then changes nothing)
+    // and before the task lock (`storage::docs::lock`). A status-only update
+    // takes it after the task is saved, and reports a timeout as a warning.
+    let _docs_lock = (task_val.get("requirement_ids").is_some()
+        || task_val.get("requirement_roles").is_some())
+    .then(|| crate::storage::docs::lock_documents(handoff))
+    .transpose()?;
 
     if let Some(existing_id) = task_id {
         if let Some(new_parent_id) = move_to {
@@ -89,6 +99,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         handoff,
         &done_guard,
         force,
+        &mut None,
     )
     .map(|(new_id, msg)| with_creation_guidance(handoff, &new_id, task_val, msg))
 }
@@ -149,6 +160,7 @@ fn append_requirement_link_warnings(
     handoff_dir: &std::path::Path,
     task_id: &str,
     task_val: &Value,
+    scan: &mut Option<TaskScan>,
     msg: &mut String,
 ) -> Result<()> {
     if task_val.get("requirement_ids").is_none() {
@@ -165,6 +177,7 @@ fn append_requirement_link_warnings(
         &stable_ids,
         &[],
         &roles,
+        scan,
     )?;
     for warning in &warnings {
         msg.push_str(&format!("\n{warning}"));
@@ -355,14 +368,18 @@ fn apply_requirement_ids_diff(
         )?;
     }
 
+    let link_diff = crate::mcp::handlers::docs::LinkDiff {
+        to_add: &diff.to_add,
+        to_remove: &diff.to_remove,
+        roles: &diff.roles,
+        role_changes: &diff.role_changes,
+        also_recompute: &[],
+    };
     let warnings = crate::mcp::handlers::docs::apply_requirement_diff_and_propagate(
         handoff_dir,
         task_id,
-        &diff.to_add,
-        &diff.to_remove,
-        &diff.roles,
-        &diff.role_changes,
-        &[],
+        link_diff,
+        &mut None,
     )?;
     for warning in &warnings {
         msg.push_str(&format!("\n{warning}"));
@@ -482,7 +499,7 @@ fn apply_requirement_updates_and_propagate(
     transitioning_to_guarded_status: bool,
     preloaded_doc_set: Option<crate::storage::docs::DocSet>,
     msg: &mut String,
-) -> Result<()> {
+) -> Result<Option<TaskScan>> {
     // Status unchanged this call: delegate wholesale to the (single-DocSet,
     // no-propagate) diff-only path — no combined pass is needed since there
     // is nothing to combine it with. `transitioning_to_guarded_status` is
@@ -491,18 +508,13 @@ fn apply_requirement_updates_and_propagate(
     // be `Some` when transitioning, see `handle_update_locked`) is simply
     // dropped unused.
     if !status_changed {
-        return apply_requirement_ids_diff(
-            handoff_dir,
-            task_id,
-            task_val,
-            existing_task_links,
-            msg,
-        );
+        apply_requirement_ids_diff(handoff_dir, task_id, task_val, existing_task_links, msg)?;
+        return Ok(None);
     }
 
     let warn_on_blockers = done_guard == "warn" && transitioning_to_guarded_status;
     let Some(diff) = compute_requirement_diff(task_val, existing_task_links, msg) else {
-        if let Err(e) = propagate_and_check_done_guard(
+        let propagated = propagate_and_check_done_guard(
             handoff_dir,
             task_id,
             existing_task_links,
@@ -510,10 +522,8 @@ fn apply_requirement_updates_and_propagate(
             preloaded_doc_set,
             warn_on_blockers,
             msg,
-        ) {
-            msg.push_str(&format!("\nWarning: dev_stage propagation failed: {e}"));
-        }
-        return Ok(());
+        );
+        return Ok(scan_or_warn(propagated, msg));
     };
 
     if !diff.unchanged_role_none.is_empty() {
@@ -536,7 +546,7 @@ fn apply_requirement_updates_and_propagate(
             &diff.role_changes,
         )?;
         let effective_links = apply_role_changes_in_memory(existing_task_links, &diff.role_changes);
-        if let Err(e) = propagate_and_check_done_guard(
+        let propagated = propagate_and_check_done_guard(
             handoff_dir,
             task_id,
             &effective_links,
@@ -544,10 +554,8 @@ fn apply_requirement_updates_and_propagate(
             preloaded_doc_set,
             warn_on_blockers,
             msg,
-        ) {
-            msg.push_str(&format!("\nWarning: dev_stage propagation failed: {e}"));
-        }
-        return Ok(());
+        );
+        return Ok(scan_or_warn(propagated, msg));
     }
 
     // Both a link diff and a status change in the same call: single combined
@@ -568,14 +576,19 @@ fn apply_requirement_updates_and_propagate(
             .filter_map(|l| l.label)
             .collect();
 
+    let link_diff = crate::mcp::handlers::docs::LinkDiff {
+        to_add: &diff.to_add,
+        to_remove: &diff.to_remove,
+        roles: &diff.roles,
+        role_changes: &diff.role_changes,
+        also_recompute: &retained_requirement_stable_ids,
+    };
+    let mut scan = None;
     let warnings = crate::mcp::handlers::docs::apply_requirement_diff_and_propagate(
         handoff_dir,
         task_id,
-        &diff.to_add,
-        &diff.to_remove,
-        &diff.roles,
-        &diff.role_changes,
-        &retained_requirement_stable_ids,
+        link_diff,
+        &mut scan,
     )?;
     for warning in &warnings {
         msg.push_str(&format!("\n{warning}"));
@@ -607,7 +620,19 @@ fn apply_requirement_updates_and_propagate(
         }
     }
 
-    Ok(())
+    Ok(scan)
+}
+
+/// The scan of a propagation that followed a committed task write; its failure
+/// is reported, not returned.
+fn scan_or_warn(propagated: Result<Option<TaskScan>>, msg: &mut String) -> Option<TaskScan> {
+    propagated.unwrap_or_else(|e| {
+        msg.push_str(&format!(
+            "\n{}",
+            crate::mcp::handlers::docs::propagation_failed_warning(&e)
+        ));
+        None
+    })
 }
 
 /// M2-13 rework (review round 2 MAJOR, wiki/260 §3.4): `handle_create`'s and
@@ -724,6 +749,7 @@ pub(super) fn handle_create(
     handoff_dir: &std::path::Path,
     done_guard: &str,
     force: bool,
+    scan: &mut Option<TaskScan>,
 ) -> Result<(String, String)> {
     let parent_id = arguments.get("parent_id").and_then(|v| v.as_str());
 
@@ -839,7 +865,7 @@ pub(super) fn handle_create(
     // `link_requirements_to_task` resolves and reverse-links it.
     let mut msg = format!("Created task {new_id}: {title} [{status}]");
     append_dangling_dependency_warnings(&dangling_dependencies, &mut msg);
-    append_requirement_link_warnings(handoff_dir, &new_id, task_val, &mut msg)?;
+    append_requirement_link_warnings(handoff_dir, &new_id, task_val, scan, &mut msg)?;
     append_milestone_warnings(
         handoff_dir,
         None,
@@ -969,7 +995,7 @@ fn handle_upsert_create(
     // honor `requirement_ids` in the same call.
     let mut msg = format!("Created task {task_id}: {title} [{status}]");
     append_dangling_dependency_warnings(&dangling_dependencies, &mut msg);
-    append_requirement_link_warnings(handoff_dir, task_id, task_val, &mut msg)?;
+    append_requirement_link_warnings(handoff_dir, task_id, task_val, &mut None, &mut msg)?;
     append_milestone_warnings(
         handoff_dir,
         None,
@@ -1042,14 +1068,6 @@ fn handle_update(
     let task_dir = find_task_dir_by_id(tasks_dir, task_id)?
         .ok_or_else(|| anyhow::anyhow!("{}", suggest_task_id(tasks_dir, task_id)))?;
 
-    // A link change writes documents while the task lock is held, and the
-    // document lock is always taken first (`storage::docs::lock`). A
-    // status-only update takes it later, after the task lock is released.
-    let _docs_lock = task_val
-        .get("requirement_ids")
-        .map(|_| crate::storage::docs::lock_documents(handoff_dir))
-        .transpose()?;
-
     let lock_file = crate::storage::tasks::open_lock_file(&task_dir)?;
     lock_file
         .lock_exclusive()
@@ -1104,7 +1122,7 @@ fn handle_update(
                 preloaded_doc_set,
                 review_transition,
             } = result?;
-            apply_requirement_updates_and_propagate(
+            let scan = apply_requirement_updates_and_propagate(
                 handoff_dir,
                 task_id,
                 task_val,
@@ -1121,6 +1139,7 @@ fn handle_update(
                 tasks_dir,
                 task_id,
                 status_changed && requested_status == Some("done"),
+                scan.as_ref(),
                 &mut msg,
             );
             append_review_board_sync(handoff_dir, tasks_dir, task_id, review_transition, &mut msg);
@@ -1150,7 +1169,7 @@ fn handle_update(
         review_transition,
     } = result?;
 
-    apply_requirement_updates_and_propagate(
+    let scan = apply_requirement_updates_and_propagate(
         handoff_dir,
         task_id,
         task_val,
@@ -1167,6 +1186,7 @@ fn handle_update(
         tasks_dir,
         task_id,
         status_changed && requested_status == Some("done"),
+        scan.as_ref(),
         &mut msg,
     );
     append_review_board_sync(handoff_dir, tasks_dir, task_id, review_transition, &mut msg);
@@ -1272,6 +1292,7 @@ fn append_plan_update_needed(
     tasks_dir: &std::path::Path,
     task_id: &str,
     transitioned_to_done: bool,
+    scan: Option<&TaskScan>,
     msg: &mut String,
 ) {
     if !transitioned_to_done {
@@ -1282,7 +1303,7 @@ fn append_plan_update_needed(
             .ok_or_else(|| anyhow::anyhow!("task {task_id} not found"))?;
         let (data, _) = read_task(&task_dir)?
             .ok_or_else(|| anyhow::anyhow!("task {task_id} has no task file"))?;
-        crate::mcp::handlers::plan_links::plan_update_needed(handoff_dir, &data.task_links)
+        crate::mcp::handlers::plan_links::plan_update_needed(handoff_dir, &data.task_links, scan)
     })();
     match needed {
         Ok(entries) if entries.is_empty() => {}
@@ -1981,7 +2002,7 @@ fn propagate_and_check_done_guard(
     preloaded: Option<crate::storage::docs::DocSet>,
     warn_on_blockers: bool,
     msg: &mut String,
-) -> Result<()> {
+) -> Result<Option<TaskScan>> {
     let mut affected = crate::mcp::handlers::docs::status_dependent_requirement_links(task_links);
     affected.extend(
         task_links
@@ -2012,7 +2033,7 @@ fn propagate_and_check_done_guard(
             msg.push_str(&format!("\nWarning: done_guard check failed: {e}"));
         }
     }
-    Ok(())
+    Ok(propagation.scan)
 }
 
 fn handle_move(tasks_dir: &std::path::Path, task_id: &str, new_parent_id: &str) -> Result<String> {
@@ -2723,6 +2744,7 @@ mod lease_tests {
             tmp.path(),
             "warn",
             false,
+            &mut None,
         )
         .unwrap();
 

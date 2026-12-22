@@ -19,9 +19,9 @@ use serde_json::{json, Value};
 use crate::storage::docs::model::{DocMetadata, UNSET_DEV_STAGE};
 use crate::storage::docs::DocSet;
 use crate::storage::tasks::TaskLink;
-use crate::trace::dev_stage::{derive_dev_stage, LinkedTask, IMPLEMENTED};
+use crate::trace::dev_stage::{derive_dev_stage, IMPLEMENTED};
 
-use super::docs::{read_linked_task, resolve_stable_ids_from};
+use super::docs::{resolve_stable_ids_from, TaskScan};
 
 /// `doc_type` of an implementation-plan document.
 pub(crate) const PLAN_DOC_TYPE: &str = "plan";
@@ -99,26 +99,37 @@ pub(crate) fn resolve_plan_sub_items(
 /// from all its implementing tasks, is `implemented`, so a suggestion never
 /// contradicts the derived value. Empty (and no document is loaded) when the
 /// task has no requirement link.
-pub(crate) fn plan_update_needed(handoff_dir: &Path, links: &[TaskLink]) -> Result<Vec<Value>> {
+pub(crate) fn plan_update_needed(
+    handoff_dir: &Path,
+    links: &[TaskLink],
+    scan: Option<&TaskScan>,
+) -> Result<Vec<Value>> {
     let stable_ids = linked_stable_ids(links, false);
     if stable_ids.is_empty() {
         return Ok(Vec::new());
     }
     let doc_set = DocSet::load(handoff_dir).context("Failed to load documents")?;
-    let tasks_dir = handoff_dir.join("tasks");
-    let mut tasks: HashMap<String, Option<LinkedTask>> = HashMap::new();
-    let mut needed = Vec::new();
-    for item in resolve_plan_sub_items(doc_set.docs(), &stable_ids) {
-        for task_id in &item.task_ids {
-            if !tasks.contains_key(task_id) {
-                tasks.insert(task_id.clone(), read_linked_task(&tasks_dir, task_id)?);
-            }
+    let items = resolve_plan_sub_items(doc_set.docs(), &stable_ids);
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    // The propagation that preceded this already scanned the tasks.
+    let own_scan;
+    let scan = match scan {
+        Some(scan) => scan,
+        None => {
+            own_scan = TaskScan::load(&handoff_dir.join("tasks"))?;
+            &own_scan
         }
-        let linked = item
-            .task_ids
-            .iter()
-            .filter_map(|id| tasks.get(id).and_then(Option::as_ref));
-        if derive_dev_stage(&item.stable_id, None, linked) != Some(IMPLEMENTED) {
+    };
+    let mut needed = Vec::new();
+    for item in items {
+        if let Some(reason) = scan.unreadable_among(&item.task_ids) {
+            anyhow::bail!("{reason}");
+        }
+        let linked = scan.tasks.get(&item.stable_id).into_iter().flatten();
+        let derived = derive_dev_stage(&item.stable_id, None, linked.map(|(_, t)| t.as_ref()));
+        if derived != Some(IMPLEMENTED) {
             continue;
         }
         needed.push(json!({
@@ -286,7 +297,7 @@ mod tests {
     fn plan_update_needed_is_empty_without_links_and_skips_doc_load() {
         // A nonexistent handoff dir would fail DocSet::load; empty links must
         // short-circuit before it.
-        let got = plan_update_needed(Path::new("/nonexistent/handoff"), &[]).unwrap();
+        let got = plan_update_needed(Path::new("/nonexistent/handoff"), &[], None).unwrap();
         assert!(got.is_empty());
     }
 }

@@ -46,6 +46,9 @@ struct BudgetFile {
 struct LatencyBudget {
     op: String,
     ms: f64,
+    /// Replaces `ms` at the named scales (S/M/L/JA).
+    #[serde(default)]
+    ms_by_scale: std::collections::HashMap<String, f64>,
     #[serde(default)]
     expected_fail: Option<String>,
     /// Restricts `expected_fail` to the named scales (e.g. `["L"]`). When
@@ -93,6 +96,13 @@ struct LatencyBudget {
 }
 
 impl LatencyBudget {
+    /// This budget with the `ms` that applies at `scale_name`.
+    fn at_scale(&self, scale_name: &str) -> Self {
+        let mut budget = self.clone();
+        budget.ms = *self.ms_by_scale.get(scale_name).unwrap_or(&self.ms);
+        budget
+    }
+
     /// The `expected_fail` reason if it applies at `scale_name`.
     fn expected_fail_at(&self, scale_name: &str) -> Option<&String> {
         match &self.expected_fail_scales {
@@ -139,6 +149,7 @@ mod size_scaled_budget_tests {
         LatencyBudget {
             op: "doc_update_section".to_string(),
             ms: 100.0,
+            ms_by_scale: Default::default(),
             expected_fail: None,
             expected_fail_scales: None,
             optional: false,
@@ -180,11 +191,24 @@ mod size_scaled_budget_tests {
         assert_eq!(b.effective_ms_budget(None), 100.0);
     }
 
+    /// A per-scale value replaces `ms` at that scale only, so relaxing a slow
+    /// large scale does not loosen the small-scale gate.
+    #[test]
+    fn a_per_scale_budget_applies_at_that_scale_only() {
+        let file: BudgetFile =
+            toml::from_str("[[budget]]\nop = \"x\"\nms = 50\nms_by_scale = { L = 86 }\n").unwrap();
+        let budget = &file.budget[0];
+
+        assert_eq!(budget.at_scale("S").ms, 50.0);
+        assert_eq!(budget.at_scale("L").ms, 86.0);
+    }
+
     #[test]
     fn unscaled_budget_ignores_body_size_entirely() {
         let b = LatencyBudget {
             op: "list_tasks".to_string(),
             ms: 50.0,
+            ms_by_scale: Default::default(),
             expected_fail: None,
             expected_fail_scales: None,
             optional: false,
@@ -232,6 +256,7 @@ mod io_check_scale_gating_tests {
         LatencyBudget {
             op: "io_example".to_string(),
             ms: 0.0,
+            ms_by_scale: Default::default(),
             expected_fail: Some("known issue".to_string()),
             expected_fail_scales: Some(scales.iter().map(|s| s.to_string()).collect()),
             optional: true,
@@ -271,6 +296,7 @@ mod io_check_scale_gating_tests {
         let entry = LatencyBudget {
             op: "io_example".to_string(),
             ms: 0.0,
+            ms_by_scale: Default::default(),
             expected_fail: Some("known issue".to_string()),
             expected_fail_scales: None,
             optional: true,
@@ -1699,8 +1725,10 @@ fn run_budget_suite(scale_name: &str, opts: FixtureOpts) {
         // both `size_threshold_bytes`/`size_extra_ms_per_mib` (currently
         // just `doc_update_section`), so every other op's budget is
         // untouched by this.
-        let effective_budget =
-            budget.effective_ms_budget(Some(meta.doc_body_bytes as u64)) * slack_mult;
+        let effective_budget = budget
+            .at_scale(scale_name)
+            .effective_ms_budget(Some(meta.doc_body_bytes as u64))
+            * slack_mult;
         let within = result.median_ms <= effective_budget;
         let expected_fail = budget.expected_fail_at(scale_name);
         let status = match (within, expected_fail) {

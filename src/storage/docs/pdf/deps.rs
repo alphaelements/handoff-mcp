@@ -385,7 +385,6 @@ fn into_result(tool: Tool, status: ToolStatus) -> Result<ToolInstall, DepError> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::OsString;
 
     #[test]
     fn parse_version_handles_each_tools_output() {
@@ -534,7 +533,7 @@ mod tests {
             panic!("{} still busy (ETXTBSY) after waiting", p.display());
         }
 
-        fn path_of(dir: &Path) -> OsString {
+        fn path_of(dir: &Path) -> std::ffi::OsString {
             dir.as_os_str().to_owned()
         }
 

@@ -531,6 +531,16 @@ appends any missing line the first time it writes the matching kind of file
 `.handoff/.gitignore` is ever changed — never the project's own repository or
 `.gitignore`).
 
+Commands that rewrite documents take `.handoff/docs.lock`, so that several
+server and CLI processes can share one `.handoff/`. The operating system releases
+it when a process exits. If it is held for longer than 20 seconds (set
+`HANDOFF_DOCS_LOCK_TIMEOUT_MS` to change that), a waiting call fails and names
+the file: stop the stuck `handoff-mcp` process and retry; do not delete the file.
+A status change (`update_task`, bulk update, claim, release, reclaim) is saved
+first, so in that case it succeeds with a `dev_stage propagation failed`
+warning, and `handoff_doc_repair_task_ids` recomputes `dev_stage` afterwards. A
+call that also changes requirement links fails without writing anything.
+
 ```gitignore
 # Lock files used to serialize concurrent writers (tasks, agents, test runs, brainstorm).
 *.lock
@@ -892,11 +902,12 @@ The full rule table is in the `handoff-trace` skill (`references/lint-rules.md`)
   unit-test items in that situation.
 
 Status and link changes made through handoff-mcp keep `dev_stage` up to date.
-Task files edited by another tool, a requirement moved to another document, or
-a failed document write can leave it behind, or leave a requirement's
-`task_ids` different from the tasks' links (as can a hand edit of a document):
-`dev_stage_drift` and `task_ids_drift` report that, and
-`handoff_doc_repair_task_ids` fixes it. A moved requirement can only be
+It is derived from the tasks' links, not from the `task_ids` stored on the
+requirement, so editing that list by hand changes no `dev_stage`
+(`task_ids_drift` reports the list). Task files edited by another tool, a
+requirement moved to another document, or a failed document write can leave
+`dev_stage` behind: `dev_stage_drift` reports that, and
+`handoff_doc_repair_task_ids` fixes both. A moved requirement can only be
 repaired if it was added to the new document before it was removed from the old
 one: removing it while no other document defines it deletes the tasks' links,
 and nothing can restore them (link the tasks again). When several documents

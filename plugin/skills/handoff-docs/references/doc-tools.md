@@ -251,6 +251,12 @@ repairable only if it was added to the new document before it was removed from
 the old one: removing it while no other document defines it deletes the tasks'
 links, and nothing can restore them.
 
+Tools that rewrite documents wait at most 20 seconds
+(`HANDOFF_DOCS_LOCK_TIMEOUT_MS`) for `.handoff/docs.lock` and then fail without
+writing: stop the stuck `handoff-mcp` process and retry (do not delete the lock
+file). Status changes are saved anyway and report `dev_stage propagation failed`
+as a warning.
+
 ## `handoff_doc_repair_frontmatter`
 
 `handoff_doc_repair_frontmatter(slug?, dry_run?: true)` fixes the known

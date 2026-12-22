@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::support::onboarding_e2e::{Sandbox, Server};
+use crate::support::onboarding_e2e::{snapshot, Sandbox, Server};
 
 const REPAIR: &str = "handoff_doc_repair_task_ids";
 const LINT: &str = "handoff_trace_lint";
@@ -482,4 +482,190 @@ fn req_status_writes_its_summary_under_the_lock() {
         "handoff_doc_req_status",
         json!({})
     ));
+}
+
+// ---- membership comes from the task side ----
+
+/// Removes `task_id` from the document's stored `task_ids` by hand.
+fn drop_task_id(p: &Project, slug: &str, task_id: &str) {
+    let path = p.sandbox.handoff().join(format!("docs/_doc.{slug}.md"));
+    let text = std::fs::read_to_string(&path).unwrap();
+    let edited: String = text
+        .lines()
+        .filter(|line| line.trim() != format!("- {task_id}"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    assert_ne!(edited, text, "{task_id} was not listed");
+    std::fs::write(path, edited).unwrap();
+}
+
+#[test]
+fn a_task_id_deleted_by_hand_does_not_change_what_propagation_derives() {
+    for bulk in [false, true] {
+        let mut p = Project::new();
+        p.save_requirements("reqs", "FR-1");
+        p.task("t1", "todo", Some("FR-1"));
+        p.task("t2", "todo", Some("FR-1"));
+        drop_task_id(&p, "reqs", "t2");
+
+        if bulk {
+            p.server.call(
+                "handoff_bulk_update_tasks",
+                json!({ "updates": [{ "task_id": "t1", "status": "done" }] }),
+            );
+        } else {
+            p.task("t1", "done", None);
+        }
+
+        assert_eq!(p.stage("reqs"), "in_progress", "bulk {bulk}");
+        assert_eq!(p.drift(), Vec::<Value>::new(), "bulk {bulk}");
+    }
+}
+
+/// The task that changes is itself missing from `task_ids`, and links the
+/// requirement together with a status change.
+#[test]
+fn an_unlisted_task_counts_for_its_own_status_and_link_changes() {
+    let mut p = Project::new();
+    p.save_requirements("reqs", "FR-1");
+    p.task("t1", "todo", Some("FR-1"));
+    p.task("t2", "todo", None);
+    drop_task_id(&p, "reqs", "t1");
+
+    p.task("t1", "done", None);
+    assert_eq!(p.stage("reqs"), "implemented");
+
+    p.task("t2", "todo", Some("FR-1"));
+    assert_eq!(p.stage("reqs"), "in_progress");
+    assert_eq!(p.drift(), Vec::<Value>::new());
+}
+
+// ---- bounded wait for the lock ----
+
+/// Holds the documents lock of `p` until dropped.
+fn hold_lock(p: &Project) -> std::fs::File {
+    let holder = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(p.lock_file())
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&holder).unwrap();
+    holder
+}
+
+fn impatient_server(p: &Project) -> Server {
+    let mut command = p.sandbox.command();
+    command.env("HANDOFF_DOCS_LOCK_TIMEOUT_MS", "200");
+    Server::start(command, &p.sandbox.project)
+}
+
+fn assert_names_the_lock(text: &str, p: &Project) {
+    for part in [
+        "timed out",
+        p.lock_file().to_str().unwrap(),
+        "retry",
+        "HANDOFF_DOCS_LOCK_TIMEOUT_MS",
+    ] {
+        assert!(text.contains(part), "lacks {part:?}: {text}");
+    }
+}
+
+fn status_file(p: &Project, task_id: &str) -> String {
+    p.task_file(task_id)
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[test]
+fn a_call_that_writes_documents_gives_up_before_writing_anything() {
+    let mut p = Project::new();
+    p.save_requirements("reqs", "FR-1");
+    p.task("t0", "todo", None);
+    let mut server = impatient_server(&p);
+    let holder = hold_lock(&p);
+    let before = snapshot(&p.sandbox.handoff());
+
+    let new_task = json!({ "id": "t9", "title": "t9", "status": "done",
+                           "schedule": { "estimate_hours": 1.0 }, "requirement_ids": ["FR-1"] });
+    for (tool, arguments) in [
+        (
+            "handoff_update_task",
+            json!({ "task": { "id": "t0", "status": "done", "requirement_ids": ["FR-1"] } }),
+        ),
+        ("handoff_update_task", json!({ "task": new_task })),
+        (
+            "handoff_doc_save",
+            json!({ "slug": "n", "title": "N", "body": "# n\n" }),
+        ),
+        (REPAIR, json!({})),
+    ] {
+        let error = server.err(tool, arguments);
+        assert_names_the_lock(&error, &p);
+    }
+
+    assert!(
+        snapshot(&p.sandbox.handoff()) == before,
+        "something was written"
+    );
+    drop(holder);
+    server.ok(
+        "handoff_update_task",
+        json!({ "task": { "id": "t0", "status": "done", "requirement_ids": ["FR-1"] } }),
+    );
+    assert_eq!(p.stage("reqs"), "implemented");
+}
+
+/// A status change is saved; only the recompute that follows it is skipped,
+/// and the answer says so.
+#[test]
+fn a_status_change_is_kept_and_reported_when_propagation_times_out() {
+    let mut p = Project::new();
+    p.save_requirements("reqs", "FR-1");
+    p.task("t0", "todo", Some("FR-1"));
+    p.task("t1", "todo", Some("FR-1"));
+    p.task("t2", "todo", Some("FR-1"));
+    let mut server = impatient_server(&p);
+    let holder = hold_lock(&p);
+
+    let update = server.ok(
+        "handoff_update_task",
+        json!({ "task": { "id": "t0", "status": "done" } }),
+    );
+    let bulk = server.ok(
+        "handoff_bulk_update_tasks",
+        json!({ "updates": [{ "task_id": "t1", "status": "done" }] }),
+    );
+    let claim = server.ok(
+        "handoff_claim_task",
+        json!({ "task_id": "t2", "session_id": "s" }),
+    );
+    drop(holder);
+
+    for answer in [&update, &bulk, &claim] {
+        for part in ["dev_stage propagation failed", "docs.lock", REPAIR] {
+            assert!(answer.contains(part), "lacks {part:?}: {answer}");
+        }
+    }
+    assert_eq!(status_file(&p, "t0"), "_task.done.json");
+    assert_eq!(status_file(&p, "t1"), "_task.done.json");
+    assert_eq!(status_file(&p, "t2"), "_task.in_progress.json");
+    assert_eq!(p.stage("reqs"), "not_started");
+    p.server.call(REPAIR, json!({}));
+    assert_eq!(p.stage("reqs"), "in_progress");
+}
+
+#[test]
+fn req_status_answers_without_the_summary_cache_when_the_lock_is_stuck() {
+    let mut p = Project::new();
+    p.save_requirements("reqs", "FR-1");
+    let mut server = impatient_server(&p);
+    let holder = hold_lock(&p);
+
+    let status = server.call("handoff_doc_req_status", json!({}));
+
+    drop(holder);
+    assert_eq!(status["total"], 1, "{status}");
 }
