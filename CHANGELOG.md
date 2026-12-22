@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.51.2] - 2026-12-22
+
 ### Added
 
 - **`dry_run` for `handoff_doc_repair_task_ids`** (CLI: `doc repair-task-ids --dry-run`): previews what the repair would change without writing anything. The response now also carries `dry_run` and `dev_stage_changes` (`[{doc_id, stable_id, from, to}]`) and `warnings` naming the documents that could not be read. Unknown arguments to this tool are now rejected.
