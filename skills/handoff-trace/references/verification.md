@@ -81,7 +81,9 @@ parent.
 A requirement that a task links in an unreadable document is left as it is in
 the readable ones: another copy of the same ID may be the linked one. Linking or
 unlinking that ID is refused and named in the warnings (the rest of the call
-applies). Fix the document, then run the repair or retry.
+applies), and the done and orphan guards judge the links the call actually
+leaves. A task that already links the readable copy is not refused. Fix the
+document, then run the repair or retry.
 
 - `tested` and `verified` are manual-only. Set them with
   `handoff_trace_update` `{"op":"set","item":"REQ-003","dev_stage":"tested"}`.

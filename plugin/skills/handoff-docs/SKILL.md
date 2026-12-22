@@ -146,8 +146,8 @@ gives an ordered root-to-leaf chain.
   `doc save --doc-id <id> --add-task-ids t2`): they are applied to the stored
   set under the documents lock, so a link another process added in the meantime
   survives. They cannot be combined with `task_ids`, and one id may not be in
-  both lists. A task that cannot be read or written fails the save before
-  anything changes.
+  both lists. Adding a listed id whose task lacks the link writes the link. A
+  task that cannot be read or written fails the save before anything changes.
 - `task_ids`, `tags` and `scope_paths` of `doc_save` must be arrays of strings
   (omit to keep, `[]` to clear); any other value, `null` included, is rejected.
 - `requirement_ids` on an existing task **replaces the set**: new ids are

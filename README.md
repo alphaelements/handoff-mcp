@@ -842,7 +842,10 @@ handoff-mcp doc save --doc-id doc-... --remove-task-ids t1,t3
 
 They cannot be combined with `task_ids`, and the same ID in both lists is an
 error. Adding an ID that is already linked, or removing one that is not, changes
-nothing.
+nothing. Adding an ID that the document lists although the task has no link back
+writes that link. `handoff_doc_import(task_ids)` writes nothing when one of the
+tasks cannot be read or written, and leaves an ID naming no task out of the
+documents with a warning.
 
 Before writing anything, `doc save` checks that every task whose link it would add
 or remove (with `task_ids` too) can be read and written, and that the document can:
@@ -998,8 +1001,13 @@ Removing such a link is refused too: saving a document without the requirement,
 `requirement_ids` of `handoff_update_task` and `unlink` of `handoff_trace_update`
 keep it and say so (the rest of the call applies). A new link to such an ID,
 from the same task or another, is refused the same way (`requirement_ids` and
-`link` of `handoff_trace_update`), and does not satisfy `orphan_guard`. Any other link made while a document is unreadable is made, with a
-warning that whether that document defines the ID too could not be checked.
+`link` of `handoff_trace_update`), and neither satisfies `orphan_guard` nor
+counts for `done_guard`; a refused removal likewise leaves the link for both
+guards to judge. A task that already links the readable copy is not refused,
+and a `link` that names a role for a task linking the unread copy changes the
+role and leaves the target. Any other link made while a document is unreadable
+is made, with a warning that whether that document defines the ID too could not
+be checked.
 
 `[trace] orphan_guard` decides what happens when such a task is moved to
 `review` or `done` with `handoff_update_task` or `handoff_bulk_update_tasks`:

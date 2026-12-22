@@ -402,6 +402,9 @@ fn releasing_a_task_that_was_never_claimed_is_refused_for_any_id_and_over_mcp() 
         .err("handoff_release_task", json!({ "task_id": "t1" }));
 
     assert!(error.contains(NOT_LOCKED), "{error}");
+    // What may have happened, and how to change the status without a claim.
+    assert!(error.contains("expired"), "{error}");
+    assert!(error.contains("handoff_update_task"), "{error}");
     assert_eq!(p.state(), before);
 }
 

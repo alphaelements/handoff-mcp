@@ -18,6 +18,7 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use super::docs::check_task_link_writes;
 use super::{HandlerContext, StructuredWarning, Warning};
 use crate::context::doc_corpus_cache;
 use crate::context::injection::{filter_already_injected, rank_with_cached_semantic, RankConfig};
@@ -1154,6 +1155,15 @@ pub fn handle_doc_import(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
         }
     }
 
+    // A task that cannot be written fails the whole import before its first
+    // write, as in `doc_save`: every document gets the same `task_ids`, and a
+    // second attempt after a partial import would create the documents again.
+    // An id naming no task is left to the link write, which reports it.
+    if !task_ids.is_empty() {
+        check_task_link_writes(handoff, &task_ids, &[])
+            .map_err(|e| anyhow::anyhow!("{e:#} (nothing was changed)"))?;
+    }
+
     // Pass 2: write every document. `file`/`body` are re-extracted with the
     // same `ok_or_else` shape as pass 1 (never `unwrap()`) even though pass 1
     // already rejected any entry missing either — belt-and-suspenders against
@@ -1277,6 +1287,7 @@ pub fn handle_doc_import(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
             );
             parent_doc.source.origin = "imported".to_string();
             parent_doc.children = child_doc_ids.clone();
+            parent_doc.task_ids = task_ids.clone();
             write_doc(handoff, &parent_doc)?;
 
             for child_id in &child_doc_ids {
@@ -1310,6 +1321,19 @@ pub fn handle_doc_import(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
                 ));
             }
             warnings.extend(report.failure_warnings());
+            // A document lists only the tasks that link it back.
+            let not_linked: Vec<&String> = report
+                .unresolved
+                .iter()
+                .chain(report.failed.iter().map(|(t, _)| t))
+                .collect();
+            if not_linked.is_empty() {
+                continue;
+            }
+            if let Some(mut doc) = crate::storage::docs::find_doc_by_id(handoff, doc_id)? {
+                doc.task_ids.retain(|t| !not_linked.contains(&t));
+                write_doc(handoff, &doc)?;
+            }
         }
     }
 

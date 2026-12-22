@@ -348,6 +348,11 @@ fn requirement_removed_prefix(stable_id: &str) -> String {
 pub(crate) struct RequirementUnlinkReport {
     /// removed stable_id -> ids of the tasks whose link to it was removed.
     unlinked: std::collections::BTreeMap<String, Vec<String>>,
+    /// removed stable_id -> ids of the tasks whose link to it stays because it
+    /// may point into a document that could not be read.
+    kept: std::collections::BTreeMap<String, Vec<String>>,
+    /// The slugs of the documents that could not be read.
+    unreadable: String,
     /// `(task_id, title)` of tasks left with no requirement link at all.
     orphaned_tasks: Vec<(String, String)>,
     /// Links that were left in place, and why.
@@ -366,25 +371,48 @@ impl RequirementUnlinkReport {
     }
 
     /// Rewrites the `REQUIREMENT_REMOVED` warning of every id whose task links
-    /// were just removed: the sync-time text ("links are never deleted
-    /// automatically") is only true for ids this report did not unlink.
+    /// were just removed or had to be kept: the sync-time text ("links are
+    /// never deleted automatically", "use handoff_update_task") is only true
+    /// for the other ids.
     fn annotate_removed_warnings(&self, warnings: &mut [StructuredWarning]) {
-        for (stable_id, tasks) in &self.unlinked {
+        let ids: BTreeSet<&String> = self.unlinked.keys().chain(self.kept.keys()).collect();
+        for stable_id in ids {
             let prefix = requirement_removed_prefix(stable_id);
-            for w in warnings
-                .iter_mut()
-                .filter(|w| w.code == CODE_REQUIREMENT_REMOVED && w.message.starts_with(&prefix))
-            {
-                w.message = format!(
-                    "{prefix} Unlinked tasks: [{}]. Task status was not changed.",
+            let mut message = prefix.clone();
+            let mut hints = Vec::new();
+            if let Some(tasks) = self.unlinked.get(stable_id) {
+                message.push_str(&format!(
+                    " Unlinked tasks: [{}]. Task status was not changed.",
                     tasks.join(", ")
-                );
-                w.fix_hint = Some(
+                ));
+                hints.push(
                     "Task-side requirement links to the removed requirement were removed \
                      automatically; tasks left without any requirement link are listed in \
                      orphaned_tasks. Close or relink them as appropriate."
                         .to_string(),
                 );
+            }
+            if let Some(tasks) = self.kept.get(stable_id) {
+                message.push_str(&format!(
+                    " Links kept for tasks [{}]: they may belong to a document that is missing \
+                     or unreadable ({}).",
+                    tasks.join(", "),
+                    self.unreadable
+                ));
+                hints.push(format!(
+                    "Make the document(s) {} readable first: handoff_update_task does not \
+                     unlink these while they cannot be read. If the requirement turns out not \
+                     to be defined there either, remove the links with \
+                     handoff_update_task(requirement_ids).",
+                    self.unreadable
+                ));
+            }
+            for w in warnings
+                .iter_mut()
+                .filter(|w| w.code == CODE_REQUIREMENT_REMOVED && w.message.starts_with(&prefix))
+            {
+                w.message = message.clone();
+                w.fix_hint = Some(hints.join(" "));
             }
         }
     }
@@ -413,6 +441,7 @@ fn unlink_removed_requirements(
         return Ok(report);
     }
     let read = ReadDocs::new(&docs, &unreadable);
+    report.unreadable = read.unreadable();
 
     // The document is already saved: whatever cannot be read or written is
     // reported and the other tasks are still unlinked.
@@ -437,6 +466,11 @@ fn unlink_removed_requirements(
                      document that is missing or unreadable ({})",
                     read.unreadable()
                 ));
+                report
+                    .kept
+                    .entry(stable_id.to_string())
+                    .or_default()
+                    .push(task_id.to_string());
                 continue;
             }
             gone_by_task
@@ -1807,10 +1841,23 @@ fn unregistered_milestone_warning(subject: &str, name: &str) -> String {
     format!("{subject}: milestone {name:?} has no [milestones.{name}] definition in config.toml")
 }
 
+/// Whether the task exists and is not known to link the document `doc_id`. A
+/// task that cannot be read counts, so that the write check reports it.
+fn lacks_document_link(tasks_dir: &Path, task_id: &str, doc_id: &str) -> bool {
+    match read_linked_task(tasks_dir, task_id) {
+        Ok(Some(task)) => !task
+            .task_links
+            .iter()
+            .any(|l| l.link_type == "doc" && l.target == doc_id),
+        Ok(None) => false,
+        Err(_) => true,
+    }
+}
+
 /// Fails unless every existing task in `link_ids` and `unlink_ids` can be read
 /// and rewritten and the documents directory can be written to. An id naming no
 /// task is left to the write, which reports it.
-fn check_task_link_writes(
+pub(super) fn check_task_link_writes(
     handoff: &Path,
     link_ids: &[String],
     unlink_ids: &[String],
@@ -2273,7 +2320,7 @@ pub fn handle_doc_save(ctx: &HandlerContext, arguments: &Value) -> Result<String
             .unwrap_or_else(|| doc.task_ids.clone()),
     };
     let task_ids_requested = arguments.get("task_ids").is_some() || task_id_delta.is_some();
-    let (link_ids, unlink_ids): (Vec<String>, Vec<String>) = if !task_ids_requested {
+    let (mut link_ids, unlink_ids): (Vec<String>, Vec<String>) = if !task_ids_requested {
         (Vec::new(), Vec::new())
     } else if doc_id.is_some() {
         (
@@ -2291,6 +2338,18 @@ pub fn handle_doc_save(ctx: &HandlerContext, arguments: &Value) -> Result<String
     } else {
         (new_task_ids.clone(), Vec::new())
     };
+    // Adding a listed id again writes the task's side of the link if missing.
+    if let (Some(delta), true) = (&task_id_delta, doc_id.is_some()) {
+        let tasks_dir = handoff.join("tasks");
+        for task_id in &delta.add {
+            if doc.task_ids.contains(task_id)
+                && !link_ids.contains(task_id)
+                && lacks_document_link(&tasks_dir, task_id, &doc.id)
+            {
+                link_ids.push(task_id.clone());
+            }
+        }
+    }
     if !link_ids.is_empty() || !unlink_ids.is_empty() {
         check_task_link_writes(handoff, &link_ids, &unlink_ids)
             .map_err(|e| anyhow::anyhow!("{e:#} (nothing was changed)"))?;
@@ -4953,10 +5012,15 @@ impl TaskLinkChanges<'_> {
             }
         }
         for (doc_id, stable_id, role, def_hash) in &self.add {
-            match task_links
-                .iter_mut()
-                .find(|l| l.link_type == "requirement" && l.label.as_deref() == Some(*stable_id))
-            {
+            let same_id = |l: &TaskLink| {
+                l.link_type == "requirement" && l.label.as_deref() == Some(*stable_id)
+            };
+            // The link to this very document, when the task has several copies.
+            let existing = task_links
+                .iter()
+                .position(|l| same_id(l) && l.target == *doc_id)
+                .or_else(|| task_links.iter().position(same_id));
+            match existing.map(|i| &mut task_links[i]) {
                 Some(existing) => {
                     existing.target = (*doc_id).to_string();
                     existing.role = Some((*role).to_string());
@@ -5489,18 +5553,18 @@ fn link_changes_for_outcome<'a>(
 
 /// What one call changes about a task's requirement links.
 pub(crate) struct LinkDiff<'a> {
-    pub(crate) to_add: &'a [String],
-    pub(crate) to_remove: &'a [String],
-    /// Explicit role per stable_id in `to_add`.
+    /// The links to add and remove.
+    pub(crate) plan: LinkPlan,
+    /// Explicit role per added stable_id.
     pub(crate) roles: &'a HashMap<String, String>,
-    /// New roles for links the task keeps.
+    /// New roles for links the task keeps, besides the plan's own.
     pub(crate) role_changes: &'a [(String, String)],
     /// Other requirements the caller's change affects.
     pub(crate) also_recompute: &'a [String],
 }
 
-/// `handoff_update_task(task.requirement_ids=[...], task.requirement_roles={...})`:
-/// [`apply_requirement_diff_and_propagate`] with nothing extra to recompute.
+/// [`change_requirement_links`], for its warnings.
+#[cfg(test)]
 pub(crate) fn apply_requirement_links(
     handoff: &Path,
     task_id: &str,
@@ -5509,22 +5573,40 @@ pub(crate) fn apply_requirement_links(
     roles: &HashMap<String, String>,
     scan: &mut Option<TaskScan>,
 ) -> Result<Vec<String>> {
+    Ok(change_requirement_links(handoff, task_id, to_add, to_remove, roles, scan)?.warnings)
+}
+
+/// `handoff_trace_update`'s `link`/`unlink` ops on one task, already on disk:
+/// [`plan_link_change`], then [`apply_requirement_diff_and_propagate`] with
+/// nothing extra to recompute.
+pub(crate) fn change_requirement_links(
+    handoff: &Path,
+    task_id: &str,
+    to_add: &[String],
+    to_remove: &[String],
+    roles: &HashMap<String, String>,
+    scan: &mut Option<TaskScan>,
+) -> Result<AppliedLinkDiff> {
+    // The plan must still hold when it is written.
+    let _lock = lock_documents(handoff)?;
+    let links = read_linked_task(&handoff.join("tasks"), task_id)?
+        .map(|task| task.task_links)
+        .unwrap_or_default();
+    let plan = plan_link_change(handoff, &links, to_add, to_remove, roles, scan)?;
     let diff = LinkDiff {
-        to_add,
-        to_remove,
+        plan,
         roles,
         role_changes: &[],
         also_recompute: &[],
     };
-    Ok(apply_requirement_diff_and_propagate(handoff, task_id, diff, scan)?.warnings)
+    apply_requirement_diff_and_propagate(handoff, task_id, diff, scan)
 }
 
 /// M2-13 rework (review round 2 MAJOR, wiki/260 §3.4): read-only preview of
 /// the `TaskLink`s a `to_add` list would become once actually linked via
-/// [`apply_requirement_links`] — used by `update_task`'s `block`-mode
-/// done-guard pre-check (and `handle_create`/`handle_upsert_create`'s own
-/// pre-check) to gate on the task's *post*-diff requirement links before any
-/// write happens, the same set `warn` mode already gates on after the write.
+/// [`apply_requirement_links`] — [`plan_link_change`] keeps them in
+/// [`LinkPlan::added`] so that the guards which run before the write judge the
+/// links it is going to make.
 ///
 /// Resolves `to_add` against `docs` via [`resolve_stable_ids_in`] (no
 /// `DocSet` mutation, no resync — same read-only posture as every other E6
@@ -5539,7 +5621,7 @@ pub(crate) fn apply_requirement_links(
 /// time, so a brand-new link is correctly "not yet suspect" in the preview
 /// too (see `crate::trace::suspect`'s `task_suspects_and_unbaselined`: a
 /// baseline equal to the current hash never produces a suspect).
-pub(crate) fn preview_added_requirement_links(
+fn preview_added_requirement_links(
     docs: &[DocMetadata],
     to_add: &[String],
     roles: &HashMap<String, String>,
@@ -5899,18 +5981,37 @@ pub(crate) fn apply_requirement_diff_and_propagate(
     scan: &mut Option<TaskScan>,
 ) -> Result<AppliedLinkDiff> {
     let LinkDiff {
-        to_add,
-        to_remove,
+        plan,
         roles,
         role_changes,
         also_recompute,
     } = diff;
+    let LinkPlan {
+        to_add,
+        to_remove,
+        role_changes: planned_role_changes,
+        added: _,
+        warnings: plan_warnings,
+        kept,
+        not_added,
+        doc_set: planned_doc_set,
+    } = plan;
+    let role_changes: Vec<(String, String)> = role_changes
+        .iter()
+        .cloned()
+        .chain(planned_role_changes)
+        .collect();
+    let role_changes = role_changes.as_slice();
     if to_add.is_empty()
         && to_remove.is_empty()
         && role_changes.is_empty()
         && also_recompute.is_empty()
     {
-        return Ok(AppliedLinkDiff::default());
+        return Ok(AppliedLinkDiff {
+            warnings: plan_warnings.iter().map(|w| w.for_task(task_id)).collect(),
+            kept,
+            not_added,
+        });
     }
     // Held across the task write below too: between the document flush and that
     // write, another process would derive from a task set without this change.
@@ -5921,32 +6022,15 @@ pub(crate) fn apply_requirement_diff_and_propagate(
     // load-resolve-mutate-flush cycle against a freshly reloaded `DocSet` if
     // `flush()` detects another process wrote one of these documents in
     // between (wiki/240 §3 C9).
-    let (doc_set, (outcome, to_add_roles, mut warnings, dev_stage_changed, kept, not_added)) =
-        crate::storage::docs::load_mutate_flush_with_retry(handoff, |doc_set| {
-            let (to_remove, kept) = removable_links(doc_set, &tasks_dir, task_id, to_remove)?;
-            let added = addable_links(doc_set, &tasks_dir, task_id, to_add, scan)?;
-            let outcome = mutate_requirement_link_diff(
-                handoff,
-                doc_set,
-                None,
-                task_id,
-                &added.addable,
-                &to_remove,
-            )?;
+    let (doc_set, (outcome, to_add_roles, mut warnings, dev_stage_changed)) =
+        crate::storage::docs::mutate_flush_with_retry(handoff, planned_doc_set, |doc_set| {
+            let outcome =
+                mutate_requirement_link_diff(handoff, doc_set, None, task_id, &to_add, &to_remove)?;
             let to_add_roles =
                 compute_add_roles(&outcome.resolved_add, &outcome.add_categories, roles);
             let mut warnings = outcome.warnings.clone();
             let read = ReadDocs::of(doc_set);
-            warnings.extend(kept.iter().map(|stable_id| {
-                format!(
-                    "{stable_id} was not unlinked from task {task_id}: its link may belong to a \
-                     document that is missing or unreadable ({}). The rest of the change was \
-                     applied; retry once that document can be read",
-                    read.unreadable()
-                )
-            }));
-
-            warnings.extend(added.warnings);
+            warnings.extend(plan_warnings.iter().map(|w| w.for_task(task_id)));
 
             // The task file is not written yet, so the derivation is given
             // this task's links as they are going to be.
@@ -5984,14 +6068,7 @@ pub(crate) fn apply_requirement_diff_and_propagate(
             )
             .is_empty();
 
-            Ok((
-                outcome,
-                to_add_roles,
-                warnings,
-                dev_stage_changed,
-                kept,
-                added.refused,
-            ))
+            Ok((outcome, to_add_roles, warnings, dev_stage_changed))
         })?;
 
     let changes = link_changes_for_outcome(&outcome, &to_add_roles, role_changes);
@@ -6040,13 +6117,23 @@ pub(crate) struct AppliedLinkDiff {
 }
 
 /// Why `stable_id` must not be linked to the only copy that was read, if so: a
-/// link says a document that was not read defines it too.
+/// link says a document that was not read defines it too. A task that already
+/// links that copy had made the choice before, so nothing is refused to it.
 fn link_refusal(
     read: &ReadDocs,
+    docs: &[DocMetadata],
     task_links: &[TaskLink],
     scan: &TaskScan,
     stable_id: &str,
 ) -> Option<&'static str> {
+    let (resolved, _, _) = resolve_stable_ids_in(docs, &[stable_id.to_string()]);
+    if resolved.iter().any(|r| {
+        task_links
+            .iter()
+            .any(|l| l.target == r.doc_id && link_counts(l, stable_id, None))
+    }) {
+        return None;
+    }
     if read.links_into_unread(task_links, stable_id) {
         return Some(
             "the task already links it in a document that is missing or unreadable, and that \
@@ -6064,74 +6151,149 @@ fn link_refusal(
         )
 }
 
-/// `to_add` split by [`link_refusal`].
-struct AddableLinks {
-    addable: Vec<String>,
-    /// The ids not to link.
-    refused: Vec<String>,
-    /// One warning per refused id.
-    warnings: Vec<String>,
+/// Why part of a requested link change is left out.
+enum PlanWarning {
+    /// Ids several documents define, whose links stay.
+    AmbiguousRemoval(String),
+    Kept {
+        stable_id: String,
+        unreadable: String,
+    },
+    NotAdded {
+        stable_id: String,
+        reason: &'static str,
+        unreadable: String,
+    },
 }
 
-fn addable_links(
-    doc_set: &DocSet,
-    tasks_dir: &Path,
-    task_id: &str,
-    to_add: &[String],
-    scan: &mut Option<TaskScan>,
-) -> Result<AddableLinks> {
-    let mut split = AddableLinks {
-        addable: Vec::new(),
-        refused: Vec::new(),
-        warnings: Vec::new(),
-    };
-    let read = ReadDocs::of(doc_set);
-    if to_add.is_empty() || read.unreadable.is_empty() {
-        split.addable = to_add.to_vec();
-        return Ok(split);
-    }
-    let links = read_linked_task(tasks_dir, task_id)?
-        .map(|task| task.task_links)
-        .unwrap_or_default();
-    let scan = scanned_once(scan, tasks_dir)?;
-    for stable_id in to_add {
-        match link_refusal(&read, &links, scan, stable_id) {
-            None => split.addable.push(stable_id.clone()),
-            Some(reason) => {
-                split.warnings.push(format!(
-                    "{stable_id} was not linked to task {task_id}: {reason} ({}). Retry once \
-                     that document can be read",
-                    read.unreadable()
-                ));
-                split.refused.push(stable_id.clone());
-            }
+impl PlanWarning {
+    fn for_task(&self, task_id: &str) -> String {
+        match self {
+            Self::AmbiguousRemoval(ids) => format!(
+                "Requirement stable_id(s) are ambiguous (found in more than one document) and \
+                 were not unlinked: {ids}"
+            ),
+            Self::Kept {
+                stable_id,
+                unreadable,
+            } => format!(
+                "{stable_id} was not unlinked from task {task_id}: its link may belong to a \
+                 document that is missing or unreadable ({unreadable}). The rest of the change \
+                 was applied; retry once that document can be read"
+            ),
+            Self::NotAdded {
+                stable_id,
+                reason,
+                unreadable,
+            } => format!(
+                "{stable_id} was not linked to task {task_id}: {reason} ({unreadable}). Retry \
+                 once that document can be read"
+            ),
         }
     }
-    Ok(split)
 }
 
-/// The ids of `to_add` the link write would accept for a task with
-/// `task_links`, so that the guards that run before it do not count a link it
-/// is going to refuse.
-pub(crate) fn linkable_requirement_ids(
+/// A requirement link change as it is going to be written: what was asked for,
+/// less what is refused. Decided once per call, under the document lock, by
+/// [`plan_link_change`]; the done guard, the orphan guard and the write all
+/// read this one result.
+#[derive(Default)]
+pub(crate) struct LinkPlan {
+    /// The ids to link. One that resolves to no single item is left in, for
+    /// the write to report.
+    pub(crate) to_add: Vec<String>,
+    /// The ids to unlink.
+    pub(crate) to_remove: Vec<String>,
+    /// Roles asked for links that stay as they are: a `link` naming a role for
+    /// a link into an unreadable document changes the role, not the target.
+    role_changes: Vec<(String, String)>,
+    /// The links `to_add` is going to create.
+    pub(crate) added: Vec<TaskLink>,
+    warnings: Vec<PlanWarning>,
+    /// Ids whose link stays although its removal was asked for.
+    pub(crate) kept: Vec<String>,
+    /// Ids not linked although asked for.
+    pub(crate) not_added: Vec<String>,
+    /// The documents the plan was decided from, reused by the write.
+    pub(crate) doc_set: Option<DocSet>,
+}
+
+impl LinkPlan {
+    /// One line per part of the request that is left out.
+    pub(crate) fn warnings_for(&self, task_id: &str) -> impl Iterator<Item = String> + '_ {
+        let task_id = task_id.to_string();
+        self.warnings.iter().map(move |w| w.for_task(&task_id))
+    }
+}
+
+/// Splits a requested link change of a task holding `task_links` into what is
+/// written and what is refused. Call it under the document lock and hold the
+/// lock until the write.
+pub(crate) fn plan_link_change(
     handoff: &Path,
     task_links: &[TaskLink],
     to_add: &[String],
-) -> Result<Vec<String>> {
-    if to_add.is_empty() {
-        return Ok(Vec::new());
+    to_remove: &[String],
+    roles: &HashMap<String, String>,
+    scan: &mut Option<TaskScan>,
+) -> Result<LinkPlan> {
+    let mut plan = LinkPlan::default();
+    if to_add.is_empty() && to_remove.is_empty() {
+        return Ok(plan);
     }
-    let (docs, unreadable) = read_all_docs_with_unreadable(handoff)?;
-    let read = ReadDocs::new(&docs, &unreadable);
-    if read.unreadable.is_empty() {
-        return Ok(to_add.to_vec());
+    let doc_set = DocSet::load(handoff)?;
+    let read = ReadDocs::of(&doc_set);
+
+    let (_, _, ambiguous) = resolve_stable_ids_in(doc_set.docs(), to_remove);
+    let mut ambiguous_kept = Vec::new();
+    for stable_id in to_remove {
+        if read.links_into_unread(task_links, stable_id) {
+            plan.warnings.push(PlanWarning::Kept {
+                stable_id: stable_id.clone(),
+                unreadable: read.unreadable(),
+            });
+            plan.kept.push(stable_id.clone());
+        } else if ambiguous.contains(stable_id) {
+            ambiguous_kept.push(stable_id.clone());
+        } else {
+            plan.to_remove.push(stable_id.clone());
+        }
     }
-    let scan = TaskScan::load(&handoff.join("tasks"))?;
-    Ok(to_add
-        .iter()
-        .filter(|stable_id| link_refusal(&read, task_links, &scan, stable_id).is_none())
-        .cloned()
-        .collect())
+    if !ambiguous_kept.is_empty() {
+        plan.warnings
+            .push(PlanWarning::AmbiguousRemoval(ambiguous_kept.join(", ")));
+        plan.kept.extend(ambiguous_kept);
+    }
+
+    if to_add.is_empty() || read.unreadable.is_empty() {
+        plan.to_add = to_add.to_vec();
+    } else {
+        let scan = scanned_once(scan, &handoff.join("tasks"))?;
+        for stable_id in to_add {
+            let Some(reason) = link_refusal(&read, doc_set.docs(), task_links, scan, stable_id)
+            else {
+                plan.to_add.push(stable_id.clone());
+                continue;
+            };
+            match roles.get(stable_id) {
+                Some(role) if read.links_into_unread(task_links, stable_id) => {
+                    plan.role_changes.push((stable_id.clone(), role.clone()));
+                }
+                _ => {
+                    plan.warnings.push(PlanWarning::NotAdded {
+                        stable_id: stable_id.clone(),
+                        reason,
+                        unreadable: read.unreadable(),
+                    });
+                    plan.not_added.push(stable_id.clone());
+                }
+            }
+        }
+    }
+
+    plan.added = preview_added_requirement_links(doc_set.docs(), &plan.to_add, roles);
+    plan.doc_set = Some(doc_set);
+    Ok(plan)
 }
 
 /// One warning per link just made to the only copy that was read, while a
@@ -6162,27 +6324,6 @@ fn unchecked_link_warnings(
             )
         })
         .collect()
-}
-
-/// Splits `to_remove` into the links of `task_id` that can be removed and those
-/// that may belong to a document that could not be read.
-fn removable_links(
-    doc_set: &DocSet,
-    tasks_dir: &Path,
-    task_id: &str,
-    to_remove: &[String],
-) -> Result<(Vec<String>, Vec<String>)> {
-    let read = ReadDocs::of(doc_set);
-    if to_remove.is_empty() || read.unreadable.is_empty() {
-        return Ok((to_remove.to_vec(), Vec::new()));
-    }
-    let links = read_linked_task(tasks_dir, task_id)?
-        .map(|task| task.task_links)
-        .unwrap_or_default();
-    Ok(to_remove
-        .iter()
-        .cloned()
-        .partition(|stable_id| !read.links_into_unread(&links, stable_id)))
 }
 
 /// Outcome of one [`rebuild_item_task_ids_full`] call.

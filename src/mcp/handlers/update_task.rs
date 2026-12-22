@@ -9,7 +9,9 @@ use super::milestones::{
     frozen_assignment_warning, requested_task_milestone, unknown_milestone_warnings,
 };
 use super::HandlerContext;
-use crate::mcp::handlers::docs::TaskScan;
+use crate::mcp::handlers::docs::{
+    apply_requirement_diff_and_propagate, plan_link_change, LinkDiff, LinkPlan, TaskScan,
+};
 use crate::storage::config::read_config;
 use crate::storage::tasks::*;
 
@@ -147,65 +149,70 @@ fn with_creation_guidance(
 /// Status of a task created without one.
 const DEFAULT_NEW_TASK_STATUS: &str = "todo";
 
-/// Applies `task.requirement_ids` (t330.1) right after a brand-new task has
-/// been written to disk, for both creation paths (`handle_create` and
-/// `handle_upsert_create`). The link write also recomputes each linked
-/// requirement's dev_stage from the task's initial status; a new task has no
-/// other requirement link, so creation needs no further propagation.
-/// Non-fatal: any warnings returned by
-/// `apply_requirement_links` (e.g. unresolved stable_ids) are appended to
-/// the handler's plain confirmation message rather than failing the create.
-///
-/// t360.42 B2 (M1 adversarial review, BLOCKER): also extracts
-/// `task.requirement_roles` and threads it through to `apply_requirement_links`
-/// — the create paths used to call `link_requirements_to_task` (its
-/// `roles: &HashMap::new()` wrapper), so an explicit `requirement_roles`
-/// override given at creation time was silently dropped and every link fell
-/// back to inferred-from-layer-side, unlike the update path
-/// (`extract_requirement_roles` in this same module), which already honored
-/// it.
+/// The requirement links a task about to be created is going to get
+/// (`task.requirement_ids` and `task.requirement_roles`, t330.1), decided
+/// before anything is written so that the guards judge what is written.
+#[derive(Default)]
+struct NewTaskLinks {
+    plan: LinkPlan,
+    roles: HashMap<String, String>,
+    /// Warnings about `requirement_roles`, for the response.
+    role_warnings: String,
+}
+
+/// Call it under the document lock, and keep the lock until the links are
+/// written.
+fn plan_new_task_links(
+    handoff_dir: &std::path::Path,
+    task_val: &Value,
+    scan: &mut Option<TaskScan>,
+) -> Result<NewTaskLinks> {
+    let stable_ids = extract_string_array(task_val, "requirement_ids");
+    if stable_ids.is_empty() {
+        return Ok(NewTaskLinks::default());
+    }
+    let mut role_warnings = String::new();
+    let roles = extract_requirement_roles(task_val, &mut role_warnings);
+    let plan = plan_link_change(handoff_dir, &[], &stable_ids, &[], &roles, scan)?;
+    Ok(NewTaskLinks {
+        plan,
+        roles,
+        role_warnings,
+    })
+}
+
+/// Links a brand-new task, once written to disk, as planned, for both creation
+/// paths (`handle_create` and `handle_upsert_create`). The link write also
+/// recomputes each linked requirement's dev_stage from the task's initial
+/// status; a new task has no other requirement link, so creation needs no
+/// further propagation. Non-fatal: warnings (e.g. unresolved stable_ids) are
+/// appended to the confirmation message rather than failing the create.
 fn append_requirement_link_warnings(
     handoff_dir: &std::path::Path,
     task_id: &str,
-    task_val: &Value,
+    links: NewTaskLinks,
     scan: &mut Option<TaskScan>,
     msg: &mut String,
 ) -> Result<()> {
-    if task_val.get("requirement_ids").is_none() {
-        return Ok(());
-    }
-    let stable_ids = extract_string_array(task_val, "requirement_ids");
-    if stable_ids.is_empty() {
-        return Ok(());
-    }
-    let roles = extract_requirement_roles(task_val, msg);
-    let warnings = crate::mcp::handlers::docs::apply_requirement_links(
-        handoff_dir,
-        task_id,
-        &stable_ids,
-        &[],
-        &roles,
-        scan,
-    )?;
-    for warning in &warnings {
+    let NewTaskLinks {
+        plan,
+        roles,
+        role_warnings,
+    } = links;
+    msg.push_str(&role_warnings);
+    let diff = LinkDiff {
+        plan,
+        roles: &roles,
+        role_changes: &[],
+        also_recompute: &[],
+    };
+    let applied = apply_requirement_diff_and_propagate(handoff_dir, task_id, diff, scan)?;
+    for warning in &applied.warnings {
         msg.push_str(&format!("\n{warning}"));
     }
     Ok(())
 }
 
-/// Like `append_requirement_link_warnings`, but for updating an existing task:
-/// computes the diff between the task's currently-linked requirement stable_ids
-/// (from `task_links` with `link_type == "requirement"`) and the new
-/// `requirement_ids`, then applies the added and removed stable_ids in one
-/// call.
-///
-/// P-M3 (wiki/240 §4, review round 2 MAJOR fix): `to_add` and `to_remove` are
-/// both passed to a single `apply_requirement_links` call rather than to the
-/// add-only/remove-only helpers separately — a `requirement_ids` update that
-/// both adds and removes stable_ids in the same `handoff_update_task` call
-/// (the common "swap one requirement for another" case) must not pay for two
-/// `DocSet` loads, two summary writes, and two task read-modify-writes when
-/// one of each does the whole job.
 /// `task.requirement_roles`: `{stable_id: "implements" | "executes"}`
 /// (t360.7, wiki/220 §2.5). A value that is neither is dropped with a
 /// warning appended to `msg` rather than failing the whole update — mirrors
@@ -233,11 +240,9 @@ fn extract_requirement_roles(val: &Value, msg: &mut String) -> HashMap<String, S
 
 /// Pure result of diffing a `handoff_update_task(requirement_ids=[...],
 /// requirement_roles={...})` request against a task's currently-linked
-/// requirement stable_ids — no I/O. Shared by [`apply_requirement_ids_diff`]
-/// (the status-unchanged path) and [`apply_requirement_updates_and_propagate`]
-/// (the combined status+requirement_ids path, t370.10) so both apply
-/// exactly the same add/remove/role-change semantics.
-pub(super) struct RequirementDiff {
+/// requirement stable_ids — no I/O. What of it can be written is decided by
+/// [`plan_requirement_change`].
+struct RequirementDiff {
     to_add: Vec<String>,
     to_remove: Vec<String>,
     roles: HashMap<String, String>,
@@ -327,45 +332,90 @@ fn compute_requirement_diff(
     })
 }
 
-/// Like `append_requirement_link_warnings`, but for updating an existing task:
-/// computes the diff between the task's currently-linked requirement stable_ids
-/// (from `task_links` with `link_type == "requirement"`) and the new
-/// `requirement_ids`, then applies the added and removed stable_ids in one
-/// call.
+/// What one update of an existing task does to its requirement links: what the
+/// call asks for, and what of it is written. Computed once per call and read by
+/// the done guard, the orphan guard and the write.
+pub(super) struct RequirementChange {
+    diff: RequirementDiff,
+    plan: LinkPlan,
+    /// Warnings about `requirement_roles`, for the response.
+    role_warnings: String,
+}
+
+impl RequirementChange {
+    /// The task's links once the change is written.
+    fn links_after(&self, existing: &[TaskLink]) -> Vec<TaskLink> {
+        let retained: Vec<TaskLink> = existing
+            .iter()
+            .filter(|l| {
+                !(l.link_type == "requirement"
+                    && l.label
+                        .as_ref()
+                        .is_some_and(|id| self.plan.to_remove.contains(id)))
+            })
+            .cloned()
+            .collect();
+        let mut links = apply_role_changes_in_memory(&retained, &self.diff.role_changes);
+        links.extend(self.plan.added.iter().cloned());
+        links
+    }
+}
+
+/// `None` when `task_val` carries no `requirement_ids`. Call it under the
+/// document lock, and keep the lock until the change is written.
+fn plan_requirement_change(
+    handoff_dir: &std::path::Path,
+    task_val: &Value,
+    existing_task_links: &[TaskLink],
+) -> Result<Option<RequirementChange>> {
+    let mut role_warnings = String::new();
+    let Some(diff) = compute_requirement_diff(task_val, existing_task_links, &mut role_warnings)
+    else {
+        return Ok(None);
+    };
+    let plan = plan_link_change(
+        handoff_dir,
+        existing_task_links,
+        &diff.to_add,
+        &diff.to_remove,
+        &diff.roles,
+        &mut None,
+    )?;
+    Ok(Some(RequirementChange {
+        diff,
+        plan,
+        role_warnings,
+    }))
+}
+
+/// Writes the [`RequirementChange`] of an existing task.
 ///
-/// P-M3 (wiki/240 §4, review round 2 MAJOR fix): `to_add` and `to_remove` are
-/// both passed to a single `apply_requirement_diff_and_propagate` call rather
-/// than to the add-only/remove-only helpers separately — a `requirement_ids`
-/// update that both adds and removes stable_ids in the same
-/// `handoff_update_task` call (the common "swap one requirement for another"
-/// case) must not pay for two `DocSet` loads, two summary writes, and two task
-/// read-modify-writes when one of each does the whole job.
+/// The added and removed links go through one
+/// `apply_requirement_diff_and_propagate` call (P-M3, wiki/240 §4): swapping
+/// one requirement for another must not pay for two `DocSet` loads, two
+/// summary writes and two task read-modify-writes.
 ///
-/// t360.7 (wiki/220 §2.5): `task.requirement_roles` supplies an explicit role
-/// (`"implements"` | `"executes"`) per stable_id in `to_add`; omitted
-/// stable_ids get their role inferred from the resolved SubItem's
-/// effective-layer side. A stable_id whose membership is *unchanged* (present
-/// in both the old and new `requirement_ids`) but whose requested role differs
-/// from its current one goes through the same call as a role change: the role
-/// itself lives only on the task's own `task_links`, but the requirement's
-/// `dev_stage` is recomputed from it (FR-V0512-001).
+/// `task.requirement_roles` supplies an explicit role per stable_id (t360.7,
+/// wiki/220 §2.5). A link whose membership is unchanged but whose requested
+/// role differs goes through the same call as a role change: the role lives
+/// only on the task's own `task_links`, but the requirement's `dev_stage` is
+/// recomputed from it (FR-V0512-001).
 ///
 /// t370.10: used only when this same `handoff_update_task` call does **not**
-/// also change `status` — see [`apply_requirement_updates_and_propagate`]
-/// for the combined path used when it does, which shares this function's
-/// diff logic via [`compute_requirement_diff`] but runs the link-diff
-/// mutation and dev_stage propagation against a single `DocSet` instead of
-/// two.
+/// also change `status` — see [`apply_requirement_updates_and_propagate`] for
+/// the combined path used when it does.
 fn apply_requirement_ids_diff(
     handoff_dir: &std::path::Path,
     task_id: &str,
-    task_val: &Value,
-    existing_task_links: &[crate::storage::tasks::TaskLink],
+    change: RequirementChange,
     msg: &mut String,
 ) -> Result<()> {
-    let Some(diff) = compute_requirement_diff(task_val, existing_task_links, msg) else {
-        return Ok(());
-    };
+    let RequirementChange {
+        diff,
+        plan,
+        role_warnings,
+    } = change;
+    msg.push_str(&role_warnings);
 
     if !diff.unchanged_role_none.is_empty() {
         crate::mcp::handlers::docs::backfill_missing_requirement_link_roles(
@@ -376,20 +426,14 @@ fn apply_requirement_ids_diff(
         )?;
     }
 
-    let link_diff = crate::mcp::handlers::docs::LinkDiff {
-        to_add: &diff.to_add,
-        to_remove: &diff.to_remove,
+    let link_diff = LinkDiff {
+        plan,
         roles: &diff.roles,
         role_changes: &diff.role_changes,
         also_recompute: &[],
     };
-    let warnings = crate::mcp::handlers::docs::apply_requirement_diff_and_propagate(
-        handoff_dir,
-        task_id,
-        link_diff,
-        &mut None,
-    )?
-    .warnings;
+    let warnings =
+        apply_requirement_diff_and_propagate(handoff_dir, task_id, link_diff, &mut None)?.warnings;
     for warning in &warnings {
         msg.push_str(&format!("\n{warning}"));
     }
@@ -429,48 +473,6 @@ fn apply_role_changes_in_memory(
         .collect()
 }
 
-/// M2-13 rework (review round 2 MAJOR, wiki/260 §3.4): projects what a
-/// task's requirement `task_links` would look like *after* applying `diff`
-/// — existing links minus `diff.to_remove`, `diff.role_changes` applied
-/// in-memory, plus `diff.to_add` resolved against `docs` and turned into
-/// real `TaskLink`s (`crate::mcp::handlers::docs::preview_added_requirement_links`)
-/// — without writing or mutating anything, including `docs` itself (pure
-/// read-only resolution). Used by `handle_update_locked`'s `block`-mode
-/// done-guard pre-check so it gates on the *same* post-diff link set `warn`
-/// mode already gates on after the write.
-///
-/// Before this fix, `block` mode's pre-check gated on the task's *pre*-diff
-/// `task_links` even when this same call also carried `requirement_ids`: a
-/// call that both added a blocking link and transitioned to `review`/`done`
-/// in one request wrongly passed (the pre-diff set had no blocking link
-/// yet), and one that removed the blocking link in the same request was
-/// wrongly rejected (the pre-diff set still had it).
-fn effective_requirement_links_after_diff(
-    existing_task_links: &[TaskLink],
-    diff: &RequirementDiff,
-    docs: &[crate::storage::docs::DocMetadata],
-) -> Vec<TaskLink> {
-    let to_remove_set: std::collections::HashSet<&str> =
-        diff.to_remove.iter().map(String::as_str).collect();
-    let retained: Vec<TaskLink> = existing_task_links
-        .iter()
-        .filter(|l| {
-            !(l.link_type == "requirement"
-                && l.label
-                    .as_deref()
-                    .is_some_and(|id| to_remove_set.contains(id)))
-        })
-        .cloned()
-        .collect();
-    let mut links = apply_role_changes_in_memory(&retained, &diff.role_changes);
-    links.extend(crate::mcp::handlers::docs::preview_added_requirement_links(
-        docs,
-        &diff.to_add,
-        &diff.roles,
-    ));
-    links
-}
-
 /// This is the only place `requirement_ids`/`requirement_roles` diffing and
 /// dev_stage propagation happen for an existing-task update. Its
 /// `requirement_ids`-diffing side (`apply_requirement_ids_diff` /
@@ -501,7 +503,7 @@ fn effective_requirement_links_after_diff(
 fn apply_requirement_updates_and_propagate(
     handoff_dir: &std::path::Path,
     task_id: &str,
-    task_val: &Value,
+    change: Option<RequirementChange>,
     existing_task_links: &[TaskLink],
     status_changed: bool,
     done_guard: &str,
@@ -517,12 +519,19 @@ fn apply_requirement_updates_and_propagate(
     // be `Some` when transitioning, see `handle_update_locked`) is simply
     // dropped unused.
     if !status_changed {
-        apply_requirement_ids_diff(handoff_dir, task_id, task_val, existing_task_links, msg)?;
+        if let Some(change) = change {
+            apply_requirement_ids_diff(handoff_dir, task_id, change, msg)?;
+        }
         return Ok(None);
     }
 
     let warn_on_blockers = done_guard == "warn" && transitioning_to_guarded_status;
-    let Some(diff) = compute_requirement_diff(task_val, existing_task_links, msg) else {
+    let Some(RequirementChange {
+        diff,
+        plan,
+        role_warnings,
+    }) = change
+    else {
         let propagated = propagate_and_check_done_guard(
             handoff_dir,
             task_id,
@@ -534,6 +543,7 @@ fn apply_requirement_updates_and_propagate(
         );
         return Ok(scan_or_warn(propagated, msg));
     };
+    msg.push_str(&role_warnings);
 
     if !diff.unchanged_role_none.is_empty() {
         crate::mcp::handlers::docs::backfill_missing_requirement_link_roles(
@@ -544,9 +554,12 @@ fn apply_requirement_updates_and_propagate(
         )?;
     }
 
-    // status_changed: propagate must run regardless of whether to_add/to_remove
-    // is empty.
-    if diff.to_add.is_empty() && diff.to_remove.is_empty() {
+    // status_changed: propagate must run regardless of whether there is a link
+    // to add or remove.
+    if plan.to_add.is_empty() && plan.to_remove.is_empty() {
+        for warning in plan.warnings_for(task_id) {
+            msg.push_str(&format!("\n{warning}"));
+        }
         // No link write follows on this path, and the propagation reads the
         // roles from the task file.
         crate::mcp::handlers::docs::apply_requirement_role_changes(
@@ -576,7 +589,7 @@ fn apply_requirement_updates_and_propagate(
             .filter(|l| {
                 !l.label
                     .as_ref()
-                    .is_some_and(|id| diff.to_remove.contains(id))
+                    .is_some_and(|id| plan.to_remove.contains(id))
             })
             .collect();
     let retained_requirement_stable_ids: Vec<String> =
@@ -585,21 +598,15 @@ fn apply_requirement_updates_and_propagate(
             .filter_map(|l| l.label)
             .collect();
 
-    let link_diff = crate::mcp::handlers::docs::LinkDiff {
-        to_add: &diff.to_add,
-        to_remove: &diff.to_remove,
+    let link_diff = LinkDiff {
+        plan,
         roles: &diff.roles,
         role_changes: &diff.role_changes,
         also_recompute: &retained_requirement_stable_ids,
     };
     let mut scan = None;
-    let warnings = crate::mcp::handlers::docs::apply_requirement_diff_and_propagate(
-        handoff_dir,
-        task_id,
-        link_diff,
-        &mut scan,
-    )?
-    .warnings;
+    let warnings =
+        apply_requirement_diff_and_propagate(handoff_dir, task_id, link_diff, &mut scan)?.warnings;
     for warning in &warnings {
         msg.push_str(&format!("\n{warning}"));
     }
@@ -646,82 +653,44 @@ fn scan_or_warn(propagated: Result<Option<TaskScan>>, msg: &mut String) -> Optio
 }
 
 /// M2-13 rework (review round 2 MAJOR, wiki/260 §3.4): `handle_create`'s and
-/// `handle_upsert_create`'s own `block`-mode done-guard pre-check. Before
-/// this fix, a task created directly in `review`/`done` with
-/// `requirement_ids` attached in the *same* `handoff_update_task` call had
-/// no gate at all — only an existing task's `handle_update` path did, so
-/// `handoff_update_task({title, status:"done", requirement_ids:[...]})` on
-/// a brand-new task bypassed `[trace] done_guard = "block"` entirely.
+/// `handle_upsert_create`'s own `block`-mode done-guard pre-check, without
+/// which a task created directly in `review`/`done` had no gate at all.
 ///
 /// Runs before the task directory is created (nothing to roll back on
-/// rejection): resolves `task_val.requirement_ids` read-only against a
-/// freshly loaded `DocSet` via
-/// [`crate::mcp::handlers::docs::preview_added_requirement_links`] and
-/// blocker-checks the projected links the same way
-/// `handle_update_locked`'s pre-check does. `task_id_for_check` only labels
-/// the projected `TaskTraceView` (`compute_task_blockers_for_task` groups
-/// its input by this string, not by anything read from disk) — safe to pass
-/// the about-to-be-created task's own id even though its file doesn't exist
-/// yet. `None` when there is nothing to guard (no `requirement_ids`, or none
-/// of them resolve to a `SubItem`).
+/// rejection) and blocker-checks the links `plan` is going to make, the same
+/// way `handle_update_locked`'s pre-check does. `task_id_for_check` only labels
+/// the projected view, so it is safe to pass the id of the task about to be
+/// created. `None` when there is nothing to guard.
 fn check_create_done_guard_blockers(
     handoff_dir: &std::path::Path,
     task_id_for_check: &str,
-    task_val: &Value,
+    plan: &LinkPlan,
 ) -> Result<Option<String>> {
-    let to_add = extract_string_array(task_val, "requirement_ids");
-    if to_add.is_empty() {
+    let Some(doc_set) = plan.doc_set.as_ref().filter(|_| !plan.added.is_empty()) else {
         return Ok(None);
-    }
-    let mut discard_msg = String::new();
-    let roles = extract_requirement_roles(task_val, &mut discard_msg);
-    let doc_set = crate::storage::docs::DocSet::load(handoff_dir)?;
-    let effective_links = crate::mcp::handlers::docs::preview_added_requirement_links(
-        doc_set.docs(),
-        &to_add,
-        &roles,
-    );
-    if effective_links.is_empty() {
-        return Ok(None);
-    }
-    let trace_config = read_config(&handoff_dir.join("config.toml"))
-        .map(|c| c.trace)
-        .unwrap_or_default();
-    let registry = crate::storage::docs::layer::LayerRegistry::build(&trace_config.layer);
-    let runs_cache = crate::storage::runs::load_latest_readonly(handoff_dir)?;
-    let findings = super::done_guard::compute_findings(
-        doc_set.docs(),
-        &registry,
-        &trace_config,
-        &runs_cache,
-        handoff_dir,
-        task_id_for_check,
-        &effective_links,
-    );
+    };
+    let findings =
+        done_guard_findings(handoff_dir, doc_set.docs(), task_id_for_check, &plan.added)?;
     Ok(findings.and_then(|f| done_guard_blocker_message(task_id_for_check, &f)))
 }
 
 /// The orphan guard (`[trace] orphan_guard`, REQ-TRC-002) for a task about to
 /// be created: consulted only when it is created directly in `review`/`done`,
 /// before anything is written. The task does not exist yet, so its
-/// requirement links are the ones `task_val.requirement_ids` resolves to and
-/// it has no children. Returns the `warn`-mode line to append to the
-/// response; `block` returns the rejection as an error.
+/// requirement links are the ones `plan` is going to make and it has no
+/// children. Returns the `warn`-mode line to append to the response; `block`
+/// returns the rejection as an error.
 fn check_create_orphan_guard(
     handoff_dir: &std::path::Path,
     task_id: &str,
     data: &TaskData,
     status: &str,
-    task_val: &Value,
+    plan: &LinkPlan,
     force: bool,
 ) -> Result<Option<String>> {
     if !super::orphan_guard::is_guarded_status(status) {
         return Ok(None);
     }
-    let to_add = extract_string_array(task_val, "requirement_ids");
-    let mut discard_msg = String::new();
-    let roles = extract_requirement_roles(task_val, &mut discard_msg);
-    let to_add = crate::mcp::handlers::docs::linkable_requirement_ids(handoff_dir, &[], &to_add)?;
     super::orphan_guard::check_entering(
         handoff_dir,
         force,
@@ -733,12 +702,9 @@ fn check_create_orphan_guard(
             labels: &data.labels,
             task_dir: None,
         },
-        // A task that does not exist yet keeps no link.
-        false,
-        |docs| {
-            !crate::mcp::handlers::docs::preview_added_requirement_links(docs, &to_add, &roles)
-                .is_empty()
-        },
+        crate::trace::orphan::has_requirement_link(&plan.added),
+        // Every link the task will have is counted above.
+        |_docs| false,
     )
 }
 
@@ -842,6 +808,8 @@ pub(super) fn handle_create(
         data.schedule.as_ref(),
     )?;
 
+    let links = plan_new_task_links(handoff_dir, task_val, scan)?;
+
     // M2-13 rework (review round 2 MAJOR): gate a create-straight-into-
     // review/done call the same way `handle_update_locked` gates an
     // existing task's transition — before any write, so a rejected create
@@ -849,7 +817,8 @@ pub(super) fn handle_create(
     // behind" rule the directory-creation comment below already states for
     // every other validation here).
     if (status == "review" || status == "done") && done_guard == "block" && !force {
-        if let Some(blocker_msg) = check_create_done_guard_blockers(handoff_dir, &new_id, task_val)?
+        if let Some(blocker_msg) =
+            check_create_done_guard_blockers(handoff_dir, &new_id, &links.plan)?
         {
             anyhow::bail!(
                 "{blocker_msg} [trace] done_guard = \"block\" rejects creating this task \
@@ -861,7 +830,7 @@ pub(super) fn handle_create(
 
     // Orphan guard: same gate, same "nothing left behind on rejection" rule.
     let orphan_warning =
-        check_create_orphan_guard(handoff_dir, &new_id, &data, status, task_val, force)?;
+        check_create_orphan_guard(handoff_dir, &new_id, &data, status, &links.plan, force)?;
 
     // Create the directory only once every validation has passed. A rejected
     // create must leave nothing behind: an orphan dir would burn the task ID,
@@ -876,7 +845,7 @@ pub(super) fn handle_create(
     // `link_requirements_to_task` resolves and reverse-links it.
     let mut msg = format!("Created task {new_id}: {title} [{status}]");
     append_dangling_dependency_warnings(&dangling_dependencies, &mut msg);
-    append_requirement_link_warnings(handoff_dir, &new_id, task_val, scan, &mut msg)?;
+    append_requirement_link_warnings(handoff_dir, &new_id, links, scan, &mut msg)?;
     append_milestone_warnings(
         handoff_dir,
         None,
@@ -983,10 +952,13 @@ fn handle_upsert_create(
         data.schedule.as_ref(),
     )?;
 
+    let links = plan_new_task_links(handoff_dir, task_val, &mut None)?;
+
     // M2-13 rework (review round 2 MAJOR): same gate as `handle_create` —
     // see its own comment for the rationale.
     if (status == "review" || status == "done") && done_guard == "block" && !force {
-        if let Some(blocker_msg) = check_create_done_guard_blockers(handoff_dir, task_id, task_val)?
+        if let Some(blocker_msg) =
+            check_create_done_guard_blockers(handoff_dir, task_id, &links.plan)?
         {
             anyhow::bail!(
                 "{blocker_msg} [trace] done_guard = \"block\" rejects creating this task \
@@ -998,7 +970,7 @@ fn handle_upsert_create(
 
     // Orphan guard: same gate as `handle_create`.
     let orphan_warning =
-        check_create_orphan_guard(handoff_dir, task_id, &data, status, task_val, force)?;
+        check_create_orphan_guard(handoff_dir, task_id, &data, status, &links.plan, force)?;
 
     // Create the directory only once every validation has passed, so a rejected
     // upsert-create leaves no orphan dir shadowing the requested ID.
@@ -1011,7 +983,7 @@ fn handle_upsert_create(
     // honor `requirement_ids` in the same call.
     let mut msg = format!("Created task {task_id}: {title} [{status}]");
     append_dangling_dependency_warnings(&dangling_dependencies, &mut msg);
-    append_requirement_link_warnings(handoff_dir, task_id, task_val, &mut None, &mut msg)?;
+    append_requirement_link_warnings(handoff_dir, task_id, links, &mut None, &mut msg)?;
     append_milestone_warnings(
         handoff_dir,
         None,
@@ -1132,6 +1104,7 @@ fn handle_update(
         let outcome = (|| -> Result<String> {
             let UpdateLockedResult {
                 mut msg,
+                change,
                 existing_task_links,
                 status_changed,
                 schedule_stale,
@@ -1141,7 +1114,7 @@ fn handle_update(
             let scan = apply_requirement_updates_and_propagate(
                 handoff_dir,
                 task_id,
-                task_val,
+                change,
                 &existing_task_links,
                 status_changed,
                 done_guard,
@@ -1175,6 +1148,7 @@ fn handle_update(
 
     let UpdateLockedResult {
         mut msg,
+        change,
         existing_task_links,
         status_changed,
         schedule_stale,
@@ -1185,7 +1159,7 @@ fn handle_update(
     let scan = apply_requirement_updates_and_propagate(
         handoff_dir,
         task_id,
-        task_val,
+        change,
         &existing_task_links,
         status_changed,
         done_guard,
@@ -1401,6 +1375,8 @@ const SCHEDULE_STALE_LINE: &str = "schedule_stale: true (run handoff_auto_schedu
 /// `handle_update` for which branch does which.
 struct UpdateLockedResult {
     msg: String,
+    /// The requirement links to write, when the call names any.
+    change: Option<RequirementChange>,
     existing_task_links: Vec<TaskLink>,
     status_changed: bool,
     /// REQ-PLA-005: this update changed something `handoff_auto_schedule`
@@ -1448,8 +1424,8 @@ pub(super) struct StatusTransition<'a> {
     pub from: &'a str,
     /// The status the task will have; equal to `from` when it does not change.
     pub to: &'a str,
-    /// The call's task patch, for the requirement links it changes.
-    pub task_val: &'a Value,
+    /// The requirement links the call changes, if it changes any.
+    pub change: Option<&'a RequirementChange>,
     pub require_estimate_hours: bool,
     pub done_guard: &'a str,
     pub force: bool,
@@ -1476,74 +1452,54 @@ pub(super) fn check_status_transition(
         data,
         from: current_status,
         to: new_status,
-        task_val,
+        change,
         require_estimate_hours,
         done_guard,
         force,
     } = transition;
     let task_id = data.id.as_str();
 
+    // Both guards judge the task with the links it will have once this call
+    // is written: a refused addition is not there and a refused removal still
+    // is.
+    let transitioning_to_guarded_status =
+        (new_status == "review" || new_status == "done") && new_status != current_status;
+    let links_after = match change {
+        Some(change) if transitioning_to_guarded_status => change.links_after(&data.task_links),
+        _ => data.task_links.clone(),
+    };
+
     // M2-13 done guard, `block` mode (wiki/260 §3.4): gate the review/done
     // transition *before* any write — unlike `warn` (checked after the
     // write, in `handle_update`, reusing `propagate_dev_stage_for_task`'s
     // own `DocSet`), `block` must reject the whole call with nothing on
-    // disk changed when it finds a blocker, so it has to decide first. Loads
-    // its own `DocSet` here (§3.4: "RMW の前に DocSet を1回読み込み") and
-    // carries it out via `UpdateLockedResult::preloaded_doc_set` so the
-    // caller's subsequent `recompute_requirement_dev_stages` call (the
-    // common "no `requirement_ids` in this call" path) reuses it instead of
-    // loading a second one. `warn`/`off` never load anything here.
-    //
-    // Review round 2 MAJOR rework: when this same call also carries
-    // `requirement_ids`, the gate must judge the *post*-diff link set, not
-    // `data.task_links` as read at the top of this request —
-    // `compute_requirement_diff` is a pure function (no I/O), cheap to run
-    // here even on the common path where it immediately returns `None`
-    // (`task_val` has no `requirement_ids` key at all). Its own warnings
-    // (e.g. an invalid `requirement_roles` entry) are discarded here — the
-    // real diff application later in `apply_requirement_updates_and_propagate`
-    // recomputes the same diff and reports them on `msg` itself; reporting
-    // them here too would duplicate them on a successful call.
-    let transitioning_to_guarded_status =
-        (new_status == "review" || new_status == "done") && new_status != current_status;
+    // disk changed when it finds a blocker. A `DocSet` loaded here (none when
+    // `change` already holds one) is carried out via
+    // `UpdateLockedResult::preloaded_doc_set` so the caller's subsequent
+    // `recompute_requirement_dev_stages` call reuses it. `warn`/`off` never
+    // load anything here.
     let mut preloaded_doc_set: Option<crate::storage::docs::DocSet> = None;
     if transitioning_to_guarded_status && done_guard == "block" && !force {
-        let mut discard_msg = String::new();
-        let diff_for_block_check =
-            compute_requirement_diff(task_val, &data.task_links, &mut discard_msg);
-        if let Some((doc_set, view)) = load_done_guard_block_check(
-            handoff_dir,
-            task_id,
-            &data.task_links,
-            diff_for_block_check.as_ref(),
-        )? {
-            if let Some(blocker_msg) = done_guard_blocker_message(task_id, &view) {
+        let planned = change.and_then(|c| c.plan.doc_set.as_ref());
+        let (loaded, findings) =
+            load_done_guard_block_check(handoff_dir, task_id, &links_after, planned)?;
+        if let Some(findings) = findings {
+            if let Some(blocker_msg) = done_guard_blocker_message(task_id, &findings) {
                 anyhow::bail!(
                     "{blocker_msg} [trace] done_guard = \"block\" rejects this status change; \
                      pass force: true to override, fix the blockers first, or change \
                      [trace] done_guard."
                 );
             }
-            preloaded_doc_set = Some(doc_set);
         }
+        preloaded_doc_set = loaded;
     }
 
     // Orphan guard (`[trace] orphan_guard`, REQ-TRC-002): judged before any
     // write, on the task as this call would leave it — `data.labels` already
-    // carries this call's labels, and the link set is the post-diff one.
-    // `block` rejects here with nothing changed; `warn` yields the line
-    // appended to the response below.
+    // carries this call's labels. `block` rejects here with nothing changed;
+    // `warn` yields the line appended to the response below.
     let orphan_warning = if transitioning_to_guarded_status {
-        let mut discard_msg = String::new();
-        let diff = compute_requirement_diff(task_val, &data.task_links, &mut discard_msg);
-        let adds = match &diff {
-            Some(diff) => crate::mcp::handlers::docs::linkable_requirement_ids(
-                handoff_dir,
-                &data.task_links,
-                &diff.to_add,
-            )?,
-            None => Vec::new(),
-        };
         super::orphan_guard::check_entering(
             handoff_dir,
             force,
@@ -1555,23 +1511,9 @@ pub(super) fn check_status_transition(
                 labels: &data.labels,
                 task_dir: Some(task_dir),
             },
-            // Links the task keeps: the stored ones minus what this call
-            // removes (no document is needed to know that).
-            crate::trace::orphan::has_requirement_link(&match &diff {
-                Some(diff) => effective_requirement_links_after_diff(&data.task_links, diff, &[]),
-                None => data.task_links.clone(),
-            }),
-            // Links this call adds: only ids that resolve.
-            |docs| {
-                diff.as_ref().is_some_and(|diff| {
-                    !crate::mcp::handlers::docs::preview_added_requirement_links(
-                        docs,
-                        &adds,
-                        &diff.roles,
-                    )
-                    .is_empty()
-                })
-            },
+            crate::trace::orphan::has_requirement_link(&links_after),
+            // Every link the task will have is counted above.
+            |_docs| false,
         )?
     } else {
         None
@@ -1747,6 +1689,8 @@ fn handle_update_locked(
         anyhow::bail!("Invalid status: {new_status}");
     }
 
+    let change = plan_requirement_change(handoff_dir, task_val, &data.task_links)?;
+
     let TransitionCheck {
         orphan_warning,
         preloaded_doc_set,
@@ -1756,7 +1700,7 @@ fn handle_update_locked(
         data: &data,
         from: &current_status,
         to: new_status,
-        task_val,
+        change: change.as_ref(),
         require_estimate_hours,
         done_guard,
         force,
@@ -1864,6 +1808,7 @@ fn handle_update_locked(
     let review_transition = ReviewTransition::of(&current_status, new_status, &data);
     Ok(UpdateLockedResult {
         msg,
+        change,
         existing_task_links,
         status_changed,
         schedule_stale: status_changed || schedule_inputs_before != ScheduleInputs::of(&data),
@@ -1993,57 +1938,32 @@ pub(super) fn log_direct_actual_hours_change(
     })
 }
 
-/// M2-13 (wiki/260 §3.4 `block` mode): loads a fresh `DocSet` + run cache and
-/// computes `task_id`'s requirement-link blockers against this call's
-/// *post*-diff link set — `existing_task_links` as read at the top of this
-/// request, projected through `diff` (when this same call also carries
-/// `requirement_ids`) via [`effective_requirement_links_after_diff`], or
-/// `existing_task_links` unchanged when `diff` is `None` (no
-/// `requirement_ids` in this call at all).
-///
-/// Review round 2 MAJOR rework: before this fix, `block` mode's pre-check
-/// always gated on `existing_task_links` even when the same call's own
-/// `requirement_ids` diff was about to change them — see
-/// [`effective_requirement_links_after_diff`]'s doc comment for the two
-/// wrong outcomes that produced.
-///
-/// Returns the loaded `DocSet` alongside the view so the caller can pass it
-/// to `recompute_requirement_dev_stages` afterward instead of loading a
-/// second one — safe even when `diff.to_add` was resolved against it here,
-/// since that resolution ([`crate::mcp::handlers::docs::preview_added_requirement_links`])
-/// is read-only and never mutates the `DocSet`. `None` when this call's
-/// post-diff link set is certain to have no `requirement`-type link at all
-/// (§3.4: nothing to guard; PR-2 wiki/260 §6 "リンクなし ≤ 10ms" — never pays
-/// for a `DocSet::load` in that case).
-pub(super) fn load_done_guard_block_check(
+/// M2-13 (wiki/260 §3.4 `block` mode): computes `task_id`'s requirement-link
+/// blockers for `task_links`, the links it will have once the call is written.
+/// Uses `planned`, the documents the link change was decided from, when there
+/// is one; else loads a `DocSet` and returns it so the caller can reuse it.
+/// Nothing is loaded when there is no requirement link (PR-2, wiki/260 §6).
+fn load_done_guard_block_check(
     handoff_dir: &std::path::Path,
     task_id: &str,
-    existing_task_links: &[TaskLink],
-    diff: Option<&RequirementDiff>,
-) -> Result<
-    Option<(
-        crate::storage::docs::DocSet,
-        super::done_guard::DoneGuardFindings,
-    )>,
-> {
-    let has_existing_requirement_link = existing_task_links
-        .iter()
-        .any(|l| l.link_type == "requirement");
-    // A `to_add` entry might still resolve to nothing (an unknown/ambiguous
-    // stable_id) — only knowable once the `DocSet` below is loaded — but
-    // ruling out the "definitely nothing to add" case up front is enough to
-    // keep the PR-2 fast path fast.
-    let diff_could_add_a_link = diff.is_some_and(|d| !d.to_add.is_empty());
-    if !has_existing_requirement_link && !diff_could_add_a_link {
-        return Ok(None);
+    task_links: &[TaskLink],
+    planned: Option<&crate::storage::docs::DocSet>,
+) -> Result<(
+    Option<crate::storage::docs::DocSet>,
+    Option<super::done_guard::DoneGuardFindings>,
+)> {
+    if !task_links.iter().any(|l| l.link_type == "requirement") {
+        return Ok((None, None));
     }
-    let doc_set = crate::storage::docs::DocSet::load(handoff_dir)?;
-    let effective_links = match diff {
-        Some(d) => effective_requirement_links_after_diff(existing_task_links, d, doc_set.docs()),
-        None => existing_task_links.to_vec(),
+    let loaded = match planned {
+        Some(_) => None,
+        None => Some(crate::storage::docs::DocSet::load(handoff_dir)?),
     };
-    let findings = done_guard_findings(handoff_dir, doc_set.docs(), task_id, &effective_links)?;
-    Ok(findings.map(|f| (doc_set, f)))
+    let Some(doc_set) = planned.or(loaded.as_ref()) else {
+        return Ok((None, None));
+    };
+    let findings = done_guard_findings(handoff_dir, doc_set.docs(), task_id, task_links)?;
+    Ok((loaded, findings))
 }
 
 /// `task_id`'s requirement-link blockers for `task_links` over an already
@@ -3008,14 +2928,14 @@ mod requirement_ids_diff_tests {
         let writes_before = crate::storage::tasks::task_file_write_count(&task_dir);
 
         let mut msg = String::new();
-        apply_requirement_ids_diff(
+        let change = plan_requirement_change(
             &handoff,
-            "t1",
             &serde_json::json!({ "requirement_ids": ["REQ-A"] }),
             &existing,
-            &mut msg,
         )
-        .unwrap();
+        .unwrap()
+        .expect("requirement_ids given");
+        apply_requirement_ids_diff(&handoff, "t1", change, &mut msg).unwrap();
 
         assert_eq!(
             crate::storage::tasks::task_file_write_count(&task_dir) - writes_before,

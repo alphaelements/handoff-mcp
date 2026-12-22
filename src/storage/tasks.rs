@@ -1293,7 +1293,9 @@ pub fn release_task_checked(
 
         let Some(ref lock) = data.lock else {
             anyhow::bail!(
-                "Task {} is not locked (no active claim to release).",
+                "Task {} is not locked (no active claim to release). Its lease may have \
+                 expired; to change the task's status, use handoff_update_task (CLI: \
+                 `handoff-mcp task update`).",
                 data.id
             );
         };

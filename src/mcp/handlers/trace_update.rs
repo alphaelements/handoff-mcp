@@ -1,7 +1,7 @@
 //! `handoff_trace_update` (wiki/260-vmodel-m2-design.md §4.8, M2-14,
 //! FR-702/FR-601's remainder): a single bulk-mutation entry point over 5 op
 //! kinds — `upsert_item` (layer-document body), `link`/`unlink` (task-side
-//! requirement links, via `docs::apply_requirement_diff_and_propagate`),
+//! requirement links, via `docs::change_requirement_links`),
 //! `set` (an item's runtime fields — `dev_stage`/`approval`/`impl_refs`, plus
 //! `priority`/`test_refs` on a non-layer item only), `record` (one merged
 //! `runs/<id>.json`, via `trace::handle_trace_record`), `clear_suspect` (one
@@ -65,9 +65,9 @@ use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
 use super::docs::{
-    apply_requirement_diff_and_propagate, plain_requirement_messages,
+    change_requirement_links, plain_requirement_messages,
     resolve_pending_cross_doc_baselines_with_bodies, suspect_introduced_summary,
-    sync_layer_items_local, write_requirements_summary, LinkDiff, SyncChanges,
+    sync_layer_items_local, write_requirements_summary, SyncChanges,
 };
 use super::trace::{current_base_layer_statuses, handle_trace_record, refresh_trace_report};
 use super::trace_suspect::handle_trace_suspect;
@@ -2649,14 +2649,7 @@ fn apply_link_ops(
     // Ops the documents refused, as (link, task, item).
     let mut refused: std::collections::HashSet<(bool, &str, String)> = Default::default();
     for (task_id, (to_add, to_remove, roles)) in &by_task {
-        let diff = LinkDiff {
-            to_add,
-            to_remove,
-            roles,
-            role_changes: &[],
-            also_recompute: &[],
-        };
-        let w = apply_requirement_diff_and_propagate(handoff, task_id, diff, &mut scan)?;
+        let w = change_requirement_links(handoff, task_id, to_add, to_remove, roles, &mut scan)?;
         warnings.extend(w.warnings);
         let task_id = task_id.as_str();
         refused.extend(w.kept.into_iter().map(|item| (false, task_id, item)));

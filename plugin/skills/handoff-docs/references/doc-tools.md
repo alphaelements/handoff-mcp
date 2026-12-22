@@ -226,7 +226,9 @@ payload atomically. Each source file becomes **one** document (never split a
 file yourself). `overrides[]` entries are keyed by `file` and may set `slug`,
 `title`, `doc_type`, `tags`, `scope_paths`. Each `auto_resolved` entry must
 carry its file's full `body` — import writes from the payload, it does not
-re-read the disk.
+re-read the disk. A task in `task_ids` that cannot be read or written fails the
+import before anything is written; an ID naming no task is left out of the
+documents with a warning.
 
 ## `handoff_doc_repair_task_ids`
 

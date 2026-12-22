@@ -112,7 +112,6 @@ pub fn handle_release(ctx: &HandlerContext, arguments: &Value) -> Result<String>
     // changes no requirement links and has no `force`.
     let done_guard = update_task::resolve_done_guard(&ctx.handoff_dir);
     let require_estimate_hours = update_task::resolve_require_estimate_hours(&ctx.handoff_dir);
-    let no_patch = serde_json::json!({});
     let mut checked = None;
     let mut previous_status = None;
     let (data, status_changed) = crate::storage::tasks::release_task_checked(
@@ -127,7 +126,7 @@ pub fn handle_release(ctx: &HandlerContext, arguments: &Value) -> Result<String>
                 data,
                 from: status,
                 to: revert_status,
-                task_val: &no_patch,
+                change: None,
                 require_estimate_hours,
                 done_guard: &done_guard,
                 force: false,

@@ -983,3 +983,236 @@ fn a_task_whose_unlink_write_fails_stays_listed() {
     assert_eq!(p.links("t1", "doc"), [doc_id], "{response}");
     assert_eq!(p.task_ids_of("aa"), json!(["t1"]), "{response}");
 }
+
+// -- the guards judge the link change that is actually written --
+
+/// `FR-1` defined in `aa` and `bb`; the in-progress task `t1` links `aa`'s
+/// copy.
+#[cfg(unix)]
+fn with_two_copies_linked_to_aa() -> Project {
+    let mut p = Project::empty();
+    p.doc("aa", &["FR-1"]);
+    p.doc("bb", &["FR-1"]);
+    p.task("t1", "in_progress");
+    p.link_by_hand("t1", "aa", "FR-1");
+    p
+}
+
+#[cfg(unix)]
+fn review_without_requirements() -> Value {
+    json!({ "task": { "id": "t1", "status": "review", "requirement_ids": [] } })
+}
+
+#[cfg(unix)]
+#[test]
+fn a_removal_that_would_be_refused_does_not_get_past_the_done_guard() {
+    // `aa` unreadable, then both copies readable (the id is ambiguous and is
+    // not unlinked either).
+    for hide in [true, false] {
+        let mut p = with_two_copies_linked_to_aa();
+        p.sandbox.append_config("[trace]\ndone_guard = \"block\"\n");
+        let _hidden = hide.then(|| p.hide("aa"));
+        let before = (p.stored_task("t1"), p.doc_bytes("bb"));
+
+        let kept = p.server.err(
+            UPDATE,
+            json!({ "task": { "id": "t1", "status": "review" } }),
+        );
+        let removing = p.server.err(UPDATE, review_without_requirements());
+
+        for message in [&kept, &removing] {
+            assert_mentions(message, &["done_guard"]);
+        }
+        assert_eq!(
+            (p.stored_task("t1"), p.doc_bytes("bb")),
+            before,
+            "hide={hide}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_removal_that_is_refused_does_not_make_the_task_an_orphan() {
+    let mut p = with_two_copies_linked_to_aa();
+    p.sandbox
+        .append_config("[trace]\norphan_guard = \"block\"\ndone_guard = \"off\"\n");
+    let aa = p.doc_id("aa");
+    let _hidden = p.hide("aa");
+
+    let response = p.server.ok(UPDATE, review_without_requirements());
+
+    assert_mentions(&response, &["[review]", "FR-1", "not unlinked", "aa"]);
+    assert_eq!(p.links("t1", "requirement"), [aa]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_that_would_be_refused_has_no_blockers_for_the_done_guard() {
+    let mut p = with_two_copies_linked_to_aa();
+    p.task("t3", "in_progress");
+    p.sandbox.append_config("[trace]\ndone_guard = \"block\"\n");
+    let _hidden = p.hide("aa");
+
+    let created = p.server.ok(
+        UPDATE,
+        json!({ "task": { "id": "t2", "title": "t2", "status": "done",
+                          "requirement_ids": ["FR-1"],
+                          "schedule": { "estimate_hours": 1.0 } } }),
+    );
+    let upserted = p.server.ok(
+        UPDATE,
+        json!({ "task": { "title": "auto", "status": "done", "requirement_ids": ["FR-1"],
+                          "schedule": { "estimate_hours": 1.0 } } }),
+    );
+    let moved = p.server.ok(
+        UPDATE,
+        json!({ "task": { "id": "t3", "status": "done", "requirement_ids": ["FR-1"] } }),
+    );
+
+    for message in [&created, &upserted, &moved] {
+        assert_mentions(message, &["[done]", "FR-1", "not linked", "aa"]);
+    }
+    for task in ["t2", "t3"] {
+        assert_eq!(p.links(task, "requirement"), Vec::<String>::new());
+    }
+}
+
+// -- an id the task already links to the readable copy is not a new link --
+
+#[cfg(unix)]
+#[test]
+fn a_role_change_on_an_existing_link_is_not_refused() {
+    let mut p = with_two_copies_linked_to_aa();
+    p.task("t2", "todo");
+    p.link_by_hand("t2", "bb", "FR-1");
+    let (aa, bb) = (p.doc_id("aa"), p.doc_id("bb"));
+    let _hidden = p.hide("aa");
+    let role = |p: &Project, id: &str| p.stored_task(id)["task_links"][0]["role"].clone();
+
+    // `t2` links the readable copy; `t1` the unread one.
+    for (task, target) in [("t2", &bb), ("t1", &aa)] {
+        let response = p.server.call(
+            "handoff_trace_update",
+            json!({ "ops": [{ "op": "link", "item": "FR-1", "task": task,
+                              "role": "executes" }] }),
+        );
+
+        assert_eq!(
+            response["applied"].as_array().map(Vec::len),
+            Some(1),
+            "{response}"
+        );
+        assert_eq!(role(&p, task), "executes", "{response}");
+        assert_eq!(
+            p.links(task, "requirement"),
+            std::slice::from_ref(target),
+            "{response}"
+        );
+
+        p.server.ok(
+            UPDATE,
+            json!({ "task": { "id": task, "requirement_ids": ["FR-1"],
+                              "requirement_roles": { "FR-1": "implements" } } }),
+        );
+        assert_eq!(role(&p, task), "implements");
+    }
+}
+
+// -- an import does not leave a link on one side only --
+
+const IMPORT: &str = "handoff_doc_import";
+
+fn import_arguments(task_ids: &[&str]) -> Value {
+    json!({
+        "analyzed": { "auto_resolved": [
+            { "file": "one.md", "title": "one", "body": "# one\n" },
+            { "file": "two.md", "title": "two", "body": "# two\n" },
+        ], "proposed_tree": { "dir/": { "children": ["one.md", "two.md"] } } },
+        "task_ids": task_ids,
+    })
+}
+
+fn slugs(p: &mut Project) -> Vec<String> {
+    p.server.call("handoff_doc_list", json!({}))["documents"]
+        .as_array()
+        .expect("documents")
+        .iter()
+        .map(|d| d["slug"].as_str().expect("slug").to_string())
+        .collect()
+}
+
+#[test]
+fn an_import_naming_a_task_that_cannot_be_read_writes_nothing() {
+    let mut p = Project::empty();
+    p.task("t2", "todo");
+    p.task("t3", "todo");
+    std::fs::write(p.task_file("t3"), b"{ not json").unwrap();
+    let before = p.stored_task("t2");
+
+    let error = p.server.err(IMPORT, import_arguments(&["t2", "t3"]));
+
+    assert_mentions(&error, &["t3", "nothing was changed"]);
+    assert_eq!(p.stored_task("t2"), before);
+    assert_eq!(slugs(&mut p), Vec::<String>::new());
+}
+
+#[test]
+fn an_import_lists_only_the_tasks_it_linked() {
+    let mut p = Project::empty();
+    p.task("t2", "todo");
+
+    let response = p.server.call(IMPORT, import_arguments(&["t2", "t9"]));
+
+    assert_mentions(&warnings(&response), &["t9"]);
+    let slugs = slugs(&mut p);
+    assert_eq!(slugs.len(), 3, "{slugs:?}");
+    for slug in &slugs {
+        assert_eq!(p.task_ids_of(slug), json!(["t2"]), "{slug}");
+    }
+    assert_eq!(p.links("t2", "doc").len(), 3);
+}
+
+#[test]
+fn adding_a_listed_task_again_writes_its_missing_link() {
+    let mut p = Project::empty();
+    p.doc("aa", &["FR-1"]);
+    p.task("t3", "todo");
+    let doc_id = p.doc_id("aa");
+    p.server
+        .ok(SAVE, json!({ "doc_id": doc_id, "add_task_ids": ["t3"] }));
+    let mut task = p.stored_task("t3");
+    task["task_links"] = json!([]);
+    std::fs::write(p.task_file("t3"), serde_json::to_vec_pretty(&task).unwrap()).unwrap();
+
+    p.server
+        .ok(SAVE, json!({ "doc_id": doc_id, "add_task_ids": ["t3"] }));
+
+    assert_eq!(p.links("t3", "doc"), [doc_id]);
+    assert_eq!(p.task_ids_of("aa"), json!(["t3"]));
+}
+
+// -- a save that keeps a link says what has to happen first --
+
+#[cfg(unix)]
+#[test]
+fn removing_a_requirement_whose_link_is_kept_says_to_make_the_document_readable() {
+    let mut p = with_two_copies_linked_to_aa();
+    let doc_id = p.doc_id("bb");
+    let aa = p.doc_id("aa");
+    let _hidden = p.hide("aa");
+
+    let response = p.server.call(
+        SAVE,
+        json!({ "doc_id": doc_id, "body": Project::body(&["FR-2"]) }),
+    );
+
+    assert_eq!(p.links("t1", "requirement"), [aa]);
+    let text = response.to_string();
+    assert_mentions(&text, &["REQUIREMENT_REMOVED", "readable", "aa"]);
+    assert!(
+        !text.contains("Use handoff_update_task(requirement_ids=[...]) to clean up"),
+        "{text}"
+    );
+    assert!(!text.contains("until you remove it via"), "{text}");
+}

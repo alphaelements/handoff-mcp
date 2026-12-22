@@ -322,14 +322,30 @@ pub(crate) const DOC_SET_MAX_RETRIES: u32 = 3;
 /// Exhausting the retry budget returns the last [`DocSetConflict`] as an
 /// error rather than silently giving up — a caller must not treat an
 /// unresolved conflict as success.
-pub fn load_mutate_flush_with_retry<F, T>(handoff_dir: &Path, mut mutate: F) -> Result<(DocSet, T)>
+pub fn load_mutate_flush_with_retry<F, T>(handoff_dir: &Path, mutate: F) -> Result<(DocSet, T)>
+where
+    F: FnMut(&mut DocSet) -> Result<T>,
+{
+    mutate_flush_with_retry(handoff_dir, None, mutate)
+}
+
+/// [`load_mutate_flush_with_retry`] whose first attempt uses `loaded`, a
+/// `DocSet` the caller read and decided from while holding the document lock.
+pub fn mutate_flush_with_retry<F, T>(
+    handoff_dir: &Path,
+    mut loaded: Option<DocSet>,
+    mut mutate: F,
+) -> Result<(DocSet, T)>
 where
     F: FnMut(&mut DocSet) -> Result<T>,
 {
     let _lock = super::lock_documents(handoff_dir)?;
     let mut attempt = 0u32;
     loop {
-        let mut doc_set = DocSet::load(handoff_dir)?;
+        let mut doc_set = match loaded.take() {
+            Some(doc_set) => doc_set,
+            None => DocSet::load(handoff_dir)?,
+        };
         let out = mutate(&mut doc_set)?;
         match doc_set.flush() {
             Ok(()) => return Ok((doc_set, out)),
