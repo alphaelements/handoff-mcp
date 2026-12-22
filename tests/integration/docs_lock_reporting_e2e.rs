@@ -2,11 +2,13 @@
 //! `HANDOFF_DOCS_LOCK_TIMEOUT_MS`, and a summary file that
 //! `handoff_doc_req_status` could not refresh.
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Output, Stdio};
 
 use serde_json::{json, Value};
 
+#[cfg(unix)]
+use crate::support::onboarding_e2e::closed_pipe;
 use crate::support::onboarding_e2e::{Sandbox, Server};
 
 const TIMEOUT_VAR: &str = "HANDOFF_DOCS_LOCK_TIMEOUT_MS";
@@ -126,6 +128,72 @@ fn an_unusable_timeout_leaves_the_20_second_default_for_doc_lock() {
     assert!(output.stdout.is_empty());
     assert!(stderr.contains("timed out after 20.0s"), "{stderr}");
     assert_eq!(stderr.matches("not a number").count(), 1, "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_timeout_warning_does_not_end_a_command_whose_stderr_is_closed() {
+    let (sandbox, _server) = with_requirement();
+    for args in [
+        &["doc", "lock", "--hold"][..],
+        &["doc", "save", "--slug", "d", "--title", "D", "--body", "x"],
+    ] {
+        let output = sandbox
+            .command()
+            .args(args)
+            .env(TIMEOUT_VAR, "5s")
+            .stdin(Stdio::null())
+            .stderr(closed_pipe())
+            .output()
+            .expect("failed to run handoff-mcp");
+
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+}
+
+/// A client that stops reading the server's standard error must not lose the
+/// server.
+#[test]
+fn the_timeout_warning_does_not_end_a_server_whose_stderr_is_closed() {
+    let sandbox = Sandbox::initialized("");
+    let mut child = sandbox
+        .command()
+        .env(TIMEOUT_VAR, "5s")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to start handoff-mcp");
+    // Closed only after the start-up line, which is written before any request.
+    let mut stderr = BufReader::new(child.stderr.take().expect("stderr"));
+    let mut banner = String::new();
+    stderr.read_line(&mut banner).unwrap();
+    drop(stderr);
+    let project = sandbox.project.to_string_lossy().into_owned();
+    let request = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": "handoff_doc_save", "arguments": {
+            "project_dir": project, "slug": "d", "title": "D", "body": "# d\n",
+        } },
+    });
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(format!("{request}\n").as_bytes())
+        .unwrap();
+
+    let output = child.wait_with_output().unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    let response: Value = serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim())
+        .unwrap_or_else(|e| panic!("no response ({e})"));
+    assert_ne!(response["result"]["isError"], json!(true), "{response}");
 }
 
 /// The `DIAG-R003` entry of a `doc_req_status` answer.

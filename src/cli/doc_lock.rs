@@ -53,7 +53,9 @@ OPTIONS:
     --hold                 Required
     --max-hold-ms N        Longest time to hold the lock, from taking it, in
                            milliseconds (default {DEFAULT_MAX_HOLD_MS}; a positive integer)
-    --project-dir PATH     Project directory (default: current directory)
+    --project-dir PATH     Project directory (default: CLAUDE_PROJECT_DIR if
+                           set, else the current directory). A blank or
+                           unexpanded (${{...}}) PATH is refused
 
 EXIT CODES:
     0    stdin was closed and the lock was released
@@ -104,6 +106,11 @@ fn parse(args: &[String]) -> Result<Invocation> {
             .filter(|value| !value.starts_with("--"))
             .ok_or_else(|| anyhow!("{flag} requires a value"))?;
         if flag == "--project-dir" {
+            // The shared resolution reads such a value as "not given", which
+            // here would lock whatever project the process happens to be in.
+            if value.trim().is_empty() || value.starts_with("${") {
+                bail!("--project-dir needs a path, got '{value}' (is a variable unset?)");
+            }
             project_dir = Some(value.to_string());
         } else {
             max_hold_ms = value.parse().ok().filter(|ms| *ms > 0).ok_or_else(|| {

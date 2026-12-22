@@ -64,7 +64,7 @@ Every rule can be re-leveled or switched off in `[trace.lint.rules]`.
 | `task_link_dangling` | warning | a task links an item ID that does not exist | fix or remove the task's `requirement_ids` entry |
 | `attribute_after_body` | warning | an attribute line (`- priority:` etc.) comes after body text and was ignored | move it into the first bullet block right after the heading |
 | `task_ids_drift` | info | an item's or document's stored task ids disagree with the task side | item-level: run `trace_report`/`trace_slice`, which repair it from the task side. Document-level: set the list explicitly with `doc_save(task_ids=...)` |
-| `dev_stage_drift` | warning | a requirement's recorded `dev_stage` differs from the value derived from its non-`skipped` `implements` tasks (every item with a stable ID except verification items, layer or no layer). Not reported for `tested`/`verified`, or when no such task exists. Typical causes: task files edited by another tool, a requirement moved to another document, a failed document write | preview with `handoff_doc_repair_task_ids(dry_run=true)`, then run it without `dry_run` |
+| `dev_stage_drift` | warning | a requirement's recorded `dev_stage` differs from the value derived from its non-`skipped` `implements` tasks (every item with a stable ID except verification items, layer or no layer). Not reported for `tested`/`verified`, or when no such task exists. Typical causes: task files edited by another tool, a requirement moved to another document, a failed document write. With an unreadable task, only `rules: ["dev_stage_drift"]` still answers: requirements that may depend on it are reported in `warnings` as not checked and `exit_code` is `2` (other rules fail) | preview with `handoff_doc_repair_task_ids(dry_run=true)`, then run it without `dry_run` |
 | `orphaned_legacy` | info | an item ended up under "(orphaned legacy items)" because its section heading no longer exists | restore the heading or remove the item |
 | `orphan_run` | info | a recorded test run refers to an item ID that no longer exists | ignore it, or re-record under the new ID |
 | `id_like_heading` | info | a heading looks like an ID but uses a prefix the layer does not allow (for example `HTTP-2`, or `RB2-001` when only `RB` is registered), so it was left as a plain heading | add the prefix in `[trace.id_prefixes]` or reword the heading |
@@ -151,7 +151,8 @@ accepts these ids too.
   `"off"` removes the rule's findings entirely.
 - **`fail_on`** (`"error"` by default, or `"warning"`): `exit_code` is `1`
   when any finding is at or above this severity, otherwise `0`. `info`
-  findings never fail a run.
+  findings never fail a run. A `dev_stage_drift` run that could not read a
+  task is `2` whatever it found (§5).
 - **`rules`**: run only these rule or policy ids. An unknown id, an empty
   array, or a value that is not an array is a usage error.
 - **`limit`**: truncates `findings`. `counts` and `exit_code` still reflect
@@ -178,7 +179,8 @@ accepts these ids too.
   only `task`. `task_orphan` carries `task` plus `task_id`, `title` and
   `suggested_action`; no other rule has those three keys.
 - `format: "text"` adds a `text` field with one line per finding:
-  `severity[rule] subject: message`.
+  `severity[rule] subject: message`. The CLI prints that field on standard
+  output and the `warnings` on standard error.
 
 ### `findings` versus `warnings`
 
@@ -191,8 +193,9 @@ accepts these ids too.
   - parser messages from the in-memory resync
   - the truncation notice
 
-  They never affect `exit_code`, but they often explain an empty or
-  surprising result. Read them first.
+  They never affect `exit_code` (which is `2` when a task could not be read,
+  and a warning says so), but they often explain an empty or surprising result.
+  Read them first.
 
 ## 5. CLI exit codes
 
@@ -202,7 +205,7 @@ accepts these ids too.
 |---|---|
 | `0` | no finding at or above `fail_on` |
 | `1` | at least one finding at or above `fail_on` |
-| `2` | usage or config error: an unknown rule id in `--rules`, an invalid `--fail-on`/`--format`, an unparseable `config.toml`, a `[trace.lint.rules]` entry with an unknown id or value, a `[[trace.lint.require]]` entry with a missing `id` or a missing/unknown `need`/`severity`, or any other failure |
+| `2` | no verdict. A `rules: ["dev_stage_drift"]` run that could not read a task (the findings it could make are still listed). Or a usage or config error: an unknown rule id in `--rules`, an invalid `--fail-on`/`--format`, an unparseable `config.toml`, a `[trace.lint.rules]` entry with an unknown id or value, a `[[trace.lint.require]]` entry with a missing `id` or a missing/unknown `need`/`severity`, or any other failure |
 
 `handoff-mcp trace tree` also exits 2 on bad arguments; other subcommands use 0/1. The `2` exists so CI can tell
 "policy violated" apart from "lint could not run".

@@ -125,7 +125,7 @@ pub(crate) fn plan_update_needed(
     let owners = RequirementOwners::from_docs(doc_set.docs());
     let mut needed = Vec::new();
     for item in items {
-        if let Some(reason) = scan.unreadable_among(&item.task_ids) {
+        if let Some(reason) = scan.hidden_reason(&item.task_ids) {
             anyhow::bail!("{reason}");
         }
         let linked = scan.tasks.get(&item.stable_id).into_iter().flatten();
@@ -195,6 +195,8 @@ pub(crate) fn plan_orders(handoff_dir: &Path, stable_ids: &[String]) -> PlanOrde
 mod tests {
     use super::*;
     use crate::storage::docs::model::{SubItem, Verification, VerificationItem};
+    use crate::storage::docs::write_doc;
+    use crate::storage::tasks::TaskData;
 
     fn link(label: &str, role: Option<&str>) -> TaskLink {
         TaskLink {
@@ -301,5 +303,32 @@ mod tests {
         // short-circuit before it.
         let got = plan_update_needed(Path::new("/nonexistent/handoff"), &[], None).unwrap();
         assert!(got.is_empty());
+    }
+
+    /// `t9`, listed on the plan item, may be the task that cannot be read, so
+    /// `t1` being done does not make the item `implemented`.
+    #[test]
+    fn plan_update_needed_is_not_derived_without_a_hidden_task() {
+        let tmp = tempfile::tempdir().unwrap();
+        let handoff = tmp.path();
+        std::fs::create_dir_all(handoff.join("docs")).unwrap();
+        let mut item = sub("P-1", Some("in_progress"), None);
+        item.task_ids = vec!["t1".to_string(), "t9".to_string()];
+        write_doc(handoff, &doc("d-plan", "plan", vec![item])).unwrap();
+        let write_task_file = |dir: &str, content: &str| {
+            let dir = handoff.join("tasks").join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("_task.done.json"), content).unwrap();
+        };
+        let done = TaskData {
+            task_links: vec![link("P-1", None)],
+            ..serde_json::from_value(json!({ "id": "t1", "title": "t1" })).unwrap()
+        };
+        write_task_file("t1", &serde_json::to_string(&done).unwrap());
+        write_task_file("elsewhere", "{ broken");
+
+        let error = plan_update_needed(handoff, &done.task_links, None).unwrap_err();
+
+        assert!(error.to_string().contains("t9"), "{error:#}");
     }
 }

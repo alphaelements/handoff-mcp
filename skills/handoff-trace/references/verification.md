@@ -70,6 +70,12 @@ counts only the tasks whose link targets it. A status change that reports
 `dev_stage propagation failed` (for example the documents lock stayed held by a
 stuck process) is saved; run the repair once the cause is gone.
 
+A task file or directory that cannot be read is named in the warnings. Other
+requirements are still recomputed; one whose `task_ids` include a task that was
+not found then keeps its value. A requirement that does not list the hidden task
+there is derived from the readable tasks, so fix the named files and run the
+repair.
+
 - `tested` and `verified` are manual-only. Set them with
   `handoff_trace_update` `{"op":"set","item":"REQ-003","dev_stage":"tested"}`.
   Once an item is at `tested` or `verified`, task propagation never moves it.

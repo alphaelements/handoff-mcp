@@ -240,8 +240,10 @@ sets each requirement's `dev_stage` to the value its `implements` tasks derive
 which clears `trace_lint`'s `dev_stage_drift`. Always runs. Returns `{ran,
 dry_run, sub_items_changed, docs_changed, doc_task_ids_appended,
 dev_stage_changes: [{doc_id, stable_id, from, to}], warnings: [string]}`
-(`warnings` names the documents that could not be read and so were not
-repaired). `dry_run: true` reports exactly what a real run would change and
+(`warnings` names the documents and tasks that could not be read, and each
+requirement left unchanged because of an unreadable task). While a task cannot
+be read, a requirement whose `task_ids` include a task that was not found keeps
+both its `dev_stage` and that ID. `dry_run: true` reports exactly what a real run would change and
 writes nothing. When several documents define the same ID, each counts only the
 tasks whose link targets it, and a link targeting none of them is left alone. Normal changes made through
 handoff-mcp keep both values up to date — use this after task files were edited

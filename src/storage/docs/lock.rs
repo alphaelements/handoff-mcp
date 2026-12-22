@@ -20,7 +20,7 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Once;
 use std::time::{Duration, Instant};
@@ -158,7 +158,11 @@ fn timeout() -> Duration {
         Some(millis) => Duration::from_millis(millis),
         None => {
             INVALID_TIMEOUT_REPORTED.call_once(|| {
-                eprintln!(
+                // `eprintln!` panics when standard error is closed, which must
+                // not end the call. With nobody reading it, a failed write of
+                // this warning has nowhere else to go and changes nothing.
+                let _ = writeln!(
+                    std::io::stderr(),
                     "warning: {TIMEOUT_VAR}={value:?} is not a number of milliseconds; using the \
                      default, {}",
                     DEFAULT_TIMEOUT.as_millis()

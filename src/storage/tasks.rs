@@ -564,24 +564,26 @@ const SCAN_PARALLEL_MIN_TOP_LEVEL_DIRS: usize = 16;
 
 /// Every task under `tasks_dir` with its directory, in directory-name order of
 /// the top level, served by the same cached narrow parse as the task index. An
-/// unreadable task is reported as an error and the walk goes on, into its
-/// subtasks too. The top-level subtrees are independent and dominated by
-/// syscalls, so they are walked in parallel (as `stat_tasks_input` does).
+/// unreadable task file or directory is reported as an error and the walk goes
+/// on, into its subtasks too where they can be listed. Only `tasks_dir` itself
+/// failing to list fails the scan. The top-level subtrees are independent and
+/// dominated by syscalls, so they are walked in parallel (as `stat_tasks_input`
+/// does).
 pub(crate) fn scan_task_links(tasks_dir: &Path) -> Result<Vec<(PathBuf, VisitedTask)>> {
     let top_level = subdirectories(tasks_dir)?;
     let workers = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1)
         .min(top_level.len());
-    let walk = |dirs: &[PathBuf]| -> Result<Vec<(PathBuf, VisitedTask)>> {
+    let walk = |dirs: &[PathBuf]| -> Vec<(PathBuf, VisitedTask)> {
         let mut found = Vec::new();
         for dir in dirs {
-            walk_task_links(dir, &mut found)?;
+            walk_task_links(dir, &mut found);
         }
-        Ok(found)
+        found
     };
     if top_level.len() < SCAN_PARALLEL_MIN_TOP_LEVEL_DIRS || workers <= 1 {
-        return walk(&top_level);
+        return Ok(walk(&top_level));
     }
     let chunks: Vec<_> = std::thread::scope(|scope| {
         let handles: Vec<_> = top_level
@@ -592,7 +594,7 @@ pub(crate) fn scan_task_links(tasks_dir: &Path) -> Result<Vec<(PathBuf, VisitedT
     });
     let mut found = Vec::new();
     for chunk in chunks {
-        found.extend(chunk.map_err(|_| anyhow::anyhow!("task scan worker panicked"))??);
+        found.extend(chunk.map_err(|_| anyhow::anyhow!("task scan worker panicked"))?);
     }
     Ok(found)
 }
@@ -614,24 +616,29 @@ fn subdirectories(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(dirs)
 }
 
-fn walk_task_links(task_dir: &Path, found: &mut Vec<(PathBuf, VisitedTask)>) -> Result<()> {
-    let children = match read_task_index_fields_with_children(task_dir) {
+fn walk_task_links(task_dir: &Path, found: &mut Vec<(PathBuf, VisitedTask)>) {
+    let listed = match read_task_index_fields_with_children(task_dir) {
         Ok(Some((fields, status, child_dirs))) => {
             let task = Ok((fields.id, status, fields.task_links));
             found.push((task_dir.to_path_buf(), task));
             // The listing is already at hand: no second `read_dir`.
-            child_dirs.into_iter().map(|entry| entry.path()).collect()
+            Ok(child_dirs.into_iter().map(|entry| entry.path()).collect())
         }
-        Ok(None) => subdirectories(task_dir)?,
+        Ok(None) => subdirectories(task_dir),
         Err(e) => {
             found.push((task_dir.to_path_buf(), Err(e)));
-            subdirectories(task_dir)?
+            // A directory that cannot be listed either is already reported.
+            Ok(subdirectories(task_dir).unwrap_or_default())
         }
     };
-    for child in children {
-        walk_task_links(&child, found)?;
+    match listed {
+        Ok(children) => {
+            for child in children {
+                walk_task_links(&child, found);
+            }
+        }
+        Err(e) => found.push((task_dir.to_path_buf(), Err(e))),
     }
-    Ok(())
 }
 
 /// Minimal per-task fields needed to build the task index / summary / lease
@@ -805,6 +812,21 @@ fn read_task_index_fields_with_children(
     Err(e).with_context(|| format!("Failed to read task: {}", task_dir.display()))
 }
 
+// Test-only: runs once between a task directory being listed and its task
+// file being opened, so a test can change the file in exactly that window.
+#[cfg(test)]
+thread_local! {
+    static AFTER_LISTING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_after_listing_hook() {
+    if let Some(hook) = AFTER_LISTING.with(|hook| hook.borrow_mut().take()) {
+        hook();
+    }
+}
+
 /// One attempt at [`read_task_index_fields_with_children`]'s scan — split
 /// out so the retry loop above can distinguish "genuinely no task here"
 /// (`NotPresent`) from "a file was listed but vanished before it could be
@@ -847,6 +869,9 @@ fn read_task_index_fields_with_children_attempt(task_dir: &Path) -> Result<ScanO
     let Some((file_path, status)) = pick_task_file_match(matches) else {
         return Ok(ScanOutcome::NotPresent);
     };
+
+    #[cfg(test)]
+    run_after_listing_hook();
 
     // `metadata()` here is the same stat `std::fs::read_to_string` would
     // already have to issue internally (it sizes its read buffer from the
@@ -1063,6 +1088,20 @@ where
     result
 }
 
+/// The last year an RFC 3339 timestamp can hold. A later expiry would be
+/// written in a form that cannot be read back, so the lease would not hold.
+const MAX_LEASE_EXPIRY_YEAR: i32 = 9999;
+
+/// When a lease of `lease_ttl` seconds taken at `now` ends.
+fn lease_expiry(now: chrono::DateTime<Utc>, lease_ttl: u64) -> Result<chrono::DateTime<Utc>> {
+    i64::try_from(lease_ttl)
+        .ok()
+        .and_then(chrono::Duration::try_seconds)
+        .and_then(|ttl| now.checked_add_signed(ttl))
+        .filter(|expiry| chrono::Datelike::year(expiry) <= MAX_LEASE_EXPIRY_YEAR)
+        .ok_or_else(|| anyhow::anyhow!("lease_ttl {lease_ttl} is out of range"))
+}
+
 /// Claim a task for exclusive work by `agent_id`/`session_id`, guarded by a
 /// cross-process `flock` (spec 6.2). Fails if the task already carries a
 /// non-expired lock held by a different agent. An expired lock is silently
@@ -1108,11 +1147,12 @@ pub fn claim_task(
         }
 
         let now = Utc::now();
+        let expires_at = lease_expiry(now, lease_ttl)?;
         data.lock = Some(TaskLock {
             agent_id: agent_id.to_string(),
             session_id: session_id.to_string(),
             claimed_at: now.to_rfc3339(),
-            lease_expires_at: (now + chrono::Duration::seconds(lease_ttl as i64)).to_rfc3339(),
+            lease_expires_at: expires_at.to_rfc3339(),
             lease_ttl_seconds: lease_ttl,
         });
         data.updated_at = Some(now.to_rfc3339());
@@ -1615,9 +1655,11 @@ pub fn find_task_dir_by_id(tasks_dir: &Path, task_id: &str) -> Result<Option<Pat
             .remove(&cache_key);
     }
 
-    let found = match find_task_dir_by_prefix(tasks_dir, task_id)? {
-        Some(p) => Some(p),
-        None => find_task_dir_recursive(tasks_dir, task_id)?,
+    // A read error on the prefix path is not final: the task may have been
+    // moved elsewhere, and the full search reports the error if it is not found.
+    let found = match find_task_dir_by_prefix(tasks_dir, task_id) {
+        Ok(Some(p)) => Some(p),
+        Ok(None) | Err(_) => find_task_dir_recursive(tasks_dir, task_id)?,
     };
 
     if let Some(ref path) = found {
@@ -1725,39 +1767,62 @@ fn dir_name_could_match(dir_name: &str, task_id: &str) -> bool {
         || (dir_name.starts_with(task_id) && dir_name.as_bytes().get(task_id.len()) == Some(&b'-'))
 }
 
+/// Searches the whole tree for `task_id`. A directory or task file that cannot
+/// be read does not end the search; it is the error only when the task was not
+/// found elsewhere, because it may be the one hidden there.
 fn find_task_dir_recursive(dir: &Path, task_id: &str) -> Result<Option<PathBuf>> {
-    if !dir.exists() {
-        return Ok(None);
+    let mut unreadable = None;
+    match search_task_dir(dir, task_id, &mut unreadable) {
+        Some(found) => Ok(Some(found)),
+        None => unreadable.map_or(Ok(None), Err),
     }
+}
+
+/// The child directories of `dir`, split into those named after `task_id` and
+/// the rest.
+fn candidate_dirs(dir: &Path, task_id: &str) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     let mut candidates = Vec::new();
-    let mut other_subdirs = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
+    let mut others = Vec::new();
+    for child in subdirectories(dir)? {
+        let name = child.file_name().unwrap_or_default().to_string_lossy();
         if dir_name_could_match(&name, task_id) {
-            candidates.push(entry.path());
+            candidates.push(child);
         } else {
-            other_subdirs.push(entry.path());
+            others.push(child);
         }
     }
+    Ok((candidates, others))
+}
+
+/// [`find_task_dir_recursive`]'s walk, keeping the first read error in
+/// `unreadable`.
+fn search_task_dir(
+    dir: &Path,
+    task_id: &str,
+    unreadable: &mut Option<anyhow::Error>,
+) -> Option<PathBuf> {
+    let (candidates, others) = match candidate_dirs(dir, task_id) {
+        Ok(children) => children,
+        Err(e) => {
+            unreadable.get_or_insert(e);
+            return None;
+        }
+    };
     // Verify candidates by reading the JSON id field.
     for candidate in &candidates {
-        if let Some((data, _)) = read_task(candidate)? {
-            if data.id == task_id {
-                return Ok(Some(candidate.clone()));
+        match read_task(candidate) {
+            Ok(Some((data, _))) if data.id == task_id => return Some(candidate.clone()),
+            Ok(_) => {}
+            Err(e) => {
+                unreadable.get_or_insert(e);
             }
         }
     }
     // Recurse into all subdirectories (candidates that didn't match + others).
-    for subdir in candidates.into_iter().chain(other_subdirs) {
-        if let Some(found) = find_task_dir_recursive(&subdir, task_id)? {
-            return Ok(Some(found));
-        }
-    }
-    Ok(None)
+    candidates
+        .iter()
+        .chain(&others)
+        .find_map(|child| search_task_dir(child, task_id, unreadable))
 }
 
 fn collect_all_ids_recursive(dir: &Path, ids: &mut Vec<String>) -> Result<()> {
@@ -3218,5 +3283,88 @@ mod overlong_task_dir_tests {
     fn a_missing_tasks_dir_is_no_warning() {
         let tmp = tempfile::tempdir().unwrap();
         assert_eq!(overlong_task_dir_warning(&tmp.path().join("tasks")), None);
+    }
+
+    // -- FR-V0512-012: the requirement-link scan --
+
+    fn write_scan_task(dir: &Path, id: &str, status: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join(format!("_task.{status}.json")),
+            format!(r#"{{"id":"{id}","title":"{id}"}}"#),
+        )
+        .unwrap();
+    }
+
+    /// `(id, status)` of every task read, and how many could not be.
+    fn scanned(tasks_dir: &Path) -> (Vec<(String, String)>, usize) {
+        let mut read = Vec::new();
+        let mut failed = 0;
+        for (_, task) in scan_task_links(tasks_dir).unwrap() {
+            match task {
+                Ok((id, status, _)) => read.push((id, status)),
+                Err(_) => failed += 1,
+            }
+        }
+        read.sort();
+        (read, failed)
+    }
+
+    #[test]
+    fn scan_reads_a_task_whose_state_file_is_renamed_under_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let task_dir = tmp.path().join("t1-x");
+        write_scan_task(&task_dir, "t1", "todo");
+        let (from, to) = (
+            task_dir.join("_task.todo.json"),
+            task_dir.join("_task.done.json"),
+        );
+        AFTER_LISTING.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || std::fs::rename(from, to).unwrap()));
+        });
+
+        let (read, failed) = scanned(tmp.path());
+
+        assert_eq!(read, [("t1".to_string(), "done".to_string())]);
+        assert_eq!(failed, 0);
+        assert!(task_dir.join("_task.done.json").exists(), "the hook ran");
+    }
+
+    /// The directory the id implies fails to read, but the task was moved.
+    #[test]
+    fn a_read_error_on_the_prefix_path_does_not_end_the_search() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("t2-old")).unwrap();
+        std::fs::write(tmp.path().join("t2-old/_task.todo.json"), "{ broken").unwrap();
+        let moved = tmp.path().join("t3-x/t2-x");
+        write_scan_task(&moved, "t2", "todo");
+
+        assert_eq!(find_task_dir_by_id(tmp.path(), "t2").unwrap(), Some(moved));
+    }
+
+    #[test]
+    fn parallel_scan_reports_what_it_cannot_read_and_reads_the_rest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let count = SCAN_PARALLEL_MIN_TOP_LEVEL_DIRS + 4;
+        for i in 0..count {
+            write_scan_task(
+                &tmp.path().join(format!("t{i}-x")),
+                &format!("t{i}"),
+                "todo",
+            );
+        }
+        // A corrupt task with a readable subtask, and a directory with no
+        // task file above another.
+        std::fs::write(tmp.path().join("t3-x/_task.todo.json"), "{ broken").unwrap();
+        write_scan_task(&tmp.path().join("t3-x/t3.1-x"), "t3.1", "done");
+        write_scan_task(&tmp.path().join("group/t99-x"), "t99", "review");
+
+        let (read, failed) = scanned(tmp.path());
+
+        assert_eq!(failed, 1);
+        assert_eq!(read.len(), count - 1 + 2, "{read:?}");
+        for id in ["t0", "t3.1", "t99"] {
+            assert!(read.iter().any(|(read_id, _)| read_id == id), "{id}");
+        }
     }
 }

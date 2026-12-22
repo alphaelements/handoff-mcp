@@ -101,6 +101,12 @@ pub(crate) fn derive_dev_stage<'a>(
     ))
 }
 
+/// Whether the tasks decide `sub`'s `dev_stage` at all: not for a verification
+/// (`check`) item, nor for one manually set to `tested` / `verified`.
+pub(crate) fn follows_tasks(sub: &SubItem) -> bool {
+    sub.category != "check" && !matches!(recorded_dev_stage(sub), "tested" | "verified")
+}
+
 /// The value `sub`'s `dev_stage` has to be changed to, or `None` to leave it
 /// alone: a verification (`check`) item and a manually set `tested` /
 /// `verified` are never changed, nor is an item without a counting task or
@@ -110,13 +116,10 @@ pub(crate) fn dev_stage_change<'a>(
     scope: Option<&str>,
     tasks: impl IntoIterator<Item = &'a LinkedTask>,
 ) -> Option<&'static str> {
-    if sub.category == "check" {
+    if !follows_tasks(sub) {
         return None;
     }
     let current = recorded_dev_stage(sub);
-    if matches!(current, "tested" | "verified") {
-        return None;
-    }
     derive_dev_stage(sub.stable_id.as_deref()?, scope, tasks).filter(|derived| *derived != current)
 }
 

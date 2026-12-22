@@ -480,7 +480,13 @@ pub(super) fn load_trace_input(handoff: &Path, layers_arg: Vec<String>) -> Resul
     // corpus read (the plain `read_all_docs` this used to call has no way to
     // report it).
     let (docs, unreadable) = read_all_docs_with_unreadable(handoff)?;
-    let mut loaded = load_trace_input_from_docs(handoff, layers_arg, docs, latest_cache)?;
+    let mut loaded = load_trace_input_from_docs(
+        handoff,
+        layers_arg,
+        docs,
+        latest_cache,
+        super::trace_readonly::HiddenTasks::Refuse,
+    )?;
     loaded
         .config_warnings
         .extend(super::docs::unreadable_doc_warnings(&unreadable));
@@ -548,9 +554,12 @@ pub(super) fn load_trace_input_from_docs(
     layers_arg: Vec<String>,
     docs: Vec<DocMetadata>,
     latest_cache: LatestCache,
+    hidden: super::trace_readonly::HiddenTasks,
 ) -> Result<LoadedTrace> {
     let mut raw_tasks = Vec::new();
-    collect_all_tasks(&handoff.join("tasks"), &mut raw_tasks)?;
+    if hidden == super::trace_readonly::HiddenTasks::Refuse {
+        collect_all_tasks(&handoff.join("tasks"), &mut raw_tasks)?;
+    }
     let task_status: HashMap<String, String> = raw_tasks
         .iter()
         .map(|(data, status)| (data.id.clone(), status.clone()))

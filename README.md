@@ -959,6 +959,22 @@ define the same ID, each counts only the tasks whose link targets it. Preview fi
 `--task-id t1,t2`) limits the repair to the `dev_stage` of the requirements
 those tasks link, for tools that change task files themselves.
 
+**Unreadable tasks.** A corrupt task file, or a task directory without read
+permission, does not stop `dev_stage` updates elsewhere. The warnings name what
+could not be read. A requirement whose stored `task_ids` include a task that was
+not found while something is unreadable may depend on it, so it keeps its value
+and is reported; status changes, `handoff_doc_repair_task_ids` (which also keeps
+those `task_ids`) and the `dev_stage_drift` rule all follow this. Limit: the
+`task_ids` are the only record of what a hidden task links. A link written into
+a task file by hand, or a requirement first synced from its document while the
+task was unreadable, is not listed there, and such a requirement is derived from
+the readable tasks alone; fix the named files, then run the repair.
+`trace lint` answers around an unreadable task only when asked for this rule
+alone (`--rules dev_stage_drift`); other rules need every task and fail. Such a
+run lists what it found and still exits 2 (`exit_code` 2), whatever `fail_on`
+says, so that a CI gate does not pass over requirements nobody checked. With
+`--format text` the reasons are printed on standard error.
+
 `[trace] orphan_guard` decides what happens when such a task is moved to
 `review` or `done` with `handoff_update_task` or `handoff_bulk_update_tasks`:
 
@@ -1728,6 +1744,11 @@ handoff-mcp task list --status-filter todo
 handoff-mcp task update --id t1 --title "New task" --status todo --estimate-hours 2
 handoff-mcp task log-time --task-id t1 --hours 0.5
 
+# Task claims: every call is its own process, so name the owner
+handoff-mcp task claim --task-id t1 --agent-id worker-a
+handoff-mcp task release --task-id t1 --agent-id worker-a --revert-status review
+handoff-mcp task reclaim --task-id t1 --reason "worker-a crashed"
+
 # Session and metrics
 handoff-mcp session load
 handoff-mcp metrics
@@ -1739,6 +1760,15 @@ handoff-mcp dashboard
 `project`, `metrics`, `capacity`, `schedule`, `dashboard`, `next-step`,
 `timer`, `doc`, `trace`.
 
+`task claim`, `task release` and `task reclaim` are the CLI forms of
+`handoff_claim_task`, `handoff_release_task` and `handoff_reclaim_task`.
+`--agent-id` names the owner of a claim: `claim` and `release` require it, and
+only the same ID can release a claim. `reclaim` releases anyone's claim, so
+there it is optional and only recorded in the event log. A blank ID and the
+reserved word `unknown` are refused. `claim` also takes `--session-id` and
+`--lease-ttl <seconds>` (default 1800). The flag exists on the CLI only: over
+MCP the identity is always the server's own.
+
 Run `handoff-mcp --help` to see all groups, or `handoff-mcp <group> --help`
 for actions within a group. See the
 [CLI API Reference](https://github.com/alphaelements/handoff-mcp/wiki/CLI-API-Reference)
@@ -1746,9 +1776,11 @@ on the wiki for the full command list.
 
 ### Holding the documents lock from another program
 
-A program that writes files under `.handoff/` itself, and has no `flock` (a
-Node.js editor extension, for example), can keep other handoff-mcp processes out
-while it writes:
+A program that writes documents under `.handoff/docs/` itself, and has no
+`flock` (a Node.js editor extension, for example), can keep other handoff-mcp
+processes from rewriting documents while it writes. The lock protects
+`.handoff/docs/` only: other processes still write tasks, config, sessions and
+memory while you hold it.
 
 ```bash
 handoff-mcp doc lock --hold [--max-hold-ms 15000] [--project-dir <path>]
@@ -1758,7 +1790,7 @@ handoff-mcp doc lock --hold [--max-hold-ms 15000] [--project-dir <path>]
 2. Wait for the one line it prints once it holds the lock:
    `{"locked":true,"path":"/path/to/.handoff/docs.lock"}`. Nothing else goes to
    standard output; errors go to standard error.
-3. Write your files.
+3. Write your documents.
 4. Close its standard input and wait for it to exit. Data written to standard
    input is ignored; only closing it releases the lock. It is also closed when
    your process is killed.

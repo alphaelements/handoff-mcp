@@ -23,8 +23,9 @@ const DEFAULT_LEASE_TTL_SECONDS: u64 = 1800;
 // does not yet carry one) is defined in `storage::tasks` and re-exported
 // here so ownership-check code (`release_task`) and this handler agree on
 // the exact sentinel value. `ctx.agent_id` is always set in the server (fixed
-// at startup, see `crate::mcp::router::set_agent_id`); it is `None` only for
-// the CLI and for in-process tests that never called `handoff_load_context`;
+// at startup, see `crate::mcp::router::set_agent_id`); on the CLI it is the
+// `--agent-id` flag (`crate::cli`), and `None` only for a `task reclaim`
+// without one and for in-process tests that never set an identity;
 // `session_id` has no equivalent context field at all yet, so it is always
 // taken from `arguments` with this same fallback.
 
@@ -284,6 +285,27 @@ mod tests {
         let release_result = handle_release(&c, &serde_json::json!({"task_id": "t1"})).unwrap();
         assert!(release_result.contains("released successfully"));
 
+        let (data, status) = crate::storage::tasks::read_task(&tasks_dir.join("t1-test"))
+            .unwrap()
+            .unwrap();
+        assert!(data.lock.is_none());
+        assert_eq!(status, "todo");
+    }
+
+    #[test]
+    fn handle_claim_rejects_a_lease_that_cannot_be_recorded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let handoff_dir = tmp.path().join(".handoff");
+        let tasks_dir = handoff_dir.join("tasks");
+        write_todo_task(&tasks_dir, "t1", "t1-test");
+        let c = ctx(handoff_dir, Some("agent-1"));
+
+        // Too large for a signed count, for a time span, and for RFC 3339.
+        for ttl in [u64::MAX, 9_000_000_000_000_000_000, 1_000_000_000_000] {
+            let err = handle_claim(&c, &serde_json::json!({"task_id": "t1", "lease_ttl": ttl}))
+                .unwrap_err();
+            assert!(err.to_string().contains("out of range"), "{ttl}: {err}");
+        }
         let (data, status) = crate::storage::tasks::read_task(&tasks_dir.join("t1-test"))
             .unwrap()
             .unwrap();

@@ -4,10 +4,13 @@
 //! `serde_json::Value` and delegates to the existing MCP handler. All output
 //! goes to stdout as JSON for programmatic consumption.
 
+use std::io::Write;
+
 use serde_json::{json, Value};
 
 use crate::mcp::handlers;
 
+mod claim;
 mod doc_lock;
 
 /// Entry point called from `main()` when `args[1]` matches a known CLI group.
@@ -145,7 +148,8 @@ fn render_tree_text(output: &str) -> anyhow::Result<String> {
 /// Prints `trace lint`'s own response (`output`'s JSON) and returns its
 /// `exit_code` — prints the `text` field instead of the raw JSON when
 /// present (`format=text`'s CLI-oriented rendering, see `run()`'s doc
-/// comment). Falls back to exit code 2 (not 0, M2-08 rework, reviewer round 1
+/// comment), with the response's `warnings` on stderr so that stdout holds
+/// findings only. Falls back to exit code 2 (not 0, M2-08 rework, reviewer round 1
 /// MAJOR finding) and the raw JSON on a parse failure that should never
 /// happen in practice (the handler always returns this shape on `Ok`) — a
 /// shape this binary can no longer produce is exactly the "something about
@@ -157,13 +161,26 @@ fn print_trace_lint_output(output: &str) -> i32 {
         return 2;
     };
     match parsed.get("text").and_then(|t| t.as_str()) {
-        Some(text) => print!("{text}"),
+        Some(text) => {
+            print!("{text}");
+            print_lint_warnings(&parsed);
+        }
         None => println!("{output}"),
     }
     parsed
         .get("exit_code")
         .and_then(|v| v.as_i64())
         .unwrap_or(0) as i32
+}
+
+/// `trace lint --format text`'s warnings. `eprintln!` panics when standard
+/// error is closed, which would replace the exit code; a warning nobody can
+/// read is dropped and the exit code still carries the verdict.
+fn print_lint_warnings(response: &Value) {
+    let warnings = response.get("warnings").and_then(Value::as_array);
+    for warning in warnings.into_iter().flatten().filter_map(Value::as_str) {
+        let _ = writeln!(std::io::stderr(), "warning: {warning}");
+    }
 }
 
 fn dispatch(args: &[String]) -> anyhow::Result<String> {
@@ -207,9 +224,14 @@ fn dispatch(args: &[String]) -> anyhow::Result<String> {
         None
     };
 
+    let agent_id = claim::take_identity(&tool_name, &mut arguments)?;
+
     // Delegate to the single dispatch table in handlers::handle_tool_call.
     // It returns a JsonRpcResponse wrapping the result; we extract the text.
-    let ctx = build_handler_context(&tool_name, &arguments)?;
+    let ctx = handlers::HandlerContext {
+        agent_id,
+        ..build_handler_context(&tool_name, &arguments)?
+    };
     let response = handlers::handle_tool_call(&ctx, &tool_name, &arguments);
     let output = extract_tool_result(response)?;
     match tree_format {
@@ -289,6 +311,9 @@ fn resolve_tool_name(group: &str, action: &str) -> anyhow::Result<String> {
         ("task", "bulk-update") => "handoff_bulk_update_tasks",
         ("task", "log-time") => "handoff_log_time",
         ("task", "import") => "handoff_import_context",
+        ("task", "claim") => "handoff_claim_task",
+        ("task", "release") => "handoff_release_task",
+        ("task", "reclaim") => "handoff_reclaim_task",
 
         // session
         ("session", "load") => "handoff_load_context",
@@ -660,6 +685,8 @@ const STRING_FIELDS: &[&str] = &[
     "task_id",
     "id",
     "session_id",
+    // task claim / release / reclaim: an owner id such as "42" is still text.
+    "agent_id",
     "referral_id",
     "key",
     "name",
@@ -740,6 +767,8 @@ const NUMERIC_FIELDS: &[&str] = &[
     "work_start_hour",
     "work_end_hour",
     "max_parallel_tasks",
+    // task claim: the lease length in seconds, an integer in the tool schema.
+    "lease_ttl",
     "stale_days",
     "checklist_index",
     // trace (wiki/220-vmodel-integration-design.md §3.4: "depth / max_items /
@@ -921,7 +950,7 @@ pub const GROUPS: &[(&str, &str)] = &[
     ("init", "Initialize handoff tracking for a project"),
     (
         "task",
-        "Task management (list, get, update, check, bulk-update, log-time, import)",
+        "Task management (list, get, update, check, bulk-update, log-time, import, claim, release, reclaim)",
     ),
     (
         "session",
@@ -1014,6 +1043,9 @@ pub fn print_group_help(group: &str) {
             ("bulk-update", "Bulk update tasks (--updates '[{...}]')"),
             ("log-time", "Log hours worked (--task-id, --hours)"),
             ("import", "Import context from document (--source '{...}')"),
+            ("claim", "Claim a task for exclusive work (--task-id, --agent-id <id> required, --session-id, --lease-ttl <seconds>)"),
+            ("release", "Release a claim as its owner (--task-id, --agent-id <id> required, --revert-status, --reason)"),
+            ("reclaim", "Forcibly release anyone's claim (--task-id, --reason, --agent-id <id> to record who did it)"),
         ],
         "session" => &[
             ("load", "Load context at session start (--session-id)"),
@@ -1128,7 +1160,7 @@ pub fn print_group_help(group: &str) {
             ("scaffold", "Generate verification items from acceptance criteria (--items or --doc, --target-doc, --mode preview|apply, --limit)"),
             ("suspect", "Derive/manage suspect links, tasks, and results (--action list|clear|baseline, --item, --task-id, --kinds, --targets '[...]', --reason, --dry-run)"),
             ("impact", "Impact analysis for a proposed change (--item [--proposed-file F] | --doc --proposed-body-file F | --file PATH | --git-diff, --limit)"),
-            ("lint", "Lint the trace graph; exit code 0=clean 1=findings 2=usage/config error (--format text|json, --fail-on error|warning, --rules a,b, --limit, --changed-only to gate on code_drift/missing_profile_layer for files in git diff HEAD)"),
+            ("lint", "Lint the trace graph; exit code 0=clean 1=findings 2=no verdict: usage/config error, or a task could not be read (--format text|json, --fail-on error|warning, --rules a,b, --limit, --changed-only to gate on code_drift/missing_profile_layer for files in git diff HEAD)"),
             ("propose", "Suggest existing items that may already cover a task, plus a template for a new one (--task-id or --title, --notes, --parent ID to propose a decomposition child, --prefix ID_PREFIX for the new item's id, --limit)"),
             ("tasks", "Generate tasks for items missing their implements/executes task (--items a,b or --layers/--gap-kinds/--dev-stage, --parent-id, --estimate-hours, --mode preview|apply, --limit)"),
             ("matrix", "Export the trace graph as a flat tree/edges table (--format markdown|csv, --shape tree|edges, --root-layer, --layers a,b, --include-tasks, --output FILE)"),

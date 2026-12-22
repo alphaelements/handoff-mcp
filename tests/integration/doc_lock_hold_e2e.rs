@@ -426,6 +426,17 @@ fn a_wrong_command_line_is_refused_with_usage_and_takes_no_lock() {
         (&["--hold=false"], "--hold=false"),
         (&["--hold", "extra"], "extra"),
         (&["--hold", "--project-dir"], "--project-dir"),
+        (&["--hold", "--project-dir="], "--project-dir"),
+        (&["--hold", "--project-dir", ""], "--project-dir"),
+        (&["--hold", "--project-dir", "  "], "--project-dir"),
+        (
+            &["--hold", "--project-dir", "${workspaceFolder}"],
+            "${workspaceFolder}",
+        ),
+        (
+            &["--hold", "--project-dir=${workspaceFolder}"],
+            "--project-dir",
+        ),
     ];
 
     for (flags, named) in cases {
@@ -455,6 +466,20 @@ fn project_dir_names_the_project_to_lock() {
         "{line}"
     );
     assert_eq!(holder.end().code, 0);
+}
+
+/// Without the flag the environment names the project, so the help has to say so.
+#[test]
+fn the_help_says_where_the_project_comes_from_without_the_flag() {
+    let sandbox = Sandbox::initialized("");
+
+    let help = sandbox.cli(&["doc", "lock", "--help"]);
+
+    assert!(
+        help.stdout.contains("CLAUDE_PROJECT_DIR"),
+        "{}",
+        help.stdout
+    );
 }
 
 #[test]

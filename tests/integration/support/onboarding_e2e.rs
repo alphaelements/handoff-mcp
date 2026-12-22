@@ -181,6 +181,18 @@ impl Tripwires {
 }
 
 /// Runs `git` in `dir` for a test fixture, isolated from the user's config.
+/// A standard stream whose reader has gone, so that any write to it fails.
+#[cfg(unix)]
+pub fn closed_pipe() -> Stdio {
+    let mut reader = Command::new("true")
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("`true` must be runnable");
+    let pipe = reader.stdin.take().expect("stdin");
+    reader.wait().unwrap();
+    Stdio::from(pipe)
+}
+
 pub fn git(dir: &Path, args: &[&str]) {
     let output = Command::new("git")
         .args(args)

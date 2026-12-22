@@ -10,7 +10,9 @@
 //! (`src/mcp/handlers/trace_readonly.rs`).
 //!
 //! CLI exit codes (§4.3/§5.3, `src/cli.rs`): `0` = no finding at or above
-//! `fail_on`, `1` = at least one, `2` = usage/config error — an unknown rule
+//! `fail_on`, `1` = at least one, `2` = no verdict: a `dev_stage_drift` run
+//! that could not read a task (it still lists what it found), or a
+//! usage/config error — an unknown rule
 //! id in `rules`/`--rules`, an invalid `fail_on`/`format`, a `config.toml`
 //! that exists but fails to parse, a `[[trace.lint.require]]` entry with an
 //! empty/unknown `id`/`need`/`severity`, a `[trace.lint.rules]` override
@@ -29,7 +31,10 @@ use super::docs_query::{
     find_affected_requirements, git_diff_changed_files_strict, normalize_req_impact_path,
 };
 use super::trace::{with_persisted_trace_report, NFR_COVERAGE_KEY};
-use super::trace_readonly::{dedup_preserve_order, load_trace_input_fully_read_only};
+use super::trace_readonly::{
+    dedup_preserve_order, load_trace_input_fully_read_only, load_trace_input_tolerating,
+    HiddenTasks,
+};
 use super::tree_guard::collect_item_tree_text;
 use super::HandlerContext;
 use crate::storage::config::{read_config, TraceLintConfig};
@@ -182,6 +187,14 @@ pub fn handle_trace_lint(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
     }
 }
 
+/// The one rule that can be answered while a task cannot be read.
+const DEV_STAGE_DRIFT_RULE: &str = "dev_stage_drift";
+
+/// `exit_code` of a run that could not check everything it was asked to,
+/// whatever it found: the CLI's code for "no verdict", so that a gate never
+/// passes over what nobody looked at.
+const INCOMPLETE_EXIT_CODE: i32 = 2;
+
 /// The rules `changed_only` runs when the caller names none (wiki/430 §3.6):
 /// the two checks a pre-commit / CI gate cares about.
 const CHANGED_ONLY_DEFAULT_RULES: [&str; 2] = ["code_drift", "missing_profile_layer"];
@@ -290,7 +303,17 @@ fn handle_lint(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
 
     // E6: fully read-only load (in-memory-only resync, runs::load_latest_readonly,
     // task_ids resolved from the task side without self-repair).
-    let read_only = load_trace_input_fully_read_only(handoff, Vec::new())?;
+    // Asked for the drift alone, the lint can answer around an unreadable task;
+    // every other rule needs the whole task set.
+    let only_dev_stage_drift = rules_filter
+        .as_ref()
+        .is_some_and(|ids| ids.iter().all(|id| id == DEV_STAGE_DRIFT_RULE));
+    let hidden = if only_dev_stage_drift {
+        HiddenTasks::Tolerate
+    } else {
+        HiddenTasks::Refuse
+    };
+    let read_only = load_trace_input_tolerating(handoff, Vec::new(), hidden)?;
     let graph = TraceGraph::build(&read_only.loaded.trace_input);
     let item_meta = collect_item_lint_meta(&read_only.loaded.docs);
 
@@ -363,7 +386,11 @@ fn handle_lint(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     // `counts` is likewise computed before truncation (a `--limit 0` run
     // must not report exit 0 while `counts.error > 0`).
     let has_failing = findings.iter().any(|f| f.severity >= fail_on_severity);
-    let exit_code = if has_failing { 1 } else { 0 };
+    let exit_code = if read_only.tasks_incomplete {
+        INCOMPLETE_EXIT_CODE
+    } else {
+        i32::from(has_failing)
+    };
 
     let matching_total = findings.len();
     // M2-08 rework (reviewer round 1 MAJOR finding): `read_only.warnings`
@@ -386,6 +413,12 @@ fn handle_lint(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         );
     }
     dedup_preserve_order(&mut warnings);
+    if read_only.tasks_incomplete {
+        warnings.push(format!(
+            "the check is incomplete because a task could not be read: \
+             exit_code {INCOMPLETE_EXIT_CODE}"
+        ));
+    }
     if let Some(limit) = limit {
         if findings.len() > limit {
             findings.truncate(limit);
