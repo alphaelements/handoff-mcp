@@ -11,7 +11,9 @@
 //! client's next write wait for it.
 
 use std::io::{self, Write};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -19,7 +21,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::json;
 
 use crate::mcp::handlers;
-use crate::storage::docs::{lock_documents, lock_file_path};
+use crate::storage::docs::{lock_documents_unless, lock_file_path};
 
 pub(super) const ACTION: &str = "lock";
 
@@ -32,7 +34,8 @@ pub(super) const HELP_SUMMARY: &str = "Hold .handoff/docs.lock until stdin close
 const DEFAULT_MAX_HOLD_MS: u64 = 15_000;
 
 const EXIT_OK: i32 = 0;
-/// The lock was never held, or could not be announced or watched.
+/// The lock was never held, could not be announced or watched, or its file was
+/// replaced while it was held.
 const EXIT_FAILED: i32 = 1;
 /// The lock was held and then taken back: the caller no longer has it.
 const EXIT_MAX_HOLD: i32 = 3;
@@ -47,7 +50,10 @@ lock is held, prints one line to stdout:
     {{\"locked\":true,\"path\":\"<.handoff/docs.lock>\"}}
 
 and keeps it until stdin is closed (data written to stdin is ignored), which
-also happens when the calling process is killed.
+also happens when the calling process is killed. stdin must be a pipe that the
+caller keeps open: with /dev/null or a closed stdin, a free lock is announced
+and released at once with exit 0. Closing stdin while this command still waits
+for the lock ends the wait.
 
 OPTIONS:
     --hold                 Required
@@ -59,9 +65,13 @@ OPTIONS:
 
 EXIT CODES:
     0    stdin was closed and the lock was released
-    1    the lock was not held: held by another process for longer than
-         HANDOFF_DOCS_LOCK_TIMEOUT_MS (default 20000), no .handoff/, the lock
-         file cannot be created, or a wrong command line
+    1    never held, or could not be announced or watched: another process held
+         it for longer than HANDOFF_DOCS_LOCK_TIMEOUT_MS (default 20000),
+         stdin was closed while waiting, no .handoff/, the lock file cannot be
+         created, or a wrong command line. Also when the lock file was removed
+         or replaced while held (noticed on Unix only): handoff-mcp processes
+         stayed excluded, but what the caller wrote was not protected from
+         other programs that lock the file
     3    --max-hold-ms passed with stdin still open: the lock was released, so
          whatever the caller wrote after that was not protected
 
@@ -161,7 +171,10 @@ fn hold(options: &Options) -> Result<i32> {
         handlers::resolve_project_dir(&json!({ "project_dir": options.project_dir }))?;
     let handoff = crate::storage::ensure_handoff_exists(&project_dir)?;
     let path = lock_file_path(&handoff);
-    let lock = lock_documents(&handoff)?;
+    // Watched from before the wait, so that a caller that gives up or is killed
+    // while another process holds the lock leaves nobody queued for it.
+    let stdin = watch_stdin();
+    let lock = lock_documents_unless(&handoff, || stdin.closed.load(Ordering::SeqCst))?;
     if !lock.is_held() {
         bail!(
             "cannot take the documents lock {}: the file does not exist and cannot be created \
@@ -171,18 +184,30 @@ fn hold(options: &Options) -> Result<i32> {
     }
     let line = json!({ "locked": true, "path": path.to_string_lossy() }).to_string();
 
-    // Both printing and reading can block, so they run beside the timer, which
-    // starts now that the lock is held.
+    // Both printing and waiting for stdin can block, so they run beside the
+    // timer, which starts now that the lock is held.
     let (done, outcome) = mpsc::channel();
     thread::spawn(move || {
         // The receiver is gone only once the process is about to exit.
-        let _ = done.send(announce_and_wait_for_close(&line));
+        let _ = done.send(announce_and_wait_for_close(&line, &stdin.end));
     });
     let outcome = outcome.recv_timeout(options.max_hold);
+    let replaced = !lock.is_current();
     drop(lock);
 
     match outcome {
-        Ok(closed) => closed.map(|()| EXIT_OK),
+        Ok(closed) => {
+            closed?;
+            if replaced {
+                bail!(
+                    "the documents lock file {} was removed or replaced while it was held: \
+                     what was written in the meantime was not protected from programs that \
+                     lock only that file (older handoff-mcp versions among them)",
+                    path.display()
+                );
+            }
+            Ok(EXIT_OK)
+        }
         Err(RecvTimeoutError::Timeout) => {
             report(&format!(
                 "Error: stdin was still open after the maximum hold time of {} ms: the documents \
@@ -196,13 +221,38 @@ fn hold(options: &Options) -> Result<i32> {
     }
 }
 
+/// Standard input as the thread reading it reports it.
+struct StdinWatch {
+    /// Set once there is nothing more to read.
+    closed: Arc<AtomicBool>,
+    /// How reading ended.
+    end: Receiver<Result<()>>,
+}
+
+/// Reads standard input to its end, discarding what it carries.
+fn watch_stdin() -> StdinWatch {
+    let closed = Arc::new(AtomicBool::new(false));
+    let (ended, end) = mpsc::channel();
+    let flag = Arc::clone(&closed);
+    thread::spawn(move || {
+        let read = io::copy(&mut io::stdin().lock(), &mut io::sink())
+            .map(|_| ())
+            .context("could not read stdin");
+        flag.store(true, Ordering::SeqCst);
+        // The receiver is gone only once the process is about to exit.
+        let _ = ended.send(read);
+    });
+    StdinWatch { closed, end }
+}
+
 /// Prints the "locked" line and returns once standard input is closed.
-fn announce_and_wait_for_close(line: &str) -> Result<()> {
+fn announce_and_wait_for_close(line: &str, stdin_end: &Receiver<Result<()>>) -> Result<()> {
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{line}")
         .and_then(|()| stdout.flush())
         .context("could not print the locked line")?;
     drop(stdout);
-    io::copy(&mut io::stdin().lock(), &mut io::sink()).context("could not read stdin")?;
-    Ok(())
+    stdin_end
+        .recv()
+        .context("the thread reading stdin stopped")?
 }

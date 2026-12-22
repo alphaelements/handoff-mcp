@@ -26,13 +26,19 @@ pub(super) fn resolve_done_guard(handoff_dir: &std::path::Path) -> String {
         .unwrap_or_else(|_| "warn".to_string())
 }
 
+/// `[settings] require_estimate_hours` of the project, on when the config
+/// cannot be read.
+pub(super) fn resolve_require_estimate_hours(handoff_dir: &std::path::Path) -> bool {
+    read_config(&handoff_dir.join("config.toml"))
+        .map(|c| c.settings.require_estimate_hours)
+        .unwrap_or(true)
+}
+
 pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let handoff = &ctx.handoff_dir;
     let tasks_dir = handoff.join("tasks");
 
-    let require_estimate_hours = read_config(&handoff.join("config.toml"))
-        .map(|c| c.settings.require_estimate_hours)
-        .unwrap_or(true);
+    let require_estimate_hours = resolve_require_estimate_hours(handoff);
     let done_guard = resolve_done_guard(handoff);
     let force = arguments
         .get("force")
@@ -382,7 +388,8 @@ fn apply_requirement_ids_diff(
         task_id,
         link_diff,
         &mut None,
-    )?;
+    )?
+    .warnings;
     for warning in &warnings {
         msg.push_str(&format!("\n{warning}"));
     }
@@ -591,7 +598,8 @@ fn apply_requirement_updates_and_propagate(
         task_id,
         link_diff,
         &mut scan,
-    )?;
+    )?
+    .warnings;
     for warning in &warnings {
         msg.push_str(&format!("\n{warning}"));
     }
@@ -713,6 +721,7 @@ fn check_create_orphan_guard(
     let to_add = extract_string_array(task_val, "requirement_ids");
     let mut discard_msg = String::new();
     let roles = extract_requirement_roles(task_val, &mut discard_msg);
+    let to_add = crate::mcp::handlers::docs::linkable_requirement_ids(handoff_dir, &[], &to_add)?;
     super::orphan_guard::check_entering(
         handoff_dir,
         force,
@@ -1140,16 +1149,13 @@ fn handle_update(
                 preloaded_doc_set,
                 &mut msg,
             )?;
-            append_schedule_stale(handoff_dir, schedule_stale, &mut msg);
-            append_plan_update_needed(
-                handoff_dir,
-                tasks_dir,
-                task_id,
-                status_changed && requested_status == Some("done"),
-                scan.as_ref(),
-                &mut msg,
-            );
-            append_review_board_sync(handoff_dir, tasks_dir, task_id, review_transition, &mut msg);
+            let followups = StatusFollowups {
+                schedule_stale,
+                entered_done: status_changed && requested_status == Some("done"),
+                scan: scan.as_ref(),
+                review_transition,
+            };
+            followups.append(handoff_dir, tasks_dir, task_id, &mut msg);
             Ok(msg)
         })();
         let _ = fs2::FileExt::unlock(&lock_file);
@@ -1187,18 +1193,49 @@ fn handle_update(
         preloaded_doc_set,
         &mut msg,
     )?;
-    append_schedule_stale(handoff_dir, schedule_stale, &mut msg);
-    append_plan_update_needed(
-        handoff_dir,
-        tasks_dir,
-        task_id,
-        status_changed && requested_status == Some("done"),
-        scan.as_ref(),
-        &mut msg,
-    );
-    append_review_board_sync(handoff_dir, tasks_dir, task_id, review_transition, &mut msg);
+    let followups = StatusFollowups {
+        schedule_stale,
+        entered_done: status_changed && requested_status == Some("done"),
+        scan: scan.as_ref(),
+        review_transition,
+    };
+    followups.append(handoff_dir, tasks_dir, task_id, &mut msg);
 
     Ok(msg)
+}
+
+/// What a reply gains once a task write is committed. Shared by
+/// `handoff_update_task` and `handoff_release_task`.
+pub(super) struct StatusFollowups<'a> {
+    /// Something `handoff_auto_schedule` reads changed.
+    pub schedule_stale: bool,
+    /// This call moved the task to `done`.
+    pub entered_done: bool,
+    /// The task scan of the dev_stage propagation, when there was one.
+    pub scan: Option<&'a TaskScan>,
+    /// The status change, when it touches `review`.
+    pub review_transition: Option<ReviewTransition>,
+}
+
+impl StatusFollowups<'_> {
+    pub(super) fn append(
+        self,
+        handoff_dir: &std::path::Path,
+        tasks_dir: &std::path::Path,
+        task_id: &str,
+        msg: &mut String,
+    ) {
+        append_schedule_stale(handoff_dir, self.schedule_stale, msg);
+        append_plan_update_needed(
+            handoff_dir,
+            tasks_dir,
+            task_id,
+            self.entered_done,
+            self.scan,
+            msg,
+        );
+        append_review_board_sync(handoff_dir, tasks_dir, task_id, self.review_transition, msg);
+    }
 }
 
 /// FR-RB-001/002: keeps the Review Board in step with a status change into or
@@ -1383,11 +1420,187 @@ struct UpdateLockedResult {
 
 /// A committed status change that touches `review`, with what the Review
 /// Board item needs from the task (captured under the task flock).
-struct ReviewTransition {
+pub(super) struct ReviewTransition {
     from: String,
     to: String,
     title: String,
     done_criteria: Vec<crate::storage::tasks::DoneCriterion>,
+}
+
+impl ReviewTransition {
+    /// `None` when the change does not touch `review`.
+    pub(super) fn of(from: &str, to: &str, data: &TaskData) -> Option<Self> {
+        (from != to && (from == "review" || to == "review")).then(|| ReviewTransition {
+            from: from.to_string(),
+            to: to.to_string(),
+            title: data.title.clone(),
+            done_criteria: data.done_criteria.clone(),
+        })
+    }
+}
+
+/// A status change of an existing task, as it would be written.
+pub(super) struct StatusTransition<'a> {
+    pub handoff_dir: &'a std::path::Path,
+    pub task_dir: &'a std::path::Path,
+    /// The task with the call's other field changes applied.
+    pub data: &'a TaskData,
+    pub from: &'a str,
+    /// The status the task will have; equal to `from` when it does not change.
+    pub to: &'a str,
+    /// The call's task patch, for the requirement links it changes.
+    pub task_val: &'a Value,
+    pub require_estimate_hours: bool,
+    pub done_guard: &'a str,
+    pub force: bool,
+}
+
+/// What a permitted [`StatusTransition`] hands back to its caller.
+pub(super) struct TransitionCheck {
+    /// The orphan guard's `warn`-mode line.
+    pub orphan_warning: Option<String>,
+    /// The documents the done guard's `block` mode read, for reuse.
+    pub preloaded_doc_set: Option<crate::storage::docs::DocSet>,
+}
+
+/// The guards a status change passes before anything is written: the done guard
+/// (`block`), the orphan guard, checked criteria and finished children, and
+/// the estimate requirement. Shared by `handoff_update_task` and
+/// `handoff_release_task`. Called under the task lock.
+pub(super) fn check_status_transition(
+    transition: &StatusTransition<'_>,
+) -> Result<TransitionCheck> {
+    let &StatusTransition {
+        handoff_dir,
+        task_dir,
+        data,
+        from: current_status,
+        to: new_status,
+        task_val,
+        require_estimate_hours,
+        done_guard,
+        force,
+    } = transition;
+    let task_id = data.id.as_str();
+
+    // M2-13 done guard, `block` mode (wiki/260 §3.4): gate the review/done
+    // transition *before* any write — unlike `warn` (checked after the
+    // write, in `handle_update`, reusing `propagate_dev_stage_for_task`'s
+    // own `DocSet`), `block` must reject the whole call with nothing on
+    // disk changed when it finds a blocker, so it has to decide first. Loads
+    // its own `DocSet` here (§3.4: "RMW の前に DocSet を1回読み込み") and
+    // carries it out via `UpdateLockedResult::preloaded_doc_set` so the
+    // caller's subsequent `recompute_requirement_dev_stages` call (the
+    // common "no `requirement_ids` in this call" path) reuses it instead of
+    // loading a second one. `warn`/`off` never load anything here.
+    //
+    // Review round 2 MAJOR rework: when this same call also carries
+    // `requirement_ids`, the gate must judge the *post*-diff link set, not
+    // `data.task_links` as read at the top of this request —
+    // `compute_requirement_diff` is a pure function (no I/O), cheap to run
+    // here even on the common path where it immediately returns `None`
+    // (`task_val` has no `requirement_ids` key at all). Its own warnings
+    // (e.g. an invalid `requirement_roles` entry) are discarded here — the
+    // real diff application later in `apply_requirement_updates_and_propagate`
+    // recomputes the same diff and reports them on `msg` itself; reporting
+    // them here too would duplicate them on a successful call.
+    let transitioning_to_guarded_status =
+        (new_status == "review" || new_status == "done") && new_status != current_status;
+    let mut preloaded_doc_set: Option<crate::storage::docs::DocSet> = None;
+    if transitioning_to_guarded_status && done_guard == "block" && !force {
+        let mut discard_msg = String::new();
+        let diff_for_block_check =
+            compute_requirement_diff(task_val, &data.task_links, &mut discard_msg);
+        if let Some((doc_set, view)) = load_done_guard_block_check(
+            handoff_dir,
+            task_id,
+            &data.task_links,
+            diff_for_block_check.as_ref(),
+        )? {
+            if let Some(blocker_msg) = done_guard_blocker_message(task_id, &view) {
+                anyhow::bail!(
+                    "{blocker_msg} [trace] done_guard = \"block\" rejects this status change; \
+                     pass force: true to override, fix the blockers first, or change \
+                     [trace] done_guard."
+                );
+            }
+            preloaded_doc_set = Some(doc_set);
+        }
+    }
+
+    // Orphan guard (`[trace] orphan_guard`, REQ-TRC-002): judged before any
+    // write, on the task as this call would leave it — `data.labels` already
+    // carries this call's labels, and the link set is the post-diff one.
+    // `block` rejects here with nothing changed; `warn` yields the line
+    // appended to the response below.
+    let orphan_warning = if transitioning_to_guarded_status {
+        let mut discard_msg = String::new();
+        let diff = compute_requirement_diff(task_val, &data.task_links, &mut discard_msg);
+        let adds = match &diff {
+            Some(diff) => crate::mcp::handlers::docs::linkable_requirement_ids(
+                handoff_dir,
+                &data.task_links,
+                &diff.to_add,
+            )?,
+            None => Vec::new(),
+        };
+        super::orphan_guard::check_entering(
+            handoff_dir,
+            force,
+            super::orphan_guard::Entering::StatusChange,
+            &super::orphan_guard::EnteringTask {
+                id: task_id,
+                title: &data.title,
+                status: new_status,
+                labels: &data.labels,
+                task_dir: Some(task_dir),
+            },
+            // Links the task keeps: the stored ones minus what this call
+            // removes (no document is needed to know that).
+            crate::trace::orphan::has_requirement_link(&match &diff {
+                Some(diff) => effective_requirement_links_after_diff(&data.task_links, diff, &[]),
+                None => data.task_links.clone(),
+            }),
+            // Links this call adds: only ids that resolve.
+            |docs| {
+                diff.as_ref().is_some_and(|diff| {
+                    !crate::mcp::handlers::docs::preview_added_requirement_links(
+                        docs,
+                        &adds,
+                        &diff.roles,
+                    )
+                    .is_empty()
+                })
+            },
+        )?
+    } else {
+        None
+    };
+
+    if new_status == "done" && current_status != "done" {
+        validate_done_transition(task_dir, data)?;
+    }
+
+    if new_status == "skipped" && current_status != "skipped" {
+        validate_skipped_transition(task_dir, data)?;
+    }
+
+    // Parent tasks (with children) are exempt; only leaf tasks need an estimate.
+    let has_children = task_has_children(task_dir)?;
+    validate_estimate_required(
+        require_estimate_hours,
+        task_id,
+        &data.title,
+        new_status,
+        has_children,
+        false,
+        data.schedule.as_ref(),
+    )?;
+
+    Ok(TransitionCheck {
+        orphan_warning,
+        preloaded_doc_set,
+    })
 }
 
 /// Runs the flock-protected read-modify-write for `handoff_update_task` on an
@@ -1534,98 +1747,25 @@ fn handle_update_locked(
         anyhow::bail!("Invalid status: {new_status}");
     }
 
-    // M2-13 done guard, `block` mode (wiki/260 §3.4): gate the review/done
-    // transition *before* any write — unlike `warn` (checked after the
-    // write, in `handle_update`, reusing `propagate_dev_stage_for_task`'s
-    // own `DocSet`), `block` must reject the whole call with nothing on
-    // disk changed when it finds a blocker, so it has to decide first. Loads
-    // its own `DocSet` here (§3.4: "RMW の前に DocSet を1回読み込み") and
-    // carries it out via `UpdateLockedResult::preloaded_doc_set` so the
-    // caller's subsequent `recompute_requirement_dev_stages` call (the
-    // common "no `requirement_ids` in this call" path) reuses it instead of
-    // loading a second one. `warn`/`off` never load anything here.
-    //
-    // Review round 2 MAJOR rework: when this same call also carries
-    // `requirement_ids`, the gate must judge the *post*-diff link set, not
-    // `data.task_links` as read at the top of this request —
-    // `compute_requirement_diff` is a pure function (no I/O), cheap to run
-    // here even on the common path where it immediately returns `None`
-    // (`task_val` has no `requirement_ids` key at all). Its own warnings
-    // (e.g. an invalid `requirement_roles` entry) are discarded here — the
-    // real diff application later in `apply_requirement_updates_and_propagate`
-    // recomputes the same diff and reports them on `msg` itself; reporting
-    // them here too would duplicate them on a successful call.
-    let transitioning_to_guarded_status =
-        (new_status == "review" || new_status == "done") && new_status != current_status;
-    let mut preloaded_doc_set: Option<crate::storage::docs::DocSet> = None;
-    if transitioning_to_guarded_status && done_guard == "block" && !force {
-        let mut discard_msg = String::new();
-        let diff_for_block_check =
-            compute_requirement_diff(task_val, &data.task_links, &mut discard_msg);
-        if let Some((doc_set, view)) = load_done_guard_block_check(
-            handoff_dir,
-            task_id,
-            &data.task_links,
-            diff_for_block_check.as_ref(),
-        )? {
-            if let Some(blocker_msg) = done_guard_blocker_message(task_id, &view) {
-                anyhow::bail!(
-                    "{blocker_msg} [trace] done_guard = \"block\" rejects this status change; \
-                     pass force: true to override, fix the blockers first, or change \
-                     [trace] done_guard."
-                );
-            }
-            preloaded_doc_set = Some(doc_set);
-        }
-    }
+    let TransitionCheck {
+        orphan_warning,
+        preloaded_doc_set,
+    } = check_status_transition(&StatusTransition {
+        handoff_dir,
+        task_dir,
+        data: &data,
+        from: &current_status,
+        to: new_status,
+        task_val,
+        require_estimate_hours,
+        done_guard,
+        force,
+    })?;
 
-    // Orphan guard (`[trace] orphan_guard`, REQ-TRC-002): judged before any
-    // write, on the task as this call would leave it — `data.labels` already
-    // carries this call's labels, and the link set is the post-diff one.
-    // `block` rejects here with nothing changed; `warn` yields the line
-    // appended to the response below.
-    let orphan_warning = if transitioning_to_guarded_status {
-        let mut discard_msg = String::new();
-        let diff = compute_requirement_diff(task_val, &data.task_links, &mut discard_msg);
-        super::orphan_guard::check_entering(
-            handoff_dir,
-            force,
-            super::orphan_guard::Entering::StatusChange,
-            &super::orphan_guard::EnteringTask {
-                id: task_id,
-                title: &data.title,
-                status: new_status,
-                labels: &data.labels,
-                task_dir: Some(task_dir),
-            },
-            // Links the task keeps: the stored ones minus what this call
-            // removes (no document is needed to know that).
-            crate::trace::orphan::has_requirement_link(&match &diff {
-                Some(diff) => effective_requirement_links_after_diff(&data.task_links, diff, &[]),
-                None => data.task_links.clone(),
-            }),
-            // Links this call adds: only ids that resolve.
-            |docs| {
-                diff.as_ref().is_some_and(|diff| {
-                    !crate::mcp::handlers::docs::preview_added_requirement_links(
-                        docs,
-                        &diff.to_add,
-                        &diff.roles,
-                    )
-                    .is_empty()
-                })
-            },
-        )?
-    } else {
-        None
-    };
+    let now = Utc::now().to_rfc3339();
+    crate::storage::tasks::record_completion(&mut data, &current_status, new_status, &now);
 
-    if new_status != current_status {
-        crate::storage::tasks::clear_completion_on_reopen(&mut data, new_status);
-    }
     if new_status == "done" && current_status != "done" {
-        validate_done_transition(task_dir, &data)?;
-        data.completed_at = Some(Utc::now().to_rfc3339());
         // Moving to done always releases any outstanding claim lease: a
         // finished task has nothing left to protect from concurrent work.
         // Record a task.released event, mirroring handoff_release_task, so
@@ -1651,10 +1791,6 @@ fn handle_update_locked(
         }
     }
 
-    if new_status == "skipped" && current_status != "skipped" {
-        validate_skipped_transition(task_dir, &data)?;
-    }
-
     // Lease auto-extension (spec: update_task keeps a claim alive while its
     // owning agent keeps working the task). Only extends when the caller's
     // agent_id matches the lock owner; an unset ctx.agent_id (agent identity
@@ -1667,18 +1803,6 @@ fn handle_update_locked(
                 (now + chrono::Duration::seconds(lock.lease_ttl_seconds as i64)).to_rfc3339();
         }
     }
-
-    // Parent tasks (with children) are exempt; only leaf tasks need an estimate.
-    let has_children = task_has_children(task_dir)?;
-    validate_estimate_required(
-        require_estimate_hours,
-        task_id,
-        &data.title,
-        new_status,
-        has_children,
-        false,
-        data.schedule.as_ref(),
-    )?;
 
     // Snapshot existing task_links before write_task — needed for diff-based
     // requirement_ids handling below.
@@ -1737,14 +1861,7 @@ fn handle_update_locked(
     }
 
     let status_changed = new_status != current_status;
-    let review_transition = (status_changed
-        && (new_status == "review" || current_status == "review"))
-        .then(|| ReviewTransition {
-            from: current_status.clone(),
-            to: new_status.to_string(),
-            title: data.title.clone(),
-            done_criteria: data.done_criteria.clone(),
-        });
+    let review_transition = ReviewTransition::of(&current_status, new_status, &data);
     Ok(UpdateLockedResult {
         msg,
         existing_task_links,
@@ -2004,7 +2121,7 @@ fn append_done_guard_warning(
 /// pre-write `DocSet`, when given — and then, when `warn_on_blockers` (a
 /// `warn`-mode done guard and a transition into `review`/`done`), appends a
 /// blocker warning computed from that same `DocSet`.
-fn propagate_and_check_done_guard(
+pub(super) fn propagate_and_check_done_guard(
     handoff_dir: &std::path::Path,
     task_id: &str,
     task_links: &[TaskLink],
@@ -2644,8 +2761,14 @@ mod lease_tests {
                     &tmp_path_b,
                 )
                 .unwrap();
-                crate::storage::tasks::release_task(&task_dir, "agent-1", "todo", &tmp_path_b)
-                    .unwrap();
+                crate::storage::tasks::release_task_checked(
+                    &task_dir,
+                    "agent-1",
+                    "todo",
+                    &tmp_path_b,
+                    |_, _| Ok(()),
+                )
+                .unwrap();
             }
         });
 

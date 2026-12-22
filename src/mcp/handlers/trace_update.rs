@@ -2646,6 +2646,8 @@ fn apply_link_ops(
         }
     }
     let mut scan = None;
+    // Ops the documents refused, as (link, task, item).
+    let mut refused: std::collections::HashSet<(bool, &str, String)> = Default::default();
     for (task_id, (to_add, to_remove, roles)) in &by_task {
         let diff = LinkDiff {
             to_add,
@@ -2655,9 +2657,16 @@ fn apply_link_ops(
             also_recompute: &[],
         };
         let w = apply_requirement_diff_and_propagate(handoff, task_id, diff, &mut scan)?;
-        warnings.extend(w);
+        warnings.extend(w.warnings);
+        let task_id = task_id.as_str();
+        refused.extend(w.kept.into_iter().map(|item| (false, task_id, item)));
+        refused.extend(w.not_added.into_iter().map(|item| (true, task_id, item)));
     }
     for p in plans {
+        // A refused link or unlink is not reported as done.
+        if refused.contains(&(p.link, p.task_id.as_str(), p.item.clone())) {
+            continue;
+        }
         applied.push(json!({
             "op_index": p.op_index,
             "op": if p.link { "link" } else { "unlink" },

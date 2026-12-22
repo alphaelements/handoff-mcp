@@ -2,18 +2,18 @@
 //! handlers (spec 6.2, 6.3; multi-WT spec FR-2.3).
 //!
 //! Wraps [`crate::storage::tasks::claim_task`] and
-//! [`crate::storage::tasks::release_task`], which do the actual flock-guarded
+//! [`crate::storage::tasks::release_task_checked`], which do the actual flock-guarded
 //! read-modify-write. This module only resolves arguments and the task
 //! directory, and formats the result for the tool-call response.
 //! `handle_reclaim` performs its own flock-guarded read-modify-write inline
-//! (see its doc comment) rather than through `release_task`, since it
-//! intentionally skips the ownership check `release_task` enforces.
+//! (see its doc comment) rather than through `release_task_checked`, since
+//! it intentionally skips the ownership check that function enforces.
 
 use anyhow::{Context, Result};
 use chrono::Utc;
 use serde_json::Value;
 
-use super::HandlerContext;
+use super::{update_task, HandlerContext};
 use crate::storage::tasks::{TaskLink, UNKNOWN_IDENTITY};
 
 /// Default lease TTL (seconds) applied when `lease_ttl` is omitted: 30 minutes.
@@ -21,7 +21,7 @@ const DEFAULT_LEASE_TTL_SECONDS: u64 = 1800;
 
 // `UNKNOWN_IDENTITY` (fallback agent/session identity used when the caller
 // does not yet carry one) is defined in `storage::tasks` and re-exported
-// here so ownership-check code (`release_task`) and this handler agree on
+// here so ownership-check code (`release_task_checked`) and this handler agree on
 // the exact sentinel value. `ctx.agent_id` is always set in the server (fixed
 // at startup, see `crate::mcp::router::set_agent_id`); on the CLI it is the
 // `--agent-id` flag (`crate::cli`), and `None` only for a `task reclaim`
@@ -108,17 +108,86 @@ pub fn handle_release(ctx: &HandlerContext, arguments: &Value) -> Result<String>
 
     let task_dir = crate::storage::tasks::find_task_dir(&tasks_dir, task_id)?;
 
-    let (data, status_changed) =
-        crate::storage::tasks::release_task(&task_dir, agent_id, revert_status, &ctx.handoff_dir)?;
+    // A release into another status passes the guards of a status update. It
+    // changes no requirement links and has no `force`.
+    let done_guard = update_task::resolve_done_guard(&ctx.handoff_dir);
+    let require_estimate_hours = update_task::resolve_require_estimate_hours(&ctx.handoff_dir);
+    let no_patch = serde_json::json!({});
+    let mut checked = None;
+    let mut previous_status = None;
+    let (data, status_changed) = crate::storage::tasks::release_task_checked(
+        &task_dir,
+        agent_id,
+        revert_status,
+        &ctx.handoff_dir,
+        |data, status| {
+            let passed = update_task::check_status_transition(&update_task::StatusTransition {
+                handoff_dir: &ctx.handoff_dir,
+                task_dir: &task_dir,
+                data,
+                from: status,
+                to: revert_status,
+                task_val: &no_patch,
+                require_estimate_hours,
+                done_guard: &done_guard,
+                force: false,
+            })
+            .map_err(|e| {
+                // One message with the whole cause: the tool response shows
+                // only the outermost error text.
+                anyhow::anyhow!(
+                    "{e:#}\nThe task was not released. Release has no force option: to \
+                         override a guard, release without that revert_status and set the \
+                         status with handoff_update_task."
+                )
+            })?;
+            checked = Some(passed);
+            previous_status = Some(status.to_string());
+            Ok(())
+        },
+    )?;
 
     let mut msg = format!("Task {task_id} released successfully.");
     if let Some(r) = reason {
         msg.push_str(&format!(" Reason: {r}"));
     }
-    if status_changed {
-        for warning in propagate_dev_stage(&ctx.handoff_dir, &data.task_links) {
+    // Both are set exactly when the status changed.
+    if let (Some(checked), Some(from), true) = (checked, previous_status, status_changed) {
+        // Best-effort, as in update_task: the release is already committed.
+        let _ = crate::storage::events::append_status_changed(
+            &ctx.handoff_dir,
+            task_id,
+            &from,
+            revert_status,
+            Some(agent_id),
+        );
+        let entering_guarded = matches!(revert_status, "review" | "done");
+        let propagation = update_task::propagate_and_check_done_guard(
+            &ctx.handoff_dir,
+            task_id,
+            &data.task_links,
+            &[],
+            checked.preloaded_doc_set,
+            done_guard == "warn" && entering_guarded,
+            &mut msg,
+        );
+        let scan = propagation.unwrap_or_else(|e| {
+            msg.push_str(&format!(
+                "\n{}",
+                super::docs::propagation_failed_warning(&e)
+            ));
+            None
+        });
+        if let Some(warning) = checked.orphan_warning {
             msg.push_str(&format!("\n{warning}"));
         }
+        let followups = update_task::StatusFollowups {
+            schedule_stale: true,
+            entered_done: revert_status == "done",
+            scan: scan.as_ref(),
+            review_transition: update_task::ReviewTransition::of(&from, revert_status, &data),
+        };
+        followups.append(&ctx.handoff_dir, &tasks_dir, task_id, &mut msg);
     }
     Ok(msg)
 }
@@ -173,7 +242,7 @@ pub fn handle_reclaim(ctx: &HandlerContext, arguments: &Value) -> Result<String>
 
     let (previous_owner, changed_links) = result?;
 
-    // Mirror of the update in claim_task/release_task (storage::tasks): a
+    // Mirror of the update in claim_task/release_task_checked (storage::tasks): a
     // forced reclaim also ends the previous owner's claim, so their
     // AgentRecord.claimed_tasks must drop it too — otherwise agent_capacity
     // (handoff_auto_schedule) would keep counting a task the agent no longer

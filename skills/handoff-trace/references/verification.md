@@ -74,7 +74,14 @@ A task file or directory that cannot be read is named in the warnings. Other
 requirements are still recomputed; one whose `task_ids` include a task that was
 not found then keeps its value. A requirement that does not list the hidden task
 there is derived from the readable tasks, so fix the named files and run the
-repair.
+repair. A task file with an unknown status counts as unreadable: fix its name
+(`_task.<status>.json`) before addressing the task by ID or finishing its
+parent.
+
+A requirement that a task links in an unreadable document is left as it is in
+the readable ones: another copy of the same ID may be the linked one. Linking or
+unlinking that ID is refused and named in the warnings (the rest of the call
+applies). Fix the document, then run the repair or retry.
 
 - `tested` and `verified` are manual-only. Set them with
   `handoff_trace_update` `{"op":"set","item":"REQ-003","dev_stage":"tested"}`.

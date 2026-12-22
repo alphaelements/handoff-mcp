@@ -21,7 +21,7 @@ use crate::storage::docs::DocSet;
 use crate::storage::tasks::TaskLink;
 use crate::trace::dev_stage::{derive_dev_stage, RequirementOwners, IMPLEMENTED};
 
-use super::docs::{resolve_stable_ids_from, TaskScan};
+use super::docs::{resolve_stable_ids_from, ReadDocs, TaskScan};
 
 /// `doc_type` of an implementation-plan document.
 pub(crate) const PLAN_DOC_TYPE: &str = "plan";
@@ -123,6 +123,7 @@ pub(crate) fn plan_update_needed(
         }
     };
     let owners = RequirementOwners::from_docs(doc_set.docs());
+    let read = ReadDocs::of(&doc_set);
     let mut needed = Vec::new();
     for item in items {
         if let Some(reason) = scan.hidden_reason(&item.task_ids) {
@@ -130,6 +131,14 @@ pub(crate) fn plan_update_needed(
         }
         let linked = scan.tasks.get(&item.stable_id).into_iter().flatten();
         let scope = owners.scope(&item.stable_id, &item.doc_id);
+        let slug = doc_set
+            .docs()
+            .iter()
+            .find(|d| d.id == item.doc_id)
+            .map_or(item.doc_id.as_str(), |d| d.slug.as_str());
+        if let Some(reason) = read.unjudged_reason(scan, scope, &item.stable_id, slug) {
+            anyhow::bail!("{}: {reason}", item.stable_id);
+        }
         let derived = derive_dev_stage(&item.stable_id, scope, linked.map(|(_, t)| t.as_ref()));
         if derived != Some(IMPLEMENTED) {
             continue;

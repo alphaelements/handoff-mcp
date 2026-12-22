@@ -1042,6 +1042,6 @@ The CLI form is `handoff-mcp <group> <action> --flag value`.
 |---|---|
 | 0 | No finding at or above `--fail-on` (default `error`) |
 | 1 | At least one finding at or above `--fail-on` |
-| 2 | No verdict: a usage or configuration error (unknown rule id, invalid `--fail-on`, any other handler error), or a `dev_stage_drift` run that could not read a task (the report is still printed) |
+| 2 | No verdict: a usage or configuration error (unknown rule id, invalid `--fail-on`, any other handler error), or a `dev_stage_drift` run that could not read a task or could not judge a requirement because of an unreadable document (the report is still printed) |
 
 `handoff-mcp trace tree` also exits with 2 on invalid parameters. With `--format text`, lint prints the rendered text instead of JSON.

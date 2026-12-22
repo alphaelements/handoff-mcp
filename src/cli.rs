@@ -1038,7 +1038,7 @@ pub fn print_group_help(group: &str) {
         "task" => &[
             ("list", "List tasks (--status-filter, --assignee-filter, --milestone-filter, --priority-filter, --label-filter)"),
             ("get", "Get task detail (--task-id <id>)"),
-            ("update", "Create or update a task (--id, --title, --status, --priority, --assignee, ...)"),
+            ("update", "Create or update a task (--id, --title, --status, --priority, --assignee, ...; --agent-id <id> renews your claim's lease and warns about someone else's claim)"),
             ("check", "Toggle done_criteria item (--task-id, --criterion-index, --checked)"),
             ("bulk-update", "Bulk update tasks (--updates '[{...}]')"),
             ("log-time", "Log hours worked (--task-id, --hours)"),

@@ -1045,6 +1045,7 @@ fn rebuild_trace_graph(
     resync_direct_edited_layer_docs(handoff, &mut warnings)?;
 
     let rebuild_outcome = rebuild_item_task_ids_full(handoff)?;
+    warnings.extend(rebuild_outcome.unjudged.iter().cloned());
     if rebuild_outcome.ran && rebuild_outcome.sub_items_changed > 0 {
         warnings.push(format!(
             "self-repair: rebuilt task_ids for {} SubItem(s) across {} document(s) (drifted from \

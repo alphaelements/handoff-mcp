@@ -36,11 +36,12 @@ use anyhow::Result;
 
 use super::docs::{
     expected_task_ids, hidden_from_derivation, plain_requirement_messages_read_only,
-    sub_item_dev_stage_drift, sync_layer_items_local, unreadable_doc_warnings, TaskScan,
+    sub_item_dev_stage_drift, sync_layer_items_local, unreadable_doc_warnings, ReadDocs, TaskScan,
 };
 use super::trace::{load_trace_input_from_docs, LoadedTrace};
 use crate::storage::docs::{read_doc_body, DocSet, UnreadableDoc};
 use crate::storage::runs;
+use crate::trace::dev_stage::follows_tasks;
 use crate::trace::dev_stage::RequirementOwners;
 use crate::trace::lint::{DevStageDrift, TaskIdsDrift};
 
@@ -62,6 +63,9 @@ pub(super) struct ReadOnlyTraceLoad {
     /// A task could not be read ([`HiddenTasks::Tolerate`] only), so
     /// `dev_stage_drift` may not cover every requirement.
     pub(super) tasks_incomplete: bool,
+    /// A requirement's `dev_stage` was not checked because a document that could
+    /// not be read may hold the copy its tasks link.
+    pub(super) requirements_unjudged: bool,
     /// Every in-memory resync warning, attributed to the document slug it
     /// came from — `handoff_trace_lint`'s `id_like_heading`/
     /// `unlabeled_acceptance`/`invalid_waiver`/`attribute_after_body` rules
@@ -142,6 +146,8 @@ pub(super) fn load_trace_input_tolerating(
     };
     warnings.extend(scan.unreadable_warnings());
     let owners = RequirementOwners::from_docs(doc_set.docs());
+    let read = ReadDocs::of(&doc_set);
+    let mut requirements_unjudged = false;
     let mut dev_stage_drift: Vec<DevStageDrift> = doc_set
         .docs()
         .iter()
@@ -152,6 +158,12 @@ pub(super) fn load_trace_input_tolerating(
                 .flat_map(|i| &i.sub_items)
                 .filter_map(|sub| {
                     let linked = sub.stable_id.as_deref()?;
+                    let scope = owners.scope(linked, &doc.id);
+                    if let Some(reason) = read.unjudged_reason(&scan, scope, linked, &doc.slug) {
+                        requirements_unjudged |= follows_tasks(sub);
+                        warnings.push(format!("dev_stage of {linked} was not checked: {reason}"));
+                        return None;
+                    }
                     if let Some(reason) = hidden_from_derivation(&scan, sub) {
                         warnings.push(format!("dev_stage of {linked} was not checked: {reason}"));
                         return None;
@@ -259,6 +271,12 @@ pub(super) fn load_trace_input_tolerating(
                 let Some(id) = sub.stable_id.clone() else {
                     continue;
                 };
+                // Already reported above, or gained by the resync with no task
+                // of its own yet.
+                let scope = owners.scope(&id, doc_id);
+                if read.unjudged_reason(&scan, scope, &id, &doc.slug).is_some() {
+                    continue;
+                }
                 let derived = expected_task_ids(doc_id, sub, &scan, &owners);
                 let mut stored_sorted = sub.task_ids.clone();
                 stored_sorted.sort();
@@ -327,6 +345,7 @@ pub(super) fn load_trace_input_tolerating(
         task_ids_drift,
         dev_stage_drift,
         tasks_incomplete: !scan.is_complete(),
+        requirements_unjudged,
         per_doc_sync_warnings,
         resynced_doc_slugs,
     })

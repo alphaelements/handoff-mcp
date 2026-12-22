@@ -241,7 +241,8 @@ which clears `trace_lint`'s `dev_stage_drift`. Always runs. Returns `{ran,
 dry_run, sub_items_changed, docs_changed, doc_task_ids_appended,
 dev_stage_changes: [{doc_id, stable_id, from, to}], warnings: [string]}`
 (`warnings` names the documents and tasks that could not be read, and each
-requirement left unchanged because of an unreadable task). While a task cannot
+requirement left unchanged because of one: a task unreadable, or linking it in
+an unreadable document). While a task cannot
 be read, a requirement whose `task_ids` include a task that was not found keeps
 both its `dev_stage` and that ID. `dry_run: true` reports exactly what a real run would change and
 writes nothing. When several documents define the same ID, each counts only the
@@ -263,16 +264,23 @@ Tools that rewrite documents wait at most 20 seconds
 writing: stop the stuck `handoff-mcp` process and retry (do not delete the lock
 file). Status changes are saved anyway and report `dev_stage propagation failed`
 as a warning. `trace_report` and `trace_slice` fail the same way when they have
-something to write. `doc_req_status` waits at most 5 seconds and then answers
+something to write, and so does `trace_lint(action="nfr_check")` when it must
+first rebuild a missing report. `doc_req_status` waits at most 5 seconds and then answers
 with a `DIAG-R003` warning instead of refreshing its summary file.
 
 A program that cannot lock files can hold the lock with the CLI
 `handoff-mcp doc lock --hold [--max-hold-ms N]` (no MCP tool): it prints
 `{"locked":true,"path":...}`, then releases when its stdin is closed (exit 0).
-Exit 1: never held. Exit 3: the maximum hold time (default 15000 ms) passed and
+stdin must be a pipe the caller keeps open (`/dev/null` ends the hold at once);
+closing it also ends the wait for a held lock. Exit 1: never held, or could not
+be announced or watched; also when the lock file was removed or replaced while
+held (Unix only), so the writes were not protected from programs that lock only
+that file. On Unix the `.handoff/` directory is locked too, so other handoff-mcp
+processes stay out even then. Exit 3: the maximum hold time (default 15000 ms) passed and
 the lock was taken back. While holding it, do not call any command or tool that
 writes documents, task status or link updates included: it would wait for your
-own lock, and this is not supported.
+own lock, and this is not supported. Derived JSON files (such as
+`docs/_trace_report.json`) are not covered by the lock.
 
 ## `handoff_doc_repair_frontmatter`
 

@@ -386,7 +386,11 @@ fn handle_lint(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     // `counts` is likewise computed before truncation (a `--limit 0` run
     // must not report exit 0 while `counts.error > 0`).
     let has_failing = findings.iter().any(|f| f.severity >= fail_on_severity);
-    let exit_code = if read_only.tasks_incomplete {
+    // A requirement the drift rule was asked about and could not judge must not
+    // pass for a clean one.
+    let drift_unjudged = read_only.requirements_unjudged
+        && builtin_rule_is_active(DEV_STAGE_DRIFT_RULE, &trace_config, rules_filter.as_ref());
+    let exit_code = if read_only.tasks_incomplete || drift_unjudged {
         INCOMPLETE_EXIT_CODE
     } else {
         i32::from(has_failing)
@@ -417,6 +421,12 @@ fn handle_lint(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         warnings.push(format!(
             "the check is incomplete because a task could not be read: \
              exit_code {INCOMPLETE_EXIT_CODE}"
+        ));
+    }
+    if drift_unjudged {
+        warnings.push(format!(
+            "the check is incomplete because a requirement could not be judged while a document \
+             is missing or unreadable: exit_code {INCOMPLETE_EXIT_CODE}"
         ));
     }
     if let Some(limit) = limit {

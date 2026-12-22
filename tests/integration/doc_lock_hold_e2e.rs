@@ -540,3 +540,180 @@ fn killing_the_holder_releases_the_lock() {
 
     assert!(!is_locked(&sandbox));
 }
+
+/// Blocks until `holder` has the lock file open, so that replacing the file
+/// afterwards leaves it waiting for the old one. Where the open files of
+/// another process cannot be listed, waits long enough for it to have opened.
+#[cfg(unix)]
+fn wait_until_open(holder: &Holder, path: &std::path::Path) {
+    let fds = PathBuf::from(format!("/proc/{}/fd", holder.child.id()));
+    if !fds.is_dir() {
+        std::thread::sleep(Duration::from_secs(1));
+        return;
+    }
+    let start = Instant::now();
+    loop {
+        let open = std::fs::read_dir(&fds)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|target| target == path));
+        if open {
+            return;
+        }
+        assert!(start.elapsed() < PATIENCE, "the lock file was never opened");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A second `doc lock` that waits as long as the test does.
+#[cfg(unix)]
+fn waiting_holder(sandbox: &Sandbox) -> Holder {
+    let mut command = sandbox.command();
+    command
+        .args(["doc", "lock", "--hold", "--max-hold-ms", LONG_HOLD])
+        .env("HANDOFF_DOCS_LOCK_TIMEOUT_MS", LONG_HOLD);
+    Holder::spawn(command)
+}
+
+#[cfg(unix)]
+#[test]
+fn nobody_else_gets_the_lock_while_the_holder_of_a_replaced_file_lives() {
+    for recreate in [true, false] {
+        let sandbox = Sandbox::initialized("");
+        let mut first = Holder::start(&sandbox, &["--max-hold-ms", LONG_HOLD]);
+        first.locked_line();
+        std::fs::remove_file(lock_file(&sandbox)).unwrap();
+        if recreate {
+            drop(open_lock_file(&sandbox));
+        }
+
+        let mut second = waiting_holder(&sandbox);
+        let early = second.stdout.recv_timeout(Duration::from_millis(500));
+        assert!(
+            early.is_err(),
+            "both report the lock (recreate: {recreate}): {early:?}"
+        );
+        assert!(second.is_running());
+
+        first.close_stdin();
+        let first = first.end();
+        assert_eq!(first.code, 1, "{}", first.stderr);
+        for part in ["replaced", "not protected", "docs.lock"] {
+            assert!(first.stderr.contains(part), "{part}: {}", first.stderr);
+        }
+        second.locked_line();
+        second.close_stdin();
+        assert_eq!(second.end().code, 0);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn waiting_for_another_handoff_process_times_out_and_names_the_lock_file() {
+    let sandbox = Sandbox::initialized("");
+    let first = Holder::start(&sandbox, &["--max-hold-ms", LONG_HOLD]);
+    first.locked_line();
+    let mut command = sandbox.command();
+    command
+        .args(["doc", "lock", "--hold"])
+        .env("HANDOFF_DOCS_LOCK_TIMEOUT_MS", "100");
+
+    let second = Holder::spawn(command).end();
+
+    assert_eq!(second.code, 1, "{}", second.stderr);
+    assert_eq!(second.stdout, Vec::<String>::new());
+    assert!(second.stderr.contains("timed out"), "{}", second.stderr);
+    assert!(second.stderr.contains("docs.lock"), "{}", second.stderr);
+}
+
+#[cfg(unix)]
+#[test]
+fn closing_stdin_ends_a_wait_for_another_handoff_process() {
+    let sandbox = Sandbox::initialized("");
+    let mut first = Holder::start(&sandbox, &["--max-hold-ms", LONG_HOLD]);
+    first.locked_line();
+    let mut second = waiting_holder(&sandbox);
+
+    second.close_stdin();
+    let ended = second.end();
+
+    assert_eq!(ended.code, 1, "{}", ended.stderr);
+    assert!(ended.stderr.contains("stdin"), "{}", ended.stderr);
+    assert!(first.is_running());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_holder_whose_lock_file_was_removed_does_not_report_success() {
+    let sandbox = Sandbox::initialized("");
+    let mut holder = Holder::start(&sandbox, &["--max-hold-ms", LONG_HOLD]);
+    holder.locked_line();
+    std::fs::remove_file(lock_file(&sandbox)).unwrap();
+
+    holder.close_stdin();
+    let ended = holder.end();
+
+    assert_eq!(ended.code, 1, "{}", ended.stderr);
+    assert!(ended.stderr.contains("replaced"), "{}", ended.stderr);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_waiter_on_a_replaced_lock_file_waits_for_the_new_one() {
+    let sandbox = Sandbox::initialized("");
+    let old = take_lock(&sandbox);
+    let mut command = sandbox.command();
+    command
+        .args(["doc", "lock", "--hold", "--max-hold-ms", LONG_HOLD])
+        .env("HANDOFF_DOCS_LOCK_TIMEOUT_MS", LONG_HOLD);
+    let mut waiter = Holder::spawn(command);
+    wait_until_open(&waiter, &lock_file(&sandbox));
+
+    std::fs::remove_file(lock_file(&sandbox)).unwrap();
+    let new = take_lock(&sandbox);
+    drop(old);
+    let early = waiter.stdout.recv_timeout(Duration::from_millis(500));
+    assert!(
+        early.is_err(),
+        "announced while another holds the lock: {early:?}"
+    );
+
+    drop(new);
+    waiter.locked_line();
+    assert!(is_locked(&sandbox));
+    waiter.close_stdin();
+    assert_eq!(waiter.end().code, 0);
+}
+
+#[test]
+fn closing_stdin_while_waiting_gives_up_at_once() {
+    let sandbox = Sandbox::initialized("");
+    let other = take_lock(&sandbox);
+    let mut command = sandbox.command();
+    command
+        .args(["doc", "lock", "--hold"])
+        // Far past the test's patience: only the closed stdin can end it.
+        .env("HANDOFF_DOCS_LOCK_TIMEOUT_MS", "600000");
+    let mut waiter = Holder::spawn(command);
+
+    waiter.close_stdin();
+    let ended = waiter.end();
+    drop(other);
+
+    assert_eq!(ended.code, 1, "{}", ended.stderr);
+    assert_eq!(ended.stdout, Vec::<String>::new());
+    assert!(ended.stderr.contains("stdin"), "{}", ended.stderr);
+    assert!(ended.stderr.contains("docs.lock"), "{}", ended.stderr);
+}
+
+/// A caller has to keep a pipe open: there is nothing to wait for otherwise.
+#[test]
+fn a_free_lock_with_no_stdin_is_announced_and_released_at_once() {
+    let sandbox = Sandbox::initialized("");
+
+    let out = sandbox.cli(&["doc", "lock", "--hold"]);
+
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(out.json()["locked"], true);
+}

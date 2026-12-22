@@ -533,7 +533,10 @@ appends any missing line the first time it writes the matching kind of file
 
 Commands that rewrite documents take `.handoff/docs.lock`, so that several
 server and CLI processes can share one `.handoff/`. The operating system releases
-it when a process exits. If it is held for longer than 20 seconds (set
+it when a process exits. On Unix the `.handoff/` directory is locked as well, so
+a removed or replaced `docs.lock` does not let a second handoff-mcp process in
+(a program that locks only the file, or an older handoff-mcp, is not kept out by
+that). If it is held for longer than 20 seconds (set
 `HANDOFF_DOCS_LOCK_TIMEOUT_MS` to change that; keep it below the server's
 30-second request timeout, or a call reported as timed out may still be applied
 once the lock is free), a waiting call fails and names
@@ -543,10 +546,12 @@ first, so in that case it succeeds with a `dev_stage propagation failed`
 warning, and `handoff_doc_repair_task_ids` recomputes `dev_stage` afterwards. A
 call that also changes requirement links fails without writing anything.
 
-Two reads can fail this way too: `handoff_trace_report` and `handoff_trace_slice`
-wait for the lock when they have something to write (a layer document edited by
-hand to sync, for example) and fail if it stays held; with nothing to write they
-do not take it. `handoff_doc_req_status` never fails for the lock: it waits at
+Some reads can fail this way too: `handoff_trace_report` and
+`handoff_trace_slice` wait for the lock when they have something to write (a layer
+document edited by hand to sync, for example) and fail if it stays held; with
+nothing to write they do not take it. So does `handoff_trace_lint` with
+`action: "nfr_check"` (CLI: `trace lint --action nfr_check`) when it first has to
+rebuild a missing `docs/_trace_report.json` and a document needs that sync. `handoff_doc_req_status` never fails for the lock: it waits at
 most 5 seconds (less if `HANDOFF_DOCS_LOCK_TIMEOUT_MS` is lower) to refresh
 `docs/_requirements_summary.json`, and otherwise answers anyway with a
 `DIAG-R003` warning saying that the file was not refreshed. A
@@ -839,6 +844,11 @@ They cannot be combined with `task_ids`, and the same ID in both lists is an
 error. Adding an ID that is already linked, or removing one that is not, changes
 nothing.
 
+Before writing anything, `doc save` checks that every task whose link it would add
+or remove (with `task_ids` too) can be read and written, and that the document can:
+otherwise the call fails and nothing changes. `doc delete` unlinks every task it
+can and names the others in `warnings`.
+
 `task_ids`, `tags` and `scope_paths` replace the stored list and must be arrays
 of strings; anything else is rejected without writing. On the CLI one value or a
 comma list works (`--task-ids t1`, `--tags a,b`), a blank value is an error, and
@@ -973,7 +983,23 @@ the readable tasks alone; fix the named files, then run the repair.
 alone (`--rules dev_stage_drift`); other rules need every task and fail. Such a
 run lists what it found and still exits 2 (`exit_code` 2), whatever `fail_on`
 says, so that a CI gate does not pass over requirements nobody checked. With
-`--format text` the reasons are printed on standard error.
+`--format text` the reasons are printed on standard error. A `_task.<status>.json`
+file with a status handoff-mcp does not know counts as unreadable, not as no
+task: addressing that task by ID fails and names the file, and its parent cannot
+be moved to `done` or `skipped`.
+
+**Unreadable documents.** A document that cannot be read may define an ID that
+another document defines too. While a task links such an ID in a document that
+was not read (or no longer exists), and only one readable document defines it,
+that copy is left as it is and a warning names it: status and link changes, the
+repair and its dry run, the self-repair of `trace report`, and `dev_stage_drift`
+all follow this, and a lint run that could not judge a `dev_stage` exits 2.
+Removing such a link is refused too: saving a document without the requirement,
+`requirement_ids` of `handoff_update_task` and `unlink` of `handoff_trace_update`
+keep it and say so (the rest of the call applies). A new link to such an ID,
+from the same task or another, is refused the same way (`requirement_ids` and
+`link` of `handoff_trace_update`), and does not satisfy `orphan_guard`. Any other link made while a document is unreadable is made, with a
+warning that whether that document defines the ID too could not be checked.
 
 `[trace] orphan_guard` decides what happens when such a task is moved to
 `review` or `done` with `handoff_update_task` or `handoff_bulk_update_tasks`:
@@ -1766,8 +1792,19 @@ handoff-mcp dashboard
 only the same ID can release a claim. `reclaim` releases anyone's claim, so
 there it is optional and only recorded in the event log. A blank ID and the
 reserved word `unknown` are refused. `claim` also takes `--session-id` and
-`--lease-ttl <seconds>` (default 1800). The flag exists on the CLI only: over
-MCP the identity is always the server's own.
+`--lease-ttl <seconds>` (default 1800). `task update` takes an optional
+`--agent-id` too: an update by the owner renews the lease, as it does over MCP,
+and an update of a task someone else holds says so. The flag exists on the CLI
+only: over MCP the identity is always the server's own.
+
+A release needs a live claim: releasing a task that was never claimed, was
+finished (finishing drops the claim) or whose lease has lapsed is refused and
+changes nothing. A `--revert-status` other than the current status passes the
+same checks as a status update (the estimate requirement, the orphan guard, the
+done guard, and for `done` checked criteria and finished children), with no
+`--force`; `done` records `completed_at`. A release that changes the status is
+followed up like a status update (`task.status_changed` event, review board,
+`plan_update_needed`, `schedule_stale`).
 
 Run `handoff-mcp --help` to see all groups, or `handoff-mcp <group> --help`
 for actions within a group. See the
@@ -1786,23 +1823,33 @@ memory while you hold it.
 handoff-mcp doc lock --hold [--max-hold-ms 15000] [--project-dir <path>]
 ```
 
-1. Start it with standard input and output as pipes.
+1. Start it with standard input and output as pipes, and keep the input pipe
+   open. With `/dev/null` or a closed standard input, a free lock is announced and
+   released at once with exit 0.
 2. Wait for the one line it prints once it holds the lock:
    `{"locked":true,"path":"/path/to/.handoff/docs.lock"}`. Nothing else goes to
    standard output; errors go to standard error.
 3. Write your documents.
 4. Close its standard input and wait for it to exit. Data written to standard
    input is ignored; only closing it releases the lock. It is also closed when
-   your process is killed.
+   your process is killed. This also ends the wait for a lock that someone else
+   holds.
 
 | Exit code | Meaning |
 |---|---|
 | 0 | Standard input was closed and the lock was released |
-| 1 | The lock was never held: another process kept it longer than `HANDOFF_DOCS_LOCK_TIMEOUT_MS` (20000), there is no `.handoff/`, the lock file cannot be created, or the command line is wrong |
+| 1 | Never held, or could not be announced or watched: another process kept the lock longer than `HANDOFF_DOCS_LOCK_TIMEOUT_MS` (20000), standard input was closed while waiting, there is no `.handoff/`, the lock file cannot be created, or the command line is wrong. Also: the lock file was removed or replaced while held, so what you wrote was not protected from programs that lock only that file (handoff-mcp processes are still kept out) |
 | 3 | `--max-hold-ms` (default 15000, counted from taking the lock) passed with standard input still open. The lock was released, so treat what you wrote after that as unprotected |
 
 Check the exit code: 0 is the only one that says the lock was yours until you
-let go.
+let go. Do not delete `docs.lock`. On Unix, handoff-mcp also locks the
+`.handoff/` directory, so another handoff-mcp process cannot take the lock after
+the file was removed or replaced; a program that locks only `docs.lock`, or an
+older handoff-mcp, can. A removed or replaced lock file is noticed on Unix only;
+on Windows, exit 0 does not rule it out, and there is no directory lock.
+
+Derived JSON files such as `docs/_trace_report.json` are not covered by the lock:
+a command that only rewrites them does not take it.
 
 While you hold the lock, do not call any handoff-mcp command or MCP tool that
 writes documents, including task updates that change a status or requirement

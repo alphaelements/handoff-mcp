@@ -251,6 +251,11 @@ impl Server {
         }
     }
 
+    /// The process id of the server.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     pub fn request(&mut self, method: &str, params: Value) -> Value {
         self.next_id += 1;
         let request = json!({

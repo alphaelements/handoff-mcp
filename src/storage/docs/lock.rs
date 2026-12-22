@@ -12,6 +12,18 @@
 //! Lock order: this lock first, then a task directory's `.lock`. Never acquire
 //! it while holding a task lock.
 //!
+//! The lock belongs to the file, not to its name. A file removed or replaced
+//! while processes use it would let two of them hold "the" lock. On Unix, the
+//! `.handoff/` directory, which replacing the file does not swap, is locked
+//! first, so handoff-mcp processes stay exclusive across a replacement; where
+//! a directory cannot be locked, the lock file alone is used. Programs that
+//! lock only the file (and older versions of handoff-mcp) are not covered by
+//! that: after locking, the open file is compared with the one now at the
+//! path, and the wait starts over when they differ. A holder can ask whether
+//! its file is still there ([`DocsLock::is_current`]). All of this is Unix
+//! only: the standard library can neither open a directory nor tell a stable
+//! file identity on Windows.
+//!
 //! Where the lock file cannot be opened for writing (a read-only `.handoff/`),
 //! an existing one is locked through a read-only handle, and without one the
 //! call proceeds unlocked: reads must keep working, and a write fails on its
@@ -67,7 +79,14 @@ thread_local! {
 /// Releases the lock when dropped. A nested acquisition on the same thread
 /// holds nothing of its own, so only the outermost guard releases.
 pub struct DocsLock {
-    held: Option<(PathBuf, File)>,
+    held: Option<Held>,
+}
+
+/// The OS locks of one acquisition; closing the files releases them.
+struct Held {
+    handoff_dir: PathBuf,
+    file: File,
+    _directory: Option<File>,
 }
 
 impl DocsLock {
@@ -77,6 +96,33 @@ impl DocsLock {
     pub fn is_held(&self) -> bool {
         self.held.is_some()
     }
+
+    /// Whether the file this guard locks is still the lock file. False when it
+    /// was removed or replaced meanwhile, so that a program locking only the
+    /// file could take the lock while this one held it. Always true where the identity of a
+    /// file cannot be told (see the module documentation).
+    pub fn is_current(&self) -> bool {
+        match &self.held {
+            Some(held) => is_file_at(&held.file, &lock_file_path(&held.handoff_dir)),
+            None => true,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn is_file_at(file: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    match (file.metadata(), std::fs::metadata(path)) {
+        (Ok(open), Ok(named)) => open.dev() == named.dev() && open.ino() == named.ino(),
+        _ => false,
+    }
+}
+
+/// `std` exposes no stable file identity here, so a replacement goes unnoticed.
+#[cfg(not(unix))]
+fn is_file_at(_file: &File, _path: &Path) -> bool {
+    true
 }
 
 /// The file [`lock_documents`] locks.
@@ -86,8 +132,8 @@ pub fn lock_file_path(handoff_dir: &Path) -> PathBuf {
 
 impl Drop for DocsLock {
     fn drop(&mut self) {
-        if let Some((handoff_dir, _file)) = &self.held {
-            HELD.with(|held| held.borrow_mut().remove(handoff_dir));
+        if let Some(guard) = &self.held {
+            HELD.with(|held| held.borrow_mut().remove(&guard.handoff_dir));
         }
     }
 }
@@ -102,6 +148,21 @@ pub fn lock_documents(handoff_dir: &Path) -> Result<DocsLock> {
 /// [`lock_documents`] that waits no longer than `max_wait`, for callers that
 /// can go on without the lock.
 pub fn lock_documents_within(handoff_dir: &Path, max_wait: Duration) -> Result<DocsLock> {
+    acquire(handoff_dir, max_wait, &|| false)
+}
+
+/// [`lock_documents`] that stops waiting once `abandoned` answers true, for a
+/// caller that can give up. It is only asked while another process holds the
+/// lock: a free lock is always taken.
+pub fn lock_documents_unless(handoff_dir: &Path, abandoned: impl Fn() -> bool) -> Result<DocsLock> {
+    acquire(handoff_dir, Duration::MAX, &abandoned)
+}
+
+fn acquire(
+    handoff_dir: &Path,
+    max_wait: Duration,
+    abandoned: &dyn Fn() -> bool,
+) -> Result<DocsLock> {
     if !handoff_dir.is_dir() || HELD.with(|held| held.borrow().contains(handoff_dir)) {
         return Ok(DocsLock { held: None });
     }
@@ -110,16 +171,73 @@ pub fn lock_documents_within(handoff_dir: &Path, max_wait: Duration) -> Result<D
         crate::storage::gitignore::LOCK_FILES,
     )?;
     let path = lock_file_path(handoff_dir);
-    let Some(file) = open_lock_file(&path)
-        .with_context(|| format!("Failed to open lock file: {}", path.display()))?
-    else {
-        return Ok(DocsLock { held: None });
+    let timeout = timeout().min(max_wait);
+    let start = Instant::now();
+    loop {
+        let directory = lock_directory(handoff_dir, &path, start, timeout, abandoned)?;
+        let Some(file) = open_lock_file(&path)
+            .with_context(|| format!("Failed to open lock file: {}", path.display()))?
+        else {
+            return Ok(DocsLock { held: None });
+        };
+        wait_for_lock(&file, &path, start, timeout, abandoned)?;
+        if is_file_at(&file, &path) {
+            HELD.with(|held| held.borrow_mut().insert(handoff_dir.to_path_buf()));
+            return Ok(DocsLock {
+                held: Some(Held {
+                    handoff_dir: handoff_dir.to_path_buf(),
+                    file,
+                    _directory: directory,
+                }),
+            });
+        }
+        // Replaced while this process waited for it: lock the file now there.
+        if start.elapsed() >= timeout {
+            return Err(LockTimeout {
+                path,
+                waited: timeout,
+            }
+            .into());
+        }
+        std::thread::sleep(MAX_POLL);
+    }
+}
+
+/// Locks the `.handoff/` directory itself (see the module documentation).
+/// `None` where it cannot be opened or locked, as on a network file system
+/// that emulates `flock` with locks needing write access: the lock file is
+/// then the only lock. Waiting is bounded and reported as for the lock file at
+/// `path`.
+#[cfg(unix)]
+fn lock_directory(
+    handoff_dir: &Path,
+    path: &Path,
+    start: Instant,
+    timeout: Duration,
+    abandoned: &dyn Fn() -> bool,
+) -> Result<Option<File>> {
+    let Ok(directory) = File::open(handoff_dir) else {
+        return Ok(None);
     };
-    wait_for_lock(&file, &path, timeout().min(max_wait))?;
-    HELD.with(|held| held.borrow_mut().insert(handoff_dir.to_path_buf()));
-    Ok(DocsLock {
-        held: Some((handoff_dir.to_path_buf(), file)),
-    })
+    match wait_for_lock(&directory, path, start, timeout, abandoned) {
+        Ok(()) => Ok(Some(directory)),
+        // An I/O error is the file system refusing this kind of lock; a
+        // timeout or a caller that gave up is not, and ends the acquisition.
+        Err(e) if e.downcast_ref::<std::io::Error>().is_some() => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// A directory cannot be opened through `std` here.
+#[cfg(not(unix))]
+fn lock_directory(
+    _handoff_dir: &Path,
+    _path: &Path,
+    _start: Instant,
+    _timeout: Duration,
+    _abandoned: &dyn Fn() -> bool,
+) -> Result<Option<File>> {
+    Ok(None)
 }
 
 /// `None` when the file neither exists nor can be created on a read-only
@@ -173,15 +291,28 @@ fn timeout() -> Duration {
     }
 }
 
-/// `flock` has no timed wait, so this polls with a doubling pause.
-fn wait_for_lock(file: &File, path: &Path, timeout: Duration) -> Result<()> {
-    let start = Instant::now();
+/// `flock` has no timed wait, so this polls with a doubling pause, until
+/// `timeout` has passed since `start`.
+fn wait_for_lock(
+    file: &File,
+    path: &Path,
+    start: Instant,
+    timeout: Duration,
+    abandoned: &dyn Fn() -> bool,
+) -> Result<()> {
     let mut pause = Duration::from_millis(1);
     loop {
         match fs2::FileExt::try_lock_exclusive(file) {
             Ok(()) => return Ok(()),
             Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {}
             Err(e) => return Err(e).with_context(|| format!("Failed to lock {}", path.display())),
+        }
+        if abandoned() {
+            anyhow::bail!(
+                "stopped waiting for the documents lock {}: stdin was closed before the lock \
+                 was free",
+                path.display()
+            );
         }
         if start.elapsed() >= timeout {
             return Err(LockTimeout {
@@ -192,5 +323,36 @@ fn wait_for_lock(file: &File, path: &Path, timeout: Duration) -> Result<()> {
         }
         std::thread::sleep(pause);
         pause = (pause * 2).min(MAX_POLL);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// [`lock_directory`] goes on without the directory lock only for an I/O
+    /// error from `flock`; a busy lock has to stay an error.
+    #[test]
+    fn a_refused_lock_is_told_apart_from_a_busy_one() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        /// Linux: a handle that only names the file, which `flock` rejects.
+        const O_PATH: i32 = 0o10_000_000;
+        let tmp = tempfile::tempdir().unwrap();
+        let wait = |file: &File| {
+            wait_for_lock(file, tmp.path(), Instant::now(), Duration::ZERO, &|| false).unwrap_err()
+        };
+        let refused = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_PATH)
+            .open(tmp.path())
+            .unwrap();
+        assert!(wait(&refused).downcast_ref::<std::io::Error>().is_some());
+
+        let holder = File::open(tmp.path()).unwrap();
+        fs2::FileExt::lock_exclusive(&holder).unwrap();
+        let busy = wait(&File::open(tmp.path()).unwrap());
+        assert!(busy.downcast_ref::<std::io::Error>().is_none(), "{busy:#}");
+        assert!(busy.downcast_ref::<LockTimeout>().is_some(), "{busy:#}");
     }
 }

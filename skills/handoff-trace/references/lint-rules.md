@@ -152,7 +152,8 @@ accepts these ids too.
 - **`fail_on`** (`"error"` by default, or `"warning"`): `exit_code` is `1`
   when any finding is at or above this severity, otherwise `0`. `info`
   findings never fail a run. A `dev_stage_drift` run that could not read a
-  task is `2` whatever it found (§5).
+  task, or could not judge a requirement because of an unreadable document, is
+  `2` whatever it found (§5).
 - **`rules`**: run only these rule or policy ids. An unknown id, an empty
   array, or a value that is not an array is a usage error.
 - **`limit`**: truncates `findings`. `counts` and `exit_code` still reflect
@@ -193,8 +194,8 @@ accepts these ids too.
   - parser messages from the in-memory resync
   - the truncation notice
 
-  They never affect `exit_code` (which is `2` when a task could not be read,
-  and a warning says so), but they often explain an empty or surprising result.
+  They never affect `exit_code` (which is `2` when the drift check is
+  incomplete, see §5, and a warning says so), but they often explain an empty or surprising result.
   Read them first.
 
 ## 5. CLI exit codes
@@ -205,7 +206,7 @@ accepts these ids too.
 |---|---|
 | `0` | no finding at or above `fail_on` |
 | `1` | at least one finding at or above `fail_on` |
-| `2` | no verdict. A `rules: ["dev_stage_drift"]` run that could not read a task (the findings it could make are still listed). Or a usage or config error: an unknown rule id in `--rules`, an invalid `--fail-on`/`--format`, an unparseable `config.toml`, a `[trace.lint.rules]` entry with an unknown id or value, a `[[trace.lint.require]]` entry with a missing `id` or a missing/unknown `need`/`severity`, or any other failure |
+| `2` | no verdict. A `rules: ["dev_stage_drift"]` run that could not read a task, or any run of that rule that left a requirement unchecked because a task links it in an unreadable document (the findings it could make are still listed). Or a usage or config error: an unknown rule id in `--rules`, an invalid `--fail-on`/`--format`, an unparseable `config.toml`, a `[trace.lint.rules]` entry with an unknown id or value, a `[[trace.lint.require]]` entry with a missing `id` or a missing/unknown `need`/`severity`, or any other failure |
 
 `handoff-mcp trace tree` also exits 2 on bad arguments; other subcommands use 0/1. The `2` exists so CI can tell
 "policy violated" apart from "lint could not run".

@@ -1309,6 +1309,7 @@ pub fn handle_doc_import(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
                     report.unresolved.join(", ")
                 ));
             }
+            warnings.extend(report.failure_warnings());
         }
     }
 

@@ -297,6 +297,18 @@ pub(crate) fn clear_completion_on_reopen(data: &mut TaskData, new_status: &str) 
     }
 }
 
+/// Keeps `completed_at` in step with a status change from `from` to `to`:
+/// cleared when the task is reopened, set to `now` when it becomes done.
+pub(crate) fn record_completion(data: &mut TaskData, from: &str, to: &str, now: &str) {
+    if from == to {
+        return;
+    }
+    clear_completion_on_reopen(data, to);
+    if to == "done" {
+        data.completed_at = Some(now.to_string());
+    }
+}
+
 /// Upper bound (bytes) for the slug part of a task directory name
 /// (`{task_id}-{slug}`). Keeps the whole name under the 255-byte filesystem
 /// limit even for 4-byte characters and long hierarchical IDs.
@@ -624,7 +636,12 @@ fn walk_task_links(task_dir: &Path, found: &mut Vec<(PathBuf, VisitedTask)>) {
             // The listing is already at hand: no second `read_dir`.
             Ok(child_dirs.into_iter().map(|entry| entry.path()).collect())
         }
-        Ok(None) => subdirectories(task_dir),
+        Ok(None) => {
+            if let Some(reason) = unknown_status_task_file(task_dir) {
+                found.push((task_dir.to_path_buf(), Err(reason)));
+            }
+            subdirectories(task_dir)
+        }
         Err(e) => {
             found.push((task_dir.to_path_buf(), Err(e)));
             // A directory that cannot be listed either is already reported.
@@ -639,6 +656,48 @@ fn walk_task_links(task_dir: &Path, found: &mut Vec<(PathBuf, VisitedTask)>) {
         }
         Err(e) => found.push((task_dir.to_path_buf(), Err(e))),
     }
+}
+
+/// [`find_task_file`] for a lookup by id or of a child: a directory holding
+/// only a task file of an unknown status is an error there, not a directory
+/// without a task.
+fn find_task_file_or_unknown(task_dir: &Path) -> Result<Option<(PathBuf, String)>> {
+    match find_task_file(task_dir)? {
+        Some(found) => Ok(Some(found)),
+        None => unknown_status_task_file(task_dir).map_or(Ok(None), Err),
+    }
+}
+
+/// [`read_task`] for a lookup by id (see [`find_task_file_or_unknown`]).
+fn read_task_or_unknown(task_dir: &Path) -> Result<Option<(TaskData, String)>> {
+    let read = read_task(task_dir)?;
+    if read.is_none() {
+        find_task_file_or_unknown(task_dir)?;
+    }
+    Ok(read)
+}
+
+/// For a directory with no task file of a known status: the error naming a
+/// `_task.<status>.json` whose status is not one of them. Such a task is there
+/// but cannot be read, which is not the same as no task.
+fn unknown_status_task_file(task_dir: &Path) -> Option<anyhow::Error> {
+    // The listing succeeded a moment ago; a directory gone since holds no task.
+    std::fs::read_dir(task_dir)
+        .ok()?
+        .filter_map(|entry| entry.ok())
+        .find(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.strip_prefix("_task.")
+                .and_then(|rest| rest.strip_suffix(".json"))
+                .is_some_and(|status| !is_valid_status(status))
+        })
+        .map(|entry| {
+            anyhow::anyhow!(
+                "Failed to read task: {}: unknown status in the file name",
+                entry.path().display()
+            )
+        })
 }
 
 /// Minimal per-task fields needed to build the task index / summary / lease
@@ -1204,19 +1263,24 @@ pub fn claim_task(
 }
 
 /// Release a previously-claimed task, clearing its lock and reverting its
-/// status to `revert_status` (spec 6.3). Fails (best-effort ownership check)
-/// if the task's current lock is held by a different `agent_id` — the lock
-/// is left untouched in that case.
+/// status to `revert_status` (spec 6.3). Fails, changing nothing, when nobody
+/// holds the task, or (best-effort ownership check) when its lock is held by a
+/// different `agent_id`.
 ///
 /// `handoff_dir` is the project's `.handoff/` directory, used only to append
 /// a `task.released` event to `events.jsonl` on success.
 ///
 /// Returns the task as written and whether its status changed.
-pub fn release_task(
+///
+/// `check` lets the caller refuse a status change: it is given the task and its
+/// current status under the task lock, after the ownership check and before
+/// anything is written, and its error fails the release.
+pub fn release_task_checked(
     task_dir: &Path,
     agent_id: &str,
     revert_status: &str,
     handoff_dir: &Path,
+    check: impl FnOnce(&TaskData, &str) -> Result<()>,
 ) -> Result<(TaskData, bool)> {
     let lock_file = open_lock_file(task_dir)?;
     lock_file
@@ -1227,43 +1291,52 @@ pub fn release_task(
         let (mut data, status) = read_task(task_dir)?
             .ok_or_else(|| anyhow::anyhow!("Task not found in {}", task_dir.display()))?;
 
-        if let Some(ref lock) = data.lock {
-            // An unresolved caller identity (the `UNKNOWN_IDENTITY` sentinel,
-            // used when this process never called `handoff_load_context`)
-            // must never be trusted as a real, comparably-equal owner: two
-            // distinct unregistered callers both collapse to this same
-            // literal string, so a plain `==` would let one silently release
-            // a lock actually held by the other (or by itself under a
-            // different, real identity). Reject unconditionally rather than
-            // comparing.
-            if agent_id == UNKNOWN_IDENTITY {
-                anyhow::bail!(
-                    "Task {} is claimed by agent {}. Cannot release with an unresolved \
-                     caller identity ({UNKNOWN_IDENTITY}) — call handoff_load_context first \
-                     so this process carries a real agent_id.",
-                    data.id,
-                    lock.agent_id,
-                );
-            }
-            if lock.agent_id != agent_id {
-                anyhow::bail!(
-                    "Task {} is claimed by agent {}, not {}. Cannot release.",
-                    data.id,
-                    lock.agent_id,
-                    agent_id
-                );
-            }
+        let Some(ref lock) = data.lock else {
+            anyhow::bail!(
+                "Task {} is not locked (no active claim to release).",
+                data.id
+            );
+        };
+        // An unresolved caller identity (the `UNKNOWN_IDENTITY` sentinel,
+        // used when this process never called `handoff_load_context`)
+        // must never be trusted as a real, comparably-equal owner: two
+        // distinct unregistered callers both collapse to this same
+        // literal string, so a plain `==` would let one silently release
+        // a lock actually held by the other (or by itself under a
+        // different, real identity). Reject unconditionally rather than
+        // comparing.
+        if agent_id == UNKNOWN_IDENTITY {
+            anyhow::bail!(
+                "Task {} is claimed by agent {}. Cannot release with an unresolved \
+                 caller identity ({UNKNOWN_IDENTITY}) — call handoff_load_context first \
+                 so this process carries a real agent_id.",
+                data.id,
+                lock.agent_id,
+            );
         }
-
-        data.lock = None;
-        data.updated_at = Some(Utc::now().to_rfc3339());
+        if lock.agent_id != agent_id {
+            anyhow::bail!(
+                "Task {} is claimed by agent {}, not {}. Cannot release.",
+                data.id,
+                lock.agent_id,
+                agent_id
+            );
+        }
 
         let status_changed = revert_status != status;
         if status_changed {
             if !is_valid_status(revert_status) {
                 anyhow::bail!("Invalid status: {revert_status}");
             }
-            clear_completion_on_reopen(&mut data, revert_status);
+            check(&data, &status)?;
+        }
+
+        data.lock = None;
+        let now = Utc::now().to_rfc3339();
+        data.updated_at = Some(now.clone());
+
+        if status_changed {
+            record_completion(&mut data, &status, revert_status, &now);
             change_status(task_dir, revert_status)?;
         }
         write_task(task_dir, revert_status, &data)?;
@@ -1750,7 +1823,7 @@ fn find_task_dir_by_prefix(tasks_dir: &Path, task_id: &str) -> Result<Option<Pat
         };
 
         if is_last {
-            return Ok(match read_task(&dir)? {
+            return Ok(match read_task_or_unknown(&dir)? {
                 Some((data, _)) if data.id == task_id => Some(dir),
                 _ => None,
             });
@@ -1810,7 +1883,7 @@ fn search_task_dir(
     };
     // Verify candidates by reading the JSON id field.
     for candidate in &candidates {
-        match read_task(candidate) {
+        match read_task_or_unknown(candidate) {
             Ok(Some((data, _))) if data.id == task_id => return Some(candidate.clone()),
             Ok(_) => {}
             Err(e) => {
@@ -2626,7 +2699,9 @@ pub fn task_has_children(task_dir: &Path) -> Result<bool> {
         if name.starts_with('_') || name.starts_with('.') {
             continue;
         }
-        if find_task_file(&entry.path())?.is_some() {
+        // A child of unknown status is still a child.
+        let child = entry.path();
+        if find_task_file(&child)?.is_some() || unknown_status_task_file(&child).is_some() {
             return Ok(true);
         }
     }
@@ -2711,7 +2786,9 @@ fn check_children_terminal(task_dir: &Path, parent_id: &str) -> Result<()> {
         if name.starts_with('_') || name.starts_with('.') {
             continue;
         }
-        if let Some((_, status)) = find_task_file(&entry.path())? {
+        let child = find_task_file_or_unknown(&entry.path())
+            .map_err(|e| anyhow::anyhow!("Cannot mark task {parent_id} as done/skipped: {e}"))?;
+        if let Some((_, status)) = child {
             if !is_terminal_status(&status) {
                 anyhow::bail!(
                     "Cannot mark task {parent_id} as done/skipped: child task in directory '{}' has status '{status}'",
@@ -2734,6 +2811,31 @@ pub struct SyncReport {
     /// ids from either list combined.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unresolved: Vec<String>,
+    /// (task id, reason) of tasks that could not be read or written; the others
+    /// were still synchronized.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<(String, String)>,
+}
+
+impl SyncReport {
+    /// One warning per task in [`SyncReport::failed`].
+    pub fn failure_warnings(&self) -> impl Iterator<Item = String> + '_ {
+        self.failed.iter().map(|(task_id, reason)| {
+            format!("could not update the document link of task {task_id}: {reason}")
+        })
+    }
+}
+
+/// Fails unless the task `task_id`, when it exists, can be read and its file
+/// replaced. A call that writes several files asks this for each task before
+/// the first write.
+pub fn check_task_writable(tasks_dir: &Path, task_id: &str) -> Result<()> {
+    let Some(task_dir) = find_task_dir_by_id(tasks_dir, task_id)? else {
+        return Ok(());
+    };
+    read_task(&task_dir)?;
+    open_lock_file(&task_dir)?;
+    crate::storage::check_dir_writable(&task_dir)
 }
 
 /// Synchronize the task side of a task<->document bidirectional link
@@ -2761,14 +2863,9 @@ pub fn sync_doc_task_links(
     link_task_ids: &[String],
     unlink_task_ids: &[String],
 ) -> Result<SyncReport> {
-    let mut unresolved = Vec::new();
-
+    let mut report = SyncReport::default();
     for task_id in link_task_ids {
-        let Some(task_dir) = find_task_dir_by_id(tasks_dir, task_id)? else {
-            unresolved.push(task_id.clone());
-            continue;
-        };
-        read_modify_write_task(&task_dir, |data, status| {
+        sync_one_doc_link(tasks_dir, task_id, &mut report, |data| {
             let already_linked = data
                 .task_links
                 .iter()
@@ -2782,27 +2879,44 @@ pub fn sync_doc_task_links(
                 });
                 data.updated_at = Some(Utc::now().to_rfc3339());
             }
-            Ok(status.to_string())
-        })?;
+        });
     }
-
     for task_id in unlink_task_ids {
-        let Some(task_dir) = find_task_dir_by_id(tasks_dir, task_id)? else {
-            unresolved.push(task_id.clone());
-            continue;
-        };
-        read_modify_write_task(&task_dir, |data, status| {
+        sync_one_doc_link(tasks_dir, task_id, &mut report, |data| {
             let before = data.task_links.len();
             data.task_links
                 .retain(|l| !(l.target == doc_id && l.link_type == "doc"));
             if data.task_links.len() != before {
                 data.updated_at = Some(Utc::now().to_rfc3339());
             }
+        });
+    }
+    Ok(report)
+}
+
+/// Applies `change` to one task for [`sync_doc_task_links`], recording in
+/// `report` a task that does not exist or could not be changed.
+fn sync_one_doc_link(
+    tasks_dir: &Path,
+    task_id: &str,
+    report: &mut SyncReport,
+    change: impl Fn(&mut TaskData),
+) {
+    let synced = find_task_dir_by_id(tasks_dir, task_id).and_then(|task_dir| {
+        let Some(task_dir) = task_dir else {
+            return Ok(false);
+        };
+        read_modify_write_task(&task_dir, |data, status| {
+            change(data);
             Ok(status.to_string())
         })?;
+        Ok(true)
+    });
+    match synced {
+        Ok(true) => {}
+        Ok(false) => report.unresolved.push(task_id.to_string()),
+        Err(e) => report.failed.push((task_id.to_string(), format!("{e:#}"))),
     }
-
-    Ok(SyncReport { unresolved })
 }
 
 #[cfg(test)]

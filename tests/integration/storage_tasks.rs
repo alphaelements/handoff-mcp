@@ -1205,6 +1205,22 @@ fn validate_priority_invalid_is_err() {
 
 // ---- TaskLock / claim_task / release_task (t240.6) ----
 
+/// `release_task_checked` with no guard on the status change.
+fn release_task(
+    task_dir: &std::path::Path,
+    agent_id: &str,
+    revert_status: &str,
+    handoff_dir: &std::path::Path,
+) -> anyhow::Result<(TaskData, bool)> {
+    release_task_checked(
+        task_dir,
+        agent_id,
+        revert_status,
+        handoff_dir,
+        |_, _| Ok(()),
+    )
+}
+
 #[test]
 fn task_lock_serde_round_trip() {
     let lock = TaskLock {

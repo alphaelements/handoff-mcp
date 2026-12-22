@@ -118,10 +118,16 @@ fn an_unusable_timeout_leaves_the_20_second_default_for_doc_lock() {
     let mut command = sandbox.command();
     command
         .args(["doc", "lock", "--hold"])
-        .env(TIMEOUT_VAR, "5s");
+        .env(TIMEOUT_VAR, "5s")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
-    let output = piped(command, "");
-    drop(holder);
+    // Open until the command ends: closing it would end the wait.
+    let mut child = command.spawn().expect("failed to start handoff-mcp");
+    let stdin = child.stdin.take();
+    let output = child.wait_with_output().unwrap();
+    drop((stdin, holder));
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
