@@ -103,8 +103,9 @@ pub struct DocSet {
     docs: Vec<DocMetadata>,
     index_by_id: HashMap<String, usize>,
     dirty: HashSet<String>,
-    /// Optimistic-lock fingerprints (P-M7), keyed by `id`, captured at
-    /// `load()` and refreshed after each successful `flush()` write.
+    /// Optimistic-lock fingerprints (P-M7), keyed by `slug` (the file: two
+    /// files may carry the same `id`), captured at `load()` and refreshed after
+    /// each successful `flush()` write.
     snapshot: HashMap<String, Fingerprint>,
     /// Documents whose frontmatter failed to parse during `load()` (FR-804,
     /// E11, wiki/260-vmodel-m2-design.md §4.12) — reported via
@@ -112,6 +113,8 @@ pub struct DocSet {
     /// snapshot, same policy [`super::read_all_docs_with_unreadable`]
     /// applies at the plain-function level.
     unreadable: Vec<UnreadableDoc>,
+    /// The slugs listed at `load()`, to notice documents added or removed.
+    slugs: Vec<String>,
 }
 
 /// Converts the pre-read stamp [`read_doc_with_stamp`] captured for one
@@ -154,12 +157,13 @@ impl DocSet {
         let mut docs = Vec::new();
         let mut snapshot = HashMap::new();
         let mut unreadable = Vec::new();
-        for slug in list_doc_slugs(handoff_dir)? {
+        let slugs = list_doc_slugs(handoff_dir)?;
+        for slug in slugs.iter().cloned() {
             #[cfg(test)]
             test_hooks::run_load_hook(&slug);
             match read_doc_with_stamp(handoff_dir, &slug, legacy) {
                 Ok(Some((doc, stamp))) => {
-                    snapshot.insert(doc.id.clone(), stamp_from_cache(stamp));
+                    snapshot.insert(doc.slug.clone(), stamp_from_cache(stamp));
                     docs.push(doc);
                 }
                 Ok(None) => {}
@@ -183,7 +187,25 @@ impl DocSet {
             dirty: HashSet::new(),
             snapshot,
             unreadable,
+            slugs,
         })
+    }
+
+    /// Whether the files on disk are still the ones this set was loaded from
+    /// (or last flushed), including the documents it did not change. A value
+    /// recomputed from a set that is no longer current may be stale even when
+    /// it leaves nothing to write.
+    pub fn is_current(&self) -> Result<bool> {
+        if list_doc_slugs(&self.handoff_dir)? != self.slugs {
+            return Ok(false);
+        }
+        for doc in &self.docs {
+            let current = stat_fingerprint(&doc_body_path(&self.handoff_dir, &doc.slug))?;
+            if self.snapshot.get(&doc.slug) != Some(&current) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Documents whose frontmatter failed to parse when this `DocSet` was
@@ -253,7 +275,7 @@ impl DocSet {
                 continue;
             };
             let current = stat_fingerprint(&doc_body_path(&self.handoff_dir, &self.docs[i].slug))?;
-            if self.snapshot.get(id) != Some(&current) {
+            if self.snapshot.get(&self.docs[i].slug) != Some(&current) {
                 conflicts.push(id.clone());
             }
         }
@@ -269,7 +291,7 @@ impl DocSet {
             if let Some(&i) = self.index_by_id.get(&id) {
                 write_doc(&self.handoff_dir, &self.docs[i])?;
                 let fp = stat_fingerprint(&doc_body_path(&self.handoff_dir, &self.docs[i].slug))?;
-                self.snapshot.insert(id, fp);
+                self.snapshot.insert(self.docs[i].slug.clone(), fp);
             }
         }
         Ok(())
@@ -282,7 +304,7 @@ impl DocSet {
 /// racing one other concurrent writer, not an unbounded spin under sustained
 /// contention (P-M7, NFR-007: bounded, fails loudly rather than looping
 /// forever or silently dropping a change).
-const DOC_SET_MAX_RETRIES: u32 = 3;
+pub(crate) const DOC_SET_MAX_RETRIES: u32 = 3;
 
 /// Loads a fresh [`DocSet`], runs `mutate` against it, and flushes — retrying
 /// the *entire* load/mutate/flush cycle from a freshly reloaded `DocSet` up
@@ -304,6 +326,7 @@ pub fn load_mutate_flush_with_retry<F, T>(handoff_dir: &Path, mut mutate: F) -> 
 where
     F: FnMut(&mut DocSet) -> Result<T>,
 {
+    let _lock = super::lock_documents(handoff_dir)?;
     let mut attempt = 0u32;
     loop {
         let mut doc_set = DocSet::load(handoff_dir)?;
@@ -483,6 +506,40 @@ mod tests {
         assert_eq!(set.unreadable().len(), 1);
         assert_eq!(set.unreadable()[0].slug, "bad");
         assert!(set.unreadable()[0].line.is_some());
+    }
+
+    #[test]
+    fn is_current_until_a_document_is_written_or_added_by_someone_else() {
+        let tmp = TempDir::new().unwrap();
+        let h = handoff(&tmp);
+        storage_write_doc(&h, &sample_doc("doc-1", "one")).unwrap();
+
+        let mut set = DocSet::load(&h).unwrap();
+        assert!(set.is_current().unwrap());
+        set.get_mut("doc-1").unwrap().tags.push("mine".to_string());
+        set.mark_dirty("doc-1");
+        set.flush().unwrap();
+        assert!(set.is_current().unwrap(), "its own flush keeps it current");
+
+        storage_write_doc(&h, &sample_doc("doc-1", "one")).unwrap();
+        assert!(!set.is_current().unwrap(), "a changed document");
+
+        let set = DocSet::load(&h).unwrap();
+        storage_write_doc(&h, &sample_doc("doc-2", "two")).unwrap();
+        assert!(!set.is_current().unwrap(), "an added document");
+    }
+
+    #[test]
+    fn two_files_sharing_a_document_id_are_still_current_after_load() {
+        let tmp = TempDir::new().unwrap();
+        let h = handoff(&tmp);
+        storage_write_doc(&h, &sample_doc("doc-1", "one")).unwrap();
+        let mut copy = sample_doc("doc-1", "one-copy");
+        copy.tags
+            .push("so the two files differ in size".to_string());
+        storage_write_doc(&h, &copy).unwrap();
+
+        assert!(DocSet::load(&h).unwrap().is_current().unwrap());
     }
 
     #[test]

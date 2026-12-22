@@ -562,8 +562,11 @@ fn apply_requirement_updates_and_propagate(
                     .is_some_and(|id| diff.to_remove.contains(id))
             })
             .collect();
-    let retained_requirement_stable_ids =
-        crate::mcp::handlers::docs::status_dependent_requirement_ids(&retained);
+    let retained_requirement_stable_ids: Vec<String> =
+        crate::mcp::handlers::docs::status_dependent_requirement_links(&retained)
+            .into_iter()
+            .filter_map(|l| l.label)
+            .collect();
 
     let warnings = crate::mcp::handlers::docs::apply_requirement_diff_and_propagate(
         handoff_dir,
@@ -1038,6 +1041,14 @@ fn handle_update(
 ) -> Result<String> {
     let task_dir = find_task_dir_by_id(tasks_dir, task_id)?
         .ok_or_else(|| anyhow::anyhow!("{}", suggest_task_id(tasks_dir, task_id)))?;
+
+    // A link change writes documents while the task lock is held, and the
+    // document lock is always taken first (`storage::docs::lock`). A
+    // status-only update takes it later, after the task lock is released.
+    let _docs_lock = task_val
+        .get("requirement_ids")
+        .map(|_| crate::storage::docs::lock_documents(handoff_dir))
+        .transpose()?;
 
     let lock_file = crate::storage::tasks::open_lock_file(&task_dir)?;
     lock_file
@@ -1971,8 +1982,18 @@ fn propagate_and_check_done_guard(
     warn_on_blockers: bool,
     msg: &mut String,
 ) -> Result<()> {
-    let mut affected = crate::mcp::handlers::docs::status_dependent_requirement_ids(task_links);
-    affected.extend_from_slice(also_recompute);
+    let mut affected = crate::mcp::handlers::docs::status_dependent_requirement_links(task_links);
+    affected.extend(
+        task_links
+            .iter()
+            .filter(|l| l.link_type == "requirement")
+            .filter(|l| {
+                l.label
+                    .as_ref()
+                    .is_some_and(|id| also_recompute.contains(id))
+            })
+            .cloned(),
+    );
     let propagation = crate::mcp::handlers::docs::recompute_requirement_dev_stages(
         handoff_dir,
         preloaded,

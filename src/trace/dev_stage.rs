@@ -8,7 +8,9 @@
 //! `not_started`, anything else gives `in_progress`. With no counting task
 //! the recorded value stands.
 
-use crate::storage::docs::SubItem;
+use std::collections::{BTreeSet, HashMap};
+
+use crate::storage::docs::{DocMetadata, SubItem};
 use crate::storage::tasks::TaskLink;
 
 /// What the derivation needs to know about one task.
@@ -18,15 +20,69 @@ pub(crate) struct LinkedTask {
     pub(crate) task_links: Vec<TaskLink>,
 }
 
+/// Which documents define each requirement stable_id. It decides how a
+/// `TaskLink` is matched, identically for propagation, lint and repair: a
+/// stable_id defined once is matched by id whatever the link targets (a moved
+/// item keeps working); one defined in several documents is matched only in the
+/// document the link targets, and a link targeting none of them is left alone.
+#[derive(Debug, Default)]
+pub(crate) struct RequirementOwners(HashMap<String, BTreeSet<String>>);
+
+impl RequirementOwners {
+    pub(crate) fn from_docs(docs: &[DocMetadata]) -> Self {
+        let mut owners: HashMap<String, BTreeSet<String>> = HashMap::new();
+        for doc in docs {
+            let subs = doc
+                .verification
+                .iter()
+                .flat_map(|v| &v.items)
+                .flat_map(|i| &i.sub_items);
+            for stable_id in subs.filter_map(|s| s.stable_id.as_ref()) {
+                owners
+                    .entry(stable_id.clone())
+                    .or_default()
+                    .insert(doc.id.clone());
+            }
+        }
+        Self(owners)
+    }
+
+    /// The document a link must target to count for `stable_id`'s item in
+    /// `doc_id`; `None` when any target counts.
+    pub(crate) fn scope<'a>(&self, stable_id: &str, doc_id: &'a str) -> Option<&'a str> {
+        self.duplicates(stable_id).map(|_| doc_id)
+    }
+
+    /// The documents defining `stable_id`, when there are several.
+    pub(crate) fn duplicates(&self, stable_id: &str) -> Option<&BTreeSet<String>> {
+        self.0.get(stable_id).filter(|docs| docs.len() > 1)
+    }
+
+    /// Whether a link to `stable_id` targeting `target` counts for no item.
+    pub(crate) fn is_orphan_target(&self, stable_id: &str, target: &str) -> bool {
+        self.duplicates(stable_id)
+            .is_some_and(|docs| !docs.contains(target))
+    }
+}
+
+/// Whether `link` is a requirement link to `stable_id` within `scope`
+/// ([`RequirementOwners::scope`]).
+pub(crate) fn link_counts(link: &TaskLink, stable_id: &str, scope: Option<&str>) -> bool {
+    link.link_type == "requirement"
+        && link.label.as_deref() == Some(stable_id)
+        && scope.is_none_or(|doc_id| link.target == doc_id)
+}
+
 /// The `dev_stage` that `tasks` imply for `stable_id`, or `None` when none of
 /// them counts.
 pub(crate) fn derive_dev_stage<'a>(
     stable_id: &str,
+    scope: Option<&str>,
     tasks: impl IntoIterator<Item = &'a LinkedTask>,
 ) -> Option<&'static str> {
     let mut stages = tasks
         .into_iter()
-        .filter(|task| implements(task, stable_id))
+        .filter(|task| implements(task, stable_id, scope))
         .filter_map(|task| stage_of_status(&task.status));
     let first = stages.next()?;
     Some(stages.fold(
@@ -47,6 +103,7 @@ pub(crate) fn derive_dev_stage<'a>(
 /// one already at the derived value.
 pub(crate) fn dev_stage_change<'a>(
     sub: &SubItem,
+    scope: Option<&str>,
     tasks: impl IntoIterator<Item = &'a LinkedTask>,
 ) -> Option<&'static str> {
     if sub.category == "check" {
@@ -56,7 +113,7 @@ pub(crate) fn dev_stage_change<'a>(
     if matches!(current, "tested" | "verified") {
         return None;
     }
-    derive_dev_stage(sub.stable_id.as_deref()?, tasks).filter(|derived| *derived != current)
+    derive_dev_stage(sub.stable_id.as_deref()?, scope, tasks).filter(|derived| *derived != current)
 }
 
 /// The stage `sub` records; an unset value means `not_started`.
@@ -68,10 +125,9 @@ const NOT_STARTED: &str = "not_started";
 const IN_PROGRESS: &str = "in_progress";
 pub(crate) const IMPLEMENTED: &str = "implemented";
 
-fn implements(task: &LinkedTask, stable_id: &str) -> bool {
+fn implements(task: &LinkedTask, stable_id: &str, scope: Option<&str>) -> bool {
     task.task_links.iter().any(|link| {
-        link.link_type == "requirement"
-            && link.label.as_deref() == Some(stable_id)
+        link_counts(link, stable_id, scope)
             && matches!(link.role.as_deref(), None | Some("implements"))
     })
 }
@@ -119,7 +175,7 @@ mod tests {
     }
 
     fn derive(tasks: &[LinkedTask]) -> Option<&'static str> {
-        derive_dev_stage(REQ, tasks)
+        derive_dev_stage(REQ, None, tasks)
     }
 
     #[test]
@@ -156,7 +212,7 @@ mod tests {
         let tasks = [task("todo", None), task("blocked", None)];
         assert_eq!(derive(&tasks), Some("not_started"));
         assert_eq!(
-            dev_stage_change(&sub(Some("implemented")), &tasks),
+            dev_stage_change(&sub(Some("implemented")), None, &tasks),
             Some("not_started")
         );
     }
@@ -185,8 +241,11 @@ mod tests {
         let mut both = task("done", Some("executes"));
         both.task_links
             .extend(task_linking("done", "REQ-2", Some("implements")).task_links);
-        assert_eq!(derive_dev_stage("REQ-1", [&both]), None);
-        assert_eq!(derive_dev_stage("REQ-2", [&both]), Some("implemented"));
+        assert_eq!(derive_dev_stage("REQ-1", None, [&both]), None);
+        assert_eq!(
+            derive_dev_stage("REQ-2", None, [&both]),
+            Some("implemented")
+        );
     }
 
     #[test]
@@ -197,28 +256,31 @@ mod tests {
     #[test]
     fn no_counting_task_leaves_the_value_alone() {
         assert_eq!(derive(&[]), None);
-        assert_eq!(dev_stage_change(&sub(Some("implemented")), []), None);
+        assert_eq!(dev_stage_change(&sub(Some("implemented")), None, []), None);
     }
 
     #[test]
     fn manual_stages_are_never_changed() {
         let tasks = [task("todo", None)];
-        assert_eq!(dev_stage_change(&sub(Some("tested")), &tasks), None);
-        assert_eq!(dev_stage_change(&sub(Some("verified")), &tasks), None);
+        assert_eq!(dev_stage_change(&sub(Some("tested")), None, &tasks), None);
+        assert_eq!(dev_stage_change(&sub(Some("verified")), None, &tasks), None);
     }
 
     #[test]
     fn verification_items_are_never_changed() {
         let mut check = sub(Some("not_started"));
         check.category = "check".to_string();
-        assert_eq!(dev_stage_change(&check, &[task("done", None)]), None);
+        assert_eq!(dev_stage_change(&check, None, &[task("done", None)]), None);
     }
 
     #[test]
     fn an_unset_value_equals_not_started() {
-        assert_eq!(dev_stage_change(&sub(None), &[task("todo", None)]), None);
         assert_eq!(
-            dev_stage_change(&sub(None), &[task("done", None)]),
+            dev_stage_change(&sub(None), None, &[task("todo", None)]),
+            None
+        );
+        assert_eq!(
+            dev_stage_change(&sub(None), None, &[task("done", None)]),
             Some("implemented")
         );
     }

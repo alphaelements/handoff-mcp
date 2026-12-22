@@ -118,7 +118,7 @@ pub(crate) fn plan_update_needed(handoff_dir: &Path, links: &[TaskLink]) -> Resu
             .task_ids
             .iter()
             .filter_map(|id| tasks.get(id).and_then(Option::as_ref));
-        if derive_dev_stage(&item.stable_id, linked) != Some(IMPLEMENTED) {
+        if derive_dev_stage(&item.stable_id, None, linked) != Some(IMPLEMENTED) {
             continue;
         }
         needed.push(json!({

@@ -58,6 +58,7 @@ pub mod layer;
 pub mod layer_parse;
 pub mod layer_render;
 pub mod layer_sync;
+pub mod lock;
 pub mod model;
 pub mod pdf;
 pub mod reassemble;
@@ -72,6 +73,7 @@ use anyhow::{bail, Context, Result};
 #[cfg(test)]
 pub(crate) use docset::io_counts as doc_set_io_counts;
 pub use docset::{load_mutate_flush_with_retry, DocSet, DocSetConflict};
+pub use lock::{lock_documents, DocsLock};
 pub use model::{
     CodeRef, DocMetadata, DocRelation, DocSource, SectionIndex, SubItem, Verification,
     VerificationItem,

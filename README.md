@@ -893,8 +893,14 @@ The full rule table is in the `handoff-trace` skill (`references/lint-rules.md`)
 
 Status and link changes made through handoff-mcp keep `dev_stage` up to date.
 Task files edited by another tool, a requirement moved to another document, or
-a failed document write can leave it behind: `dev_stage_drift` reports that,
-and `handoff_doc_repair_task_ids` fixes it. Preview first with `dry_run: true`
+a failed document write can leave it behind, or leave a requirement's
+`task_ids` different from the tasks' links (as can a hand edit of a document):
+`dev_stage_drift` and `task_ids_drift` report that, and
+`handoff_doc_repair_task_ids` fixes it. A moved requirement can only be
+repaired if it was added to the new document before it was removed from the old
+one: removing it while no other document defines it deletes the tasks' links,
+and nothing can restore them (link the tasks again). When several documents
+define the same ID, each counts only the tasks whose link targets it. Preview first with `dry_run: true`
 (CLI: `handoff-mcp doc repair-task-ids --dry-run`), which returns the
 `dev_stage_changes` a real run would make and writes nothing.
 

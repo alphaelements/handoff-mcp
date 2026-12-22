@@ -187,7 +187,49 @@ pub fn handle_tool_call(ctx: &HandlerContext, name: &str, arguments: &Value) -> 
     tool_response(result)
 }
 
+/// Whether this call reads documents and writes them back, and so must hold the
+/// document lock for its whole duration (`storage::docs::lock`). Previews must
+/// not, as taking it creates the lock file. Tools that only recompute derived
+/// values, after writing tasks or while answering a read (`trace_report`,
+/// `trace_slice`), lock inside those passes instead.
+fn rewrites_documents(name: &str, arguments: &Value) -> bool {
+    let flag = |key: &str, default: bool| {
+        arguments
+            .get(key)
+            .and_then(Value::as_bool)
+            .unwrap_or(default)
+    };
+    let text = |key: &str| arguments.get(key).and_then(Value::as_str);
+    match name {
+        "handoff_doc_save"
+        | "handoff_doc_update_section"
+        | "handoff_doc_delete"
+        | "handoff_doc_import"
+        | "handoff_brainstorm_start"
+        | "handoff_brainstorm_turn"
+        | "handoff_brainstorm_finalize"
+        | "handoff_trace_record" => true,
+        "handoff_doc_verify" => text("action") != Some("suggest_refs"),
+        "handoff_doc_req_import"
+        | "handoff_doc_repair_task_ids"
+        | "handoff_trace_update"
+        | "handoff_trace_ingest" => !flag("dry_run", false),
+        "handoff_doc_repair_frontmatter" => !flag("dry_run", true),
+        "handoff_trace_suspect" => match text("action") {
+            Some("clear") => !flag("dry_run", false),
+            Some("baseline") => !flag("dry_run", true),
+            _ => false,
+        },
+        "handoff_trace_delta" => text("action") == Some("apply"),
+        "handoff_trace_scaffold" | "handoff_trace_tasks" => text("mode") == Some("apply"),
+        _ => false,
+    }
+}
+
 fn dispatch_tool(ctx: &HandlerContext, name: &str, arguments: &Value) -> Result<String> {
+    let _docs_lock = rewrites_documents(name, arguments)
+        .then(|| crate::storage::docs::lock_documents(&ctx.handoff_dir))
+        .transpose()?;
     match name {
         "handoff_init" => init::handle(ctx, arguments),
         "handoff_update_task" => update_task::handle(ctx, arguments),

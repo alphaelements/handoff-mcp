@@ -167,6 +167,42 @@ fn a_basic_spec_item_is_reported_until_its_verifier_has_a_result() {
 }
 
 #[test]
+fn a_basic_spec_item_with_a_done_task_and_a_passed_verifier_is_not_reported() {
+    let mut p = Project::new("");
+    p.task("done", "SPEC-001");
+    p.task("done", "ST-001");
+    p.record("ST-001", "pass");
+
+    assert_eq!(p.reported(), Vec::<String>::new());
+}
+
+/// An item nothing verifies is `uncovered`, not `not_run`: that is a coverage
+/// gap (`unverified`), outside this rule.
+#[test]
+fn an_uncovered_basic_spec_item_is_left_to_the_unverified_rule() {
+    let mut p = Project::new("");
+    p.server.ok(
+        "handoff_doc_save",
+        json!({ "slug": "uncovered", "title": "uncovered", "layer": "basic_spec",
+                "body": "# uncovered\n\n### SPEC-002 Uncovered\n\n- refines: FR-001\n\nBody.\n" }),
+    );
+    p.task("done", "SPEC-002");
+
+    assert_eq!(p.reported(), Vec::<String>::new());
+    let unverified = p
+        .server
+        .call("handoff_trace_lint", json!({ "rules": ["unverified"] }));
+    assert!(
+        unverified["findings"]
+            .as_array()
+            .expect("findings")
+            .iter()
+            .any(|f| f["item"] == "SPEC-002"),
+        "{unverified}"
+    );
+}
+
+#[test]
 fn the_rule_can_be_switched_off() {
     let mut p = Project::new("[trace.lint.rules]\ndone_not_run = \"off\"\n");
     p.task("done", "AT-001");

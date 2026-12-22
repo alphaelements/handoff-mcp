@@ -338,6 +338,21 @@ pub(super) fn resync_direct_edited_layer_docs(
     handoff: &Path,
     warnings: &mut Vec<String>,
 ) -> Result<()> {
+    // Most calls find nothing to sync, and then must not wait for the document
+    // lock. One that does starts over under it.
+    let mut probe_warnings = Vec::new();
+    if !resync_pass(handoff, &mut probe_warnings, false)? {
+        warnings.append(&mut probe_warnings);
+        return Ok(());
+    }
+    let _lock = crate::storage::docs::lock_documents(handoff)?;
+    resync_pass(handoff, warnings, true)?;
+    Ok(())
+}
+
+/// One load-sync pass of [`resync_direct_edited_layer_docs`]; returns whether
+/// any document needed syncing. Nothing is written unless `write`.
+fn resync_pass(handoff: &Path, warnings: &mut Vec<String>, write: bool) -> Result<bool> {
     let summary_inputs_before_load = compute_derived_inputs(handoff)?;
     let mut doc_set = DocSet::load(handoff)?;
     let layer_docs: Vec<(String, String)> = doc_set
@@ -347,7 +362,7 @@ pub(super) fn resync_direct_edited_layer_docs(
         .map(|d| (d.id.clone(), d.slug.clone()))
         .collect();
     if layer_docs.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
 
     let now = chrono::Utc::now().to_rfc3339();
@@ -421,7 +436,7 @@ pub(super) fn resync_direct_edited_layer_docs(
             }
         }
     }
-    if any_synced {
+    if any_synced && write {
         doc_set.flush()?;
         write_requirements_summary_with_inputs(
             handoff,
@@ -429,7 +444,7 @@ pub(super) fn resync_direct_edited_layer_docs(
             summary_inputs_before_load,
         )?;
     }
-    Ok(())
+    Ok(any_synced)
 }
 
 /// Loads everything `crate::trace::adapter::build_trace_input` needs from the

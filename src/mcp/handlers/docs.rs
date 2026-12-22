@@ -27,6 +27,7 @@ use crate::storage::config::{
 };
 use crate::storage::docs::code_hash;
 use crate::storage::docs::doc_type::infer_doc_type;
+use crate::storage::docs::docset::DOC_SET_MAX_RETRIES;
 use crate::storage::docs::filter::DocFilter;
 use crate::storage::docs::layer::LayerRegistry;
 use crate::storage::docs::layer_parse::{
@@ -44,16 +45,18 @@ use crate::storage::docs::split::{
     compose_doc_hash, compute_sections, compute_sections_after_splice, split,
 };
 use crate::storage::docs::{
-    delete_doc, delete_doc_body, docs_dir, ensure_docs_dir, find_doc_by_id, read_all_docs,
-    read_all_docs_with_unreadable, read_doc, read_doc_body, read_doc_hashed,
+    delete_doc, delete_doc_body, docs_dir, ensure_docs_dir, find_doc_by_id, lock_documents,
+    read_all_docs, read_all_docs_with_unreadable, read_doc, read_doc_body, read_doc_hashed,
     read_doc_with_body_hashed, validate_slug, write_doc, write_doc_body, write_doc_with_body,
-    CodeRef, DocMetadata, DocRelation, DocSet, SubItem, UnreadableDoc, Verification,
-    VerificationItem,
+    CodeRef, DocMetadata, DocRelation, DocSet, DocSetConflict, SubItem, UnreadableDoc,
+    Verification, VerificationItem,
 };
 use crate::storage::tasks::{
     find_task_dir_by_id, read_modify_write_task, read_task, sync_doc_task_links, TaskLink,
 };
-use crate::trace::dev_stage::{dev_stage_change, recorded_dev_stage, LinkedTask};
+use crate::trace::dev_stage::{
+    dev_stage_change, link_counts, recorded_dev_stage, LinkedTask, RequirementOwners,
+};
 use crate::trace::lint::DevStageDrift;
 use crate::trace::tree_validate::{validate_tree_edits, TreeEdit, TreeNodePrevious, TreeWritePath};
 
@@ -3880,8 +3883,7 @@ fn stat_tasks_input(tasks_dir: &Path) -> Result<(u64, usize)> {
                 top_level_dirs.push(entry.path());
             }
         } else if file_type.is_file() && name.starts_with("_task.") && name.ends_with(".json") {
-            max_ns = max_ns.max(mtime_ns(&entry.metadata()?)?);
-            count += 1;
+            stat_task_file(&entry, &mut max_ns, &mut count)?;
         }
     }
 
@@ -3929,9 +3931,12 @@ fn stat_tasks_input(tasks_dir: &Path) -> Result<(u64, usize)> {
 }
 
 fn stat_tasks_input_recursive(dir: &Path, max_ns: &mut u64, count: &mut usize) -> Result<()> {
-    for entry in
-        std::fs::read_dir(dir).with_context(|| format!("Failed to read dir: {}", dir.display()))?
-    {
+    let entries = match std::fs::read_dir(dir) {
+        // Moved or removed since its parent was listed.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        entries => entries.with_context(|| format!("Failed to read dir: {}", dir.display()))?,
+    };
+    for entry in entries {
         let entry = entry?;
         let file_type = entry.file_type()?;
         let name = entry.file_name().to_string_lossy().to_string();
@@ -3941,10 +3946,22 @@ fn stat_tasks_input_recursive(dir: &Path, max_ns: &mut u64, count: &mut usize) -
             }
             stat_tasks_input_recursive(&entry.path(), max_ns, count)?;
         } else if file_type.is_file() && name.starts_with("_task.") && name.ends_with(".json") {
-            *max_ns = (*max_ns).max(mtime_ns(&entry.metadata()?)?);
-            *count += 1;
+            stat_task_file(&entry, max_ns, count)?;
         }
     }
+    Ok(())
+}
+
+/// Adds one `_task.<status>.json` to the fingerprint. A status change may have
+/// renamed it since it was listed; skipping it at worst makes the fingerprint
+/// look stale to the next reader, which recomputes.
+fn stat_task_file(entry: &std::fs::DirEntry, max_ns: &mut u64, count: &mut usize) -> Result<()> {
+    let metadata = match entry.metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        metadata => metadata?,
+    };
+    *max_ns = (*max_ns).max(mtime_ns(&metadata)?);
+    *count += 1;
     Ok(())
 }
 
@@ -5340,15 +5357,15 @@ pub(crate) struct DevStagePropagation {
     pub(crate) warnings: Vec<String>,
 }
 
-/// The requirements whose `dev_stage` a status change of the task holding
+/// The requirement links whose `dev_stage` a status change of the task holding
 /// `task_links` can move: every requirement link but the `"executes"` ones (a
 /// verification task finishing must never move the requirement it *tests*).
-pub(crate) fn status_dependent_requirement_ids(task_links: &[TaskLink]) -> Vec<String> {
+pub(crate) fn status_dependent_requirement_links(task_links: &[TaskLink]) -> Vec<TaskLink> {
     task_links
         .iter()
         .filter(|l| l.link_type == "requirement")
         .filter(|l| l.role.as_deref() != Some("executes"))
-        .filter_map(|l| l.label.clone())
+        .cloned()
         .collect()
 }
 
@@ -5359,42 +5376,65 @@ pub(crate) fn propagate_dev_stage_for_task(
     handoff: &Path,
     task_links: &[TaskLink],
 ) -> Result<DevStagePropagation> {
-    recompute_requirement_dev_stages(handoff, None, &status_dependent_requirement_ids(task_links))
+    recompute_requirement_dev_stages(
+        handoff,
+        None,
+        &status_dependent_requirement_links(task_links),
+    )
 }
 
-/// Recomputes the `dev_stage` of `stable_ids` from the committed task files in
-/// a single `DocSet` load/flush, writing the summary only when a value
-/// changed. `preloaded` (a `DocSet` the caller already holds, e.g. the done
-/// guard's) is used for the first attempt; a concurrent document write makes
-/// the pass start over on a freshly loaded one. Nothing is loaded when
-/// `stable_ids` is empty.
+/// Recomputes the `dev_stage` of the requirements `links` name from the
+/// committed task files in a single `DocSet` load/flush, writing the summary
+/// only when a value changed, all under the document lock. `preloaded` (a
+/// `DocSet` the caller already holds, e.g. the done guard's) is used when its
+/// files are unchanged on disk; a document written while the pass ran makes it
+/// start over, also when there was nothing to write. Nothing is loaded when
+/// `links` is empty.
 pub(crate) fn recompute_requirement_dev_stages(
     handoff: &Path,
     preloaded: Option<DocSet>,
-    stable_ids: &[String],
+    links: &[TaskLink],
 ) -> Result<DevStagePropagation> {
-    if stable_ids.is_empty() {
+    if links.is_empty() {
         return Ok(DevStagePropagation {
             doc_set: preloaded,
             warnings: Vec::new(),
         });
     }
 
+    let _lock = lock_documents(handoff)?;
     let tasks_dir = handoff.join("tasks");
-    let recompute = |doc_set: &mut DocSet| {
+    let stable_ids: Vec<String> = links.iter().filter_map(|l| l.label.clone()).collect();
+    let mut preloaded = preloaded;
+    let mut attempt = 0u32;
+    loop {
+        let mut doc_set = match preloaded.take() {
+            // A stale one is caught by the check below, like any other.
+            Some(doc_set) => doc_set,
+            None => DocSet::load(handoff)?,
+        };
         let mut warnings = Vec::new();
         let changed = recompute_dev_stages_in_doc_set(
-            doc_set,
+            &mut doc_set,
             &tasks_dir,
-            stable_ids,
+            &stable_ids,
+            links,
             HashMap::new(),
             &mut warnings,
         )?;
-        Ok((changed, warnings))
-    };
-
-    if let Some(mut doc_set) = preloaded {
-        let (changed, warnings) = recompute(&mut doc_set)?;
+        // A writer that does not take the lock (an editor, a hand edit): the
+        // derived values may be stale even if none of them differed.
+        let may_retry = attempt < DOC_SET_MAX_RETRIES;
+        attempt += 1;
+        if !doc_set.is_current()? {
+            if may_retry {
+                continue;
+            }
+            anyhow::bail!(
+                "documents kept changing on disk while dev_stage was being recomputed; \
+                 handoff_doc_repair_task_ids brings it up to date"
+            );
+        }
         match doc_set.flush() {
             Ok(()) => {
                 if changed {
@@ -5405,24 +5445,10 @@ pub(crate) fn recompute_requirement_dev_stages(
                     warnings,
                 });
             }
-            Err(e)
-                if e.downcast_ref::<crate::storage::docs::DocSetConflict>()
-                    .is_some() => {}
+            Err(e) if may_retry && e.downcast_ref::<DocSetConflict>().is_some() => {}
             Err(e) => return Err(e),
         }
     }
-
-    // P-M7 (wiki/240 §4, NFR-007): retries against a freshly reloaded
-    // `DocSet` if `flush()` detects a concurrent external write (§3 C9).
-    let (doc_set, (changed, warnings)) =
-        crate::storage::docs::load_mutate_flush_with_retry(handoff, recompute)?;
-    if changed {
-        write_requirements_summary(handoff, doc_set.docs())?;
-    }
-    Ok(DevStagePropagation {
-        doc_set: Some(doc_set),
-        warnings,
-    })
 }
 
 /// The `DocSet`-mutation core of a dev_stage recompute, shared by
@@ -5437,23 +5463,43 @@ fn recompute_dev_stages_in_doc_set(
     doc_set: &mut DocSet,
     tasks_dir: &Path,
     stable_ids: &[String],
+    links: &[TaskLink],
     mut tasks: HashMap<String, Option<LinkedTask>>,
     warnings: &mut Vec<String>,
 ) -> Result<bool> {
-    let mut unique = stable_ids.to_vec();
-    unique.sort();
-    unique.dedup();
-    let (resolved, _unresolved, _ambiguous) = resolve_stable_ids_in(doc_set.docs(), &unique);
+    let wanted: HashSet<&str> = stable_ids.iter().map(String::as_str).collect();
+    let owners = RequirementOwners::from_docs(doc_set.docs());
 
-    let mut by_doc: std::collections::BTreeMap<String, Vec<&ResolvedSubItem>> =
-        std::collections::BTreeMap::new();
-    for r in &resolved {
-        by_doc.entry(r.doc_id.clone()).or_default().push(r);
+    let mut unmatched: BTreeMap<&str, String> = BTreeMap::new();
+    for link in links {
+        let Some(stable_id) = link.label.as_deref() else {
+            continue;
+        };
+        if !wanted.contains(stable_id) || !owners.is_orphan_target(stable_id, &link.target) {
+            continue;
+        }
+        let docs: Vec<&str> = owners
+            .duplicates(stable_id)
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        unmatched.insert(
+            stable_id,
+            format!(
+                "dev_stage of {stable_id} was not recomputed: it is defined in several \
+                 documents ({}) and the task's link targets {:?}, none of them",
+                docs.join(", "),
+                link.target
+            ),
+        );
     }
+    warnings.extend(unmatched.into_values());
 
     let mut any_changed = false;
+    let doc_ids: Vec<String> = doc_set.docs().iter().map(|d| d.id.clone()).collect();
 
-    for (doc_id, items) in by_doc {
+    for doc_id in doc_ids {
         let Some(doc) = doc_set.get_mut(&doc_id) else {
             continue;
         };
@@ -5462,11 +5508,9 @@ fn recompute_dev_stages_in_doc_set(
         };
 
         let mut doc_changed = false;
-        'items: for r in &items {
-            // FR-806 (§4.1): resolve by stable_id (freeform-aware) rather
-            // than assuming `Some(fragment_seq)`; a missing item/sub_item is
-            // skipped rather than failing the whole pass.
-            let Ok(sub) = resolved_sub_item_mut(v, r, &doc_id) else {
+        let subs = v.items.iter_mut().flat_map(|i| i.sub_items.iter_mut());
+        'items: for sub in subs {
+            let Some(stable_id) = sub.stable_id.as_deref().filter(|id| wanted.contains(id)) else {
                 continue;
             };
 
@@ -5480,8 +5524,7 @@ fn recompute_dev_stages_in_doc_set(
                     }
                     Err(e) => {
                         warnings.push(format!(
-                            "dev_stage of {} was not recomputed: {e:#}",
-                            r.stable_id
+                            "dev_stage of {stable_id} was not recomputed: {e:#}"
                         ));
                         continue 'items;
                     }
@@ -5492,7 +5535,8 @@ fn recompute_dev_stages_in_doc_set(
                 .task_ids
                 .iter()
                 .filter_map(|id| tasks.get(id).and_then(Option::as_ref));
-            if let Some(stage) = dev_stage_change(sub, linked) {
+            let scope = owners.scope(stable_id, &doc_id);
+            if let Some(stage) = dev_stage_change(sub, scope, linked) {
                 sub.dev_stage = Some(stage.to_string());
                 doc_changed = true;
             }
@@ -5558,6 +5602,9 @@ pub(crate) fn apply_requirement_diff_and_propagate(
     {
         return Ok(Vec::new());
     }
+    // Held across the task write below too: between the document flush and that
+    // write, another process would derive from a task set without this change.
+    let _lock = lock_documents(handoff)?;
     let tasks_dir = handoff.join("tasks");
 
     // P-M7 (wiki/240 §4, NFR-007): retries the whole
@@ -5575,9 +5622,11 @@ pub(crate) fn apply_requirement_diff_and_propagate(
             // The task file is not written yet, so the derivation is given
             // this task's links as they are going to be.
             let mut tasks = HashMap::new();
+            let mut links = Vec::new();
             if let Some(mut task) = read_linked_task(&tasks_dir, task_id)? {
                 link_changes_for_outcome(&outcome, &to_add_roles, role_changes)
                     .apply(&mut task.task_links);
+                links = task.task_links.clone();
                 tasks.insert(task_id.to_string(), Some(task));
             }
 
@@ -5593,6 +5642,7 @@ pub(crate) fn apply_requirement_diff_and_propagate(
                 doc_set,
                 &tasks_dir,
                 &affected,
+                &links,
                 tasks,
                 &mut warnings,
             )?;
@@ -5701,22 +5751,60 @@ pub(crate) fn collect_requirement_task_links(
     Ok(())
 }
 
-/// The `dev_stage` correction `sub` needs, or `None`. Lint and repair both ask
-/// here, so what is reported is what gets rewritten.
+/// The `dev_stage` correction `sub` (in document `doc`) needs, or `None`. Lint
+/// and repair both ask here, so what is reported is what gets rewritten.
 pub(crate) fn sub_item_dev_stage_drift(
+    doc_id: &str,
     doc_slug: &str,
     sub: &SubItem,
     tasks: &RequirementTasks,
+    owners: &RequirementOwners,
 ) -> Option<DevStageDrift> {
     let stable_id = sub.stable_id.as_deref()?;
     let linked = tasks.get(stable_id)?;
-    let to = dev_stage_change(sub, linked.values().map(Rc::as_ref))?;
+    let scope = owners.scope(stable_id, doc_id);
+    let to = dev_stage_change(sub, scope, linked.values().map(Rc::as_ref))?;
     Some(DevStageDrift {
+        doc_id: doc_id.to_string(),
         stable_id: stable_id.to_string(),
         doc_slug: doc_slug.to_string(),
         from: recorded_dev_stage(sub).to_string(),
         to: to.to_string(),
     })
+}
+
+/// The `task_ids` the task side gives `sub` in document `doc_id`, sorted
+/// ([`RequirementOwners`]). A task whose link targets none of a duplicated
+/// id's documents is kept where it already is and added nowhere.
+pub(crate) fn expected_task_ids(
+    doc_id: &str,
+    sub: &SubItem,
+    tasks: &RequirementTasks,
+    owners: &RequirementOwners,
+) -> Vec<String> {
+    let Some(stable_id) = sub.stable_id.as_deref() else {
+        return Vec::new();
+    };
+    let scope = owners.scope(stable_id, doc_id);
+    tasks
+        .get(stable_id)
+        .into_iter()
+        .flatten()
+        .filter(|(task_id, task)| {
+            scope.is_none()
+                || task
+                    .task_links
+                    .iter()
+                    .any(|l| link_counts(l, stable_id, scope))
+                || (sub.task_ids.contains(task_id)
+                    && task
+                        .task_links
+                        .iter()
+                        .filter(|l| link_counts(l, stable_id, None))
+                        .all(|l| owners.is_orphan_target(stable_id, &l.target)))
+        })
+        .map(|(task_id, _)| task_id.clone())
+        .collect()
 }
 
 /// Recursively scans every task under `tasks_dir` and folds each
@@ -5864,6 +5952,8 @@ pub(crate) fn rebuild_item_task_ids_full(handoff: &Path) -> Result<FullRebuildOu
         }
     }
 
+    // The task files are read under the lock the documents are written under.
+    let _lock = lock_documents(handoff)?;
     let sources = TaskIdSources::load(handoff)?;
 
     let (doc_set, changes) =
@@ -5904,6 +5994,8 @@ struct FullRebuildChanges {
     outcome: FullRebuildOutcome,
     /// Sorted by stable_id; empty under [`DevStage::Keep`].
     dev_stage: Vec<DevStageDrift>,
+    /// One per document that could not be read and so was not repaired.
+    warnings: Vec<String>,
 }
 
 /// The in-memory half of a full rebuild: corrects `doc_set` and marks the
@@ -5920,6 +6012,7 @@ fn rebuild_in_doc_set(
     let mut docs_changed = 0usize;
     let mut doc_task_ids_appended = 0usize;
     let mut dev_stage_changes: Vec<DevStageDrift> = Vec::new();
+    let owners = RequirementOwners::from_docs(doc_set.docs());
     for doc_id in doc_ids {
         let Some(doc) = doc_set.get_mut(&doc_id) else {
             continue;
@@ -5958,14 +6051,10 @@ fn rebuild_in_doc_set(
             let mut items_changed = false;
             for item in v.items.iter_mut() {
                 for sub in item.sub_items.iter_mut() {
-                    let Some(stable_id) = sub.stable_id.as_deref() else {
+                    if sub.stable_id.is_none() {
                         continue;
-                    };
-                    let expected: Vec<String> = sources
-                        .requirement
-                        .get(stable_id)
-                        .map(|tasks| tasks.keys().cloned().collect())
-                        .unwrap_or_default();
+                    }
+                    let expected = expected_task_ids(&doc_id, sub, &sources.requirement, &owners);
                     // t360.42 S5 (M1 adversarial review): compare as a
                     // *set*, not an order-sensitive `Vec` `!=`. `expected`
                     // is always sorted (built from a `BTreeSet`), but
@@ -5988,9 +6077,13 @@ fn rebuild_in_doc_set(
                         items_changed = true;
                     }
                     if dev_stage == DevStage::Derive {
-                        if let Some(drift) =
-                            sub_item_dev_stage_drift(&doc.slug, sub, &sources.requirement)
-                        {
+                        if let Some(drift) = sub_item_dev_stage_drift(
+                            &doc_id,
+                            &doc.slug,
+                            sub,
+                            &sources.requirement,
+                            &owners,
+                        ) {
                             sub.dev_stage = Some(drift.to.clone());
                             dev_stage_changes.push(drift);
                             items_changed = true;
@@ -6019,6 +6112,7 @@ fn rebuild_in_doc_set(
             doc_task_ids_appended,
         },
         dev_stage: dev_stage_changes,
+        warnings: unreadable_doc_warnings(doc_set.unreadable()),
     }
 }
 
@@ -6042,6 +6136,8 @@ fn write_full_rebuild_derived(
 /// requirements a layer sync or a failed document write left stale.
 /// `dry_run` reports the same changes and writes nothing at all.
 fn repair_task_ids_and_dev_stage(handoff: &Path, dry_run: bool) -> Result<FullRebuildChanges> {
+    // A preview writes nothing, so it takes no lock either.
+    let _lock = (!dry_run).then(|| lock_documents(handoff)).transpose()?;
     let current_inputs = compute_derived_inputs(handoff)?;
     let sources = TaskIdSources::load(handoff)?;
 
@@ -7301,8 +7397,11 @@ pub fn handle_doc_repair_task_ids(ctx: &HandlerContext, arguments: &Value) -> Re
         Some(Value::Bool(b)) => *b,
         Some(other) => anyhow::bail!("dry_run: must be a boolean, got {other}"),
     };
-    let FullRebuildChanges { outcome, dev_stage } =
-        repair_task_ids_and_dev_stage(&ctx.handoff_dir, dry_run)?;
+    let FullRebuildChanges {
+        outcome,
+        dev_stage,
+        warnings,
+    } = repair_task_ids_and_dev_stage(&ctx.handoff_dir, dry_run)?;
     Ok(to_json(&json!({
         "ran": outcome.ran,
         "dry_run": dry_run,
@@ -7310,6 +7409,7 @@ pub fn handle_doc_repair_task_ids(ctx: &HandlerContext, arguments: &Value) -> Re
         "docs_changed": outcome.docs_changed,
         "doc_task_ids_appended": outcome.doc_task_ids_appended,
         "dev_stage_changes": dev_stage,
+        "warnings": warnings,
     })))
 }
 
@@ -10245,6 +10345,75 @@ mod freeform_sub_item_resolution_tests {
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].fragment_seq, None);
         assert_eq!(resolved[0].stable_id, "FREEFORM-1");
+    }
+
+    /// A status change renames `_task.<status>.json` while the fingerprint
+    /// walk is between listing it and reading its metadata.
+    #[test]
+    fn stat_tasks_input_tolerates_task_files_renamed_under_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let handoff = setup_handoff(tmp.path());
+        for i in 0..40 {
+            make_task(&handoff, &format!("t{i}"), "todo");
+        }
+        let tasks = handoff.join("tasks");
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (mut from, mut to) = ("todo", "done");
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    for i in 0..40 {
+                        let dir = tasks.join(format!("t{i}"));
+                        std::fs::rename(
+                            dir.join(format!("_task.{from}.json")),
+                            dir.join(format!("_task.{to}.json")),
+                        )
+                        .unwrap();
+                    }
+                    std::mem::swap(&mut from, &mut to);
+                }
+            });
+            let failure = (0..2000).find_map(|_| stat_tasks_input(&tasks).err());
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(failure.is_none(), "{failure:?}");
+        });
+    }
+
+    /// A preloaded set made stale by another writer must be reloaded even when
+    /// the value recomputed from it equals the value it holds.
+    #[test]
+    fn a_stale_preloaded_doc_set_is_reloaded_even_when_it_leaves_nothing_to_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let handoff = setup_handoff(tmp.path());
+        make_doc_with_freeform_sub_items(
+            &handoff,
+            vec![SubItem {
+                stable_id: Some("FR-1".to_string()),
+                category: "requirement".to_string(),
+                ..Default::default()
+            }],
+        );
+        make_task(&handoff, "t1", "todo");
+        link_requirements_to_task(&handoff, "t1", &["FR-1".to_string()]).unwrap();
+        let preloaded = DocSet::load(&handoff).unwrap();
+
+        // Another process records a stage the todo task does not derive.
+        let mut doc = read_doc(&handoff, "req-freeform").unwrap().unwrap();
+        doc.verification.as_mut().unwrap().items[0].sub_items[0].dev_stage =
+            Some("implemented".to_string());
+        write_doc(&handoff, &doc).unwrap();
+
+        let links = [TaskLink {
+            target: "doc-1".to_string(),
+            link_type: "requirement".to_string(),
+            label: Some("FR-1".to_string()),
+            ..Default::default()
+        }];
+        recompute_requirement_dev_stages(&handoff, Some(preloaded), &links).unwrap();
+
+        let doc = read_doc(&handoff, "req-freeform").unwrap().unwrap();
+        let stage = &doc.verification.unwrap().items[0].sub_items[0].dev_stage;
+        assert_eq!(stage.as_deref(), Some("not_started"));
     }
 
     #[test]

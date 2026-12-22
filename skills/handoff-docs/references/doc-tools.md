@@ -239,11 +239,17 @@ sets each requirement's `dev_stage` to the value its `implements` tasks derive
 (`tested`/`verified` and requirements without such a task are left alone),
 which clears `trace_lint`'s `dev_stage_drift`. Always runs. Returns `{ran,
 dry_run, sub_items_changed, docs_changed, doc_task_ids_appended,
-dev_stage_changes: [{stable_id, from, to}]}`. `dry_run: true` reports exactly
-what a real run would change and writes nothing. Normal changes made through
+dev_stage_changes: [{doc_id, stable_id, from, to}], warnings: [string]}`
+(`warnings` names the documents that could not be read and so were not
+repaired). `dry_run: true` reports exactly what a real run would change and
+writes nothing. When several documents define the same ID, each counts only the
+tasks whose link targets it, and a link targeting none of them is left alone. Normal changes made through
 handoff-mcp keep both values up to date — use this after task files were edited
-by another tool, a requirement moved between documents, a failed document
-write, or an import.
+by another tool, a document was edited by hand, a requirement moved between
+documents, a failed document write, or an import. A moved requirement is
+repairable only if it was added to the new document before it was removed from
+the old one: removing it while no other document defines it deletes the tasks'
+links, and nothing can restore them.
 
 ## `handoff_doc_repair_frontmatter`
 

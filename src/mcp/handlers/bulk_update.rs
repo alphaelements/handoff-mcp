@@ -2,7 +2,7 @@ use anyhow::Result;
 use chrono::Utc;
 use serde_json::{json, Value};
 
-use super::docs::{recompute_requirement_dev_stages, status_dependent_requirement_ids};
+use super::docs::{recompute_requirement_dev_stages, status_dependent_requirement_links};
 use super::milestones::{
     frozen_assignment_warning, requested_task_milestone, unknown_milestone_warnings,
 };
@@ -96,7 +96,7 @@ struct BulkCall<'a> {
     /// Loaded by the first done-guard check, reused by the recompute.
     doc_set: Option<DocSet>,
     /// Requirements whose `dev_stage` the committed status changes affect.
-    affected: Vec<String>,
+    affected: Vec<TaskLink>,
 }
 
 pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
@@ -385,7 +385,7 @@ fn apply_single_update(
     write_task_transition(&task_dir, &current_status, new_status, &data)?;
     if new_status != current_status {
         call.affected
-            .extend(status_dependent_requirement_ids(&data.task_links));
+            .extend(status_dependent_requirement_links(&data.task_links));
     }
 
     // FR-502: record the committed transition. Best-effort — the write has

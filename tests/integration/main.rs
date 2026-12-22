@@ -22,6 +22,7 @@ mod codex_hook;
 mod config_trace_validation_e2e;
 mod context_corpus_bench;
 mod derived_summary_write_discipline;
+mod dev_stage_concurrency_e2e;
 mod dev_stage_derivation_e2e;
 mod dev_stage_drift_e2e;
 mod doc_migration_e2e;

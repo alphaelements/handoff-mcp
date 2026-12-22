@@ -61,7 +61,11 @@ link change wins. An expired claim lease being reverted, task files edited
 outside handoff-mcp, a requirement moved to another document and a failed
 document write can leave it behind. The `dev_stage_drift` lint rule reports
 that, and `handoff_doc_repair_task_ids` repairs it (`dry_run: true` returns
-the `dev_stage_changes` and writes nothing).
+the `dev_stage_changes` and writes nothing). A moved requirement is repairable
+only if it was added to the new document before it was removed from the old
+one: removing it while no other document defines it deletes the tasks' links,
+and nothing can restore them. When several documents define the same ID, each
+counts only the tasks whose link targets it.
 
 - `tested` and `verified` are manual-only. Set them with
   `handoff_trace_update` `{"op":"set","item":"REQ-003","dev_stage":"tested"}`.

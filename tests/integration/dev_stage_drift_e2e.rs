@@ -6,11 +6,7 @@
 //! Drift is produced the way it happens in the field: a task status is changed
 //! by rewriting the task file (another tool, no MCP call), a requirement moves
 //! between documents, or a document write fails.
-//!
-//! Unix only: the failed write is produced with directory permissions.
-#![cfg(unix)]
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use serde_json::{json, Value};
@@ -196,6 +192,17 @@ fn both_ways_changes() -> Value {
     ])
 }
 
+/// `dev_stage_changes` without the `doc_id` every entry carries (the document
+/// ids are generated, so the expected values name only the requirement).
+fn changes(answer: &Value) -> Value {
+    let mut entries = answer["dev_stage_changes"].clone();
+    for entry in entries.as_array_mut().expect("dev_stage_changes") {
+        let doc_id = entry.as_object_mut().expect("entry").remove("doc_id");
+        assert!(doc_id.is_some_and(|id| id.is_string()), "{answer}");
+    }
+    entries
+}
+
 fn assert_unchanged(before: &[(PathBuf, Vec<u8>)], after: &[(PathBuf, Vec<u8>)]) {
     let names = |files: &[(PathBuf, Vec<u8>)]| -> Vec<PathBuf> {
         files.iter().map(|(p, _)| p.clone()).collect()
@@ -242,7 +249,7 @@ fn ac1_lint_covers_a_document_without_a_layer() {
 
     let out = p.server.call(REPAIR, json!({}));
     assert_eq!(
-        out["dev_stage_changes"],
+        changes(&out),
         json!([{ "stable_id": id, "from": "not_started", "to": "implemented" }])
     );
     assert_eq!(p.stage("plain", &id), "implemented");
@@ -265,7 +272,7 @@ fn ac2_manual_stages_and_requirements_without_implements_tasks_are_not_reported(
 
     assert_eq!(p.drifted_ids(), Vec::<String>::new());
     let out = p.server.call(REPAIR, json!({}));
-    assert_eq!(out["dev_stage_changes"], json!([]));
+    assert_eq!(changes(&out), json!([]));
 }
 
 #[test]
@@ -288,7 +295,7 @@ fn ac3_mcp_dry_run_reports_the_changes_and_writes_nothing() {
     let out = p.server.call(REPAIR, json!({ "dry_run": true }));
 
     assert_eq!(out["dry_run"], true);
-    assert_eq!(out["dev_stage_changes"], both_ways_changes());
+    assert_eq!(changes(&out), both_ways_changes());
     assert_unchanged(&before, &p.files());
 }
 
@@ -301,13 +308,13 @@ fn ac3_cli_dry_run_writes_nothing_and_the_real_cli_run_writes() {
 
     assert_eq!(preview.code, 0, "{}{}", preview.stdout, preview.stderr);
     assert_eq!(preview.json()["dry_run"], true);
-    assert_eq!(preview.json()["dev_stage_changes"], both_ways_changes());
+    assert_eq!(changes(&preview.json()), both_ways_changes());
     assert_unchanged(&before, &p.files());
 
     let real = p.sandbox.cli(&["doc", "repair-task-ids"]);
     assert_eq!(real.code, 0, "{}{}", real.stdout, real.stderr);
     assert_eq!(real.json()["dry_run"], false);
-    assert_eq!(real.json()["dev_stage_changes"], both_ways_changes());
+    assert_eq!(changes(&real.json()), both_ways_changes());
     assert!(before != p.files(), "the real run must write");
 }
 
@@ -381,19 +388,21 @@ fn ac3_dry_run_does_not_migrate_a_legacy_document() {
     let preview = p.server.call(REPAIR, json!({ "dry_run": true }));
 
     assert_eq!(
-        preview["dev_stage_changes"],
+        changes(&preview),
         json!([{ "stable_id": "FR-800", "from": "not_started", "to": "implemented" }]),
         "task {task} implements FR-800"
     );
     assert_unchanged(&before, &p.files());
 
     // The preview must not leave the unmigrated document in the read cache of
-    // the same server: the real run would then skip the migration.
-    let real = p.server.call(REPAIR, json!({}));
+    // the same server: an ordinary read would then skip the migration.
+    p.server
+        .ok("handoff_doc_get", json!({ "doc_id": "legacy" }));
     assert!(
         !docs.join("_doc.legacy.json").exists(),
-        "the real run must migrate the legacy document"
+        "a read after the preview must migrate the legacy document"
     );
+    let real = p.server.call(REPAIR, json!({}));
     assert_eq!(real["dev_stage_changes"], preview["dev_stage_changes"]);
     assert_eq!(real["sub_items_changed"], preview["sub_items_changed"]);
     assert_eq!(real["docs_changed"], preview["docs_changed"]);
@@ -427,7 +436,7 @@ fn preview_equals_the_real_run_when_dev_stage_depends_on_the_task_ids_repair() {
     }
     assert_eq!(real["sub_items_changed"], 1);
     assert_eq!(
-        real["dev_stage_changes"],
+        changes(&real),
         json!([{ "stable_id": "FR-001", "from": "not_started", "to": "implemented" }])
     );
     assert_eq!(p.sub_item("reqs", "FR-001")["task_ids"], json!([task]));
@@ -443,12 +452,12 @@ fn ac4_after_the_repair_lint_reports_no_drift() {
     let out = p.server.call(REPAIR, json!({}));
 
     assert_eq!(out["dry_run"], false);
-    assert_eq!(out["dev_stage_changes"], both_ways_changes());
+    assert_eq!(changes(&out), both_ways_changes());
     assert_eq!(p.drifted_ids(), Vec::<String>::new());
     assert_eq!(p.stage("reqs", "FR-001"), "implemented");
     assert_eq!(p.stage("reqs", "FR-002"), "not_started");
     let again = p.server.call(REPAIR, json!({}));
-    assert_eq!(again["dev_stage_changes"], json!([]));
+    assert_eq!(changes(&again), json!([]));
 }
 
 /// Layer sync restores `task_ids` for a requirement that moved to another
@@ -471,7 +480,7 @@ fn a_requirement_moved_to_another_document_is_repaired() {
     let out = p.server.call(REPAIR, json!({}));
 
     assert_eq!(
-        out["dev_stage_changes"],
+        changes(&out),
         json!([{ "stable_id": "FR-003", "from": "not_started", "to": "implemented" }])
     );
     assert_eq!(p.stage("moved", "FR-003"), "implemented");
@@ -479,9 +488,13 @@ fn a_requirement_moved_to_another_document_is_repaired() {
 }
 
 /// A combined status and link call whose document write fails leaves the
-/// retained link's requirement stale.
+/// retained link's requirement stale. Unix only: the failed write is produced
+/// with directory permissions.
+#[cfg(unix)]
 #[test]
 fn a_requirement_left_stale_by_a_failed_document_write_is_repaired() {
+    use std::os::unix::fs::PermissionsExt;
+
     let mut p = Project::new(&["FR-001", "FR-002"]);
     let task = p.linked_task("todo", "FR-001");
     let docs = p.sandbox.handoff().join("docs");

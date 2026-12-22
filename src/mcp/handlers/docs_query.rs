@@ -1452,6 +1452,9 @@ pub fn handle_doc_req_status(ctx: &HandlerContext, arguments: &Value) -> Result<
     let priority_filter = arguments.get("priority").and_then(|v| v.as_str());
     let category_filter = arguments.get("category").and_then(|v| v.as_str());
 
+    // Read and written under the document lock, so this call cannot overwrite a
+    // summary newer than the documents it read.
+    let docs_lock = crate::storage::docs::lock_documents(handoff)?;
     let all_docs = read_all_docs(handoff)?;
 
     // wiki/280 §3.2: same layer-unset/matrix-less diagnostic as
@@ -1466,6 +1469,7 @@ pub fn handle_doc_req_status(ctx: &HandlerContext, arguments: &Value) -> Result<
     // Side effect first: the cache file always reflects the unfiltered
     // aggregate across every document, regardless of this call's filters.
     super::docs::write_requirements_summary(handoff, &all_docs)?;
+    drop(docs_lock);
 
     let filtered_docs: Vec<DocMetadata> = all_docs
         .into_iter()

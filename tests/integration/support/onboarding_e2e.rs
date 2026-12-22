@@ -7,7 +7,6 @@
 #![allow(dead_code)]
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -131,7 +130,10 @@ impl Sandbox {
     /// A directory of executables that record their own invocation in a log.
     /// Started with this directory as its whole `PATH`, a process cannot
     /// start a shell, `git` or a configured command without leaving a line.
+    #[cfg(unix)]
     pub fn tripwires(&self) -> Tripwires {
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = self.root.path().join("tripwires");
         let log = self.root.path().join("spawned.log");
         std::fs::create_dir_all(&dir).unwrap();

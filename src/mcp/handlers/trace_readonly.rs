@@ -35,12 +35,14 @@ use std::path::Path;
 use anyhow::Result;
 
 use super::docs::{
-    collect_doc_task_links, collect_requirement_tasks, plain_requirement_messages_read_only,
-    sub_item_dev_stage_drift, sync_layer_items_local, unreadable_doc_warnings, RequirementTasks,
+    collect_doc_task_links, collect_requirement_tasks, expected_task_ids,
+    plain_requirement_messages_read_only, sub_item_dev_stage_drift, sync_layer_items_local,
+    unreadable_doc_warnings, RequirementTasks,
 };
 use super::trace::{load_trace_input_from_docs, LoadedTrace};
 use crate::storage::docs::{read_doc_body, DocSet, UnreadableDoc};
 use crate::storage::runs;
+use crate::trace::dev_stage::RequirementOwners;
 use crate::trace::lint::{DevStageDrift, TaskIdsDrift};
 
 /// Full result of [`load_trace_input_fully_read_only`].
@@ -111,6 +113,7 @@ pub(super) fn load_trace_input_fully_read_only(
 
     let mut requirement_tasks = RequirementTasks::new();
     collect_requirement_tasks(&handoff.join("tasks"), &mut requirement_tasks)?;
+    let owners = RequirementOwners::from_docs(doc_set.docs());
     let mut dev_stage_drift: Vec<DevStageDrift> = doc_set
         .docs()
         .iter()
@@ -119,7 +122,9 @@ pub(super) fn load_trace_input_fully_read_only(
                 .iter()
                 .flat_map(|v| &v.items)
                 .flat_map(|i| &i.sub_items)
-                .filter_map(|sub| sub_item_dev_stage_drift(&doc.slug, sub, &requirement_tasks))
+                .filter_map(|sub| {
+                    sub_item_dev_stage_drift(&doc.id, &doc.slug, sub, &requirement_tasks, &owners)
+                })
         })
         .collect();
     dev_stage_drift.sort_by(|a, b| (&a.stable_id, &a.doc_slug).cmp(&(&b.stable_id, &b.doc_slug)));
@@ -206,6 +211,8 @@ pub(super) fn load_trace_input_fully_read_only(
     // reported as drift, not silently corrected.
     let mut task_ids_drift: Vec<TaskIdsDrift> = Vec::new();
     let doc_ids: Vec<String> = doc_set.docs().iter().map(|d| d.id.clone()).collect();
+    // Again: the resync above may have added or removed items.
+    let owners = RequirementOwners::from_docs(doc_set.docs());
     for doc_id in &doc_ids {
         let Some(doc) = doc_set.get_mut(doc_id) else {
             continue;
@@ -218,10 +225,7 @@ pub(super) fn load_trace_input_fully_read_only(
                 let Some(id) = sub.stable_id.clone() else {
                     continue;
                 };
-                let derived: Vec<String> = requirement_tasks
-                    .get(&id)
-                    .map(|tasks| tasks.keys().cloned().collect())
-                    .unwrap_or_default();
+                let derived = expected_task_ids(doc_id, sub, &requirement_tasks, &owners);
                 let mut stored_sorted = sub.task_ids.clone();
                 stored_sorted.sort();
                 stored_sorted.dedup();

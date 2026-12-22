@@ -75,6 +75,8 @@ impl TaskIdsDrift {
 /// `handoff_doc_repair_task_ids`'s `dev_stage_changes`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct DevStageDrift {
+    /// Tells apart the copies of a stable_id defined in several documents.
+    pub doc_id: String,
     pub stable_id: String,
     #[serde(skip)]
     pub doc_slug: String,
