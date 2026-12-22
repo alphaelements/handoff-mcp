@@ -758,3 +758,359 @@ fn req_status_answers_without_the_summary_cache_when_the_lock_is_stuck() {
     drop(holder);
     assert_eq!(status["total"], 1, "{status}");
 }
+
+// ---- repair limited to the requirements of given tasks ----
+
+/// Marks `task_id` done the way another tool does: by renaming its file.
+fn finish_behind_the_servers_back(p: &Project, task_id: &str) {
+    let file = p.task_file(task_id);
+    std::fs::rename(&file, file.with_file_name("_task.done.json")).unwrap();
+}
+
+/// `t1` -> `FR-1` in `one`, `t2` -> `FR-2` in `two`, both finished without
+/// their requirements being recomputed.
+fn two_stale_requirements() -> (Project, String) {
+    let mut p = Project::new();
+    let one = p.save_requirements("one", "FR-1");
+    p.save_requirements("two", "FR-2");
+    p.task("t1", "todo", Some("FR-1"));
+    p.task("t2", "todo", Some("FR-2"));
+    finish_behind_the_servers_back(&p, "t1");
+    finish_behind_the_servers_back(&p, "t2");
+    (p, one)
+}
+
+#[test]
+fn repair_by_task_changes_only_the_requirements_that_task_links() {
+    let (mut p, one) = two_stale_requirements();
+    drop_task_id(&p, "one", "t1");
+    let two = p.sandbox.handoff().join("docs/_doc.two.md");
+    let two_before = std::fs::read(&two).unwrap();
+    let before = snapshot(&p.sandbox.handoff());
+    let expected = json!([{ "doc_id": one, "stable_id": "FR-1",
+                            "from": "not_started", "to": "implemented" }]);
+
+    let preview = p
+        .server
+        .call(REPAIR, json!({ "task_id": "t1", "dry_run": true }));
+    assert_eq!(preview["dev_stage_changes"], expected, "{preview}");
+    assert!(
+        snapshot(&p.sandbox.handoff()) == before,
+        "the preview wrote something"
+    );
+
+    let repair = p.server.call(REPAIR, json!({ "task_id": "t1" }));
+    assert_eq!(repair["dev_stage_changes"], expected, "{repair}");
+    assert_eq!(repair["docs_changed"], 1, "{repair}");
+    assert_eq!(repair["sub_items_changed"], 0, "{repair}");
+    assert_eq!(p.stage("one"), "implemented");
+    assert_eq!(
+        p.sub_item("one")["task_ids"],
+        json!([]),
+        "task_ids is not repaired"
+    );
+    assert_eq!(std::fs::read(&two).unwrap(), two_before);
+    let summary =
+        std::fs::read_to_string(p.sandbox.handoff().join("docs/_requirements_summary.json"))
+            .unwrap();
+    assert!(summary.contains("implemented"), "{summary}");
+
+    let again = p.server.call(REPAIR, json!({ "task_id": "t1" }));
+    assert_eq!(again["dev_stage_changes"], json!([]), "{again}");
+    assert_eq!(again["docs_changed"], 0, "{again}");
+}
+
+#[test]
+fn repair_by_task_takes_several_tasks_and_keeps_manual_stages() {
+    let (mut p, _one) = two_stale_requirements();
+    p.server.call(
+        "handoff_trace_update",
+        json!({ "ops": [{ "op": "set", "item": "FR-2", "dev_stage": "tested" }] }),
+    );
+
+    let repair = p.server.call(REPAIR, json!({ "task_id": ["t1", "t2"] }));
+
+    assert_eq!(
+        repair["dev_stage_changes"].as_array().unwrap().len(),
+        1,
+        "{repair}"
+    );
+    assert_eq!(p.stage("one"), "implemented");
+    assert_eq!(p.stage("two"), "tested");
+}
+
+/// `copy` defines `FR-1` too and is stale through its own task, which was not
+/// asked for.
+#[test]
+fn repair_by_task_leaves_the_other_document_of_a_duplicated_requirement_alone() {
+    let (mut p, reqs, copy) = with_duplicate();
+    p.task("other", "todo", None);
+    let link = |target: &str| {
+        json!([{ "target": target, "link_type": "requirement",
+                 "label": "FR-1", "role": "implements" }])
+    };
+    let file = p.task_file("other");
+    let mut task: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    task["task_links"] = link(&copy);
+    std::fs::write(&file, task.to_string()).unwrap();
+    finish_behind_the_servers_back(&p, "other");
+    finish_behind_the_servers_back(&p, "t0");
+
+    let repair = p.server.call(REPAIR, json!({ "task_id": "t0" }));
+
+    assert_eq!(
+        repair["dev_stage_changes"],
+        json!([{ "doc_id": reqs, "stable_id": "FR-1",
+                 "from": "not_started", "to": "implemented" }]),
+        "{repair}"
+    );
+    assert_eq!(p.stage("copy"), "not_started");
+}
+
+fn break_document(p: &Project, slug: &str) {
+    let path = p.sandbox.handoff().join(format!("docs/_doc.{slug}.md"));
+    std::fs::write(path, "---\nid: doc-broken\ntitle: [\n---\nbody\n").unwrap();
+}
+
+/// With `reqs` unreadable, `copy` looks like the only document defining
+/// `FR-1`, but the task links `reqs`.
+#[test]
+fn an_unreadable_linked_document_does_not_redirect_the_change_to_a_copy() {
+    let (mut p, _reqs, _copy) = with_duplicate();
+    break_document(&p, "reqs");
+
+    let out = p.server.ok(
+        "handoff_update_task",
+        json!({ "task": { "id": "t0", "status": "done" } }),
+    );
+    assert!(out.contains("FR-1 was not recomputed"), "{out}");
+    assert_eq!(p.stage("copy"), "not_started");
+
+    for dry_run in [true, false] {
+        let repair = p
+            .server
+            .call(REPAIR, json!({ "task_id": "t0", "dry_run": dry_run }));
+        assert_eq!(repair["dev_stage_changes"], json!([]), "{repair}");
+        let warnings = repair["warnings"].to_string();
+        assert!(warnings.contains("FR-1 was not recomputed"), "{repair}");
+        assert!(warnings.contains("unreadable document"), "{repair}");
+        assert_eq!(p.stage("copy"), "not_started");
+    }
+}
+
+/// "Nothing to change" and "could not look" must not read the same.
+#[test]
+fn repair_by_task_reports_a_requirement_no_readable_document_defines() {
+    let mut p = Project::new();
+    p.save_requirements("reqs", "FR-1");
+    p.task("t0", "done", Some("FR-1"));
+    let clean = p.server.call(REPAIR, json!({ "task_id": "t0" }));
+    assert_eq!(clean["warnings"], json!([]), "{clean}");
+    std::fs::remove_file(p.sandbox.handoff().join("docs/_doc.reqs.md")).unwrap();
+
+    for dry_run in [true, false] {
+        let repair = p
+            .server
+            .call(REPAIR, json!({ "task_id": "t0", "dry_run": dry_run }));
+        assert!(repair["warnings"].to_string().contains("FR-1"), "{repair}");
+    }
+}
+
+/// A bad `task_id` must never fall back to the whole-project repair.
+#[test]
+fn repair_by_task_rejects_unknown_and_empty_ids_without_writing() {
+    let (mut p, _one) = two_stale_requirements();
+    let before = snapshot(&p.sandbox.handoff());
+
+    for (task_id, message) in [
+        (json!("nope"), "nope"),
+        (json!(["t1", "nope"]), "nope"),
+        (json!(""), "task_id"),
+        (json!([]), "task_id"),
+        (json!(["t1", ""]), "task_id"),
+        (json!(1), "task_id"),
+        (json!(null), "task_id"),
+    ] {
+        let error = p.server.err(REPAIR, json!({ "task_id": task_id }));
+        assert!(error.contains(message), "{task_id}: {error}");
+    }
+    assert!(
+        snapshot(&p.sandbox.handoff()) == before,
+        "something was written"
+    );
+}
+
+#[test]
+fn repair_by_task_waits_for_the_documents_lock() {
+    let (p, _one) = two_stale_requirements();
+    let mut server = impatient_server(&p);
+    let holder = hold_lock(&p);
+    let error = server.err(REPAIR, json!({ "task_id": "t1" }));
+    drop(holder);
+    assert_names_the_lock(&error, &p);
+}
+
+// ---- trace_update `set` on a stable_id defined in several documents ----
+
+#[test]
+fn set_on_a_duplicated_item_needs_the_document() {
+    let (mut p, reqs, copy) = with_duplicate();
+    let before = snapshot(&p.sandbox.handoff().join("docs"));
+    let set = |extra: Value| {
+        let mut op = json!({ "op": "set", "item": "FR-1", "dev_stage": "tested" });
+        op.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        json!({ "ops": [op] })
+    };
+
+    for (extra, parts) in [
+        (json!({}), vec!["reqs", "copy", "doc"]),
+        (json!({ "doc": "nope" }), vec!["nope"]),
+        (json!({ "doc": "" }), vec!["doc"]),
+        (json!({ "doc": 1 }), vec!["doc"]),
+    ] {
+        let out = p.server.call("handoff_trace_update", set(extra.clone()));
+        let error = out["failed"]["error"].as_str().unwrap_or_default();
+        for part in parts {
+            assert!(error.contains(part), "{extra}: {out}");
+        }
+    }
+    assert!(
+        snapshot(&p.sandbox.handoff().join("docs")) == before,
+        "something was written"
+    );
+
+    let out = p
+        .server
+        .call("handoff_trace_update", set(json!({ "doc": "copy" })));
+    assert_eq!(out["applied"][0]["result"]["doc_id"], copy, "{out}");
+    assert_eq!(p.stage("copy"), "tested");
+    assert_eq!(p.stage("reqs"), "not_started");
+
+    let out = p
+        .server
+        .call("handoff_trace_update", set(json!({ "doc": reqs })));
+    assert_eq!(out["applied"][0]["result"]["doc_id"], reqs, "{out}");
+    assert_eq!(p.stage("reqs"), "tested");
+}
+
+/// The preview names the document too, and a stored delta is checked against
+/// the copy it targets, not against the other one.
+#[test]
+fn a_delta_on_a_duplicated_item_goes_stale_only_with_its_own_document() {
+    for (target, edited) in [
+        ("reqs", "reqs"),
+        ("reqs", "copy"),
+        ("copy", "reqs"),
+        ("copy", "copy"),
+    ] {
+        let (mut p, reqs, copy) = with_duplicate();
+        let edited_id = if edited == "reqs" { &reqs } else { &copy };
+        let ops = json!([{ "op": "set", "item": "FR-1", "doc": target, "approval": "approved" }]);
+        let preview = p.server.call(
+            "handoff_trace_update",
+            json!({ "dry_run": true, "ops": ops.clone() }),
+        );
+        let target_id = if target == "reqs" { &reqs } else { &copy };
+        assert!(preview.to_string().contains(target_id), "{preview}");
+        p.server.call(
+            "handoff_trace_delta",
+            json!({ "action": "create", "ops": ops }),
+        );
+        p.server.call(
+            "handoff_doc_save",
+            json!({ "doc_id": edited_id, "body": "# x\n\n### FR-1 Item\n\nChanged.\n" }),
+        );
+        let list = p
+            .server
+            .call("handoff_trace_delta", json!({ "action": "list" }));
+        assert_eq!(
+            list["deltas"][0]["stale"],
+            target == edited,
+            "{target}, {edited} edited: {list}"
+        );
+    }
+}
+
+#[test]
+fn set_warns_when_an_unreadable_document_may_define_the_item_too() {
+    let (mut p, _reqs, _copy) = with_duplicate();
+    break_document(&p, "reqs");
+    let out = p.server.call(
+        "handoff_trace_update",
+        json!({ "ops": [{ "op": "set", "item": "FR-1", "dev_stage": "tested" }] }),
+    );
+    assert!(out["warnings"].to_string().contains("reqs"), "{out}");
+}
+
+#[test]
+fn set_with_a_document_that_does_not_define_the_item_is_rejected() {
+    let mut p = Project::new();
+    p.save_requirements("reqs", "FR-1");
+    p.save_requirements("two", "FR-2");
+    let out = p.server.call(
+        "handoff_trace_update",
+        json!({ "ops": [{ "op": "set", "item": "FR-1", "doc": "two", "dev_stage": "tested" }] }),
+    );
+    assert!(
+        out["failed"]["error"].as_str().unwrap().contains("two"),
+        "{out}"
+    );
+    assert_eq!(p.stage("reqs"), "not_started");
+}
+
+// ---- completed_at follows the status ----
+
+#[test]
+fn reopening_a_task_clears_completed_at() {
+    let mut p = Project::new();
+    let completed = |p: &Project, id: &str| {
+        serde_json::from_str::<Value>(&std::fs::read_to_string(p.task_file(id)).unwrap()).unwrap()
+            ["completed_at"]
+            .clone()
+    };
+    for id in ["update", "bulk", "release", "reclaim", "expire", "skip"] {
+        p.task(id, "todo", None);
+    }
+    for id in ["release", "reclaim", "expire"] {
+        p.server.ok(
+            "handoff_claim_task",
+            json!({ "task_id": id, "session_id": "s" }),
+        );
+        // Finished by another tool, so the claim is still held.
+        let file = p.task_file(id);
+        let mut task: Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        task["completed_at"] = json!("2026-01-01T00:00:00+00:00");
+        if id == "expire" {
+            task["lock"]["lease_expires_at"] = json!("2026-01-01T00:00:00+00:00");
+        }
+        std::fs::write(&file, task.to_string()).unwrap();
+        finish_behind_the_servers_back(&p, id);
+    }
+    for id in ["update", "bulk", "skip"] {
+        p.task(id, "done", None);
+        assert!(completed(&p, id).is_string(), "{id}");
+    }
+
+    p.task("update", "in_progress", None);
+    p.server.ok(
+        "handoff_bulk_update_tasks",
+        json!({ "updates": [{ "task_id": "bulk", "status": "todo" }] }),
+    );
+    p.server
+        .ok("handoff_release_task", json!({ "task_id": "release" }));
+    p.server
+        .ok("handoff_reclaim_task", json!({ "task_id": "reclaim" }));
+    p.server.call("handoff_list_tasks", json!({})); // reclaims expired leases
+    assert_eq!(status_file(&p, "expire"), "_task.todo.json");
+    p.task("skip", "skipped", None);
+
+    for id in ["update", "bulk", "release", "reclaim", "expire"] {
+        assert!(completed(&p, id).is_null(), "{id}: {}", completed(&p, id));
+    }
+    assert!(completed(&p, "skip").is_string(), "skipped is an end state");
+    p.task("update", "done", None);
+    assert!(completed(&p, "update").is_string());
+}

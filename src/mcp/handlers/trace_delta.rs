@@ -67,8 +67,8 @@ pub(super) fn reject_ops_not_allowed_in_a_delta(ops: &[Value]) -> Result<()> {
     Ok(())
 }
 
-/// Every `stable_id -> def_hash` currently on disk, read fresh — used both to
-/// seed a brand-new delta's `baseline_hashes` (at `create`/`propose` time)
+/// Every `stable_id -> def_hash` currently on disk, read fresh, plus the same
+/// hash under [`doc_scoped_key`] by slug and by doc_id — used both to seed a brand-new delta's `baseline_hashes` (at `create`/`propose` time)
 /// and to detect staleness (at `apply` time).
 fn current_def_hashes(handoff: &Path) -> Result<std::collections::HashMap<String, String>> {
     let docs = read_all_docs(handoff)?;
@@ -79,6 +79,9 @@ fn current_def_hashes(handoff: &Path) -> Result<std::collections::HashMap<String
             for sub in &item.sub_items {
                 if let (Some(id), Some(hash)) = (&sub.stable_id, &sub.def_hash) {
                     out.insert(id.clone(), hash.clone());
+                    for doc in [&d.slug, &d.id] {
+                        out.insert(doc_scoped_key(doc, id), hash.clone());
+                    }
                 }
             }
         }
@@ -86,9 +89,20 @@ fn current_def_hashes(handoff: &Path) -> Result<std::collections::HashMap<String
     Ok(out)
 }
 
-/// Extracts the target stable_id(s) an op's `baseline_hashes` entry should be
-/// recorded/checked against — `upsert_item.id`, `link`/`unlink`/`set.item`.
+/// Baseline key of an item in one document, for a stable_id that several
+/// documents define.
+fn doc_scoped_key(doc: &str, stable_id: &str) -> String {
+    format!("{doc}/{stable_id}")
+}
+
+/// Extracts the target(s) an op's `baseline_hashes` entry should be
+/// recorded/checked against — `upsert_item.id`, `link`/`unlink`/`set.item`,
+/// the latter within its document when the `set` op names one.
 fn op_target_ids(op: &Value) -> Vec<String> {
+    let field = |key: &str| op.get(key).and_then(Value::as_str);
+    if let (Some("set"), Some(doc), Some(item)) = (field("op"), field("doc"), field("item")) {
+        return vec![doc_scoped_key(doc, item)];
+    }
     let mut out = Vec::new();
     for key in ["id", "item"] {
         if let Some(id) = op.get(key).and_then(Value::as_str) {

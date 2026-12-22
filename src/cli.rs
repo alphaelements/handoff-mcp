@@ -741,6 +741,9 @@ const NUMERIC_FIELDS: &[&str] = &[
     // `doc update-section` / `doc get`: section sequence number (integer in the
     // tool schema; a string "1" is rejected as "'seq' is required").
     "seq",
+    // `doc verify`: section and sub-item positions, integers in the schema.
+    "fragment_seq",
+    "sub_item_index",
 ];
 
 /// Fields whose tool input is always a string array. A single value (no
@@ -795,6 +798,15 @@ const ARRAY_FIELDS: &[&str] = &[
 /// must not silently unlink every requirement. An explicit JSON `[]` still
 /// clears the links on purpose.
 fn parse_flag_value(raw: &str, key: &str, tool_name: &str) -> anyhow::Result<Value> {
+    // The one `task_id` that takes several IDs; everywhere else a comma is part
+    // of the string.
+    if tool_name == "handoff_doc_repair_task_ids"
+        && key == "task_id"
+        && raw.contains(',')
+        && !raw.trim_start().starts_with('[')
+    {
+        return Ok(raw.split(',').map(str::trim).collect());
+    }
     let value = parse_value(raw, key);
     if tool_name == "handoff_update_task"
         && key == "requirement_ids"
@@ -850,6 +862,13 @@ fn parse_value(s: &str, key: &str) -> Value {
 
     // Numeric coercion — only for known numeric fields.
     if NUMERIC_FIELDS.contains(&key) {
+        // `doc verify --fragment-seq 1,2` checks several sections at once.
+        if s.contains(',') {
+            let numbers: Result<Vec<i64>, _> = s.split(',').map(|n| n.trim().parse()).collect();
+            if let Ok(numbers) = numbers {
+                return numbers.into();
+            }
+        }
         if let Ok(n) = s.parse::<i64>() {
             return Value::Number(n.into());
         }
@@ -1054,7 +1073,7 @@ pub fn print_group_help(group: &str) {
             ("list", "List documents (--layer, --tag, --limit)"),
             ("query", "Search documents (--text, --layer, --limit)"),
             ("tree", "Document hierarchy tree (--doc-id)"),
-            ("verify", "Verify a document's sub-items (--doc-id, --sub-item-id, --status, --note)"),
+            ("verify", "Verify a document's sections and sub-items (--doc-id, --action, --fragment-seq N[,M], --sub-item-id ID | --sub-item-index N, --notes)"),
             ("verify-status", "Get verification status of a document (--doc-id)"),
             ("req-list", "List requirement items (--category, --dev-stage, --sort, --limit)"),
             ("req-scan", "Scan for requirements in a document (--doc-id)"),
@@ -1069,7 +1088,7 @@ pub fn print_group_help(group: &str) {
             ("reassemble", "Reassemble document from sections (--doc-id)"),
             ("export", "Export documents as PDF (--doc-id <id> | --doc-ids a,b,c, --format pdf, --output-dir, --template, --include-toc, --cover-version/--cover-status/--cover-organization, --bundle [--bundle-title <t>] to merge --doc-ids into one PDF, --enrich false for plain output without requirement meta blocks)"),
             ("repair-frontmatter", "Repair document frontmatter (--doc-id)"),
-            ("repair-task-ids", "Repair requirement task_ids and dev_stage (--dry-run previews without writing)"),
+            ("repair-task-ids", "Repair requirement task_ids and dev_stage (--dry-run previews without writing; --task-id t1,t2 only recomputes the dev_stage of the requirements those tasks link)"),
         ],
         "trace" => &[
             ("report", "Rebuild and write _trace_report.json, print the result (--layers, --gap-kinds, --limit, --include-items)"),

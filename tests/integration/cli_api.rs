@@ -822,3 +822,132 @@ fn doc_update_section_accepts_numeric_seq_via_cli() {
     assert_eq!(code, 0, "{stdout}");
     assert!(stdout.contains("changed"), "section not updated: {stdout}");
 }
+
+/// The section and sub-item positions are integers in the tool schema, so the
+/// CLI must not pass them as strings.
+#[test]
+fn doc_verify_accepts_numeric_positions() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_project(tmp.path());
+    let dir = tmp.path().to_str().unwrap();
+    let doc = |args: &[&str]| {
+        let mut all = vec!["doc"];
+        all.extend(args);
+        all.extend(["--project-dir", dir]);
+        let (stdout, stderr, code) = run(&all);
+        assert_eq!(code, 0, "{args:?}: {stdout}{stderr}");
+        serde_json::from_str::<serde_json::Value>(&stdout).expect("JSON")
+    };
+    doc(&[
+        "save",
+        "--slug",
+        "n",
+        "--title",
+        "N",
+        "--body",
+        "# A\n\na\n\n## B\n\nb\n\n## C\n\nc\n",
+    ]);
+    doc(&["verify", "--doc-id", "n", "--action", "generate"]);
+    doc(&[
+        "verify",
+        "--doc-id",
+        "n",
+        "--action",
+        "add_item",
+        "--fragment-seq",
+        "1",
+        "--description",
+        "sub",
+        "--category",
+        "requirement",
+    ]);
+    doc(&[
+        "verify",
+        "--doc-id",
+        "n",
+        "--action",
+        "check",
+        "--fragment-seq",
+        "2,3",
+    ]);
+    doc(&[
+        "verify",
+        "--doc-id",
+        "n",
+        "--action",
+        "set_dev_stage",
+        "--fragment-seq",
+        "1",
+        "--sub-item-index",
+        "0",
+        "--dev-stage",
+        "implemented",
+    ]);
+
+    let (stdout, _, code) = run(&[
+        "doc",
+        "verify",
+        "--doc-id",
+        "n",
+        "--action",
+        "check",
+        "--fragment-seq",
+        "1,-2",
+        "--project-dir",
+        dir,
+    ]);
+    assert_eq!(code, 1, "an invalid position is not dropped: {stdout}");
+
+    let status = doc(&["verify-status", "--doc-id", "n", "--include-items", "true"]);
+    let item = |seq: u64| {
+        status["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["fragment_seq"] == seq)
+            .unwrap_or_else(|| panic!("no section {seq}: {status}"))
+            .clone()
+    };
+    assert_eq!(
+        item(1)["sub_items"][0]["dev_stage"],
+        "implemented",
+        "{status}"
+    );
+    assert_eq!(item(2)["status"], "verified", "{status}");
+    assert_eq!(item(3)["status"], "verified", "{status}");
+}
+
+#[test]
+fn doc_repair_task_ids_takes_task_ids() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_project(tmp.path());
+    let dir = tmp.path().to_str().unwrap();
+    for id in ["t1", "t2"] {
+        let task = format!(r#"{{"id":"{id}","title":"x"}}"#);
+        let (_, stderr, code) = run(&["task", "update", "--task", &task, "--project-dir", dir]);
+        assert_eq!(code, 0, "{stderr}");
+    }
+    for (ids, expected) in [
+        ("t1", 0),
+        ("t1,t2", 0),
+        ("t1,t9", 1),
+        (r#"["t1","t2"]"#, 0),
+        ("", 1),
+        (",", 1),
+    ] {
+        let (stdout, stderr, code) = run(&[
+            "doc",
+            "repair-task-ids",
+            "--task-id",
+            ids,
+            "--project-dir",
+            dir,
+        ]);
+        assert_eq!(code, expected, "{ids:?}: {stdout}{stderr}");
+        assert_eq!(
+            stdout.contains("dev_stage_changes"),
+            expected == 0,
+            "{ids:?}: {stdout}"
+        );
+    }
+}

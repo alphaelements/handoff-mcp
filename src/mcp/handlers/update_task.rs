@@ -1615,6 +1615,9 @@ fn handle_update_locked(
         None
     };
 
+    if new_status != current_status {
+        crate::storage::tasks::clear_completion_on_reopen(&mut data, new_status);
+    }
     if new_status == "done" && current_status != "done" {
         validate_done_transition(task_dir, &data)?;
         data.completed_at = Some(Utc::now().to_rfc3339());

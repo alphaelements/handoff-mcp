@@ -549,11 +549,14 @@ handoff_trace_update(ops: [op], task_id?, dry_run?=false, propose?=false, descri
 #### Op: `set`
 
 ```
-{op:"set", item, dev_stage?, approval?, impl_refs?, priority?, test_refs?,
+{op:"set", item, doc?, dev_stage?, approval?, impl_refs?, priority?, test_refs?,
  waive_reason?, waive_approved_by?}
 ```
 
 Writes an item's runtime fields directly. At least one field is required.
+`doc` (slug or doc_id) names the document holding the item. It is required when
+several documents define the same ID: without it the call fails and writes
+nothing. The result reports the written `doc_id`.
 
 | Field | Values | Layer-document items | Non-layer items |
 |---|---|---|---|

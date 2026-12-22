@@ -5388,6 +5388,8 @@ pub(crate) struct DevStagePropagation {
     /// there was nothing to recompute and none was handed in. The done guard
     /// reuses it instead of loading a second one.
     pub(crate) doc_set: Option<DocSet>,
+    /// Every value the pass changed.
+    pub(crate) changes: Vec<DevStageDrift>,
     /// One line per requirement that could not be derived.
     pub(crate) warnings: Vec<String>,
     /// The task scan the pass derived from; `None` when there was nothing to
@@ -5445,8 +5447,7 @@ pub(crate) fn recompute_requirement_dev_stages(
     if links.is_empty() {
         return Ok(DevStagePropagation {
             doc_set: preloaded,
-            warnings: Vec::new(),
-            scan: None,
+            ..Default::default()
         });
     }
 
@@ -5465,11 +5466,12 @@ pub(crate) fn recompute_requirement_dev_stages(
             None => DocSet::load(handoff)?,
         };
         let mut warnings = Vec::new();
-        let changed = recompute_dev_stages_in_doc_set(
+        let changes = recompute_dev_stages_in_doc_set(
             &mut doc_set,
             scanned_once(&mut scan, &tasks_dir)?,
             &stable_ids,
             links,
+            Copies::OnlyLinked,
             &mut warnings,
         );
         // A writer that does not take the lock (an editor, a hand edit): the
@@ -5487,11 +5489,12 @@ pub(crate) fn recompute_requirement_dev_stages(
         }
         match doc_set.flush() {
             Ok(()) => {
-                if changed {
+                if !changes.is_empty() {
                     write_requirements_summary(handoff, doc_set.docs())?;
                 }
                 return Ok(DevStagePropagation {
                     doc_set: Some(doc_set),
+                    changes,
                     warnings,
                     scan,
                 });
@@ -5502,6 +5505,14 @@ pub(crate) fn recompute_requirement_dev_stages(
     }
 }
 
+/// Which copies of a stable_id defined in several documents a recompute covers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Copies {
+    All,
+    /// Only those in a document that one of the given links targets.
+    OnlyLinked,
+}
+
 /// The `DocSet`-mutation core of a dev_stage recompute, shared by
 /// [`recompute_requirement_dev_stages`] and
 /// [`apply_requirement_diff_and_propagate`]. Membership and the derived value
@@ -5509,14 +5520,15 @@ pub(crate) fn recompute_requirement_dev_stages(
 /// lint and repair compute them; `SubItem.task_ids` is not consulted. A
 /// requirement listing a task whose file cannot be read keeps its value (a
 /// partial task set could derive the wrong one) and is reported in `warnings`.
-/// Returns whether anything changed.
+/// Returns what changed.
 fn recompute_dev_stages_in_doc_set(
     doc_set: &mut DocSet,
     scan: &TaskScan,
     stable_ids: &[String],
     links: &[TaskLink],
+    copies: Copies,
     warnings: &mut Vec<String>,
-) -> bool {
+) -> Vec<DevStageDrift> {
     let wanted: HashSet<&str> = stable_ids.iter().map(String::as_str).collect();
     let owners = RequirementOwners::from_docs(doc_set.docs());
 
@@ -5546,11 +5558,22 @@ fn recompute_dev_stages_in_doc_set(
     }
     warnings.extend(unmatched.into_values());
 
-    let mut any_changed = false;
+    let mut changes = Vec::new();
     let doc_ids: Vec<String> = doc_set.docs().iter().map(|d| d.id.clone()).collect();
+    // An unreadable document may define a requirement too, which then only
+    // looks unique: a link to a document that was not read may belong to it.
+    let some_unreadable = !doc_set.unreadable().is_empty();
+    let targets_unread_doc = |stable_id: &str| {
+        scan.tasks
+            .get(stable_id)
+            .into_iter()
+            .flat_map(|tasks| tasks.values())
+            .flat_map(|task| &task.task_links)
+            .any(|l| link_counts(l, stable_id, None) && !doc_ids.contains(&l.target))
+    };
 
-    for doc_id in doc_ids {
-        let Some(doc) = doc_set.get_mut(&doc_id) else {
+    for doc_id in &doc_ids {
+        let Some(doc) = doc_set.get_mut(doc_id) else {
             continue;
         };
         let slug = doc.slug.clone();
@@ -5563,15 +5586,29 @@ fn recompute_dev_stages_in_doc_set(
             let Some(stable_id) = sub.stable_id.as_deref().filter(|id| wanted.contains(id)) else {
                 continue;
             };
+            let scope = owners.scope(stable_id, doc_id);
+            if copies == Copies::OnlyLinked
+                && !links.iter().any(|l| link_counts(l, stable_id, scope))
+            {
+                continue;
+            }
+            if some_unreadable && scope.is_none() && targets_unread_doc(stable_id) {
+                warnings.push(format!(
+                    "dev_stage of {stable_id} was not recomputed: a task links it in a document \
+                     that is missing or unreadable, so the item in {slug:?} may be another one"
+                ));
+                continue;
+            }
             if let Some(reason) = scan.unreadable_among(&sub.task_ids) {
                 warnings.push(format!(
                     "dev_stage of {stable_id} was not recomputed: {reason}"
                 ));
                 continue;
             }
-            if let Some(drift) = sub_item_dev_stage_drift(&doc_id, &slug, sub, &scan.tasks, &owners)
+            if let Some(drift) = sub_item_dev_stage_drift(doc_id, &slug, sub, &scan.tasks, &owners)
             {
-                sub.dev_stage = Some(drift.to);
+                sub.dev_stage = Some(drift.to.clone());
+                changes.push(drift);
                 doc_changed = true;
             }
         }
@@ -5579,12 +5616,11 @@ fn recompute_dev_stages_in_doc_set(
         if doc_changed {
             v.updated_at = chrono::Utc::now().to_rfc3339();
             v.status = recompute_verification_status(&v.items);
-            doc_set.mark_dirty(&doc_id);
-            any_changed = true;
+            doc_set.mark_dirty(doc_id);
         }
     }
 
-    any_changed
+    changes
 }
 
 /// Status and typed links of one task; `Ok(None)` when it does not exist.
@@ -5676,8 +5712,17 @@ pub(crate) fn apply_requirement_diff_and_propagate(
                 .chain(role_changes.iter().map(|(id, _)| id.clone()))
                 .chain(also_recompute.iter().cloned())
                 .collect();
-            let dev_stage_changed =
-                recompute_dev_stages_in_doc_set(doc_set, scan, &affected, &links, &mut warnings);
+            // `links` no longer has the removed ones, whose requirements are
+            // affected too.
+            let dev_stage_changed = !recompute_dev_stages_in_doc_set(
+                doc_set,
+                scan,
+                &affected,
+                &links,
+                Copies::All,
+                &mut warnings,
+            )
+            .is_empty();
 
             Ok((outcome, to_add_roles, warnings, dev_stage_changed))
         })?;
@@ -6236,6 +6281,94 @@ fn repair_task_ids_and_dev_stage(handoff: &Path, dry_run: bool) -> Result<FullRe
         })?;
     write_full_rebuild_derived(handoff, &doc_set, &current_inputs)?;
     Ok(changes)
+}
+
+/// The repair limited to given tasks (FR-V0512-007): derives the `dev_stage` of
+/// the requirements they link and touches nothing else, `task_ids` included.
+fn repair_dev_stage_of_tasks(
+    handoff: &Path,
+    task_ids: &[String],
+    dry_run: bool,
+) -> Result<DevStagePropagation> {
+    // A preview writes nothing, so it takes no lock either.
+    let _lock = (!dry_run).then(|| lock_documents(handoff)).transpose()?;
+    let tasks_dir = handoff.join("tasks");
+    let mut links = Vec::new();
+    for task_id in task_ids {
+        let task = read_linked_task(&tasks_dir, task_id)?
+            .ok_or_else(|| anyhow::anyhow!("Task not found: {task_id} (nothing was changed)"))?;
+        links.extend(
+            task.task_links
+                .into_iter()
+                .filter(|l| l.link_type == "requirement"),
+        );
+    }
+    if !dry_run {
+        let mut repair = recompute_requirement_dev_stages(handoff, None, &links)?;
+        if let Some(doc_set) = &repair.doc_set {
+            repair.warnings.extend(unseen_requirements(doc_set, &links));
+        }
+        return Ok(repair);
+    }
+
+    let mut doc_set = DocSet::load_without_migration(handoff)?;
+    let stable_ids: Vec<String> = links.iter().filter_map(|l| l.label.clone()).collect();
+    let mut warnings = Vec::new();
+    let changes = recompute_dev_stages_in_doc_set(
+        &mut doc_set,
+        &TaskScan::load(&tasks_dir)?,
+        &stable_ids,
+        &links,
+        Copies::OnlyLinked,
+        &mut warnings,
+    );
+    warnings.extend(unseen_requirements(&doc_set, &links));
+    Ok(DevStagePropagation {
+        changes,
+        warnings,
+        ..Default::default()
+    })
+}
+
+/// Why a repair of `links` may be incomplete: the documents that could not be
+/// read, and the linked requirements that no readable one defines.
+fn unseen_requirements(doc_set: &DocSet, links: &[TaskLink]) -> Vec<String> {
+    let owners = RequirementOwners::from_docs(doc_set.docs());
+    let undefined: BTreeSet<&str> = links
+        .iter()
+        .filter_map(|l| l.label.as_deref())
+        .filter(|id| !owners.is_defined(id))
+        .collect();
+    let mut warnings = unreadable_doc_warnings(doc_set.unreadable());
+    warnings.extend(undefined.into_iter().map(|id| {
+        format!("dev_stage of {id} was not recomputed: no readable document defines it")
+    }));
+    warnings
+}
+
+/// The `task_id` argument of the repair: one ID or an array of them, `None`
+/// when absent. Anything else is an error, because falling back to `None`
+/// would turn a mistake into a repair of the whole project.
+fn repair_task_id_argument(arguments: &Value) -> Result<Option<Vec<String>>> {
+    let Some(value) = arguments.get("task_id") else {
+        return Ok(None);
+    };
+    let ids = match value {
+        Value::Array(ids) => ids.iter().collect(),
+        single => vec![single],
+    };
+    let ids: Option<Vec<String>> = ids
+        .into_iter()
+        .map(|id| id.as_str().map(str::trim).filter(|id| !id.is_empty()))
+        .map(|id| id.map(str::to_string))
+        .collect();
+    match ids {
+        Some(ids) if !ids.is_empty() => Ok(Some(ids)),
+        _ => anyhow::bail!(
+            "task_id: must be a task ID or a non-empty array of task IDs, got {value}; omit it \
+             to repair the whole project"
+        ),
+    }
 }
 
 /// `handoff_doc_verify` — generate/check/skip/sync/set_refs a document's
@@ -7024,11 +7157,13 @@ fn required_fragment_seq(arguments: &Value) -> Result<usize> {
 fn required_fragment_seqs(arguments: &Value) -> Result<Vec<usize>> {
     match arguments.get("fragment_seq") {
         Some(Value::Array(arr)) => {
-            let seqs: Vec<usize> = arr
+            let seqs = arr
                 .iter()
-                .filter_map(|v| v.as_u64())
-                .map(|n| n as usize)
-                .collect();
+                .map(|v| v.as_u64().map(|n| n as usize))
+                .collect::<Option<Vec<usize>>>()
+                .ok_or_else(|| {
+                    anyhow::anyhow!("'fragment_seq' must contain only non-negative integers")
+                })?;
             if seqs.is_empty() {
                 anyhow::bail!("'fragment_seq' array must contain at least one section seq");
             }
@@ -7481,6 +7616,22 @@ pub fn handle_doc_repair_task_ids(ctx: &HandlerContext, arguments: &Value) -> Re
         Some(Value::Bool(b)) => *b,
         Some(other) => anyhow::bail!("dry_run: must be a boolean, got {other}"),
     };
+    if let Some(task_ids) = repair_task_id_argument(arguments)? {
+        let mut repair = repair_dev_stage_of_tasks(&ctx.handoff_dir, &task_ids, dry_run)?;
+        repair
+            .changes
+            .sort_by(|a, b| (&a.stable_id, &a.doc_slug).cmp(&(&b.stable_id, &b.doc_slug)));
+        let docs: HashSet<&str> = repair.changes.iter().map(|c| c.doc_id.as_str()).collect();
+        return Ok(to_json(&json!({
+            "ran": true,
+            "dry_run": dry_run,
+            "sub_items_changed": 0,
+            "docs_changed": docs.len(),
+            "doc_task_ids_appended": 0,
+            "dev_stage_changes": repair.changes,
+            "warnings": repair.warnings,
+        })));
+    }
     let FullRebuildChanges {
         outcome,
         dev_stage,

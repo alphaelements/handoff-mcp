@@ -58,6 +58,10 @@ impl RequirementOwners {
         self.0.get(stable_id).filter(|docs| docs.len() > 1)
     }
 
+    pub(crate) fn is_defined(&self, stable_id: &str) -> bool {
+        self.0.contains_key(stable_id)
+    }
+
     /// Whether a link to `stable_id` targeting `target` counts for no item.
     pub(crate) fn is_orphan_target(&self, stable_id: &str, target: &str) -> bool {
         self.duplicates(stable_id)

@@ -915,7 +915,9 @@ one: removing it while no other document defines it deletes the tasks' links,
 and nothing can restore them (link the tasks again). When several documents
 define the same ID, each counts only the tasks whose link targets it. Preview first with `dry_run: true`
 (CLI: `handoff-mcp doc repair-task-ids --dry-run`), which returns the
-`dev_stage_changes` a real run would make and writes nothing.
+`dev_stage_changes` a real run would make and writes nothing. `task_id` (CLI:
+`--task-id t1,t2`) limits the repair to the `dev_stage` of the requirements
+those tasks link, for tools that change task files themselves.
 
 `[trace] orphan_guard` decides what happens when such a task is moved to
 `review` or `done` with `handoff_update_task` or `handoff_bulk_update_tasks`:

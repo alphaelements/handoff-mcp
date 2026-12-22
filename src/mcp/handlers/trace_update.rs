@@ -89,7 +89,8 @@ use crate::storage::docs::model::{
 };
 use crate::storage::docs::split::{compose_doc_hash, compute_sections, split};
 use crate::storage::docs::{
-    doc_body_path, find_doc_by_id, read_all_docs, read_doc, read_doc_body, write_doc_with_body,
+    doc_body_path, find_doc_by_id, read_all_docs, read_all_docs_with_unreadable, read_doc,
+    read_doc_body, write_doc_with_body,
 };
 use crate::storage::layer_status::{
     read_layer_status_store, write_layer_status_store, LayerReviewRecord, LayerStatusExecutor,
@@ -102,7 +103,8 @@ use crate::trace::tree_validate::{dotted_id_error, validate_tree_edits, TreeEdit
 
 const DEFAULT_HEADING_LEVEL: u8 = 3;
 
-/// `stable_id -> (owning doc_id, owning doc is a layer document)` — built once
+/// `stable_id -> [(owning doc_id, owning doc is a layer document)]`, with more
+/// than one entry for a stable_id defined in several documents — built once
 /// in [`handle_trace_update`] from the phase-1 corpus snapshot and extended
 /// in place as each `upsert_item` op is planned, so a `link`/`unlink`/`set`
 /// op later in the *same* call can target an item an earlier op in that same
@@ -111,15 +113,13 @@ const DEFAULT_HEADING_LEVEL: u8 = 3;
 /// durably on disk by the time the `link`/`set` category runs — this map is
 /// what lets *validation* see it too, instead of only consulting the
 /// pre-call snapshot and rejecting a perfectly legal same-call sequence).
-type ItemRegistry = HashMap<String, (String, bool)>;
+type ItemRegistry = HashMap<String, Vec<(String, bool)>>;
 
 /// Seeds an [`ItemRegistry`] from every `SubItem.stable_id` already present
 /// in `docs` — the pre-call state `plan_one_op` extends as `upsert_item` ops
 /// are planned. A `stable_id` that (incorrectly) exists in more than one
-/// document keeps whichever document is scanned first — the same
-/// first-match policy the pre-existing `duplicate_elsewhere` check already
-/// tolerates (that's a `trace_lint` `duplicate_id` corpus issue, not this
-/// function's job to adjudicate).
+/// document keeps every one, so a `set` op can refuse to guess
+/// ([`resolve_set_owner`]).
 fn build_item_registry(docs: &[DocMetadata]) -> ItemRegistry {
     let mut registry = ItemRegistry::new();
     for d in docs {
@@ -127,14 +127,59 @@ fn build_item_registry(docs: &[DocMetadata]) -> ItemRegistry {
         for item in &v.items {
             for sub in &item.sub_items {
                 if let Some(id) = &sub.stable_id {
-                    registry
-                        .entry(id.clone())
-                        .or_insert_with(|| (d.id.clone(), d.layer.is_some()));
+                    register_owner(&mut registry, id, &d.id, d.layer.is_some());
                 }
             }
         }
     }
     registry
+}
+
+fn register_owner(registry: &mut ItemRegistry, stable_id: &str, doc_id: &str, is_layer: bool) {
+    let owners = registry.entry(stable_id.to_string()).or_default();
+    owners.retain(|(owner, _)| owner != doc_id);
+    owners.push((doc_id.to_string(), is_layer));
+}
+
+/// The document whose copy of `item` a `set` op writes: the one its `doc` (slug
+/// or doc_id) names, or the only one there is (FR-V0512-008).
+fn resolve_set_owner(
+    op_index: usize,
+    raw_op: &Value,
+    item: &str,
+    docs: &[DocMetadata],
+    registry: &ItemRegistry,
+) -> Result<(String, bool)> {
+    let owners = registry.get(item).ok_or_else(|| {
+        anyhow::anyhow!("ops[{op_index}]: item '{item}' not found in any document")
+    })?;
+    let slug_of = |doc_id: &str| {
+        docs.iter()
+            .find(|d| d.id == doc_id)
+            .map_or_else(|| doc_id.to_string(), |d| d.slug.clone())
+    };
+    let Some(doc) = raw_op.get("doc") else {
+        if let [owner] = owners.as_slice() {
+            return Ok(owner.clone());
+        }
+        let slugs: Vec<String> = owners.iter().map(|(id, _)| slug_of(id)).collect();
+        anyhow::bail!(
+            "ops[{op_index}]: item '{item}' is defined in several documents ({}); name the one to \
+             write with 'doc' (slug or doc_id)",
+            slugs.join(", ")
+        );
+    };
+    let doc = doc
+        .as_str()
+        .filter(|d| !d.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("ops[{op_index}].doc must be a slug or doc_id"))?;
+    owners
+        .iter()
+        .find(|(id, _)| id == doc || slug_of(id) == doc)
+        .cloned()
+        .ok_or_else(|| {
+            anyhow::anyhow!("ops[{op_index}]: item '{item}' not found in document '{doc}'")
+        })
 }
 
 /// Test-only injection point (SPEC-TREE-012 tests): runs between phase 1 and
@@ -353,12 +398,20 @@ fn trace_update_attempt(
     // `upsert_item` rewrite happens here, in `working_bodies`, which is also
     // what `dry_run`'s diff preview reads from — there is no second
     // "preview" code path).
-    let all_docs_snapshot = read_all_docs(handoff)?;
+    let (all_docs_snapshot, unreadable_docs) = read_all_docs_with_unreadable(handoff)?;
     let mut item_registry = build_item_registry(&all_docs_snapshot);
     let mut working_bodies: HashMap<String, WorkingBody> = HashMap::new();
     let mut plans = Plans::default();
     let mut warnings: Vec<String> = Vec::new();
     push_config_warning(&mut warnings, config_warning);
+    // An unreadable document may define the item of a `set` op that names no
+    // document, which `resolve_set_owner` then cannot see.
+    if ops_val
+        .iter()
+        .any(|op| op.get("op").and_then(Value::as_str) == Some("set") && op.get("doc").is_none())
+    {
+        warnings.extend(super::docs::unreadable_doc_warnings(&unreadable_docs));
+    }
 
     for (op_index, raw_op) in ops_val.iter().enumerate() {
         if let Err(msg) = plan_one_op(
@@ -623,6 +676,7 @@ fn dry_run_response(
             "op": "set",
             "result": {
                 "item": p.item,
+                "doc_id": p.doc_id,
                 "dev_stage": p.dev_stage,
                 "approval": p.approval,
                 "waive_reason": waive_reason_json(&p.waive),
@@ -1017,6 +1071,7 @@ fn known_op_keys(op: &str) -> Option<&'static [&'static str]> {
         "set" => &[
             "op",
             "item",
+            "doc",
             "dev_stage",
             "approval",
             "impl_refs",
@@ -2069,7 +2124,7 @@ fn plan_one_op(
                 warnings.push(format!("waiver_added: {id} {axis} {reason}"));
             }
             working_bodies.get_mut(&doc.id).unwrap().current = new_body;
-            item_registry.insert(id.clone(), (doc.id.clone(), true));
+            register_owner(item_registry, &id, &doc.id, true);
 
             plans.upserts.push(PlannedUpsert {
                 op_index,
@@ -2223,9 +2278,8 @@ fn plan_one_op(
             // just created (it is durably on disk, with a `SubItem`, by the
             // time the `set` category runs); the old snapshot-only lookup
             // rejected that legal sequence at validation time.
-            let Some((owner_doc_id, owner_is_layer)) = item_registry.get(&item).cloned() else {
-                anyhow::bail!("ops[{op_index}]: item '{item}' not found in any document");
-            };
+            let (owner_doc_id, owner_is_layer) =
+                resolve_set_owner(op_index, raw_op, &item, all_docs_snapshot, item_registry)?;
             if owner_is_layer && (priority.is_some() || test_refs.is_some()) {
                 anyhow::bail!(
                     "ops[{op_index}]: item '{item}' is on a layer document — priority/test_refs \
@@ -2772,6 +2826,7 @@ fn apply_set_ops(
             "op": "set",
             "result": {
                 "item": p.item,
+                "doc_id": p.doc_id,
                 "dev_stage": p.dev_stage,
                 "approval": p.approval,
                 "waive_reason": waive_reason_json(&p.waive),

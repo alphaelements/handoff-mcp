@@ -59,7 +59,8 @@ pub struct DeltaRecord {
     pub description: Option<String>,
     pub ops: Vec<Value>,
     pub previews: Vec<DeltaPreview>,
-    /// `stable_id -> def_hash at delta-creation time` (§2.5: staleness
+    /// `stable_id -> def_hash at delta-creation time`, with the key
+    /// `<doc>/<stable_id>` for a `set` op that names its document (§2.5: staleness
     /// detection input for every op's target item(s)).
     #[serde(default)]
     pub baseline_hashes: std::collections::BTreeMap<String, String>,

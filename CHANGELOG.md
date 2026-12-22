@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **`dry_run` for `handoff_doc_repair_task_ids`** (CLI: `doc repair-task-ids --dry-run`): previews what the repair would change without writing anything. The response now also carries `dry_run` and `dev_stage_changes` (`[{doc_id, stable_id, from, to}]`) and `warnings` naming the documents that could not be read. Unknown arguments to this tool are now rejected.
+- **`task_id` for `handoff_doc_repair_task_ids`** (CLI: `doc repair-task-ids --task-id t1,t2`): recomputes only the `dev_stage` of the requirements linked to those tasks and leaves everything else as it is.
+- **`doc` on the `set` op of `handoff_trace_update`**: names the document (slug or doc_id) whose copy of the item is written. The result now reports the `doc_id`.
 - **`dev_stage_drift` lint rule** (warning): reports requirements whose recorded `dev_stage` differs from what their tasks imply.
 - **`done_not_run` lint rule** (info): reports basic-spec and verification items whose linked tasks are all done but that have no recorded result.
 - **Documentation of task IDs and parent-child relations**: how `parent_id` relates to dot-form task IDs is now described in the README and in the `handoff_update_task` tool description.
@@ -21,12 +23,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`plan_update_needed` lists only plan items whose derived `dev_stage` is `implemented`.**
 - **`handoff_doc_repair_task_ids` now also repairs `dev_stage`**, after repairing `task_ids`.
+- **A `set` op of `handoff_trace_update` on an ID defined in several documents now fails unless `doc` is given.** It used to change one of the copies without saying which.
 
 ### Fixed
 
 - **`dev_stage` no longer lags behind the tasks.** It is derived from the non-skipped tasks linked with role `implements` (all done/review: `implemented`; all todo/blocked: `not_started`; otherwise `in_progress`), and is recomputed when links or roles change and on bulk update, claim, release and reclaim. Verification (`executes`) tasks no longer count. It follows the tasks' own links, not the `task_ids` stored on the requirement. `tested` and `verified` are never overwritten.
 - **Several server or CLI processes sharing one `.handoff/` no longer lose each other's requirement links or `dev_stage` updates.** Operations that rewrite documents now take a lock file, `.handoff/docs.lock` (covered by the recommended `.handoff/.gitignore`), which the operating system releases when the process exits. A call waits at most 20 seconds for it (`HANDOFF_DOCS_LOCK_TIMEOUT_MS`) and then fails naming the file, without writing; a status change is saved anyway and reports the skipped `dev_stage` recompute as a warning.
 - A call no longer fails with "No such file or directory" when another process changes a task's status while it is scanning the task files.
+- `doc verify` accepts `--fragment-seq` (also as a list, `1,2`) and `--sub-item-index`; both were rejected as missing.
+- Reopening a finished task clears its `completed_at`.
+- When a document cannot be read, a requirement ID it may also define is no longer updated in another document; the skipped `dev_stage` is reported as a warning.
 - **A requirement ID defined in several documents** is now handled the same way by `dev_stage` updates, `trace_lint` and the repair: only the document a task's link targets counts it.
 
 ## [0.51.1] - 2026-12-02

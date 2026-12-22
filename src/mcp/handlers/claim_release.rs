@@ -159,6 +159,7 @@ pub fn handle_reclaim(ctx: &HandlerContext, arguments: &Value) -> Result<String>
         data.updated_at = Some(Utc::now().to_rfc3339());
 
         if status != "todo" {
+            crate::storage::tasks::clear_completion_on_reopen(&mut data, "todo");
             crate::storage::tasks::change_status(&task_dir, "todo")?;
         }
         crate::storage::tasks::write_task(&task_dir, "todo", &data)?;

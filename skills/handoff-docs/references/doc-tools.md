@@ -230,8 +230,8 @@ re-read the disk.
 
 ## `handoff_doc_repair_task_ids`
 
-`handoff_doc_repair_task_ids(dry_run?: false)` (CLI: `doc repair-task-ids
-[--dry-run]`). Forces a full rebuild of every requirement SubItem's `task_ids`
+`handoff_doc_repair_task_ids(dry_run?: false, task_id?)` (CLI: `doc
+repair-task-ids [--dry-run] [--task-id t1,t2]`). Forces a full rebuild of every requirement SubItem's `task_ids`
 from the tasks' `task_links` (the source of truth), and appends missing
 document-level `task_ids` from `link_type: "doc"` links (append-only — a stale
 id is reported by `trace_lint`'s `task_ids_drift` instead of removed). It then
@@ -250,6 +250,11 @@ documents, a failed document write, or an import. A moved requirement is
 repairable only if it was added to the new document before it was removed from
 the old one: removing it while no other document defines it deletes the tasks'
 links, and nothing can restore them.
+
+`task_id` (one ID or an array) limits the call to the `dev_stage` of the
+requirements those tasks link: other requirements and every `task_ids` stay as
+they are, and the response has the same fields. Use it right after changing a
+task file without handoff-mcp. An unknown or empty ID fails without writing.
 
 Tools that rewrite documents wait at most 20 seconds
 (`HANDOFF_DOCS_LOCK_TIMEOUT_MS`) for `.handoff/docs.lock` and then fail without

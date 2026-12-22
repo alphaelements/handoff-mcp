@@ -304,6 +304,9 @@ fn apply_single_update(
         validate_done_transition(&task_dir, &data)?;
         data.completed_at = Some(Utc::now().to_rfc3339());
     }
+    if new_status != current_status {
+        crate::storage::tasks::clear_completion_on_reopen(&mut data, new_status);
+    }
     if new_status == "skipped" && current_status != "skipped" {
         validate_skipped_transition(&task_dir, &data)?;
     }

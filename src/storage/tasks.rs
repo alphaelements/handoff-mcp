@@ -289,6 +289,14 @@ pub fn is_terminal_status(status: &str) -> bool {
     status == "done" || status == "skipped"
 }
 
+/// Drops the completion time of a task that is moving to `new_status`, unless
+/// that is an end state: a reopened task is not complete.
+pub(crate) fn clear_completion_on_reopen(data: &mut TaskData, new_status: &str) {
+    if !is_terminal_status(new_status) {
+        data.completed_at = None;
+    }
+}
+
 /// Upper bound (bytes) for the slug part of a task directory name
 /// (`{task_id}-{slug}`). Keeps the whole name under the 255-byte filesystem
 /// limit even for 4-byte characters and long hierarchical IDs.
@@ -1117,6 +1125,7 @@ pub fn claim_task(
 
         let status_changed = new_status != status;
         if status_changed {
+            clear_completion_on_reopen(&mut data, &new_status);
             change_status(task_dir, &new_status)?;
         }
         write_task(task_dir, &new_status, &data)?;
@@ -1214,6 +1223,7 @@ pub fn release_task(
             if !is_valid_status(revert_status) {
                 anyhow::bail!("Invalid status: {revert_status}");
             }
+            clear_completion_on_reopen(&mut data, revert_status);
             change_status(task_dir, revert_status)?;
         }
         write_task(task_dir, revert_status, &data)?;
@@ -1351,6 +1361,7 @@ fn expire_lease_if_due(task_dir: &Path, handoff_dir: &Path) -> Result<Option<Str
         data.updated_at = Some(Utc::now().to_rfc3339());
 
         if status != "todo" {
+            clear_completion_on_reopen(&mut data, "todo");
             change_status(task_dir, "todo")?;
         }
         write_task(task_dir, "todo", &data)?;
