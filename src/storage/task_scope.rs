@@ -290,8 +290,8 @@ impl<'i, 'a> Selector<'i, 'a> {
     fn dependencies_of_scope(&mut self) {
         let index = self.index;
         let mut candidates: Vec<usize> = Vec::new();
-        for position in 0..index.nodes.len() {
-            if !matches!(self.reason[position], Some(REASON_ACTIVE | REASON_SCOPE)) {
+        for (position, reason) in self.reason.iter().enumerate() {
+            if !matches!(*reason, Some(REASON_ACTIVE | REASON_SCOPE)) {
                 continue;
             }
             for dep in &index.task(position).dependencies {
