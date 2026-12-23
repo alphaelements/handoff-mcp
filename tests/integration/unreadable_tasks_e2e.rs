@@ -12,9 +12,11 @@ use crate::support::onboarding_e2e::{Sandbox, Server};
 
 const UPDATE: &str = "handoff_update_task";
 const REPAIR: &str = "handoff_doc_repair_task_ids";
+#[cfg(unix)]
 const LINT: &str = "handoff_trace_lint";
 
 /// Enough top-level tasks for the scan to walk them on several threads.
+#[cfg(unix)]
 const PARALLEL_SCAN_TASKS: usize = 20;
 
 struct Project {
@@ -50,6 +52,7 @@ impl Project {
             .ok(UPDATE, json!({ "task": { "id": id, "status": status } }))
     }
 
+    #[cfg(unix)]
     fn move_under(&mut self, id: &str, parent: &str) {
         self.server
             .ok(UPDATE, json!({ "task": { "id": id }, "move_to": parent }));
@@ -77,6 +80,7 @@ impl Project {
             .to_string()
     }
 
+    #[cfg(unix)]
     fn task_ids(&mut self, stable_id: &str) -> Value {
         self.sub_item(stable_id)["task_ids"].clone()
     }

@@ -17,15 +17,7 @@ const ENV_PRIMARY: &str = "CLAUDE_CODE_SESSION_ID";
 const ENV_LEGACY: &str = "CLAUDE_SESSION_ID";
 
 fn binary() -> PathBuf {
-    let mut path = std::env::current_exe()
-        .expect("current_exe")
-        .parent()
-        .expect("parent")
-        .parent()
-        .expect("parent")
-        .to_path_buf();
-    path.push("handoff-mcp");
-    path
+    PathBuf::from(env!("CARGO_BIN_EXE_handoff-mcp"))
 }
 
 struct Server {

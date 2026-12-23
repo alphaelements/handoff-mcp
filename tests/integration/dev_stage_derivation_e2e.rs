@@ -15,15 +15,7 @@ use serde_json::{json, Value};
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn binary() -> PathBuf {
-    let mut path = std::env::current_exe()
-        .expect("current_exe")
-        .parent()
-        .expect("parent")
-        .parent()
-        .expect("parent")
-        .to_path_buf();
-    path.push("handoff-mcp");
-    path
+    PathBuf::from(env!("CARGO_BIN_EXE_handoff-mcp"))
 }
 
 /// A running server bound to its own throwaway project.
