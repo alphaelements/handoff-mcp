@@ -57,7 +57,11 @@ pub struct SessionData {
     pub owner_v: Option<u32>,
     /// The resolved `project_dir` this session was saved from (the worktree
     /// checkout path, or the primary repo path for a non-worktree session).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::storage::paths::deserialize_worktree"
+    )]
     pub worktree: Option<String>,
     /// `"primary" | "worktree" | "ephemeral"`, auto-detected from the git
     /// worktree relationship of `worktree` — never accepted as a caller

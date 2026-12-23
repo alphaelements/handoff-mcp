@@ -211,7 +211,7 @@ fn single_doc_is_exported_to_exports_dir() {
 
     let pdf = out["pdf_path"].as_str().expect("pdf_path");
     assert!(
-        pdf.ends_with(".handoff/exports/design-doc.pdf"),
+        crate::support::paths::with_slashes(pdf).ends_with(".handoff/exports/design-doc.pdf"),
         "unexpected path {pdf}"
     );
     assert_pdf(pdf);

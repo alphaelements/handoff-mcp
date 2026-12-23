@@ -15,6 +15,7 @@ pub mod lineage;
 pub mod memory;
 pub mod metrics_snapshots;
 pub mod orphan_tasks;
+pub mod paths;
 pub mod referrals;
 pub mod review_assets;
 pub mod review_autosync;
@@ -408,7 +409,7 @@ pub fn resolve_handoff_dir(project_dir: &Path) -> Result<PathBuf> {
                 "handoff-mcp: removing broken .handoff symlink at {}",
                 local.display()
             );
-            std::fs::remove_file(&local).with_context(|| {
+            paths::remove_dir_symlink(&local).with_context(|| {
                 format!(
                     "Failed to remove broken .handoff symlink at {}",
                     local.display()

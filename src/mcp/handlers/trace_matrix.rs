@@ -68,7 +68,13 @@ fn tasks_by_item(trace_input: &TraceInput) -> HashMap<String, Vec<String>> {
 /// exist yet, the common case here).
 fn resolve_output_file(project_dir: &Path, handoff_dir: &Path, rel: &str) -> Result<PathBuf> {
     let candidate = Path::new(rel);
-    if candidate.is_absolute() {
+    // Not `is_absolute()`: on Windows `/x` and `C:x` are not absolute, yet
+    // joining either one to the project directory leaves it.
+    if candidate.has_root()
+        || candidate
+            .components()
+            .any(|c| matches!(c, Component::Prefix(_)))
+    {
         anyhow::bail!(
             "output_file must be a relative path inside the project, got an absolute path: {rel:?}"
         );
@@ -245,5 +251,24 @@ mod tests {
         let handoff = project.join(".handoff");
         assert!(resolve_output_file(project, &handoff, "/tmp/x.csv").is_err());
         assert!(resolve_output_file(project, &handoff, "a/../../x.csv").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_output_file_rejects_drive_and_rooted_paths_on_windows() {
+        let project = Path::new(r"C:\p");
+        let handoff = project.join(".handoff");
+        for rel in [
+            r"C:\x.csv",
+            "C:x.csv",
+            "D:x.csv",
+            r"\x.csv",
+            r"\\srv\share\x.csv",
+        ] {
+            assert!(
+                resolve_output_file(project, &handoff, rel).is_err(),
+                "{rel}"
+            );
+        }
     }
 }

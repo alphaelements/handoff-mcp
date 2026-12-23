@@ -530,7 +530,7 @@ fn diagnose_current_project(run_commands: bool) -> Result<doctor::DoctorReport> 
     // both entry points describe the project identically. A directory that
     // cannot be resolved is diagnosed as it is: the checks then report what
     // they cannot find.
-    let project_dir = std::fs::canonicalize(&project_dir).unwrap_or(project_dir);
+    let project_dir = crate::storage::paths::canonicalize(&project_dir).unwrap_or(project_dir);
     let home_dir = crate::storage::home_dir().map(PathBuf::from);
     let request = |results: &[doctor::CommandResult], run_requested: bool| {
         doctor::diagnose(&doctor::DoctorRequest {

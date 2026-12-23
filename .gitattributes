@@ -1,0 +1,9 @@
+# Templates and fixtures are embedded with include_str! and compared byte for
+# byte, so every checkout uses LF, including on Windows.
+* text=auto eol=lf
+
+*.bin binary
+*.png binary
+
+# Third-party texts keep their original line endings.
+THIRD_PARTY_LICENSES.md -text

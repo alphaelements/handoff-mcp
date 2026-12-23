@@ -5,15 +5,19 @@
 //! exit 0 and ALWAYS print valid JSON on stdout. A non-zero exit or malformed
 //! stdout turns a missing memory into a broken turn for the user.
 //!
-//! These tests drive the real script as a subprocess with real payloads.
+//! These tests drive the real script as a subprocess with real payloads. It is
+//! a shell script, so they run on Unix; the shipped config is checked everywhere.
 
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 
+#[cfg(unix)]
 fn binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_handoff-mcp"))
 }
 
+#[cfg(unix)]
 fn hook_script() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("plugin-hooks")
@@ -22,6 +26,7 @@ fn hook_script() -> PathBuf {
 }
 
 /// Run the hook with `payload` on stdin. Returns (stdout, stderr, exit code).
+#[cfg(unix)]
 fn run_hook(payload: &str) -> (String, String, i32) {
     use std::io::Write;
 
@@ -50,11 +55,13 @@ fn run_hook(payload: &str) -> (String, String, i32) {
     )
 }
 
+#[cfg(unix)]
 fn parse_json(s: &str) -> serde_json::Value {
     serde_json::from_str(s)
         .unwrap_or_else(|e| panic!("hook stdout was not valid JSON: {e}\nstdout was: {s:?}"))
 }
 
+#[cfg(unix)]
 fn init_project(dir: &std::path::Path) {
     let status = Command::new(binary())
         .args([
@@ -69,6 +76,7 @@ fn init_project(dir: &std::path::Path) {
     assert!(status.status.success(), "init failed");
 }
 
+#[cfg(unix)]
 fn save_memory(dir: &std::path::Path, text: &str) {
     let out = Command::new(binary())
         .args([
@@ -92,6 +100,7 @@ fn save_memory(dir: &std::path::Path, text: &str) {
 
 // --- fail-safe contract ------------------------------------------------------
 
+#[cfg(unix)]
 #[test]
 fn empty_stdin_yields_empty_json_and_exit_zero() {
     let (stdout, _, code) = run_hook("");
@@ -99,6 +108,7 @@ fn empty_stdin_yields_empty_json_and_exit_zero() {
     assert_eq!(parse_json(stdout.trim()), serde_json::json!({}));
 }
 
+#[cfg(unix)]
 #[test]
 fn malformed_payload_yields_empty_json_and_exit_zero() {
     let (stdout, stderr, code) = run_hook("this is not json at all ]]}");
@@ -111,6 +121,7 @@ fn malformed_payload_yields_empty_json_and_exit_zero() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn project_without_handoff_dir_injects_nothing() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -127,6 +138,7 @@ fn project_without_handoff_dir_injects_nothing() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn initialized_project_with_no_memories_injects_nothing() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -143,6 +155,7 @@ fn initialized_project_with_no_memories_injects_nothing() {
 
 // --- injection behavior ------------------------------------------------------
 
+#[cfg(unix)]
 #[test]
 fn matching_memory_is_injected_as_additional_context() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -180,6 +193,7 @@ fn matching_memory_is_injected_as_additional_context() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn injection_respects_memory_limit() {
     use std::io::Write;
@@ -241,6 +255,7 @@ fn injection_respects_memory_limit() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn missing_binary_still_exits_zero_with_valid_json() {
     use std::io::Write;
@@ -282,6 +297,7 @@ fn missing_binary_still_exits_zero_with_valid_json() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn query_failure_still_exits_zero_with_valid_json() {
     use std::io::Write;
@@ -335,6 +351,7 @@ fn query_failure_still_exits_zero_with_valid_json() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn hung_query_is_bounded_by_internal_timeout() {
     use std::io::Write;
@@ -389,6 +406,95 @@ fn hung_query_is_bounded_by_internal_timeout() {
     );
 }
 
+/// Runs the hook with only the tools it needs on PATH, and neither `timeout`
+/// nor `gtimeout`: what a stock macOS looks like. Returns stdout, stderr, the
+/// exit code and the time it took.
+#[cfg(unix)]
+fn run_hook_without_timeout(
+    bin: &std::path::Path,
+    seconds: &str,
+    payload: &str,
+) -> (String, String, i32, std::time::Duration) {
+    use std::io::Write;
+
+    let tools = tempfile::tempdir().expect("tools dir");
+    for tool in ["bash", "sh", "cat", "sed", "sleep", "jq", "python3"] {
+        let found = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|dir| dir.join(tool))
+            .find(|candidate| candidate.is_file());
+        if let Some(found) = found {
+            std::os::unix::fs::symlink(found, tools.path().join(tool)).expect("link tool");
+        }
+    }
+
+    let started = std::time::Instant::now();
+    let mut child = Command::new(hook_script())
+        .env("HANDOFF_MCP_BIN", bin)
+        .env("HANDOFF_MEMORY_TIMEOUT", seconds)
+        .env("PATH", tools.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn hook");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(payload.as_bytes())
+        .expect("write");
+    let out = child.wait_with_output().expect("wait");
+    (
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+        out.status.code().unwrap_or(-1),
+        started.elapsed(),
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn hung_query_is_bounded_without_a_timeout_command() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    init_project(dir.path());
+    let hang = dir.path().join("hang.sh");
+    // The sleep is a child of the stub and inherits its stdout, so stopping
+    // the stub alone would still leave the hook waiting.
+    std::fs::write(&hang, "#!/bin/sh\nsleep 25\necho late\n").expect("write hang stub");
+    std::fs::set_permissions(&hang, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let payload = serde_json::json!({ "cwd": dir.path(), "prompt": "anything" }).to_string();
+    let (stdout, stderr, code, elapsed) = run_hook_without_timeout(&hang, "1", &payload);
+
+    assert_eq!(code, 0);
+    assert_eq!(parse_json(stdout.trim()), serde_json::json!({}));
+    assert!(stderr.is_empty(), "{stderr:?}");
+    assert!(elapsed.as_secs() < 15, "not bounded: took {elapsed:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_query_that_answers_is_not_delayed_without_a_timeout_command() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    init_project(dir.path());
+    save_memory(dir.path(), "zebra builds need the striped linker");
+
+    let payload =
+        serde_json::json!({ "cwd": dir.path(), "prompt": "zebra striped linker" }).to_string();
+    // "0" and "soon" are no usable limit; the default applies instead.
+    for limit in ["40", "0", "soon"] {
+        let (stdout, stderr, code, elapsed) = run_hook_without_timeout(&binary(), limit, &payload);
+
+        assert_eq!(code, 0, "{limit}");
+        assert!(stdout.contains("striped linker"), "{limit}: {stdout}");
+        assert!(stderr.is_empty(), "{limit}: {stderr:?}");
+        assert!(elapsed.as_secs() < 30, "{limit}: waited {elapsed:?}");
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn dash_prefixed_prompt_still_injects_memories() {
     // A prompt beginning with `--` ("--force is not working", a pasted flag or

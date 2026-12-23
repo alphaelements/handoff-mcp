@@ -201,13 +201,18 @@ fn resolve_handoff_dir_worktree_without_primary_handoff_dir_errors() {
 /// Step 1.5: a broken `.handoff` symlink (target removed) must be detected,
 /// removed, and treated as absent — falling through to Step 2/3 instead of
 /// `resolve_handoff_dir` returning a dangling path.
-#[cfg(unix)]
 #[test]
 fn resolve_handoff_dir_removes_broken_symlink_and_falls_back() {
     let dir = tempfile::tempdir().unwrap();
     let missing_target = dir.path().join("does-not-exist");
     let link = dir.path().join(".handoff");
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&missing_target, &link).unwrap();
+    #[cfg(windows)]
+    if let Err(e) = std::os::windows::fs::symlink_dir(&missing_target, &link) {
+        eprintln!("SKIP: this account cannot create symlinks: {e}");
+        return;
+    }
 
     assert!(
         link.symlink_metadata().is_ok(),

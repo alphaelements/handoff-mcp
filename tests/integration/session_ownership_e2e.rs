@@ -790,7 +790,7 @@ fn adopting_another_agents_active_session_needs_adopt_true() {
     assert_eq!(adopted["agent_id"], "agent-b");
     assert_eq!(
         adopted["worktree"],
-        dir.path().to_string_lossy().to_string()
+        crate::support::paths::reported_dir(dir.path())
     );
     let ev = events(dir.path(), "session.adopted");
     assert_eq!(ev.len(), 1);

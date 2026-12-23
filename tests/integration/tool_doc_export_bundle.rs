@@ -263,7 +263,10 @@ fn bundle_merges_documents_into_one_pdf_with_unified_toc_and_page_breaks() {
     assert_eq!(out["failed"], 0);
     let pdf = out["pdf_path"].as_str().expect("pdf_path");
     assert_eq!(out["pdf_paths"], json!([pdf]));
-    assert!(pdf.ends_with("exports/bundle-release-pack.pdf"), "{pdf}");
+    assert!(
+        crate::support::paths::with_slashes(pdf).ends_with("exports/bundle-release-pack.pdf"),
+        "{pdf}"
+    );
     assert_pdf(pdf);
 
     // Included documents, in request order.
@@ -315,7 +318,10 @@ fn bundle_without_a_title_uses_a_default_and_a_plain_file_name() {
     let ids = three_docs(&pd);
     let out = export_ok(&pd, json!({ "doc_ids": [ids[0], ids[1]], "bundle": true }));
     let pdf = out["pdf_path"].as_str().unwrap();
-    assert!(pdf.ends_with("exports/bundle.pdf"), "{pdf}");
+    assert!(
+        crate::support::paths::with_slashes(pdf).ends_with("exports/bundle.pdf"),
+        "{pdf}"
+    );
     assert_pdf(pdf);
     assert_eq!(out["bundle_title"], "Document Bundle");
 }

@@ -70,7 +70,10 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         let commit = data.get("commit").and_then(|v| v.as_str());
         let scope = data.get("scope").and_then(|v| v.as_str());
         let agent_id = data.get("agent_id").and_then(|v| v.as_str());
-        let worktree = data.get("worktree").and_then(|v| v.as_str());
+        let worktree = data
+            .get("worktree")
+            .and_then(|v| v.as_str())
+            .map(crate::storage::paths::plain);
 
         let decisions_count = data
             .get("decisions")
