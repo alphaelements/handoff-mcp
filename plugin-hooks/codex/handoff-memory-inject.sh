@@ -43,20 +43,44 @@ fi
 # A project without .handoff/ is not an error — it just has nothing to inject.
 [ -d "$cwd/.handoff" ] || emit_nothing
 
+# Runs a command for at most $1 seconds; fails if it had to be stopped.
+# macOS ships neither `timeout` nor `gtimeout`, so there bash does it: job
+# control (`set -m`) gives the command its own process group, and the whole
+# group is stopped. A surviving child would keep our output pipe open.
+run_bounded() {
+  local limit="$1" tool pid watcher status
+  shift
+  for tool in timeout gtimeout; do
+    if command -v "$tool" >/dev/null 2>&1; then
+      "$tool" "$limit" "$@"
+      return
+    fi
+  done
+  # The value `timeout` would have rejected must not end the query at once.
+  case "$limit" in
+    *[!0-9.]* | *.*.*) limit=10 ;;
+    *[1-9]*) ;;
+    *) limit=10 ;;
+  esac
+  set -m
+  "$@" </dev/null &
+  pid=$!
+  { sleep "$limit"; kill -TERM -- "-$pid"; } </dev/null >/dev/null 2>&1 &
+  watcher=$!
+  set +m
+  wait "$pid"
+  status=$?
+  kill -TERM -- "-$watcher"
+  return "$status"
+}
+
 # Belt-and-braces timeout. Codex enforces `timeoutSec` on the hook, but a hung
 # query would otherwise stall every turn up to that limit; cap it ourselves so
 # the turn keeps moving even if the store is wedged.
-if command -v timeout >/dev/null 2>&1; then
-  result="$(timeout "${HANDOFF_MEMORY_TIMEOUT:-10}" "$HANDOFF_BIN" memory query \
-    --project-dir "$cwd" \
-    --text -- "$prompt" \
-    --limit "$LIMIT" 2>/dev/null)" || emit_nothing
-else
-  result="$("$HANDOFF_BIN" memory query \
-    --project-dir "$cwd" \
-    --text -- "$prompt" \
-    --limit "$LIMIT" 2>/dev/null)" || emit_nothing
-fi
+result="$(run_bounded "${HANDOFF_MEMORY_TIMEOUT:-10}" "$HANDOFF_BIN" memory query \
+  --project-dir "$cwd" \
+  --text -- "$prompt" \
+  --limit "$LIMIT" 2>/dev/null)" || emit_nothing
 
 [ -n "$result" ] || emit_nothing
 
