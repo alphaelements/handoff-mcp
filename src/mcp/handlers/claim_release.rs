@@ -2,29 +2,33 @@
 //! handlers (spec 6.2, 6.3; multi-WT spec FR-2.3).
 //!
 //! Wraps [`crate::storage::tasks::claim_task`] and
-//! [`crate::storage::tasks::release_task`], which do the actual flock-guarded
+//! [`crate::storage::tasks::release_task_checked`], which do the actual flock-guarded
 //! read-modify-write. This module only resolves arguments and the task
 //! directory, and formats the result for the tool-call response.
 //! `handle_reclaim` performs its own flock-guarded read-modify-write inline
-//! (see its doc comment) rather than through `release_task`, since it
-//! intentionally skips the ownership check `release_task` enforces.
+//! (see its doc comment) rather than through `release_task_checked`, since
+//! it intentionally skips the ownership check that function enforces.
+
+use std::io::Write;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use chrono::Utc;
 use serde_json::Value;
 
-use super::HandlerContext;
-use crate::storage::tasks::UNKNOWN_IDENTITY;
+use super::{update_task, HandlerContext};
+use crate::storage::tasks::{ExpiredLease, TaskData, TaskLink, UNKNOWN_IDENTITY};
 
 /// Default lease TTL (seconds) applied when `lease_ttl` is omitted: 30 minutes.
 const DEFAULT_LEASE_TTL_SECONDS: u64 = 1800;
 
 // `UNKNOWN_IDENTITY` (fallback agent/session identity used when the caller
 // does not yet carry one) is defined in `storage::tasks` and re-exported
-// here so ownership-check code (`release_task`) and this handler agree on
+// here so ownership-check code (`release_task_checked`) and this handler agree on
 // the exact sentinel value. `ctx.agent_id` is always set in the server (fixed
-// at startup, see `crate::mcp::router::set_agent_id`); it is `None` only for
-// the CLI and for in-process tests that never called `handoff_load_context`;
+// at startup, see `crate::mcp::router::set_agent_id`); on the CLI it is the
+// `--agent-id` flag (`crate::cli`), and `None` only for a `task reclaim`
+// without one and for in-process tests that never set an identity;
 // `session_id` has no equivalent context field at all yet, so it is always
 // taken from `arguments` with this same fallback.
 
@@ -33,7 +37,7 @@ pub fn handle_claim(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     // Lazy scan (spec 3.3.5, 7.2): reclaim any expired leases before this
     // claim attempt reads lock state, so a stale expired lock never blocks
     // (or is raced against) a fresh claim.
-    let _ = crate::storage::tasks::scan_expired_leases(&tasks_dir);
+    let lease_warnings = reclaim_expired_leases(&ctx.handoff_dir, &tasks_dir);
 
     let task_id = arguments
         .get("task_id")
@@ -52,7 +56,7 @@ pub fn handle_claim(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
 
     let task_dir = crate::storage::tasks::find_task_dir(&tasks_dir, task_id)?;
 
-    let data = crate::storage::tasks::claim_task(
+    let (data, status_changed) = crate::storage::tasks::claim_task(
         &task_dir,
         agent_id,
         session_id,
@@ -74,6 +78,18 @@ pub fn handle_claim(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     if !warnings.is_empty() {
         response["warnings"] = serde_json::to_value(&warnings)?;
     }
+    if !lease_warnings.is_empty() {
+        response["lease_warnings"] = serde_json::to_value(&lease_warnings)?;
+    }
+    if status_changed {
+        let dev_stage_warnings = propagate_dev_stage(&ctx.handoff_dir, &data.task_links);
+        if !dev_stage_warnings.is_empty() {
+            response["dev_stage_warnings"] = serde_json::to_value(&dev_stage_warnings)?;
+        }
+        if crate::storage::config::schedule_stale_notice_enabled(&ctx.handoff_dir) {
+            response["schedule_stale"] = Value::Bool(true);
+        }
+    }
 
     serde_json::to_string_pretty(&response).map_err(Into::into)
 }
@@ -81,7 +97,7 @@ pub fn handle_claim(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
 pub fn handle_release(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let tasks_dir = ctx.handoff_dir.join("tasks");
     // Lazy scan (spec 3.3.5, 7.2): see handle_claim.
-    let _ = crate::storage::tasks::scan_expired_leases(&tasks_dir);
+    let lease_warnings = reclaim_expired_leases(&ctx.handoff_dir, &tasks_dir);
 
     let task_id = arguments
         .get("task_id")
@@ -101,11 +117,88 @@ pub fn handle_release(ctx: &HandlerContext, arguments: &Value) -> Result<String>
 
     let task_dir = crate::storage::tasks::find_task_dir(&tasks_dir, task_id)?;
 
-    crate::storage::tasks::release_task(&task_dir, agent_id, revert_status, &ctx.handoff_dir)?;
+    // A release into another status passes the guards of a status update. It
+    // changes no requirement links and has no `force`.
+    let done_guard = update_task::resolve_done_guard(&ctx.handoff_dir);
+    let require_estimate_hours = update_task::resolve_require_estimate_hours(&ctx.handoff_dir);
+    let mut checked = None;
+    let mut previous_status = None;
+    let (data, status_changed) = crate::storage::tasks::release_task_checked(
+        &task_dir,
+        agent_id,
+        revert_status,
+        &ctx.handoff_dir,
+        |data, status| {
+            let passed = update_task::check_status_transition(&update_task::StatusTransition {
+                handoff_dir: &ctx.handoff_dir,
+                task_dir: &task_dir,
+                data,
+                from: status,
+                to: revert_status,
+                change: None,
+                require_estimate_hours,
+                done_guard: &done_guard,
+                force: false,
+            })
+            .map_err(|e| {
+                // One message with the whole cause: the tool response shows
+                // only the outermost error text.
+                anyhow::anyhow!(
+                    "{e:#}\nThe task was not released. Release has no force option: to \
+                         override a guard, release without that revert_status and set the \
+                         status with handoff_update_task."
+                )
+            })?;
+            checked = Some(passed);
+            previous_status = Some(status.to_string());
+            Ok(())
+        },
+    )?;
 
     let mut msg = format!("Task {task_id} released successfully.");
     if let Some(r) = reason {
         msg.push_str(&format!(" Reason: {r}"));
+    }
+    // Both are set exactly when the status changed.
+    if let (Some(checked), Some(from), true) = (checked, previous_status, status_changed) {
+        // Best-effort, as in update_task: the release is already committed.
+        let _ = crate::storage::events::append_status_changed(
+            &ctx.handoff_dir,
+            task_id,
+            &from,
+            revert_status,
+            Some(agent_id),
+        );
+        let entering_guarded = matches!(revert_status, "review" | "done");
+        let propagation = update_task::propagate_and_check_done_guard(
+            &ctx.handoff_dir,
+            task_id,
+            &data.task_links,
+            &[],
+            checked.preloaded_doc_set,
+            done_guard == "warn" && entering_guarded,
+            &mut msg,
+        );
+        let scan = propagation.unwrap_or_else(|e| {
+            msg.push_str(&format!(
+                "\n{}",
+                super::docs::propagation_failed_warning(&e)
+            ));
+            None
+        });
+        if let Some(warning) = checked.orphan_warning {
+            msg.push_str(&format!("\n{warning}"));
+        }
+        let followups = update_task::StatusFollowups {
+            schedule_stale: true,
+            entered_done: revert_status == "done",
+            scan: scan.as_ref(),
+            review_transition: update_task::ReviewTransition::of(&from, revert_status, &data),
+        };
+        followups.append(&ctx.handoff_dir, &tasks_dir, task_id, &mut msg);
+    }
+    for warning in lease_warnings {
+        msg.push_str(&format!("\nWarning: {warning}"));
     }
     Ok(msg)
 }
@@ -133,7 +226,8 @@ pub fn handle_reclaim(ctx: &HandlerContext, arguments: &Value) -> Result<String>
     fs2::FileExt::lock_exclusive(&lock_file)
         .with_context(|| format!("Failed to acquire flock on {}", task_dir.display()))?;
 
-    let result = (|| -> Result<Option<String>> {
+    // The previous owner, the previous status, and the task as written.
+    let result = (|| -> Result<(String, String, TaskData)> {
         let (mut data, status) = crate::storage::tasks::read_task(&task_dir)?
             .ok_or_else(|| anyhow::anyhow!("Task not found in {}", task_dir.display()))?;
 
@@ -146,27 +240,26 @@ pub fn handle_reclaim(ctx: &HandlerContext, arguments: &Value) -> Result<String>
         data.updated_at = Some(Utc::now().to_rfc3339());
 
         if status != "todo" {
+            crate::storage::tasks::clear_completion_on_reopen(&mut data, "todo");
             crate::storage::tasks::change_status(&task_dir, "todo")?;
         }
         crate::storage::tasks::write_task(&task_dir, "todo", &data)?;
 
-        Ok(Some(previous_owner))
+        Ok((previous_owner, status, data))
     })();
 
     let _ = fs2::FileExt::unlock(&lock_file);
 
-    let previous_owner = result?;
+    let (previous_owner, from, data) = result?;
 
-    // Mirror of the update in claim_task/release_task (storage::tasks): a
+    // Mirror of the update in claim_task/release_task_checked (storage::tasks): a
     // forced reclaim also ends the previous owner's claim, so their
     // AgentRecord.claimed_tasks must drop it too — otherwise agent_capacity
     // (handoff_auto_schedule) would keep counting a task the agent no longer
     // holds after being reclaimed out from under it. Best-effort, same as
     // the event log below: the task's own lock (already cleared above) is
     // the source of truth for ownership, not this bookkeeping.
-    if let Some(ref owner) = previous_owner {
-        let _ = crate::storage::agents::remove_claimed_task(&ctx.handoff_dir, owner, task_id);
-    }
+    let _ = crate::storage::agents::remove_claimed_task(&ctx.handoff_dir, &previous_owner, task_id);
 
     let detail = match reason {
         Some(r) => format!("reason: {r}"),
@@ -184,14 +277,132 @@ pub fn handle_reclaim(ctx: &HandlerContext, arguments: &Value) -> Result<String>
         },
     );
 
-    let mut msg = format!(
-        "Task {task_id} reclaimed successfully (previous owner: {}).",
-        previous_owner.unwrap_or_default()
-    );
+    let mut msg =
+        format!("Task {task_id} reclaimed successfully (previous owner: {previous_owner}).");
     if let Some(r) = reason {
         msg.push_str(&format!(" Reason: {r}"));
     }
+    if from != "todo" {
+        let _ = crate::storage::events::append_status_changed(
+            &ctx.handoff_dir,
+            task_id,
+            &from,
+            "todo",
+            Some(reclaimer_agent_id),
+        );
+        for warning in propagate_dev_stage(&ctx.handoff_dir, &data.task_links) {
+            msg.push_str(&format!("\n{warning}"));
+        }
+        back_to_todo(&from, &data).append(&ctx.handoff_dir, &tasks_dir, task_id, &mut msg);
+    }
     Ok(msg)
+}
+
+/// The follow-ups of a claim that ended without its owner, which puts the task
+/// (`data`, as written) back to `todo`.
+fn back_to_todo(from: &str, data: &TaskData) -> update_task::StatusFollowups<'static> {
+    update_task::StatusFollowups {
+        schedule_stale: true,
+        entered_done: false,
+        scan: None,
+        review_transition: update_task::ReviewTransition::of(from, "todo", data),
+    }
+}
+
+/// Clears expired leases before a claim or a release reads the lock state, so
+/// a stale lock never blocks a fresh claim. Best-effort: the call has its own
+/// task to work on. Returns what went wrong afterwards.
+fn reclaim_expired_leases(
+    handoff_dir: &std::path::Path,
+    tasks_dir: &std::path::Path,
+) -> Vec<String> {
+    let mut expired = Vec::new();
+    let _ = crate::storage::tasks::scan_expired_leases(tasks_dir, &mut expired);
+    follow_up_expired_leases(handoff_dir, &expired, reader_deadline())
+}
+
+/// How long a call that merely came across expired leases waits, in all, for
+/// the documents lock.
+const READER_LOCK_WAIT: Duration = Duration::from_secs(5);
+
+/// [`READER_LOCK_WAIT`] from now, for the [`follow_up_expired_leases`] calls
+/// of one request.
+pub(crate) fn reader_deadline() -> Instant {
+    Instant::now() + READER_LOCK_WAIT
+}
+
+/// What a status change is followed by, for the tasks an expired lease put
+/// back to `todo`: the `task.status_changed` event, the linked requirements'
+/// `dev_stage` and the review board. To be called by every reader that
+/// reclaims leases, before it gives up on an error of its own: the leases are
+/// gone, so no later call would do it. The answer is one warning per problem;
+/// each is also written to standard error, because the reader may fail.
+pub(crate) fn follow_up_expired_leases(
+    handoff_dir: &std::path::Path,
+    expired: &[ExpiredLease],
+    deadline: Instant,
+) -> Vec<String> {
+    let changed: Vec<&ExpiredLease> = expired.iter().filter(|e| e.from != "todo").collect();
+    if changed.is_empty() {
+        return Vec::new();
+    }
+    let mut problems = String::new();
+    let mut links = Vec::new();
+    for lease in changed {
+        let _ = crate::storage::events::append_status_changed(
+            handoff_dir,
+            &lease.task_id,
+            &lease.from,
+            "todo",
+            None,
+        );
+        links.extend(lease.data.task_links.iter().cloned());
+        let followups = update_task::StatusFollowups {
+            schedule_stale: false,
+            ..back_to_todo(&lease.from, &lease.data)
+        };
+        followups.append(
+            handoff_dir,
+            &handoff_dir.join("tasks"),
+            &lease.task_id,
+            &mut problems,
+        );
+    }
+    if links.iter().any(|l| l.link_type == "requirement") {
+        // Taken here for its shorter wait; the propagation finds it held.
+        let wait = deadline.saturating_duration_since(Instant::now());
+        match crate::storage::docs::lock_documents_within(handoff_dir, wait) {
+            Ok(_lock) => {
+                for warning in propagate_dev_stage(handoff_dir, &links) {
+                    problems.push_str(&format!("\n{warning}"));
+                }
+            }
+            Err(e) => {
+                problems.push_str(&format!(
+                    "\n{}",
+                    super::docs::propagation_failed_warning(&e)
+                ));
+            }
+        }
+    }
+    let problems: Vec<String> = problems
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| format!("after a lease expired: {line}"))
+        .collect();
+    for problem in &problems {
+        let _ = writeln!(std::io::stderr(), "handoff: {problem}");
+    }
+    problems
+}
+
+/// FR-V0512-002: recomputes the linked requirements' dev_stage after a status
+/// change that has already committed, so a failure is returned as a warning
+/// line rather than failing the call.
+fn propagate_dev_stage(handoff_dir: &std::path::Path, task_links: &[TaskLink]) -> Vec<String> {
+    super::docs::propagate_dev_stage_for_task(handoff_dir, task_links)
+        .map(|p| p.warnings)
+        .unwrap_or_else(|e| vec![super::docs::propagation_failed_warning(&e)])
 }
 
 #[cfg(test)]
@@ -259,6 +470,27 @@ mod tests {
         let release_result = handle_release(&c, &serde_json::json!({"task_id": "t1"})).unwrap();
         assert!(release_result.contains("released successfully"));
 
+        let (data, status) = crate::storage::tasks::read_task(&tasks_dir.join("t1-test"))
+            .unwrap()
+            .unwrap();
+        assert!(data.lock.is_none());
+        assert_eq!(status, "todo");
+    }
+
+    #[test]
+    fn handle_claim_rejects_a_lease_that_cannot_be_recorded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let handoff_dir = tmp.path().join(".handoff");
+        let tasks_dir = handoff_dir.join("tasks");
+        write_todo_task(&tasks_dir, "t1", "t1-test");
+        let c = ctx(handoff_dir, Some("agent-1"));
+
+        // Too large for a signed count, for a time span, and for RFC 3339.
+        for ttl in [u64::MAX, 9_000_000_000_000_000_000, 1_000_000_000_000] {
+            let err = handle_claim(&c, &serde_json::json!({"task_id": "t1", "lease_ttl": ttl}))
+                .unwrap_err();
+            assert!(err.to_string().contains("out of range"), "{ttl}: {err}");
+        }
         let (data, status) = crate::storage::tasks::read_task(&tasks_dir.join("t1-test"))
             .unwrap()
             .unwrap();

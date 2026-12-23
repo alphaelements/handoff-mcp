@@ -1,7 +1,7 @@
 //! `handoff_trace_update` (wiki/260-vmodel-m2-design.md §4.8, M2-14,
 //! FR-702/FR-601's remainder): a single bulk-mutation entry point over 5 op
 //! kinds — `upsert_item` (layer-document body), `link`/`unlink` (task-side
-//! requirement links, via `docs::apply_requirement_diff_and_propagate`),
+//! requirement links, via `docs::change_requirement_links`),
 //! `set` (an item's runtime fields — `dev_stage`/`approval`/`impl_refs`, plus
 //! `priority`/`test_refs` on a non-layer item only), `record` (one merged
 //! `runs/<id>.json`, via `trace::handle_trace_record`), `clear_suspect` (one
@@ -65,7 +65,7 @@ use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
 use super::docs::{
-    apply_requirement_diff_and_propagate, plain_requirement_messages,
+    change_requirement_links, plain_requirement_messages, preview_link_change,
     resolve_pending_cross_doc_baselines_with_bodies, suspect_introduced_summary,
     sync_layer_items_local, write_requirements_summary, SyncChanges,
 };
@@ -89,7 +89,8 @@ use crate::storage::docs::model::{
 };
 use crate::storage::docs::split::{compose_doc_hash, compute_sections, split};
 use crate::storage::docs::{
-    doc_body_path, find_doc_by_id, read_all_docs, read_doc, read_doc_body, write_doc_with_body,
+    doc_body_path, find_doc_by_id, read_all_docs, read_all_docs_with_unreadable, read_doc,
+    read_doc_body, write_doc_with_body,
 };
 use crate::storage::layer_status::{
     read_layer_status_store, write_layer_status_store, LayerReviewRecord, LayerStatusExecutor,
@@ -102,7 +103,8 @@ use crate::trace::tree_validate::{dotted_id_error, validate_tree_edits, TreeEdit
 
 const DEFAULT_HEADING_LEVEL: u8 = 3;
 
-/// `stable_id -> (owning doc_id, owning doc is a layer document)` — built once
+/// `stable_id -> [(owning doc_id, owning doc is a layer document)]`, with more
+/// than one entry for a stable_id defined in several documents — built once
 /// in [`handle_trace_update`] from the phase-1 corpus snapshot and extended
 /// in place as each `upsert_item` op is planned, so a `link`/`unlink`/`set`
 /// op later in the *same* call can target an item an earlier op in that same
@@ -111,15 +113,13 @@ const DEFAULT_HEADING_LEVEL: u8 = 3;
 /// durably on disk by the time the `link`/`set` category runs — this map is
 /// what lets *validation* see it too, instead of only consulting the
 /// pre-call snapshot and rejecting a perfectly legal same-call sequence).
-type ItemRegistry = HashMap<String, (String, bool)>;
+type ItemRegistry = HashMap<String, Vec<(String, bool)>>;
 
 /// Seeds an [`ItemRegistry`] from every `SubItem.stable_id` already present
 /// in `docs` — the pre-call state `plan_one_op` extends as `upsert_item` ops
 /// are planned. A `stable_id` that (incorrectly) exists in more than one
-/// document keeps whichever document is scanned first — the same
-/// first-match policy the pre-existing `duplicate_elsewhere` check already
-/// tolerates (that's a `trace_lint` `duplicate_id` corpus issue, not this
-/// function's job to adjudicate).
+/// document keeps every one, so a `set` op can refuse to guess
+/// ([`resolve_set_owner`]).
 fn build_item_registry(docs: &[DocMetadata]) -> ItemRegistry {
     let mut registry = ItemRegistry::new();
     for d in docs {
@@ -127,14 +127,59 @@ fn build_item_registry(docs: &[DocMetadata]) -> ItemRegistry {
         for item in &v.items {
             for sub in &item.sub_items {
                 if let Some(id) = &sub.stable_id {
-                    registry
-                        .entry(id.clone())
-                        .or_insert_with(|| (d.id.clone(), d.layer.is_some()));
+                    register_owner(&mut registry, id, &d.id, d.layer.is_some());
                 }
             }
         }
     }
     registry
+}
+
+fn register_owner(registry: &mut ItemRegistry, stable_id: &str, doc_id: &str, is_layer: bool) {
+    let owners = registry.entry(stable_id.to_string()).or_default();
+    owners.retain(|(owner, _)| owner != doc_id);
+    owners.push((doc_id.to_string(), is_layer));
+}
+
+/// The document whose copy of `item` a `set` op writes: the one its `doc` (slug
+/// or doc_id) names, or the only one there is (FR-V0512-008).
+fn resolve_set_owner(
+    op_index: usize,
+    raw_op: &Value,
+    item: &str,
+    docs: &[DocMetadata],
+    registry: &ItemRegistry,
+) -> Result<(String, bool)> {
+    let owners = registry.get(item).ok_or_else(|| {
+        anyhow::anyhow!("ops[{op_index}]: item '{item}' not found in any document")
+    })?;
+    let slug_of = |doc_id: &str| {
+        docs.iter()
+            .find(|d| d.id == doc_id)
+            .map_or_else(|| doc_id.to_string(), |d| d.slug.clone())
+    };
+    let Some(doc) = raw_op.get("doc") else {
+        if let [owner] = owners.as_slice() {
+            return Ok(owner.clone());
+        }
+        let slugs: Vec<String> = owners.iter().map(|(id, _)| slug_of(id)).collect();
+        anyhow::bail!(
+            "ops[{op_index}]: item '{item}' is defined in several documents ({}); name the one to \
+             write with 'doc' (slug or doc_id)",
+            slugs.join(", ")
+        );
+    };
+    let doc = doc
+        .as_str()
+        .filter(|d| !d.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("ops[{op_index}].doc must be a slug or doc_id"))?;
+    owners
+        .iter()
+        .find(|(id, _)| id == doc || slug_of(id) == doc)
+        .cloned()
+        .ok_or_else(|| {
+            anyhow::anyhow!("ops[{op_index}]: item '{item}' not found in document '{doc}'")
+        })
 }
 
 /// Test-only injection point (SPEC-TREE-012 tests): runs between phase 1 and
@@ -353,12 +398,20 @@ fn trace_update_attempt(
     // `upsert_item` rewrite happens here, in `working_bodies`, which is also
     // what `dry_run`'s diff preview reads from — there is no second
     // "preview" code path).
-    let all_docs_snapshot = read_all_docs(handoff)?;
+    let (all_docs_snapshot, unreadable_docs) = read_all_docs_with_unreadable(handoff)?;
     let mut item_registry = build_item_registry(&all_docs_snapshot);
     let mut working_bodies: HashMap<String, WorkingBody> = HashMap::new();
     let mut plans = Plans::default();
     let mut warnings: Vec<String> = Vec::new();
     push_config_warning(&mut warnings, config_warning);
+    // An unreadable document may define the item of a `set` op that names no
+    // document, which `resolve_set_owner` then cannot see.
+    if ops_val
+        .iter()
+        .any(|op| op.get("op").and_then(Value::as_str) == Some("set") && op.get("doc").is_none())
+    {
+        warnings.extend(super::docs::unreadable_doc_warnings(&unreadable_docs));
+    }
 
     for (op_index, raw_op) in ops_val.iter().enumerate() {
         if let Err(msg) = plan_one_op(
@@ -382,9 +435,11 @@ fn trace_update_attempt(
     retry_hook::run(handoff, retries_used);
 
     if dry_run {
+        let refused = preview_refused_links(handoff, &plans.links, &mut warnings)?;
         return Ok(Attempt::Done(dry_run_response(
             &plans,
             &working_bodies,
+            &refused,
             &warnings,
         )));
     }
@@ -402,7 +457,11 @@ fn trace_update_attempt(
             Some(tid) => json!({"task_id": tid}),
             None => json!({}),
         };
-        let (record, _) = super::trace_delta::create_delta_from_validated_ops(
+        let super::trace_delta::ValidatedDelta {
+            record,
+            warnings,
+            refused,
+        } = super::trace_delta::create_delta_from_validated_ops(
             ctx,
             ops_val,
             description,
@@ -410,13 +469,16 @@ fn trace_update_attempt(
             executor_id.as_deref(),
             &extra_args,
         )?;
-        let out = json!({
+        let mut out = json!({
             "delta_id": record.delta_id,
             "ops_count": record.ops.len(),
             "previews": record.previews.iter().map(|p| json!({"op_index": p.op_index, "diff": p.diff})).collect::<Vec<_>>(),
             "warnings": warnings,
             "propose": true,
         });
+        if let Some(refused) = refused {
+            out["refused"] = refused;
+        }
         return Ok(Attempt::Done(
             serde_json::to_string_pretty(&out).unwrap_or_else(|_| out.to_string()),
         ));
@@ -462,14 +524,17 @@ fn trace_update_attempt(
         )));
     }
 
-    if let Err(e) = apply_link_ops(handoff, &plans.links, &mut applied, &mut warnings) {
-        return Ok(Attempt::Done(partial_failure_response(
-            plans.links.first().map(|p| p.op_index).unwrap_or(0),
-            &e.to_string(),
-            applied,
-            warnings,
-        )));
-    }
+    let refused = match apply_link_ops(handoff, &plans.links, &mut applied, &mut warnings) {
+        Ok(refused) => refused,
+        Err(e) => {
+            return Ok(Attempt::Done(partial_failure_response(
+                plans.links.first().map(|p| p.op_index).unwrap_or(0),
+                &e.to_string(),
+                applied,
+                warnings,
+            )))
+        }
+    };
 
     if let Err(e) = apply_set_ops(
         handoff,
@@ -553,12 +618,13 @@ fn trace_update_attempt(
         suspect_introduced_summary(handoff, &fresh_docs, &all_def_changed)?.unwrap_or(Value::Null)
     };
 
-    let out = json!({
+    let mut out = json!({
         "applied": applied,
         "warnings": warnings,
         "suspect_introduced": suspect_introduced,
         "orphaned_children": orphaned,
     });
+    report_refused(&mut out, &refused);
     Ok(Attempt::Done(serde_json::to_string_pretty(&out)?))
 }
 
@@ -594,6 +660,7 @@ fn partial_failure_response(
 fn dry_run_response(
     plans: &Plans,
     working_bodies: &HashMap<String, WorkingBody>,
+    refused: &[&PlannedLink],
     warnings: &[String],
 ) -> String {
     let mut applied: Vec<Value> = Vec::new();
@@ -611,11 +678,9 @@ fn dry_run_response(
         }));
     }
     for p in &plans.links {
-        applied.push(json!({
-            "op_index": p.op_index,
-            "op": if p.link { "link" } else { "unlink" },
-            "result": {"task_id": p.task_id, "item": p.item, "role": p.role},
-        }));
+        if !refused.iter().any(|r| r.op_index == p.op_index) {
+            applied.push(p.report());
+        }
     }
     for p in &plans.sets {
         applied.push(json!({
@@ -623,6 +688,7 @@ fn dry_run_response(
             "op": "set",
             "result": {
                 "item": p.item,
+                "doc_id": p.doc_id,
                 "dev_stage": p.dev_stage,
                 "approval": p.approval,
                 "waive_reason": waive_reason_json(&p.waive),
@@ -652,11 +718,12 @@ fn dry_run_response(
         }));
     }
     applied.sort_by_key(|v| v.get("op_index").and_then(|i| i.as_u64()).unwrap_or(0));
-    let out = json!({
+    let mut out = json!({
         "applied": applied,
         "warnings": warnings,
         "dry_run": true,
     });
+    report_refused(&mut out, refused);
     serde_json::to_string_pretty(&out).unwrap_or_else(|_| out.to_string())
 }
 
@@ -706,6 +773,38 @@ struct PlannedLink {
     role: Option<String>,
 }
 
+impl PlannedLink {
+    /// Its entry in `applied`.
+    fn report(&self) -> Value {
+        json!({
+            "op_index": self.op_index,
+            "op": if self.link { "link" } else { "unlink" },
+            "result": {"task_id": self.task_id, "item": self.item, "role": self.role},
+        })
+    }
+}
+
+/// Adds `refused` to a response: the link ops that were (or would be) left out
+/// although the call succeeds, because of a document that cannot be read or an
+/// id several documents define. The warnings say why. No key when there is
+/// none.
+fn report_refused(out: &mut Value, refused: &[&PlannedLink]) {
+    if refused.is_empty() {
+        return;
+    }
+    out["refused"] = refused
+        .iter()
+        .map(|p| {
+            json!({
+                "op_index": p.op_index,
+                "op": if p.link { "link" } else { "unlink" },
+                "task_id": p.task_id,
+                "item": p.item,
+            })
+        })
+        .collect();
+}
+
 struct PlannedSet {
     op_index: usize,
     item: String,
@@ -713,7 +812,8 @@ struct PlannedSet {
     dev_stage: Option<String>,
     approval: Option<String>,
     impl_refs: Option<Vec<CodeRef>>,
-    priority: Option<String>,
+    /// `None` = leave as is, `Some(None)` = clear (an explicit `null`).
+    priority: Option<Option<String>>,
     test_refs: Option<Vec<CodeRef>>,
     waive: Option<WaiveUpdate>,
 }
@@ -1017,6 +1117,7 @@ fn known_op_keys(op: &str) -> Option<&'static [&'static str]> {
         "set" => &[
             "op",
             "item",
+            "doc",
             "dev_stage",
             "approval",
             "impl_refs",
@@ -2069,7 +2170,7 @@ fn plan_one_op(
                 warnings.push(format!("waiver_added: {id} {axis} {reason}"));
             }
             working_bodies.get_mut(&doc.id).unwrap().current = new_body;
-            item_registry.insert(id.clone(), (doc.id.clone(), true));
+            register_owner(item_registry, &id, &doc.id, true);
 
             plans.upserts.push(PlannedUpsert {
                 op_index,
@@ -2183,16 +2284,14 @@ fn plan_one_op(
             )?;
             let priority = raw_op
                 .get("priority")
-                .and_then(|v| v.as_str())
-                .map(String::from);
-            if let Some(p) = &priority {
-                if !VALID_PRIORITIES.contains(&p.as_str()) {
-                    anyhow::bail!(
-                        "ops[{op_index}]: invalid priority {p:?}; expected one of \
-                         {VALID_PRIORITIES:?}"
-                    );
-                }
-            }
+                .map(super::docs::priority_update)
+                .transpose()
+                .map_err(|rejected| {
+                    anyhow::anyhow!(
+                        "ops[{op_index}]: invalid priority {rejected}; expected one of \
+                         {VALID_PRIORITIES:?} or null"
+                    )
+                })?;
             let test_refs = parse_code_refs_arg(
                 op_index,
                 code_hash::project_root(handoff),
@@ -2223,9 +2322,8 @@ fn plan_one_op(
             // just created (it is durably on disk, with a `SubItem`, by the
             // time the `set` category runs); the old snapshot-only lookup
             // rejected that legal sequence at validation time.
-            let Some((owner_doc_id, owner_is_layer)) = item_registry.get(&item).cloned() else {
-                anyhow::bail!("ops[{op_index}]: item '{item}' not found in any document");
-            };
+            let (owner_doc_id, owner_is_layer) =
+                resolve_set_owner(op_index, raw_op, &item, all_docs_snapshot, item_registry)?;
             if owner_is_layer && (priority.is_some() || test_refs.is_some()) {
                 anyhow::bail!(
                     "ops[{op_index}]: item '{item}' is on a layer document — priority/test_refs \
@@ -2566,21 +2664,14 @@ fn apply_upsert_ops(
     Ok(())
 }
 
-/// Per-task `(to_add, to_remove, roles)` accumulator for [`apply_link_ops`] —
+/// Per-task `(to_add, to_remove, roles)` accumulator of [`links_by_task`] —
 /// named to satisfy `clippy::type_complexity` rather than for reuse
 /// elsewhere.
-type LinkDiffByTask = HashMap<String, (Vec<String>, Vec<String>, HashMap<String, String>)>;
+type LinkDiffByTask = BTreeMap<String, (Vec<String>, Vec<String>, HashMap<String, String>)>;
 
-fn apply_link_ops(
-    handoff: &Path,
-    plans: &[PlannedLink],
-    applied: &mut Vec<Value>,
-    warnings: &mut Vec<String>,
-) -> Result<()> {
-    if plans.is_empty() {
-        return Ok(());
-    }
-    let mut by_task: LinkDiffByTask = HashMap::new();
+/// One call's link ops, grouped by task.
+fn links_by_task(plans: &[PlannedLink]) -> LinkDiffByTask {
+    let mut by_task = LinkDiffByTask::new();
     for p in plans {
         let entry = by_task.entry(p.task_id.clone()).or_default();
         if p.link {
@@ -2592,19 +2683,64 @@ fn apply_link_ops(
             entry.1.push(p.item.clone());
         }
     }
-    for (task_id, (to_add, to_remove, roles)) in &by_task {
-        let w =
-            apply_requirement_diff_and_propagate(handoff, task_id, to_add, to_remove, roles, &[])?;
-        warnings.extend(w);
+    by_task
+}
+
+/// The ops among `plans` that one task's link change left out: `kept` ids were
+/// not unlinked, `not_added` ids not linked.
+fn refused_ops<'a>(
+    plans: &'a [PlannedLink],
+    task_id: &str,
+    kept: &[String],
+    not_added: &[String],
+) -> Vec<&'a PlannedLink> {
+    plans
+        .iter()
+        .filter(|p| p.task_id == task_id)
+        .filter(|p| if p.link { not_added } else { kept }.contains(&p.item))
+        .collect()
+}
+
+/// The link ops a real call would refuse, with its warnings about them.
+/// Writes nothing.
+fn preview_refused_links<'a>(
+    handoff: &Path,
+    plans: &'a [PlannedLink],
+    warnings: &mut Vec<String>,
+) -> Result<Vec<&'a PlannedLink>> {
+    let mut scan = None;
+    let mut refused = Vec::new();
+    for (task_id, (to_add, to_remove, roles)) in &links_by_task(plans) {
+        let plan = preview_link_change(handoff, task_id, to_add, to_remove, roles, &mut scan)?;
+        warnings.extend(plan.warnings_for(task_id));
+        refused.extend(refused_ops(plans, task_id, &plan.kept, &plan.not_added));
     }
+    refused.sort_by_key(|p| p.op_index);
+    Ok(refused)
+}
+
+/// Applies the link ops and returns the refused ones, which are not reported
+/// as done.
+fn apply_link_ops<'a>(
+    handoff: &Path,
+    plans: &'a [PlannedLink],
+    applied: &mut Vec<Value>,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<&'a PlannedLink>> {
+    let mut scan = None;
+    let mut refused = Vec::new();
+    for (task_id, (to_add, to_remove, roles)) in &links_by_task(plans) {
+        let w = change_requirement_links(handoff, task_id, to_add, to_remove, roles, &mut scan)?;
+        warnings.extend(w.warnings);
+        refused.extend(refused_ops(plans, task_id, &w.kept, &w.not_added));
+    }
+    refused.sort_by_key(|p| p.op_index);
     for p in plans {
-        applied.push(json!({
-            "op_index": p.op_index,
-            "op": if p.link { "link" } else { "unlink" },
-            "result": {"task_id": p.task_id, "item": p.item, "role": p.role},
-        }));
+        if !refused.iter().any(|r| r.op_index == p.op_index) {
+            applied.push(p.report());
+        }
     }
-    Ok(())
+    Ok(refused)
 }
 
 fn find_sub_item_mut<'a>(
@@ -2701,7 +2837,7 @@ fn apply_set_ops(
                 sub.impl_refs = impl_refs.clone();
             }
             if let Some(priority) = &p.priority {
-                sub.priority = Some(priority.clone());
+                sub.priority = priority.clone();
             }
             if let Some(test_refs) = &p.test_refs {
                 sub.test_refs = test_refs.clone();
@@ -2765,6 +2901,7 @@ fn apply_set_ops(
             "op": "set",
             "result": {
                 "item": p.item,
+                "doc_id": p.doc_id,
                 "dev_stage": p.dev_stage,
                 "approval": p.approval,
                 "waive_reason": waive_reason_json(&p.waive),

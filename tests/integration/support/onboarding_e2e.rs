@@ -7,7 +7,6 @@
 #![allow(dead_code)]
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -131,7 +130,10 @@ impl Sandbox {
     /// A directory of executables that record their own invocation in a log.
     /// Started with this directory as its whole `PATH`, a process cannot
     /// start a shell, `git` or a configured command without leaving a line.
+    #[cfg(unix)]
     pub fn tripwires(&self) -> Tripwires {
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = self.root.path().join("tripwires");
         let log = self.root.path().join("spawned.log");
         std::fs::create_dir_all(&dir).unwrap();
@@ -179,6 +181,18 @@ impl Tripwires {
 }
 
 /// Runs `git` in `dir` for a test fixture, isolated from the user's config.
+/// A standard stream whose reader has gone, so that any write to it fails.
+#[cfg(unix)]
+pub fn closed_pipe() -> Stdio {
+    let mut reader = Command::new("true")
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("`true` must be runnable");
+    let pipe = reader.stdin.take().expect("stdin");
+    reader.wait().unwrap();
+    Stdio::from(pipe)
+}
+
 pub fn git(dir: &Path, args: &[&str]) {
     let output = Command::new("git")
         .args(args)
@@ -235,6 +249,11 @@ impl Server {
             next_id: 0,
             project: project.to_path_buf(),
         }
+    }
+
+    /// The process id of the server.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
     }
 
     pub fn request(&mut self, method: &str, params: Value) -> Value {
@@ -348,6 +367,9 @@ pub fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
             let path = entry.unwrap().path();
             if path.is_dir() {
                 stack.push(path);
+            } else if path.file_name().is_some_and(|n| n == "docs.lock") {
+                // Always empty, and unreadable on Windows while it is held.
+                files.push((path, Vec::new()));
             } else {
                 files.push((path.clone(), std::fs::read(&path).unwrap()));
             }

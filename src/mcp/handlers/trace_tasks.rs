@@ -667,6 +667,8 @@ pub fn handle_trace_tasks(ctx: &HandlerContext, arguments: &Value) -> Result<Str
 
     let tasks_dir = handoff.join("tasks");
     let mut entries: Vec<Value> = Vec::new();
+    // One scan of the task side for every task this call creates.
+    let mut task_scan = None;
 
     for target in &targets {
         // The title-based fallback criterion is generated unchanged; this only
@@ -737,6 +739,7 @@ pub fn handle_trace_tasks(ctx: &HandlerContext, arguments: &Value) -> Result<Str
             handoff,
             &done_guard,
             false,
+            &mut task_scan,
         )?;
         // `handle_create`'s own message is "Created task <id>: <title>
         // [<status>]" optionally followed by "\nWarning: ..." lines (e.g. a

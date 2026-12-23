@@ -91,6 +91,7 @@ fn create_escalation_task(ctx: &HandlerContext, id: &str, reason: &str) -> Resul
         &ctx.handoff_dir,
         &update_task::resolve_done_guard(&ctx.handoff_dir),
         false,
+        &mut None,
     )?;
     Ok(task_id)
 }

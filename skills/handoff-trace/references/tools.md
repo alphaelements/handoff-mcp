@@ -549,18 +549,21 @@ handoff_trace_update(ops: [op], task_id?, dry_run?=false, propose?=false, descri
 #### Op: `set`
 
 ```
-{op:"set", item, dev_stage?, approval?, impl_refs?, priority?, test_refs?,
+{op:"set", item, doc?, dev_stage?, approval?, impl_refs?, priority?, test_refs?,
  waive_reason?, waive_approved_by?}
 ```
 
 Writes an item's runtime fields directly. At least one field is required.
+`doc` (slug or doc_id) names the document holding the item. It is required when
+several documents define the same ID: without it the call fails and writes
+nothing. The result reports the written `doc_id`.
 
 | Field | Values | Layer-document items | Non-layer items |
 |---|---|---|---|
 | `dev_stage` | `not_started`, `in_progress`, `implemented`, `tested`, `verified` | allowed | allowed |
 | `approval` | `draft`, `review`, `approved` | allowed | allowed |
 | `impl_refs` | non-empty array of `{path, lines?, label?}` replaces the stored list. A malformed entry (a bare string, a missing or empty `path`, a non-string `lines`/`label`) fails validation and changes nothing. `[]` is a no-op with a warning; `null` clears the list | allowed | allowed |
-| `priority` | `P0`–`P3` | **refused**: the body owns it, so edit the body or use `upsert_item` | allowed |
+| `priority` | `P0`–`P3`; `null` clears it, and leaving the key out keeps it | **refused** (`null` too): the body owns it, so edit the body or use `upsert_item` | allowed |
 | `test_refs` | same shape and rules as `impl_refs` | **refused**: the body owns it (use the `test` attribute) | allowed |
 | `waive_reason` + `waive_approved_by` | both non-empty strings, or both `null` to clear | allowed | allowed |
 
@@ -605,7 +608,7 @@ Writes an item's runtime fields directly. At least one field is required.
 - A layer that later stops being `verified` is demoted by the next `trace_report`.
 - Not allowed with `propose`.
 
-**Bug flow:** a `fail` result demotes the layer automatically. Open a bug with `handoff_update_task(labels:["bug","bug:<fix|defer|waive|not_a_bug>"], requirement_ids:[...])`. For a `waive` disposition, record the structured waiver with `set`. See `verification.md`.
+**Bug flow:** a `fail` result demotes the layer automatically. Open a bug with `handoff_update_task(task:{title:"...", labels:["bug","bug:<fix|defer|waive|not_a_bug>"], requirement_ids:[...]})`. For a `waive` disposition, record the structured waiver with `set`. See `verification.md`.
 
 ```json
 {"ops": [
@@ -1039,6 +1042,6 @@ The CLI form is `handoff-mcp <group> <action> --flag value`.
 |---|---|
 | 0 | No finding at or above `--fail-on` (default `error`) |
 | 1 | At least one finding at or above `--fail-on` |
-| 2 | Usage or configuration error: unknown rule id, invalid `--fail-on`, or any other handler error |
+| 2 | No verdict: a usage or configuration error (unknown rule id, invalid `--fail-on`, any other handler error), or a `dev_stage_drift` run that could not read a task or could not judge a requirement because of an unreadable document (the report is still printed) |
 
 `handoff-mcp trace tree` also exits with 2 on invalid parameters. With `--format text`, lint prints the rendered text instead of JSON.

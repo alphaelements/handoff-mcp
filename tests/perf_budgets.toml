@@ -19,6 +19,9 @@
 # for ops that only overrun at the large nightly scales, so the Tier 1 S/M
 # gate keeps catching regressions in them.
 #
+# `ms_by_scale = { L = 86 }` replaces `ms` at the named scale(s) only, for an
+# op that is slower there; the other scales keep the tighter `ms`.
+#
 # `optional = true` marks a budget whose `op` is not guaranteed to appear in
 # every `run_ops()` result map (e.g. it depends on a fixture-provided free
 # stable_id, or it's an `io_*` pseudo-entry checked against `IoCounters`
@@ -33,6 +36,9 @@ ms = 50
 [[budget]]
 op = "load_context"
 ms = 50
+ms_by_scale = { L = 70 }
+# v0.51.2 (user decision): L measured 55.7ms (median of 3 release runs, the
+# same as before this version); p50 + 25%.
 # t370.13 (wiki/240-performance-design.md §4 P-M6 follow-up): the L-scale
 # regression tracked by the `expected_fail` this replaces was
 # `build_task_index`/`build_task_index_with_expiry` (storage::tasks.rs)
@@ -213,6 +219,10 @@ ms = 50
 [[budget]]
 op = "update_task_status_done_guard_warn"
 ms = 50
+ms_by_scale = { L = 61, JA = 57 }
+# v0.51.2 (user decision): propagation derives from one scan of every task's
+# links. Median of 3 release runs: L 48.7ms (34.3 before), JA 45.1ms (42.4
+# before); p50 + 25%.
 # wiki/260-vmodel-m2-design.md §3.4/§6 (M2-13, t360.20.13), PR-1: a `todo` ->
 # `review` transition on `hot_req_task` with `[trace] done_guard = "warn"`
 # (the default — no `config.toml` write for this op). The added cost over
@@ -224,12 +234,16 @@ ms = 50
 [[budget]]
 op = "update_task_status_done_guard_block"
 ms = 50
+ms_by_scale = { M = 77, L = 86, JA = 81 }
+# v0.51.2 (user decision): median of 3 release runs, before -> after the task
+# scan: M 52.5 -> 61.2ms, L 54.1 -> 68.8ms, JA 63.1 -> 64.7ms (it was over 50ms
+# before at all three); p50 + 25%.
 # Same transition as `update_task_status_done_guard_warn` above, with
 # `[trace] done_guard = "block"` instead — the pre-write check
 # (`load_done_guard_block_check`, `src/mcp/handlers/update_task.rs`) loads
 # its own `DocSet` *before* the status write (§3.4: "block は...タスクの RMW
 # の前に DocSet を1回読み込み"), then hands it to
-# `propagate_dev_stage_for_task_from` so propagation reuses it rather than
+# `recompute_requirement_dev_stages` so propagation reuses it rather than
 # loading a second one — one `DocSet::load` total, same as `warn` mode's one
 # (post-write) load.
 
@@ -256,6 +270,9 @@ ms = 50
 [[budget]]
 op = "list_tasks_layer_filter"
 ms = 50
+ms_by_scale = { L = 56 }
+# v0.51.2 (user decision): L measured 44.5ms (median of 3 release runs, the
+# same as before this version), under 15% headroom; p50 + 25%.
 # t360.20.13 rework (review round 2 MAJOR, wiki/260-vmodel-m2-design.md
 # §4.11, PR-6): `list_tasks(layer="requirement")` — `layer_filter.is_some()`
 # triggers a `DocSet::load` (full-corpus read, `src/mcp/handlers/list_tasks.rs`)
@@ -565,7 +582,7 @@ ms = 100
 # (`src/mcp/handlers/docs.rs`) legitimately touches more than that on every
 # call: (1) `hot_req_task`'s requirement links deliberately span two docs
 # (`FixtureMeta::hot_req_task`'s doc comment — docs 0/1), so both get
-# read/written, and (2) its min-of-linked-tasks dev_stage computation reads
+# read/written, and (2) its linked-tasks dev_stage computation reads
 # every *co-linked* task's own status file too
 # (`FixtureMeta::hot_colinked_tasks`), not just `hot_req_task`'s. Fixed
 # `io_budget_bytes` to sum bytes for every doc in `hot_req_doc_slugs` and
@@ -736,21 +753,9 @@ ms = 1000
 [[budget]]
 op = "trace_suspect_clear"
 ms = 100
-# M3-14 (wiki/270-vmodel-m3-design.md §6/§10, this task's own "known risk"
-# callout: "L 規模で trace_suspect_list と trace_suspect_clear が予算超過す
-# る既知のリスク", wiki/260 §10 M2-20): re-measured at L scale (release
-# build, this task's dev report): L p50 110.3ms, just over the 100ms budget
-# — in the same noisy-at-L territory the M2-05 rework note above already
-# flagged ("worth revisiting if a future measurement lands consistently
-# above ~95ms even on an idle machine"). None of the new M3 tools
-# (`trace_baseline`/`trace_delta`/`trace_test_run`) share this op's RMW +
-# audit-write + resync path (confirmed by this same L run: all 8 new M3 ops
-# stayed well within their own budgets, see `trace_baseline_create` et al.
-# below) — this is the pre-existing M2-20 risk recurring, not a new M3
-# regression, so `expected_fail_scales` is scoped to `["L"]` only, keeping
-# S/M (Tier 1 gate) enforced.
-expected_fail_scales = ["L"]
-expected_fail = "pre-existing M2-20 risk (wiki/260 §10): RMW + audit write + resync cost at L scale lands just over the 100ms PR-4 budget (measured 110.3ms); revisit if it drifts further"
+ms_by_scale = { L = 157 }
+# v0.51.2 (user decision): L measured 125.1ms (median of 3 release runs, 131.6
+# before this version); p50 + 25%, and enforced again instead of expected-fail.
 
 # M2-05 rework (review round 1, MAJOR, wiki/260 §6): `trace_suspect baseline`
 # is listed in the same PR-7 "< 1 s" row as `trace_report`/`trace_slice`/

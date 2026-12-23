@@ -34,6 +34,11 @@ const OTHER_CHECKED_TOOLS: &[&str] = &[
     "handoff_doctor",
     "handoff_release_check",
     "handoff_next_step",
+    // A dropped `dryrun` would turn a preview into a writing repair.
+    "handoff_doc_repair_task_ids",
+    // A dropped key is a part of the task that is not stored, and a `task_id`
+    // read as nothing creates a second task instead of updating the first.
+    "handoff_update_task",
 ];
 
 fn is_checked(tool: &str) -> bool {
@@ -42,14 +47,13 @@ fn is_checked(tool: &str) -> bool {
         || OTHER_CHECKED_TOOLS.contains(&tool)
 }
 
-/// `name -> input_schema` for every checked tool, built once: the definitions
-/// carry multi-kilobyte descriptions and are not worth rebuilding per call.
-fn checked_schemas() -> &'static HashMap<String, Value> {
+/// `name -> input_schema` for every tool, built once: the definitions carry
+/// multi-kilobyte descriptions and are not worth rebuilding per call.
+fn all_schemas() -> &'static HashMap<String, Value> {
     static SCHEMAS: OnceLock<HashMap<String, Value>> = OnceLock::new();
     SCHEMAS.get_or_init(|| {
         crate::mcp::tools::all_tool_definitions()
             .into_iter()
-            .filter(|t| is_checked(&t.name))
             .map(|t| (t.name, t.input_schema))
             .collect()
     })
@@ -63,7 +67,7 @@ pub fn reject_unknown_arguments(tool: &str, arguments: &Value) -> Result<()> {
     if !is_checked(tool) {
         return Ok(());
     }
-    let Some(schema) = checked_schemas().get(tool) else {
+    let Some(schema) = all_schemas().get(tool) else {
         return Ok(());
     };
     let mut unknown = Vec::new();
@@ -112,6 +116,81 @@ fn collect_unknown(
             Some(child_schema) => descend(child_schema, child, &child_path, out),
         }
     }
+}
+
+/// Errors when `arguments[field]`, or anything in it, is not what `tool`
+/// declares: another type, a key the schema does not have, or a list entry
+/// without a key it requires. A handler reads such a value as absent, so it
+/// would be dropped under a success message. JSON null counts as absent, except
+/// as an entry of a list.
+pub fn reject_undeclared(tool: &str, field: &str, arguments: &Value) -> Result<()> {
+    let (Some(root), Some(value)) = (all_schemas().get(tool), arguments.get(field)) else {
+        return Ok(());
+    };
+    check_declared(root, &root["properties"][field], value, field)
+}
+
+/// `schema`, or the definition in `root` its `$ref` names.
+fn resolve<'a>(root: &'a Value, schema: &'a Value) -> &'a Value {
+    schema
+        .get("$ref")
+        .and_then(Value::as_str)
+        .and_then(|r| r.strip_prefix("#/$defs/"))
+        .and_then(|name| root.get("$defs")?.get(name))
+        .unwrap_or(schema)
+}
+
+fn check_declared(root: &Value, schema: &Value, value: &Value, path: &str) -> Result<()> {
+    if value.is_null() {
+        return Ok(());
+    }
+    let schema = resolve(root, schema);
+    let Some(declared) = schema.get("type").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let matches = match declared {
+        "string" => value.is_string(),
+        "integer" => value.is_u64(),
+        "number" => value.is_number(),
+        "boolean" => value.is_boolean(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        _ => true,
+    };
+    if !matches {
+        bail!("'{path}' must be of type {declared} (got {value}); nothing was changed");
+    }
+    if let (Some(items), Some(entry)) = (value.as_array(), schema.get("items")) {
+        let entry = resolve(root, entry);
+        let required = entry.get("required").and_then(Value::as_array);
+        for (i, item) in items.iter().enumerate() {
+            let path = format!("{path}[{i}]");
+            if item.is_null() {
+                bail!("'{path}' is null; nothing was changed");
+            }
+            check_declared(root, entry, item, &path)?;
+            for key in required.into_iter().flatten().filter_map(Value::as_str) {
+                if item.get(key).is_none_or(Value::is_null) {
+                    bail!("'{path}' needs '{key}'; nothing was changed");
+                }
+            }
+        }
+    }
+    let Some(props) = schema.get("properties").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    for (key, child) in value.as_object().into_iter().flatten() {
+        let Some(child_schema) = props.get(key) else {
+            let mut accepted: Vec<&str> = props.keys().map(String::as_str).collect();
+            accepted.sort_unstable();
+            bail!(
+                "unknown field '{path}.{key}'; nothing was changed. Accepted there: {}",
+                accepted.join("/")
+            );
+        };
+        check_declared(root, child_schema, child, &format!("{path}.{key}"))?;
+    }
+    Ok(())
 }
 
 fn descend(schema: &Value, value: &Value, path: &str, out: &mut Vec<(String, Vec<String>)>) {
@@ -266,7 +345,10 @@ mod tests {
 
     #[test]
     fn every_trace_tool_declares_project_dir_and_has_a_schema() {
-        let schemas = checked_schemas();
+        let schemas: HashMap<_, _> = all_schemas()
+            .iter()
+            .filter(|(name, _)| is_checked(name))
+            .collect();
         let trace_tools = schemas
             .keys()
             .filter(|name| name.starts_with(TRACE_TOOL_PREFIX))

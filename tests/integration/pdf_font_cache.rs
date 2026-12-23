@@ -1,7 +1,8 @@
 //! REQ-PDF-050: the bundled compiler reads the font files once. After the
 //! first use a compile must not touch the fonts on disk again, and it must be
-//! fast. A separate test binary with a single test: the byte counter is
-//! process-wide, so no other test may read files concurrently.
+//! fast. The byte counter is process-wide and this module shares its test
+//! binary with every other integration test, so the measurement runs in a child
+//! process that runs nothing else.
 #![cfg(all(feature = "bundled-typst", target_os = "linux"))]
 
 use std::time::{Duration, Instant};
@@ -34,8 +35,35 @@ fn bytes_read() -> u64 {
         .unwrap()
 }
 
+/// Marks the child process that does the measuring.
+const CHILD_ENV: &str = "HANDOFF_TEST_FONT_CACHE_CHILD";
+
 #[test]
 fn after_the_first_use_a_compile_does_not_read_fonts_again() {
+    if std::env::var_os(CHILD_ENV).is_some() {
+        return measure();
+    }
+    // The test's name as the harness knows it: the module path without the
+    // crate, then the function.
+    let (_, module) = module_path!().split_once("::").unwrap();
+    let name = format!("{module}::after_the_first_use_a_compile_does_not_read_fonts_again");
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([name.as_str(), "--exact", "--test-threads=1"])
+        .env(CHILD_ENV, "1")
+        .output()
+        .unwrap();
+
+    let output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert!(child.status.success(), "{output}");
+    // A name that matched nothing would also exit successfully.
+    assert!(output.contains("1 passed"), "{output}");
+}
+
+fn measure() {
     let root = tempfile::tempdir().unwrap();
 
     // First use: loads every font once. AC1 asks for 5 s on an idle machine;

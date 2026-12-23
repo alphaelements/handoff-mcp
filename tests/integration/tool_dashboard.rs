@@ -1000,13 +1000,6 @@ fn dashboard_roadmap_plan_mode_has_item_progress_and_orders_tasks() {
         json!({ "project_dir": &pd, "slug": "plan", "title": "Plan", "doc_type": "plan",
                 "layer": "requirement", "milestone": "m1", "body": body }),
     );
-    for (id, stage) in [("PL-001", "tested"), ("PL-002", "implemented")] {
-        ok_call(
-            "handoff_doc_verify",
-            json!({ "project_dir": &pd, "doc_id": "plan", "action": "set_dev_stage",
-                    "sub_item_id": id, "dev_stage": stage }),
-        );
-    }
     // Created in the opposite order of the plan so ordering is visible.
     for (title, req) in [("second", "PL-002"), ("none", ""), ("first", "PL-001")] {
         let mut task = json!({ "title": title, "status": "todo",
@@ -1017,6 +1010,15 @@ fn dashboard_roadmap_plan_mode_has_item_progress_and_orders_tasks() {
         ok_call(
             "handoff_update_task",
             json!({ "project_dir": &pd, "task": task }),
+        );
+    }
+    // Set after the tasks exist: linking a `todo` task lowers an
+    // `implemented` item to `not_started` (FR-V0512-003).
+    for (id, stage) in [("PL-001", "tested"), ("PL-002", "implemented")] {
+        ok_call(
+            "handoff_doc_verify",
+            json!({ "project_dir": &pd, "doc_id": "plan", "action": "set_dev_stage",
+                    "sub_item_id": id, "dev_stage": stage }),
         );
     }
 

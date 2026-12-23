@@ -69,6 +69,21 @@ impl TaskIdsDrift {
     }
 }
 
+/// A requirement whose recorded `dev_stage` differs from the value its
+/// `implements` tasks derive ([`crate::trace::dev_stage`]) — the
+/// `dev_stage_drift` rule's input, and one entry of
+/// `handoff_doc_repair_task_ids`'s `dev_stage_changes`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DevStageDrift {
+    /// Tells apart the copies of a stable_id defined in several documents.
+    pub doc_id: String,
+    pub stable_id: String,
+    #[serde(skip)]
+    pub doc_slug: String,
+    pub from: String,
+    pub to: String,
+}
+
 /// A lint finding's severity (wiki/260 §4.3). Declaration order (`Info` <
 /// `Warning` < `Error`) is deliberately ascending so `Ord`/`max` read as "more
 /// severe wins", matching every other priority-ordered enum in this crate
@@ -170,6 +185,12 @@ const BUILTIN_RULES: &[(&str, Severity)] = &[
     ("unsynced_body", Severity::Warning),
     ("task_link_dangling", Severity::Warning),
     ("task_ids_drift", Severity::Info),
+    // FR-V0512-004: a recorded `dev_stage` the implements tasks no longer
+    // derive (task files edited outside the server, a requirement moved
+    // between documents, a failed document write).
+    ("dev_stage_drift", Severity::Warning),
+    // FR-V0512-005: finishing a task records no result.
+    ("done_not_run", Severity::Info),
     ("orphaned_legacy", Severity::Info),
     ("orphan_run", Severity::Info),
     ("id_like_heading", Severity::Info),
@@ -388,6 +409,113 @@ pub fn builtin_rule_is_active(
     effective_severity(rule_id, &wants, &config.rules).is_some()
 }
 
+fn evaluate_dev_stage_drift(
+    ctx: &LintContext<'_>,
+    config: &TraceLintConfig,
+    wants: &dyn Fn(&str) -> bool,
+    out: &mut Vec<LintFinding>,
+) {
+    let Some(severity) = effective_severity("dev_stage_drift", wants, &config.rules) else {
+        return;
+    };
+    for drift in ctx.dev_stage_drift {
+        out.push(LintFinding {
+            rule: "dev_stage_drift".to_string(),
+            task_detail: None,
+            severity,
+            item: Some(drift.stable_id.clone()),
+            task: None,
+            doc: Some(drift.doc_slug.clone()),
+            message: format!(
+                "dev_stage of {} is recorded as {} but its implements tasks derive {}; \
+                 handoff_doc_repair_task_ids repairs it (dry_run: true previews the change)",
+                drift.stable_id, drift.from, drift.to
+            ),
+        });
+    }
+}
+
+/// The layers `done_not_run` judges: the ones whose items are expected to get
+/// a run result of their own (FR-V0512-005).
+const DONE_NOT_RUN_LAYERS: [&str; 4] = ["basic_spec", "acceptance", "system_test", "unit_test"];
+
+/// Items with at least one directly linked non-skipped task, all of them
+/// `done`, whose state is still `not_run` and that have no recorded result.
+fn evaluate_done_not_run(
+    graph: &TraceGraph,
+    trace_input: &TraceInput,
+    ctx: &LintContext<'_>,
+    config: &TraceLintConfig,
+    wants: &dyn Fn(&str) -> bool,
+    out: &mut Vec<LintFinding>,
+) {
+    let Some(severity) = effective_severity("done_not_run", wants, &config.rules) else {
+        return;
+    };
+
+    // stable_id -> whether every non-skipped task linked to it is done. An id
+    // no such task links is absent.
+    let mut all_done: HashMap<&str, bool> = HashMap::new();
+    for link in &trace_input.task_requirement_links {
+        let status = trace_input
+            .task_status
+            .get(&link.task_id)
+            .map(String::as_str);
+        if status == Some("skipped") {
+            continue;
+        }
+        *all_done.entry(link.stable_id.as_str()).or_insert(true) &= status == Some("done");
+    }
+
+    let mut seen: HashSet<&str> = HashSet::new();
+    for item in &trace_input.items {
+        let id = item.stable_id.as_str();
+        let judged = item
+            .layer
+            .as_deref()
+            .is_some_and(|l| DONE_NOT_RUN_LAYERS.contains(&l));
+        // A recorded `skipped` result leaves the state at `not_run`, but it is
+        // a result somebody recorded.
+        let has_result = trace_input
+            .runs_latest
+            .get(id)
+            .is_some_and(|r| r != "not_run");
+        if !judged
+            || !seen.insert(id)
+            || all_done.get(id) != Some(&true)
+            || has_result
+            || graph.state(id) != Some(ItemState::NotRun)
+        {
+            continue;
+        }
+        // A definition item takes its state from the items that verify it; a
+        // result recorded on it counts only when it is verified inline.
+        let message = if item.layer.as_deref() == Some("basic_spec") {
+            format!(
+                "every task linked to {id} is done but its state is still not_run; finishing a \
+                 task records no result (record results for the items that verify {id}, or for \
+                 {id} itself if it has an inline method or test, with handoff_trace_record, \
+                 handoff_trace_ingest or handoff_trace_test_run)"
+            )
+        } else {
+            format!(
+                "every task linked to {id} is done but no result is recorded; finishing a task \
+                 records none (use handoff_trace_record, handoff_trace_ingest or \
+                 handoff_trace_test_run)"
+            )
+        };
+        out.push(LintFinding {
+            rule: "done_not_run".to_string(),
+            task_detail: None,
+            severity,
+            item: Some(id.to_string()),
+            task: None,
+            doc: ctx.item_meta.get(id).map(|m| m.doc_slug.clone()),
+            message,
+        });
+    }
+}
+
 fn suspect_kind_rule_id(kind: SuspectKind) -> &'static str {
     match kind {
         SuspectKind::Link => "suspect_link",
@@ -413,6 +541,9 @@ pub struct LintContext<'a> {
     pub item_meta: &'a HashMap<String, ItemLintMeta>,
     pub unreadable: &'a [UnreadableDoc],
     pub task_ids_drift: &'a [TaskIdsDrift],
+    /// Computed over the documents as stored, i.e. over exactly what
+    /// `handoff_doc_repair_task_ids` would rewrite.
+    pub dev_stage_drift: &'a [DevStageDrift],
     /// `(doc_slug, rendered ParseWarning text)` for every in-memory resync
     /// this call ran — `id_like_heading`/`unlabeled_acceptance`/
     /// `invalid_waiver` each pattern-match this list for their own parser
@@ -492,6 +623,10 @@ pub fn evaluate(
 
     // --- Low-confidence generated specs (wiki/430 §3.3) ---
     evaluate_low_confidence_spec(trace_input, ctx, config, &wants, &mut out);
+
+    // --- dev_stage vs tasks, tasks vs results ---
+    evaluate_dev_stage_drift(ctx, config, &wants, &mut out);
+    evaluate_done_not_run(graph, trace_input, ctx, config, &wants, &mut out);
 
     // --- Change (suspect/unbaselined) ---
     for s in graph.suspects() {

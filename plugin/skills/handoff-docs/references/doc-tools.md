@@ -226,17 +226,63 @@ payload atomically. Each source file becomes **one** document (never split a
 file yourself). `overrides[]` entries are keyed by `file` and may set `slug`,
 `title`, `doc_type`, `tags`, `scope_paths`. Each `auto_resolved` entry must
 carry its file's full `body` — import writes from the payload, it does not
-re-read the disk.
+re-read the disk. A task in `task_ids` that cannot be read or written fails the
+import before anything is written; an ID naming no task is left out of the
+documents with a warning.
 
 ## `handoff_doc_repair_task_ids`
 
-No arguments besides `project_dir`. Forces a full rebuild of every requirement
-SubItem's `task_ids` from the tasks' `task_links` (the source of truth), and
-appends missing document-level `task_ids` from `link_type: "doc"` links
-(append-only — a stale id is reported by `trace_lint`'s `task_ids_drift`
-instead of removed). Always runs. Returns `{ran, sub_items_changed,
-docs_changed, doc_task_ids_appended}`. Normal link changes keep these in sync
-already — use this only after manual edits or imports.
+`handoff_doc_repair_task_ids(dry_run?: false, task_id?)` (CLI: `doc
+repair-task-ids [--dry-run] [--task-id t1,t2]`). Forces a full rebuild of every requirement SubItem's `task_ids`
+from the tasks' `task_links` (the source of truth), and appends missing
+document-level `task_ids` from `link_type: "doc"` links (append-only — a stale
+id is reported by `trace_lint`'s `task_ids_drift` instead of removed). It then
+sets each requirement's `dev_stage` to the value its `implements` tasks derive
+(`tested`/`verified` and requirements without such a task are left alone),
+which clears `trace_lint`'s `dev_stage_drift`. Always runs. Returns `{ran,
+dry_run, sub_items_changed, docs_changed, doc_task_ids_appended,
+dev_stage_changes: [{doc_id, stable_id, from, to}], warnings: [string]}`
+(`warnings` names the documents and tasks that could not be read, and each
+requirement left unchanged because of one: a task unreadable, or linking it in
+an unreadable document). While a task cannot
+be read, a requirement whose `task_ids` include a task that was not found keeps
+both its `dev_stage` and that ID. `dry_run: true` reports exactly what a real run would change and
+writes nothing. When several documents define the same ID, each counts only the
+tasks whose link targets it, and a link targeting none of them is left alone. Normal changes made through
+handoff-mcp keep both values up to date — use this after task files were edited
+by another tool, a document was edited by hand, a requirement moved between
+documents, a failed document write, or an import. A moved requirement is
+repairable only if it was added to the new document before it was removed from
+the old one: removing it while no other document defines it deletes the tasks'
+links, and nothing can restore them.
+
+`task_id` (one ID or an array) limits the call to the `dev_stage` of the
+requirements those tasks link: other requirements and every `task_ids` stay as
+they are, and the response has the same fields. Use it right after changing a
+task file without handoff-mcp. An unknown or empty ID fails without writing.
+
+Tools that rewrite documents wait at most 20 seconds
+(`HANDOFF_DOCS_LOCK_TIMEOUT_MS`) for `.handoff/docs.lock` and then fail without
+writing: stop the stuck `handoff-mcp` process and retry (do not delete the lock
+file). Status changes are saved anyway and report `dev_stage propagation failed`
+as a warning. `trace_report` and `trace_slice` fail the same way when they have
+something to write, and so does `trace_lint(action="nfr_check")` when it must
+first rebuild a missing report. `doc_req_status` waits at most 5 seconds and then answers
+with a `DIAG-R003` warning instead of refreshing its summary file.
+
+A program that cannot lock files can hold the lock with the CLI
+`handoff-mcp doc lock --hold [--max-hold-ms N]` (no MCP tool): it prints
+`{"locked":true,"path":...}`, then releases when its stdin is closed (exit 0).
+stdin must be a pipe the caller keeps open (`/dev/null` ends the hold at once);
+closing it also ends the wait for a held lock. Exit 1: never held, or could not
+be announced or watched; also when the lock file was removed or replaced while
+held (Unix only), so the writes were not protected from programs that lock only
+that file. On Unix the `.handoff/` directory is locked too, so other handoff-mcp
+processes stay out even then. Exit 3: the maximum hold time (default 15000 ms) passed and
+the lock was taken back. While holding it, do not call any command or tool that
+writes documents, task status or link updates included: it would wait for your
+own lock, and this is not supported. Derived JSON files (such as
+`docs/_trace_report.json`) are not covered by the lock.
 
 ## `handoff_doc_repair_frontmatter`
 

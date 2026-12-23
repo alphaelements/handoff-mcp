@@ -97,7 +97,7 @@ Use documents as part of normal work, not only on request:
 | `handoff_doc_analyze` → `handoff_doc_import` | bulk import: read-only scan, review, atomic write |
 | `handoff_doc_verify` / `handoff_doc_verify_status` | section verification matrix |
 | `handoff_doc_req_import` / `_list` / `_status` / `_scan` / `_impact` | individually tracked requirements |
-| `handoff_doc_repair_task_ids` / `handoff_doc_repair_frontmatter` | repair drifted task links / malformed frontmatter |
+| `handoff_doc_repair_task_ids` / `handoff_doc_repair_frontmatter` | repair drifted task links and `dev_stage` / malformed frontmatter |
 
 Details for each: [references/doc-tools.md](references/doc-tools.md) and
 [references/verification-matrix.md](references/verification-matrix.md).
@@ -141,6 +141,15 @@ gives an ordered root-to-leaf chain.
 | document | `doc_save(task_ids: [...])` | the document as a whole relates to these tasks (bidirectional `TaskLink{link_type: "doc"}`); removed automatically on delete |
 | requirement | `handoff_update_task(task: {id, requirement_ids: [...], requirement_roles?: {...}})` | the task implements (or executes the verification of) specific items/SubItems — this is what coverage, `dev_stage` and the VS Code Requirements Explorer use |
 
+- `doc_save(task_ids: [...])` on an existing document **replaces the set**. To
+  link or unlink single tasks use `add_task_ids` / `remove_task_ids` (CLI:
+  `doc save --doc-id <id> --add-task-ids t2`): they are applied to the stored
+  set under the documents lock, so a link another process added in the meantime
+  survives. They cannot be combined with `task_ids`, and one id may not be in
+  both lists. Adding a listed id whose task lacks the link writes the link. A
+  task that cannot be read or written fails the save before anything changes.
+- `task_ids`, `tags` and `scope_paths` of `doc_save` must be arrays of strings
+  (omit to keep, `[]` to clear); any other value, `null` included, is rejected.
 - `requirement_ids` on an existing task **replaces the set**: new ids are
   linked, missing ones unlinked (both sides).
 - Role `implements` (default for definition items) moves the item's
@@ -222,7 +231,7 @@ visible.
 `doc_*` tools may return structured warnings `{severity, code, message,
 fix_hint?, affected_doc_ids?}` — handle them per the `handoff` skill's
 "Diagnostics & Warnings Handling". Codes `DIAG-R001`, `DIAG-R002`,
-`DIAG-D001` are explained in
+`DIAG-R003`, `DIAG-D001` are explained in
 [references/verification-matrix.md](references/verification-matrix.md#diagnostics).
 An empty `doc_req_list` with a warning is a setup issue, not "no
 requirements".

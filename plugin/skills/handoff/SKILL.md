@@ -364,11 +364,14 @@ working on it so two agents don't pick the same one:
 | tool | use |
 |---|---|
 | `handoff_claim_task(task_id, session_id?, lease_ttl?)` | exclusive claim with a lease (a todo/blocked task moves to in_progress); fails if another agent holds a live lease, takes over an expired one; warns (never blocks) when `scope_paths` overlap another active task |
-| `handoff_release_task(task_id, reason?, revert_status?)` | release your own claim |
+| `handoff_release_task(task_id, reason?, revert_status?)` | release your own live claim (refused if nobody holds the task); `review` / `done` pass the same guards as `update_task` |
 | `handoff_reclaim_task(task_id, reason?)` | management override: force-release anyone's claim, task back to todo, event recorded |
 | `handoff_list_agents(status?, include_tasks?)` | registered agents across worktrees with active/stale/disconnected status |
 | `handoff_overview()` | one view of agents, task × agent claims, worktree × branch × session (run from the primary worktree) |
 | `handoff_events(since?, task_id?, agent_id?, event_type?, limit?)` | lifecycle log: `task.claimed` / `released` / `expired` / `reclaimed`, `agent.registered`, `session.created` / `closed` |
+
+Shell or hook (no MCP): `handoff-mcp task claim|release|reclaim --task-id <id>`;
+`claim` / `release` require `--agent-id <id>` (one per worker; only it can release; `task update` takes it to renew the lease).
 
 `handoff_dashboard(scan_dirs?, max_depth?, exclude_patterns?, include_completed?)`
 summarizes every handoff project under the configured scan directories
@@ -409,7 +412,9 @@ are too large for a single memory entry, use the doc tools instead — see the
 
 `handoff_doc_save(task_ids: [...])` creates a **bidirectional** doc↔task
 link: the document gains a `task_ids` entry and each linked task gains a
-`TaskLink` in its `task_links`. Look it up from either side with
+`TaskLink` in its `task_links`. On an existing document `task_ids` replaces the
+whole set; use `add_task_ids` / `remove_task_ids` to change single links without
+dropping one that another process added. Look it up from either side with
 `handoff_doc_list(task_id: ...)` (docs linked to a task) or
 `handoff_get_task(id: ...)` (inspect `task_links` on the task record).
 Note: this is a **document-level** link. To link tasks to individual

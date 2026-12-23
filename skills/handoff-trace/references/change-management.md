@@ -314,6 +314,13 @@ handoff_trace_delta {"action": "reject", "delta_id": "<id>", "reason": "conflict
   becomes `applied`. The remaining ops
   move into a new pending delta (`remainder_delta_id`) with renumbered
   indices.
+- **Refused ops:** a `link` or `unlink` of an ID that several documents
+  define, or may define while one of them is unreadable, is listed in
+  `refused` and stays pending in the remainder. Make the document readable,
+  leave the ID in one document only, then apply that delta; it needs
+  `force: true` when the remaining copy's text differs from the one the delta
+  was created against. When nothing could be applied, the delta itself stays
+  pending.
 - `apply` re-validates. A failure there is reported like any
   `trace_update` failure.
 - `reject` is terminal. A rejected delta can never be applied.

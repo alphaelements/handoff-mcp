@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use serde_json::Value;
 
+use super::claim_release::{follow_up_expired_leases, reader_deadline};
 use super::lineage::{self, Previous};
 use super::plan_links::PLAN_DOC_TYPE;
 use super::save_context::{
@@ -253,8 +254,11 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         }
     };
 
-    let (task_tree, task_summary, _expired_ids) =
-        build_task_index_with_expiry(&tasks_dir, config.settings.done_task_limit)?;
+    let mut expired = Vec::new();
+    let built =
+        build_task_index_with_expiry(&tasks_dir, config.settings.done_task_limit, &mut expired);
+    let lease_warnings = follow_up_expired_leases(handoff, &expired, reader_deadline());
+    let (task_tree, task_summary) = built?;
 
     let mut claimed_tasks: Vec<String> = Vec::new();
     let mut registered_agent_id: Option<String> = None;
@@ -278,6 +282,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         warnings.push(warning.into());
     }
     warnings.extend(ownership_warnings);
+    warnings.extend(lease_warnings.into_iter().map(Warning::from));
 
     if let Some(warning) = history_limit_deprecation_warning(config.settings.history_limit) {
         warnings.push(warning.into());

@@ -239,7 +239,10 @@ fn snapshot_v2_records_task_list_with_assignee_and_priority() {
         &pd,
         json!({ "title": "parent", "assignee": "alice", "priority": "high" }),
     );
-    let child = add_task_full(&pd, json!({ "title": "child", "parent_id": parent }));
+    let child = add_task_full(
+        &pd,
+        json!({ "id": format!("{parent}.1"), "title": "child" }),
+    );
     save(&pd, "s1");
 
     let snap = read_snapshot(&dir, &today());

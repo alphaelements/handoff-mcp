@@ -289,6 +289,26 @@ pub fn is_terminal_status(status: &str) -> bool {
     status == "done" || status == "skipped"
 }
 
+/// Drops the completion time of a task that is moving to `new_status`, unless
+/// that is an end state: a reopened task is not complete.
+pub(crate) fn clear_completion_on_reopen(data: &mut TaskData, new_status: &str) {
+    if !is_terminal_status(new_status) {
+        data.completed_at = None;
+    }
+}
+
+/// Keeps `completed_at` in step with a status change from `from` to `to`:
+/// cleared when the task is reopened, set to `now` when it becomes done.
+pub(crate) fn record_completion(data: &mut TaskData, from: &str, to: &str, now: &str) {
+    if from == to {
+        return;
+    }
+    clear_completion_on_reopen(data, to);
+    if to == "done" {
+        data.completed_at = Some(now.to_string());
+    }
+}
+
 /// Upper bound (bytes) for the slug part of a task directory name
 /// (`{task_id}-{slug}`). Keeps the whole name under the 255-byte filesystem
 /// limit even for 4-byte characters and long hierarchical IDs.
@@ -339,7 +359,13 @@ pub fn title_to_slug(title: &str) -> String {
 /// reporting the directory-name byte length on failure (the usual cause is a
 /// name over the filesystem's 255-byte limit).
 pub fn create_task_dir_all(task_dir: &Path, task_id: &str) -> Result<()> {
-    std::fs::create_dir_all(task_dir).with_context(|| {
+    // Not `create_dir_all`: a parent directory that has gone is an error, not
+    // to be brought back without its task. A leftover directory is reused.
+    let created = match std::fs::create_dir(task_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && task_dir.is_dir() => Ok(()),
+        created => created,
+    };
+    created.with_context(|| {
         let name = task_dir.file_name().map(|n| n.to_string_lossy());
         let name_bytes = task_dir.file_name().map_or(0, |n| n.len());
         // Task IDs may contain `-` themselves (`t-vfix.4`), so the slug is what
@@ -356,6 +382,59 @@ pub fn create_task_dir_all(task_dir: &Path, task_id: &str) -> Result<()> {
         )
     })
 }
+
+/// Held while a task is created, from choosing its id (or finding a given id
+/// free) until its file is written, and while one is moved. Released when
+/// dropped.
+pub struct TaskCreationLock {
+    _file: std::fs::File,
+}
+
+/// Makes task creation in one project exclusive across processes and threads.
+/// An id is chosen by looking at the directories there are, and a directory is
+/// named `{id}-{slug}`, so two unserialised creations can both take one id.
+///
+/// Lock order: the documents lock first, then this one, then a task's own.
+/// Neither of the others may be acquired while holding it. Holders are done
+/// within milliseconds, so a wait of [`TASK_CREATION_WAIT`] means a stuck one.
+pub fn lock_task_creation(tasks_dir: &Path) -> Result<TaskCreationLock> {
+    std::fs::create_dir_all(tasks_dir)
+        .with_context(|| format!("Failed to create {}", tasks_dir.display()))?;
+    // Next to `tasks/`, whose entries are all tasks.
+    let path = tasks_dir.with_file_name(TASK_CREATION_LOCK_FILE);
+    if let Some(handoff) = tasks_dir.parent() {
+        let entry = crate::storage::gitignore::LOCK_FILES;
+        crate::storage::gitignore::ensure_gitignore_entry(handoff, entry)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("Failed to open lock file: {}", path.display()))?;
+    let start = std::time::Instant::now();
+    while let Err(e) = file.try_lock_exclusive() {
+        if e.raw_os_error() != fs2::lock_contended_error().raw_os_error() {
+            return Err(e)
+                .with_context(|| format!("Failed to acquire flock on {}", path.display()));
+        }
+        if start.elapsed() >= TASK_CREATION_WAIT {
+            anyhow::bail!(
+                "timed out after {}s waiting for {}: another handoff-mcp process is holding it. \
+                 Stop that process if it is stuck (do not delete the lock file). No task was \
+                 created or moved.",
+                TASK_CREATION_WAIT.as_secs(),
+                path.display()
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    Ok(TaskCreationLock { _file: file })
+}
+
+const TASK_CREATION_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+const TASK_CREATION_LOCK_FILE: &str = "tasks.lock";
 
 /// Longest directory name (bytes) the common filesystems accept.
 pub const TASK_DIR_NAME_MAX_BYTES: usize = 255;
@@ -528,14 +607,156 @@ pub fn read_task(task_dir: &Path) -> Result<Option<(TaskData, String)>> {
 /// remaining key into an internal `Content` tree" parse path — paid on
 /// every field, not just the flattened ones.
 ///
-/// Used by `docs::task_status_from_dir` (`propagate_dev_stage_for_task`'s
-/// per-co-linked-task status lookup, wiki/240-performance-design.md §4
-/// P-M5) — a status-only `handoff_update_task` call on a task with
+/// Used where only the status matters (e.g. report generation). Originally
+/// added for wiki/240-performance-design.md §4 P-M5, where a status-only
+/// `handoff_update_task` call on a task with
 /// requirement links previously paid a full `TaskData` parse per distinct
 /// linked task id just to read a string that was sitting in the directory
 /// listing already.
 pub fn task_status_only(task_dir: &Path) -> Result<Option<String>> {
     Ok(find_task_file(task_dir)?.map(|(_, status)| status))
+}
+
+/// Status and typed links of the task in `task_dir`, served by the same
+/// cached narrow parse as the task index — what the requirement `dev_stage`
+/// derivation needs from each linked task.
+pub fn task_status_and_links(task_dir: &Path) -> Result<Option<(String, Vec<TaskLink>)>> {
+    Ok(read_task_index_fields_with_children(task_dir)?
+        .map(|(fields, status, _child_dirs)| (status, fields.task_links)))
+}
+
+/// What [`scan_task_links`] yields per task: id, status and typed links, or
+/// why the task file could not be read.
+pub(crate) type VisitedTask = Result<(String, String, Vec<TaskLink>)>;
+
+/// Below this many top-level task directories the walk stays on the calling
+/// thread: spawning workers would cost more than it saves.
+const SCAN_PARALLEL_MIN_TOP_LEVEL_DIRS: usize = 16;
+
+/// Every task under `tasks_dir` with its directory, in directory-name order of
+/// the top level, served by the same cached narrow parse as the task index. An
+/// unreadable task file or directory is reported as an error and the walk goes
+/// on, into its subtasks too where they can be listed. Only `tasks_dir` itself
+/// failing to list fails the scan. The top-level subtrees are independent and
+/// dominated by syscalls, so they are walked in parallel (as `stat_tasks_input`
+/// does).
+pub(crate) fn scan_task_links(tasks_dir: &Path) -> Result<Vec<(PathBuf, VisitedTask)>> {
+    let top_level = subdirectories(tasks_dir)?;
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(top_level.len());
+    let walk = |dirs: &[PathBuf]| -> Vec<(PathBuf, VisitedTask)> {
+        let mut found = Vec::new();
+        for dir in dirs {
+            walk_task_links(dir, &mut found);
+        }
+        found
+    };
+    if top_level.len() < SCAN_PARALLEL_MIN_TOP_LEVEL_DIRS || workers <= 1 {
+        return Ok(walk(&top_level));
+    }
+    let chunks: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = top_level
+            .chunks(top_level.len().div_ceil(workers))
+            .map(|chunk| scope.spawn(move || walk(chunk)))
+            .collect();
+        handles.into_iter().map(|h| h.join()).collect()
+    });
+    let mut found = Vec::new();
+    for chunk in chunks {
+        found.extend(chunk.map_err(|_| anyhow::anyhow!("task scan worker panicked"))?);
+    }
+    Ok(found)
+}
+
+/// The task directories directly under `dir`, sorted; none if it is gone.
+fn subdirectories(dir: &Path) -> Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries.with_context(|| format!("Failed to read dir: {}", dir.display()))?,
+    };
+    let mut dirs = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() && !entry.file_name().to_string_lossy().starts_with('.') {
+            dirs.push(entry.path());
+        }
+    }
+    dirs.sort();
+    Ok(dirs)
+}
+
+fn walk_task_links(task_dir: &Path, found: &mut Vec<(PathBuf, VisitedTask)>) {
+    let listed = match read_task_index_fields_with_children(task_dir) {
+        Ok(Some((fields, status, child_dirs))) => {
+            let task = Ok((fields.id, status, fields.task_links));
+            found.push((task_dir.to_path_buf(), task));
+            // The listing is already at hand: no second `read_dir`.
+            Ok(child_dirs.into_iter().map(|entry| entry.path()).collect())
+        }
+        Ok(None) => {
+            if let Some(reason) = unknown_status_task_file(task_dir) {
+                found.push((task_dir.to_path_buf(), Err(reason)));
+            }
+            subdirectories(task_dir)
+        }
+        Err(e) => {
+            found.push((task_dir.to_path_buf(), Err(e)));
+            // A directory that cannot be listed either is already reported.
+            Ok(subdirectories(task_dir).unwrap_or_default())
+        }
+    };
+    match listed {
+        Ok(children) => {
+            for child in children {
+                walk_task_links(&child, found);
+            }
+        }
+        Err(e) => found.push((task_dir.to_path_buf(), Err(e))),
+    }
+}
+
+/// [`find_task_file`] for a lookup by id or of a child: a directory holding
+/// only a task file of an unknown status is an error there, not a directory
+/// without a task.
+fn find_task_file_or_unknown(task_dir: &Path) -> Result<Option<(PathBuf, String)>> {
+    match find_task_file(task_dir)? {
+        Some(found) => Ok(Some(found)),
+        None => unknown_status_task_file(task_dir).map_or(Ok(None), Err),
+    }
+}
+
+/// [`read_task`] for a lookup by id (see [`find_task_file_or_unknown`]).
+fn read_task_or_unknown(task_dir: &Path) -> Result<Option<(TaskData, String)>> {
+    let read = read_task(task_dir)?;
+    if read.is_none() {
+        find_task_file_or_unknown(task_dir)?;
+    }
+    Ok(read)
+}
+
+/// For a directory with no task file of a known status: the error naming a
+/// `_task.<status>.json` whose status is not one of them. Such a task is there
+/// but cannot be read, which is not the same as no task.
+fn unknown_status_task_file(task_dir: &Path) -> Option<anyhow::Error> {
+    // The listing succeeded a moment ago; a directory gone since holds no task.
+    std::fs::read_dir(task_dir)
+        .ok()?
+        .filter_map(|entry| entry.ok())
+        .find(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.strip_prefix("_task.")
+                .and_then(|rest| rest.strip_suffix(".json"))
+                .is_some_and(|status| !is_valid_status(status))
+        })
+        .map(|entry| {
+            anyhow::anyhow!(
+                "Failed to read task: {}: unknown status in the file name",
+                entry.path().display()
+            )
+        })
 }
 
 /// Minimal per-task fields needed to build the task index / summary / lease
@@ -709,6 +930,21 @@ fn read_task_index_fields_with_children(
     Err(e).with_context(|| format!("Failed to read task: {}", task_dir.display()))
 }
 
+// Test-only: runs once between a task directory being listed and its task
+// file being opened, so a test can change the file in exactly that window.
+#[cfg(test)]
+thread_local! {
+    static AFTER_LISTING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_after_listing_hook() {
+    if let Some(hook) = AFTER_LISTING.with(|hook| hook.borrow_mut().take()) {
+        hook();
+    }
+}
+
 /// One attempt at [`read_task_index_fields_with_children`]'s scan — split
 /// out so the retry loop above can distinguish "genuinely no task here"
 /// (`NotPresent`) from "a file was listed but vanished before it could be
@@ -751,6 +987,9 @@ fn read_task_index_fields_with_children_attempt(task_dir: &Path) -> Result<ScanO
     let Some((file_path, status)) = pick_task_file_match(matches) else {
         return Ok(ScanOutcome::NotPresent);
     };
+
+    #[cfg(test)]
+    run_after_listing_hook();
 
     // `metadata()` here is the same stat `std::fs::read_to_string` would
     // already have to issue internally (it sizes its read buffer from the
@@ -967,6 +1206,20 @@ where
     result
 }
 
+/// The last year an RFC 3339 timestamp can hold. A later expiry would be
+/// written in a form that cannot be read back, so the lease would not hold.
+const MAX_LEASE_EXPIRY_YEAR: i32 = 9999;
+
+/// When a lease of `lease_ttl` seconds taken at `now` ends.
+fn lease_expiry(now: chrono::DateTime<Utc>, lease_ttl: u64) -> Result<chrono::DateTime<Utc>> {
+    i64::try_from(lease_ttl)
+        .ok()
+        .and_then(chrono::Duration::try_seconds)
+        .and_then(|ttl| now.checked_add_signed(ttl))
+        .filter(|expiry| chrono::Datelike::year(expiry) <= MAX_LEASE_EXPIRY_YEAR)
+        .ok_or_else(|| anyhow::anyhow!("lease_ttl {lease_ttl} is out of range"))
+}
+
 /// Claim a task for exclusive work by `agent_id`/`session_id`, guarded by a
 /// cross-process `flock` (spec 6.2). Fails if the task already carries a
 /// non-expired lock held by a different agent. An expired lock is silently
@@ -976,19 +1229,21 @@ where
 /// `handoff_dir` is the project's `.handoff/` directory (the parent of
 /// `tasks/`), used only to append a `task.claimed` event to
 /// `events.jsonl` (spec 3.6, 6.6) on success.
+///
+/// Returns the task as written and whether its status changed.
 pub fn claim_task(
     task_dir: &Path,
     agent_id: &str,
     session_id: &str,
     lease_ttl: u64,
     handoff_dir: &Path,
-) -> Result<TaskData> {
+) -> Result<(TaskData, bool)> {
     let lock_file = open_lock_file(task_dir)?;
     lock_file
         .lock_exclusive()
         .with_context(|| format!("Failed to acquire flock on {}", task_dir.display()))?;
 
-    let result = (|| -> Result<TaskData> {
+    let result = (|| -> Result<(TaskData, String, String)> {
         let (mut data, status) = read_task(task_dir)?
             .ok_or_else(|| anyhow::anyhow!("Task not found in {}", task_dir.display()))?;
 
@@ -1010,11 +1265,12 @@ pub fn claim_task(
         }
 
         let now = Utc::now();
+        let expires_at = lease_expiry(now, lease_ttl)?;
         data.lock = Some(TaskLock {
             agent_id: agent_id.to_string(),
             session_id: session_id.to_string(),
             claimed_at: now.to_rfc3339(),
-            lease_expires_at: (now + chrono::Duration::seconds(lease_ttl as i64)).to_rfc3339(),
+            lease_expires_at: expires_at.to_rfc3339(),
             lease_ttl_seconds: lease_ttl,
         });
         data.updated_at = Some(now.to_rfc3339());
@@ -1026,16 +1282,17 @@ pub fn claim_task(
         };
 
         if new_status != status {
+            clear_completion_on_reopen(&mut data, &new_status);
             change_status(task_dir, &new_status)?;
         }
         write_task(task_dir, &new_status, &data)?;
 
-        Ok(data)
+        Ok((data, status, new_status))
     })();
 
     let _ = fs2::FileExt::unlock(&lock_file);
 
-    if let Ok(ref data) = result {
+    if let Ok((ref data, ref from, ref to)) = result {
         // Best-effort: a failure to log the event must not undo (or even
         // fail) an already-committed claim.
         let _ = crate::storage::events::append_event(
@@ -1050,6 +1307,14 @@ pub fn claim_task(
             },
         );
 
+        let _ = crate::storage::events::append_status_changed(
+            handoff_dir,
+            &data.id,
+            from,
+            to,
+            Some(agent_id),
+        );
+
         // Keep the agent's registration record in sync with what it holds
         // (multi-WT spec FR-2.6): `handoff_auto_schedule`'s agent_capacity
         // reads AgentRecord.claimed_tasks, so this must be updated on every
@@ -1060,76 +1325,97 @@ pub fn claim_task(
         let _ = crate::storage::agents::add_claimed_task(handoff_dir, agent_id, &data.id);
     }
 
-    result
+    result.map(|(data, from, to)| (data, from != to))
 }
 
 /// Release a previously-claimed task, clearing its lock and reverting its
-/// status to `revert_status` (spec 6.3). Fails (best-effort ownership check)
-/// if the task's current lock is held by a different `agent_id` — the lock
-/// is left untouched in that case.
+/// status to `revert_status` (spec 6.3). Fails, changing nothing, when nobody
+/// holds the task, or (best-effort ownership check) when its lock is held by a
+/// different `agent_id`.
 ///
 /// `handoff_dir` is the project's `.handoff/` directory, used only to append
 /// a `task.released` event to `events.jsonl` on success.
-pub fn release_task(
+///
+/// Returns the task as written and whether its status changed.
+///
+/// `check` lets the caller refuse a status change: it is given the task and its
+/// current status under the task lock, after the ownership check and before
+/// anything is written, and its error fails the release.
+pub fn release_task_checked(
     task_dir: &Path,
     agent_id: &str,
     revert_status: &str,
     handoff_dir: &Path,
-) -> Result<()> {
+    check: impl FnOnce(&TaskData, &str) -> Result<()>,
+) -> Result<(TaskData, bool)> {
     let lock_file = open_lock_file(task_dir)?;
     lock_file
         .lock_exclusive()
         .with_context(|| format!("Failed to acquire flock on {}", task_dir.display()))?;
 
-    let result = (|| -> Result<String> {
+    let result = (|| -> Result<(TaskData, bool)> {
         let (mut data, status) = read_task(task_dir)?
             .ok_or_else(|| anyhow::anyhow!("Task not found in {}", task_dir.display()))?;
 
-        if let Some(ref lock) = data.lock {
-            // An unresolved caller identity (the `UNKNOWN_IDENTITY` sentinel,
-            // used when this process never called `handoff_load_context`)
-            // must never be trusted as a real, comparably-equal owner: two
-            // distinct unregistered callers both collapse to this same
-            // literal string, so a plain `==` would let one silently release
-            // a lock actually held by the other (or by itself under a
-            // different, real identity). Reject unconditionally rather than
-            // comparing.
-            if agent_id == UNKNOWN_IDENTITY {
-                anyhow::bail!(
-                    "Task {} is claimed by agent {}. Cannot release with an unresolved \
-                     caller identity ({UNKNOWN_IDENTITY}) — call handoff_load_context first \
-                     so this process carries a real agent_id.",
-                    data.id,
-                    lock.agent_id,
-                );
-            }
-            if lock.agent_id != agent_id {
-                anyhow::bail!(
-                    "Task {} is claimed by agent {}, not {}. Cannot release.",
-                    data.id,
-                    lock.agent_id,
-                    agent_id
-                );
-            }
+        let Some(ref lock) = data.lock else {
+            anyhow::bail!(
+                "Task {} is not locked (no active claim to release). Its lease may have \
+                 expired; to change the task's status, use handoff_update_task (CLI: \
+                 `handoff-mcp task update`).",
+                data.id
+            );
+        };
+        // An unresolved caller identity (the `UNKNOWN_IDENTITY` sentinel,
+        // used when this process never called `handoff_load_context`)
+        // must never be trusted as a real, comparably-equal owner: two
+        // distinct unregistered callers both collapse to this same
+        // literal string, so a plain `==` would let one silently release
+        // a lock actually held by the other (or by itself under a
+        // different, real identity). Reject unconditionally rather than
+        // comparing.
+        if agent_id == UNKNOWN_IDENTITY {
+            anyhow::bail!(
+                "Task {} is claimed by agent {}. Cannot release with an unresolved \
+                 caller identity ({UNKNOWN_IDENTITY}) — call handoff_load_context first \
+                 so this process carries a real agent_id.",
+                data.id,
+                lock.agent_id,
+            );
+        }
+        if lock.agent_id != agent_id {
+            anyhow::bail!(
+                "Task {} is claimed by agent {}, not {}. Cannot release.",
+                data.id,
+                lock.agent_id,
+                agent_id
+            );
         }
 
-        data.lock = None;
-        data.updated_at = Some(Utc::now().to_rfc3339());
-
-        if revert_status != status {
+        let status_changed = revert_status != status;
+        if status_changed {
             if !is_valid_status(revert_status) {
                 anyhow::bail!("Invalid status: {revert_status}");
             }
+            check(&data, &status)?;
+        }
+
+        data.lock = None;
+        let now = Utc::now().to_rfc3339();
+        data.updated_at = Some(now.clone());
+
+        if status_changed {
+            record_completion(&mut data, &status, revert_status, &now);
             change_status(task_dir, revert_status)?;
         }
         write_task(task_dir, revert_status, &data)?;
 
-        Ok(data.id)
+        Ok((data, status_changed))
     })();
 
     let _ = fs2::FileExt::unlock(&lock_file);
 
-    if let Ok(ref task_id) = result {
+    if let Ok((ref data, _)) = result {
+        let task_id = &data.id;
         let _ = crate::storage::events::append_event(
             handoff_dir,
             crate::storage::events::EventRecord {
@@ -1148,7 +1434,16 @@ pub fn release_task(
         let _ = crate::storage::agents::remove_claimed_task(handoff_dir, agent_id, task_id);
     }
 
-    result.map(|_| ())
+    result
+}
+
+/// A task whose expired lease was cleared, as it was written back in `todo`.
+#[derive(Debug)]
+pub struct ExpiredLease {
+    pub task_id: String,
+    /// The status it had until then.
+    pub from: String,
+    pub data: TaskData,
 }
 
 /// Recursively scan `tasks_dir` for tasks whose `lock.lease_expires_at` has
@@ -1162,26 +1457,28 @@ pub fn release_task(
 /// be silently clobbered: whichever wins the flock acquisition observes a
 /// consistent lock state.
 ///
-/// Returns the ids of every task whose lease was found expired and reverted,
-/// and appends one `task.expired` event per task to `events.jsonl`.
-pub fn scan_expired_leases(tasks_dir: &Path) -> Result<Vec<String>> {
+/// Adds every task whose lease was found expired and reverted to `expired`,
+/// and appends one `task.expired` event per task to `events.jsonl`. The caller
+/// owes the follow-ups of the status changes (`handlers::claim_release`), also
+/// when this fails: a task that cannot be read does not stop the scan, and the
+/// first such error is returned at the end.
+pub fn scan_expired_leases(tasks_dir: &Path, expired: &mut Vec<ExpiredLease>) -> Result<()> {
     let handoff_dir = tasks_dir
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| tasks_dir.to_path_buf());
-    let mut expired_ids = Vec::new();
-    scan_expired_leases_recursive(tasks_dir, &handoff_dir, &mut expired_ids)?;
-    Ok(expired_ids)
+    scan_expired_leases_recursive(tasks_dir, &handoff_dir, expired)
 }
 
 fn scan_expired_leases_recursive(
     dir: &Path,
     handoff_dir: &Path,
-    expired_ids: &mut Vec<String>,
+    expired: &mut Vec<ExpiredLease>,
 ) -> Result<()> {
     if !dir.exists() {
         return Ok(());
     }
+    let mut result = Ok(());
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
@@ -1193,21 +1490,25 @@ fn scan_expired_leases_recursive(
         }
         let task_dir = entry.path();
 
-        if let Some(task_id) = expire_lease_if_due(&task_dir, handoff_dir)? {
-            expired_ids.push(task_id);
+        match expire_lease_if_due(&task_dir, handoff_dir) {
+            Ok(lease) => expired.extend(lease),
+            Err(e) => result = result.and(Err(e)),
         }
-
-        scan_expired_leases_recursive(&task_dir, handoff_dir, expired_ids)?;
+        result = result.and(scan_expired_leases_recursive(
+            &task_dir,
+            handoff_dir,
+            expired,
+        ));
     }
-    Ok(())
+    result
 }
 
 /// Check a single task directory's lock and, if its lease has expired, clear
 /// the lock and revert to `todo` under the same `flock` protocol as
-/// `claim_task`/`release_task`. Returns the task id if it was expired (and
+/// `claim_task`/`release_task`. Returns the task if it was expired (and
 /// thus reverted), `None` otherwise (no task file, no lock, or lock not yet
 /// expired).
-fn expire_lease_if_due(task_dir: &Path, handoff_dir: &Path) -> Result<Option<String>> {
+fn expire_lease_if_due(task_dir: &Path, handoff_dir: &Path) -> Result<Option<ExpiredLease>> {
     // Cheap pre-check without the flock: most tasks have no lock at all, and
     // opening/locking a `.lock` file for every task on every lazy-scan-
     // triggering call would be wasteful.
@@ -1233,7 +1534,7 @@ fn expire_lease_if_due(task_dir: &Path, handoff_dir: &Path) -> Result<Option<Str
         .lock_exclusive()
         .with_context(|| format!("Failed to acquire flock on {}", task_dir.display()))?;
 
-    let result = (|| -> Result<Option<(String, Option<String>)>> {
+    let result = (|| -> Result<Option<(ExpiredLease, Option<String>)>> {
         // Re-read under the flock: another process may have already claimed
         // or released this task since the pre-check above.
         let (mut data, status) = match read_task(task_dir)? {
@@ -1256,17 +1557,24 @@ fn expire_lease_if_due(task_dir: &Path, handoff_dir: &Path) -> Result<Option<Str
         data.updated_at = Some(Utc::now().to_rfc3339());
 
         if status != "todo" {
+            clear_completion_on_reopen(&mut data, "todo");
             change_status(task_dir, "todo")?;
         }
         write_task(task_dir, "todo", &data)?;
 
-        Ok(Some((task_id, expired_owner)))
+        let expired = ExpiredLease {
+            task_id,
+            from: status,
+            data,
+        };
+        Ok(Some((expired, expired_owner)))
     })();
 
     let _ = fs2::FileExt::unlock(&lock_file);
 
     let outcome = result?;
-    if let Some((ref task_id, ref expired_owner)) = outcome {
+    if let Some((ref expired, ref expired_owner)) = outcome {
+        let task_id = &expired.task_id;
         let _ = crate::storage::events::append_event(
             handoff_dir,
             crate::storage::events::EventRecord {
@@ -1287,7 +1595,7 @@ fn expire_lease_if_due(task_dir: &Path, handoff_dir: &Path) -> Result<Option<Str
             let _ = crate::storage::agents::remove_claimed_task(handoff_dir, owner, task_id);
         }
     }
-    Ok(outcome.map(|(task_id, _)| task_id))
+    Ok(outcome.map(|(expired, _)| expired))
 }
 
 /// Resolve a task id (e.g. `"t1.2"`) to its on-disk directory. Thin wrapper
@@ -1509,9 +1817,11 @@ pub fn find_task_dir_by_id(tasks_dir: &Path, task_id: &str) -> Result<Option<Pat
             .remove(&cache_key);
     }
 
-    let found = match find_task_dir_by_prefix(tasks_dir, task_id)? {
-        Some(p) => Some(p),
-        None => find_task_dir_recursive(tasks_dir, task_id)?,
+    // A read error on the prefix path is not final: the task may have been
+    // moved elsewhere, and the full search reports the error if it is not found.
+    let found = match find_task_dir_by_prefix(tasks_dir, task_id) {
+        Ok(Some(p)) => Some(p),
+        Ok(None) | Err(_) => find_task_dir_recursive(tasks_dir, task_id)?,
     };
 
     if let Some(ref path) = found {
@@ -1602,7 +1912,7 @@ fn find_task_dir_by_prefix(tasks_dir: &Path, task_id: &str) -> Result<Option<Pat
         };
 
         if is_last {
-            return Ok(match read_task(&dir)? {
+            return Ok(match read_task_or_unknown(&dir)? {
                 Some((data, _)) if data.id == task_id => Some(dir),
                 _ => None,
             });
@@ -1619,39 +1929,62 @@ fn dir_name_could_match(dir_name: &str, task_id: &str) -> bool {
         || (dir_name.starts_with(task_id) && dir_name.as_bytes().get(task_id.len()) == Some(&b'-'))
 }
 
+/// Searches the whole tree for `task_id`. A directory or task file that cannot
+/// be read does not end the search; it is the error only when the task was not
+/// found elsewhere, because it may be the one hidden there.
 fn find_task_dir_recursive(dir: &Path, task_id: &str) -> Result<Option<PathBuf>> {
-    if !dir.exists() {
-        return Ok(None);
+    let mut unreadable = None;
+    match search_task_dir(dir, task_id, &mut unreadable) {
+        Some(found) => Ok(Some(found)),
+        None => unreadable.map_or(Ok(None), Err),
     }
+}
+
+/// The child directories of `dir`, split into those named after `task_id` and
+/// the rest.
+fn candidate_dirs(dir: &Path, task_id: &str) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     let mut candidates = Vec::new();
-    let mut other_subdirs = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
+    let mut others = Vec::new();
+    for child in subdirectories(dir)? {
+        let name = child.file_name().unwrap_or_default().to_string_lossy();
         if dir_name_could_match(&name, task_id) {
-            candidates.push(entry.path());
+            candidates.push(child);
         } else {
-            other_subdirs.push(entry.path());
+            others.push(child);
         }
     }
+    Ok((candidates, others))
+}
+
+/// [`find_task_dir_recursive`]'s walk, keeping the first read error in
+/// `unreadable`.
+fn search_task_dir(
+    dir: &Path,
+    task_id: &str,
+    unreadable: &mut Option<anyhow::Error>,
+) -> Option<PathBuf> {
+    let (candidates, others) = match candidate_dirs(dir, task_id) {
+        Ok(children) => children,
+        Err(e) => {
+            unreadable.get_or_insert(e);
+            return None;
+        }
+    };
     // Verify candidates by reading the JSON id field.
     for candidate in &candidates {
-        if let Some((data, _)) = read_task(candidate)? {
-            if data.id == task_id {
-                return Ok(Some(candidate.clone()));
+        match read_task_or_unknown(candidate) {
+            Ok(Some((data, _))) if data.id == task_id => return Some(candidate.clone()),
+            Ok(_) => {}
+            Err(e) => {
+                unreadable.get_or_insert(e);
             }
         }
     }
     // Recurse into all subdirectories (candidates that didn't match + others).
-    for subdir in candidates.into_iter().chain(other_subdirs) {
-        if let Some(found) = find_task_dir_recursive(&subdir, task_id)? {
-            return Ok(Some(found));
-        }
-    }
-    Ok(None)
+    candidates
+        .iter()
+        .chain(&others)
+        .find_map(|child| search_task_dir(child, task_id, unreadable))
 }
 
 fn collect_all_ids_recursive(dir: &Path, ids: &mut Vec<String>) -> Result<()> {
@@ -1753,13 +2086,15 @@ fn fuzzy_score(query: &str, candidate: &str) -> usize {
 /// trouble would silently drop whole projects from `handoff_dashboard` and
 /// fail `handoff_list_tasks`/`handoff_load_context`/`handoff_get_metrics`.
 ///
-/// Returns the ids of every task whose lease was found expired and reverted
-/// during this call, matching `scan_expired_leases`'s return value.
+/// Adds every task whose lease was found expired and reverted to `expired`,
+/// like `scan_expired_leases`; the caller owes the same follow-ups, also when
+/// this fails.
 pub fn build_task_index_with_expiry(
     tasks_dir: &Path,
     done_task_limit: u32,
-) -> Result<(Vec<TaskIndex>, TaskSummary, Vec<String>)> {
-    build_task_index_impl(tasks_dir, done_task_limit, true)
+    expired: &mut Vec<ExpiredLease>,
+) -> Result<(Vec<TaskIndex>, TaskSummary)> {
+    build_task_index_impl(tasks_dir, done_task_limit, true, expired)
 }
 
 /// Read-only counterpart of [`build_task_index_with_expiry`]: builds the same
@@ -1775,8 +2110,7 @@ pub fn build_task_index(
     tasks_dir: &Path,
     done_task_limit: u32,
 ) -> Result<(Vec<TaskIndex>, TaskSummary)> {
-    let (tree, summary, _expired_ids) = build_task_index_impl(tasks_dir, done_task_limit, false)?;
-    Ok((tree, summary))
+    build_task_index_impl(tasks_dir, done_task_limit, false, &mut Vec::new())
 }
 
 /// The read-only index of the tasks nested under the task in `task_dir`
@@ -1816,7 +2150,8 @@ fn build_task_index_impl(
     tasks_dir: &Path,
     done_task_limit: u32,
     reclaim: bool,
-) -> Result<(Vec<TaskIndex>, TaskSummary, Vec<String>)> {
+    expired: &mut Vec<ExpiredLease>,
+) -> Result<(Vec<TaskIndex>, TaskSummary)> {
     let handoff_dir = tasks_dir
         .parent()
         .map(Path::to_path_buf)
@@ -1835,7 +2170,6 @@ fn build_task_index_impl(
     let mut estimate_sum: f64 = 0.0;
     let mut actual_sum: f64 = 0.0;
     let mut has_hours = false;
-    let mut expired_ids = Vec::new();
     let today = Utc::now().format("%Y-%m-%d").to_string();
 
     let top_level_entries = sorted_dir_entries(tasks_dir)?;
@@ -1849,7 +2183,7 @@ fn build_task_index_impl(
         &mut estimate_sum,
         &mut actual_sum,
         &mut has_hours,
-        &mut expired_ids,
+        expired,
         &today,
         reclaim,
     )?;
@@ -1865,7 +2199,7 @@ fn build_task_index_impl(
         summary.completion_rate = Some((done + skipped) / summary.total as f64);
     }
 
-    Ok((tree, summary, expired_ids))
+    Ok((tree, summary))
 }
 
 /// `dir`'s child directory entries (non-`.`-prefixed), sorted by file name —
@@ -1897,7 +2231,7 @@ fn build_index_recursive(
     estimate_sum: &mut f64,
     actual_sum: &mut f64,
     has_hours: &mut bool,
-    expired_ids: &mut Vec<String>,
+    expired: &mut Vec<ExpiredLease>,
     today: &str,
     reclaim: bool,
 ) -> Result<()> {
@@ -1929,8 +2263,8 @@ fn build_index_recursive(
                         .unwrap_or(false);
                 if past_expiry {
                     match expire_lease_if_due(&task_dir, handoff_dir) {
-                        Ok(Some(expired_id)) => {
-                            expired_ids.push(expired_id);
+                        Ok(Some(lease)) => {
+                            expired.push(lease);
                             status = "todo".to_string();
                             lock = None;
                         }
@@ -1996,7 +2330,7 @@ fn build_index_recursive(
                 // this side effect, without adding anything to `tree` or
                 // changing `summary`.
                 if reclaim {
-                    reclaim_only_recursive(child_entries, handoff_dir, expired_ids)?;
+                    reclaim_only_recursive(child_entries, handoff_dir, expired)?;
                 }
                 continue;
             }
@@ -2013,7 +2347,7 @@ fn build_index_recursive(
             estimate_sum,
             actual_sum,
             has_hours,
-            expired_ids,
+            expired,
             today,
             reclaim,
         )?;
@@ -2050,7 +2384,7 @@ fn build_index_recursive(
 fn reclaim_only_recursive(
     entries: Vec<std::fs::DirEntry>,
     handoff_dir: &Path,
-    expired_ids: &mut Vec<String>,
+    expired: &mut Vec<ExpiredLease>,
 ) -> Result<()> {
     for entry in entries {
         let task_dir = entry.path();
@@ -2077,7 +2411,7 @@ fn reclaim_only_recursive(
                 .unwrap_or(false);
             if past_expiry {
                 match expire_lease_if_due(&task_dir, handoff_dir) {
-                    Ok(Some(expired_id)) => expired_ids.push(expired_id),
+                    Ok(Some(lease)) => expired.push(lease),
                     Ok(None) => {}
                     Err(e) => {
                         eprintln!(
@@ -2089,7 +2423,7 @@ fn reclaim_only_recursive(
             }
         }
 
-        reclaim_only_recursive(child_entries, handoff_dir, expired_ids)?;
+        reclaim_only_recursive(child_entries, handoff_dir, expired)?;
     }
 
     Ok(())
@@ -2455,7 +2789,9 @@ pub fn task_has_children(task_dir: &Path) -> Result<bool> {
         if name.starts_with('_') || name.starts_with('.') {
             continue;
         }
-        if find_task_file(&entry.path())?.is_some() {
+        // A child of unknown status is still a child.
+        let child = entry.path();
+        if find_task_file(&child)?.is_some() || unknown_status_task_file(&child).is_some() {
             return Ok(true);
         }
     }
@@ -2540,7 +2876,9 @@ fn check_children_terminal(task_dir: &Path, parent_id: &str) -> Result<()> {
         if name.starts_with('_') || name.starts_with('.') {
             continue;
         }
-        if let Some((_, status)) = find_task_file(&entry.path())? {
+        let child = find_task_file_or_unknown(&entry.path())
+            .map_err(|e| anyhow::anyhow!("Cannot mark task {parent_id} as done/skipped: {e}"))?;
+        if let Some((_, status)) = child {
             if !is_terminal_status(&status) {
                 anyhow::bail!(
                     "Cannot mark task {parent_id} as done/skipped: child task in directory '{}' has status '{status}'",
@@ -2563,6 +2901,31 @@ pub struct SyncReport {
     /// ids from either list combined.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unresolved: Vec<String>,
+    /// (task id, reason) of tasks that could not be read or written; the others
+    /// were still synchronized.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<(String, String)>,
+}
+
+impl SyncReport {
+    /// One warning per task in [`SyncReport::failed`].
+    pub fn failure_warnings(&self) -> impl Iterator<Item = String> + '_ {
+        self.failed.iter().map(|(task_id, reason)| {
+            format!("could not update the document link of task {task_id}: {reason}")
+        })
+    }
+}
+
+/// Fails unless the task `task_id`, when it exists, can be read and its file
+/// replaced. A call that writes several files asks this for each task before
+/// the first write.
+pub fn check_task_writable(tasks_dir: &Path, task_id: &str) -> Result<()> {
+    let Some(task_dir) = find_task_dir_by_id(tasks_dir, task_id)? else {
+        return Ok(());
+    };
+    read_task(&task_dir)?;
+    open_lock_file(&task_dir)?;
+    crate::storage::check_dir_writable(&task_dir)
 }
 
 /// Synchronize the task side of a task<->document bidirectional link
@@ -2590,14 +2953,9 @@ pub fn sync_doc_task_links(
     link_task_ids: &[String],
     unlink_task_ids: &[String],
 ) -> Result<SyncReport> {
-    let mut unresolved = Vec::new();
-
+    let mut report = SyncReport::default();
     for task_id in link_task_ids {
-        let Some(task_dir) = find_task_dir_by_id(tasks_dir, task_id)? else {
-            unresolved.push(task_id.clone());
-            continue;
-        };
-        read_modify_write_task(&task_dir, |data, status| {
+        sync_one_doc_link(tasks_dir, task_id, &mut report, |data| {
             let already_linked = data
                 .task_links
                 .iter()
@@ -2611,27 +2969,44 @@ pub fn sync_doc_task_links(
                 });
                 data.updated_at = Some(Utc::now().to_rfc3339());
             }
-            Ok(status.to_string())
-        })?;
+        });
     }
-
     for task_id in unlink_task_ids {
-        let Some(task_dir) = find_task_dir_by_id(tasks_dir, task_id)? else {
-            unresolved.push(task_id.clone());
-            continue;
-        };
-        read_modify_write_task(&task_dir, |data, status| {
+        sync_one_doc_link(tasks_dir, task_id, &mut report, |data| {
             let before = data.task_links.len();
             data.task_links
                 .retain(|l| !(l.target == doc_id && l.link_type == "doc"));
             if data.task_links.len() != before {
                 data.updated_at = Some(Utc::now().to_rfc3339());
             }
+        });
+    }
+    Ok(report)
+}
+
+/// Applies `change` to one task for [`sync_doc_task_links`], recording in
+/// `report` a task that does not exist or could not be changed.
+fn sync_one_doc_link(
+    tasks_dir: &Path,
+    task_id: &str,
+    report: &mut SyncReport,
+    change: impl Fn(&mut TaskData),
+) {
+    let synced = find_task_dir_by_id(tasks_dir, task_id).and_then(|task_dir| {
+        let Some(task_dir) = task_dir else {
+            return Ok(false);
+        };
+        read_modify_write_task(&task_dir, |data, status| {
+            change(data);
             Ok(status.to_string())
         })?;
+        Ok(true)
+    });
+    match synced {
+        Ok(true) => {}
+        Ok(false) => report.unresolved.push(task_id.to_string()),
+        Err(e) => report.failed.push((task_id.to_string(), format!("{e:#}"))),
     }
-
-    Ok(SyncReport { unresolved })
 }
 
 #[cfg(test)]
@@ -3112,5 +3487,88 @@ mod overlong_task_dir_tests {
     fn a_missing_tasks_dir_is_no_warning() {
         let tmp = tempfile::tempdir().unwrap();
         assert_eq!(overlong_task_dir_warning(&tmp.path().join("tasks")), None);
+    }
+
+    // -- FR-V0512-012: the requirement-link scan --
+
+    fn write_scan_task(dir: &Path, id: &str, status: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join(format!("_task.{status}.json")),
+            format!(r#"{{"id":"{id}","title":"{id}"}}"#),
+        )
+        .unwrap();
+    }
+
+    /// `(id, status)` of every task read, and how many could not be.
+    fn scanned(tasks_dir: &Path) -> (Vec<(String, String)>, usize) {
+        let mut read = Vec::new();
+        let mut failed = 0;
+        for (_, task) in scan_task_links(tasks_dir).unwrap() {
+            match task {
+                Ok((id, status, _)) => read.push((id, status)),
+                Err(_) => failed += 1,
+            }
+        }
+        read.sort();
+        (read, failed)
+    }
+
+    #[test]
+    fn scan_reads_a_task_whose_state_file_is_renamed_under_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let task_dir = tmp.path().join("t1-x");
+        write_scan_task(&task_dir, "t1", "todo");
+        let (from, to) = (
+            task_dir.join("_task.todo.json"),
+            task_dir.join("_task.done.json"),
+        );
+        AFTER_LISTING.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || std::fs::rename(from, to).unwrap()));
+        });
+
+        let (read, failed) = scanned(tmp.path());
+
+        assert_eq!(read, [("t1".to_string(), "done".to_string())]);
+        assert_eq!(failed, 0);
+        assert!(task_dir.join("_task.done.json").exists(), "the hook ran");
+    }
+
+    /// The directory the id implies fails to read, but the task was moved.
+    #[test]
+    fn a_read_error_on_the_prefix_path_does_not_end_the_search() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("t2-old")).unwrap();
+        std::fs::write(tmp.path().join("t2-old/_task.todo.json"), "{ broken").unwrap();
+        let moved = tmp.path().join("t3-x/t2-x");
+        write_scan_task(&moved, "t2", "todo");
+
+        assert_eq!(find_task_dir_by_id(tmp.path(), "t2").unwrap(), Some(moved));
+    }
+
+    #[test]
+    fn parallel_scan_reports_what_it_cannot_read_and_reads_the_rest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let count = SCAN_PARALLEL_MIN_TOP_LEVEL_DIRS + 4;
+        for i in 0..count {
+            write_scan_task(
+                &tmp.path().join(format!("t{i}-x")),
+                &format!("t{i}"),
+                "todo",
+            );
+        }
+        // A corrupt task with a readable subtask, and a directory with no
+        // task file above another.
+        std::fs::write(tmp.path().join("t3-x/_task.todo.json"), "{ broken").unwrap();
+        write_scan_task(&tmp.path().join("t3-x/t3.1-x"), "t3.1", "done");
+        write_scan_task(&tmp.path().join("group/t99-x"), "t99", "review");
+
+        let (read, failed) = scanned(tmp.path());
+
+        assert_eq!(failed, 1);
+        assert_eq!(read.len(), count - 1 + 2, "{read:?}");
+        for id in ["t0", "t3.1", "t99"] {
+            assert!(read.iter().any(|(read_id, _)| read_id == id), "{id}");
+        }
     }
 }

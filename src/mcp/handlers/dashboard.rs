@@ -1,10 +1,12 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
+use super::claim_release::{follow_up_expired_leases, reader_deadline};
 use super::plan_links::linked_stable_ids;
 use super::HandlerContext;
 use crate::storage::agents::{compute_status, list_agents};
@@ -44,6 +46,7 @@ pub fn handle(_ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let mut total_active = 0u32;
     let mut total_blocked = 0u32;
 
+    let deadline = reader_deadline();
     for scan_dir in &scan_dirs {
         let expanded = expand_tilde(scan_dir);
         let expanded_path = Path::new(&expanded);
@@ -64,7 +67,7 @@ pub fn handle(_ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         );
 
         for project_path in discovered {
-            if let Ok(info) = collect_project_info(&project_path) {
+            if let Ok(info) = collect_project_info(&project_path, deadline) {
                 total_active += info["active_tasks"].as_u64().unwrap_or(0) as u32;
                 total_blocked += info["blocked_tasks"].as_u64().unwrap_or(0) as u32;
                 projects.push(info);
@@ -187,7 +190,9 @@ fn scan_recursive(
     }
 }
 
-fn collect_project_info(project_path: &Path) -> Result<Value> {
+/// `deadline` bounds the waits for a documents lock over all projects of one
+/// call.
+fn collect_project_info(project_path: &Path, deadline: Instant) -> Result<Value> {
     let handoff_dir = project_path.join(".handoff");
     let config = read_config(&handoff_dir.join("config.toml"))?;
 
@@ -201,8 +206,10 @@ fn collect_project_info(project_path: &Path) -> Result<Value> {
     // warnings must see every task, not just the `done_task_limit`-many most
     // recent done tasks that list_tasks/load_context cap their *displayed*
     // tree at.
-    let (tree, summary, expired_ids) =
-        build_task_index_with_expiry(&handoff_dir.join("tasks"), u32::MAX)?;
+    let mut expired = Vec::new();
+    let built = build_task_index_with_expiry(&handoff_dir.join("tasks"), u32::MAX, &mut expired);
+    let lease_warnings = follow_up_expired_leases(&handoff_dir, &expired, deadline);
+    let (tree, summary) = built?;
 
     let sessions_dir = handoff_dir.join("sessions");
     let mut sessions = read_open_sessions(&sessions_dir)?;
@@ -236,8 +243,12 @@ fn collect_project_info(project_path: &Path) -> Result<Value> {
     let agent_records = list_agents(&handoff_dir).unwrap_or_default();
 
     let (tasks, mut warnings) = tasks_with_claims(&tree, &agent_records);
-    for task_id in &expired_ids {
-        warnings.push(format!("⚠ LEASE EXPIRED: task {task_id} (lease reclaimed)"));
+    warnings.extend(lease_warnings);
+    for lease in &expired {
+        warnings.push(format!(
+            "⚠ LEASE EXPIRED: task {} (lease reclaimed)",
+            lease.task_id
+        ));
     }
 
     let agents = agents_summary(&agent_records);

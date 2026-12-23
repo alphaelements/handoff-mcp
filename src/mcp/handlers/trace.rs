@@ -338,6 +338,21 @@ pub(super) fn resync_direct_edited_layer_docs(
     handoff: &Path,
     warnings: &mut Vec<String>,
 ) -> Result<()> {
+    // Most calls find nothing to sync, and then must not wait for the document
+    // lock. One that does starts over under it.
+    let mut probe_warnings = Vec::new();
+    if !resync_pass(handoff, &mut probe_warnings, false)? {
+        warnings.append(&mut probe_warnings);
+        return Ok(());
+    }
+    let _lock = crate::storage::docs::lock_documents(handoff)?;
+    resync_pass(handoff, warnings, true)?;
+    Ok(())
+}
+
+/// One load-sync pass of [`resync_direct_edited_layer_docs`]; returns whether
+/// any document needed syncing. Nothing is written unless `write`.
+fn resync_pass(handoff: &Path, warnings: &mut Vec<String>, write: bool) -> Result<bool> {
     let summary_inputs_before_load = compute_derived_inputs(handoff)?;
     let mut doc_set = DocSet::load(handoff)?;
     let layer_docs: Vec<(String, String)> = doc_set
@@ -347,7 +362,7 @@ pub(super) fn resync_direct_edited_layer_docs(
         .map(|d| (d.id.clone(), d.slug.clone()))
         .collect();
     if layer_docs.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
 
     let now = chrono::Utc::now().to_rfc3339();
@@ -421,7 +436,7 @@ pub(super) fn resync_direct_edited_layer_docs(
             }
         }
     }
-    if any_synced {
+    if any_synced && write {
         doc_set.flush()?;
         write_requirements_summary_with_inputs(
             handoff,
@@ -429,7 +444,7 @@ pub(super) fn resync_direct_edited_layer_docs(
             summary_inputs_before_load,
         )?;
     }
-    Ok(())
+    Ok(any_synced)
 }
 
 /// Loads everything `crate::trace::adapter::build_trace_input` needs from the
@@ -465,7 +480,13 @@ pub(super) fn load_trace_input(handoff: &Path, layers_arg: Vec<String>) -> Resul
     // corpus read (the plain `read_all_docs` this used to call has no way to
     // report it).
     let (docs, unreadable) = read_all_docs_with_unreadable(handoff)?;
-    let mut loaded = load_trace_input_from_docs(handoff, layers_arg, docs, latest_cache)?;
+    let mut loaded = load_trace_input_from_docs(
+        handoff,
+        layers_arg,
+        docs,
+        latest_cache,
+        super::trace_readonly::HiddenTasks::Refuse,
+    )?;
     loaded
         .config_warnings
         .extend(super::docs::unreadable_doc_warnings(&unreadable));
@@ -533,9 +554,12 @@ pub(super) fn load_trace_input_from_docs(
     layers_arg: Vec<String>,
     docs: Vec<DocMetadata>,
     latest_cache: LatestCache,
+    hidden: super::trace_readonly::HiddenTasks,
 ) -> Result<LoadedTrace> {
     let mut raw_tasks = Vec::new();
-    collect_all_tasks(&handoff.join("tasks"), &mut raw_tasks)?;
+    if hidden == super::trace_readonly::HiddenTasks::Refuse {
+        collect_all_tasks(&handoff.join("tasks"), &mut raw_tasks)?;
+    }
     let task_status: HashMap<String, String> = raw_tasks
         .iter()
         .map(|(data, status)| (data.id.clone(), status.clone()))
@@ -1020,7 +1044,8 @@ fn rebuild_trace_graph(
 
     resync_direct_edited_layer_docs(handoff, &mut warnings)?;
 
-    let rebuild_outcome = rebuild_item_task_ids_full(handoff, false)?;
+    let rebuild_outcome = rebuild_item_task_ids_full(handoff)?;
+    warnings.extend(rebuild_outcome.unjudged.iter().cloned());
     if rebuild_outcome.ran && rebuild_outcome.sub_items_changed > 0 {
         warnings.push(format!(
             "self-repair: rebuilt task_ids for {} SubItem(s) across {} document(s) (drifted from \
@@ -2219,7 +2244,7 @@ mod write_trace_report_fingerprint_race_tests {
         // be injected at the exact seam under test.
         let mut warnings = Vec::new();
         resync_direct_edited_layer_docs(&handoff_dir, &mut warnings).unwrap();
-        rebuild_item_task_ids_full(&handoff_dir, false).unwrap();
+        rebuild_item_task_ids_full(&handoff_dir).unwrap();
         let report_inputs = compute_derived_inputs(&handoff_dir).unwrap();
 
         // Deterministic "race": an external write lands strictly after the

@@ -1006,5 +1006,6 @@ fn status_changed_coexists_with_claim_and_release_events_body() {
     };
     assert_eq!(kinds("task.claimed"), 1);
     assert_eq!(kinds("task.released"), 1);
-    assert_eq!(kinds("task.status_changed"), 1);
+    // The claim (todo -> in_progress) and the update to done.
+    assert_eq!(kinds("task.status_changed"), 2);
 }

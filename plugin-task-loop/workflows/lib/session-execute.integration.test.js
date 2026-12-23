@@ -59,6 +59,8 @@ async function runWorkflow(
   argsObj,
   {
     reviewVerdict = 'APPROVE',
+    reviewFindings = [],
+    reviewReport = 'review report',
     testerVerdict = 'PASS',
     testerFindings = [],
     crashDevelopers = false,
@@ -115,7 +117,7 @@ async function runWorkflow(
       }
       if (opts.label === 'reviewer') {
         if (crashReviewer) throw new Error('simulated reviewer crash');
-        return { verdict: reviewVerdict, findings: [], report: 'review report' };
+        return { verdict: reviewVerdict, findings: reviewFindings, report: reviewReport };
       }
       if (opts.label === 'spec-writer') {
         if (crashSpecWriter) throw new Error('simulated spec-writer crash');
@@ -1631,6 +1633,30 @@ test('a "*" finding reaches EVERY developer — the seam belongs to no task', as
     const p = r.prompts.filter((x) => x.label === dev).at(-1).prompt;
     assert.match(p, /tool never dispatched/, `${dev} lost the session-wide wiring finding`);
   }
+});
+
+test('review findings reach the developers and the follow-ups whole, whoever they name', async () => {
+  const long = `${'x'.repeat(5000)} LAST-WORDS`;
+  const stray = await runWorkflow(
+    { ...twoTasks(), profile: 'full', max_rounds: 2 },
+    {
+      reviewVerdict: 'REQUEST_CHANGES',
+      reviewFindings: [
+        { task_id: 't1', severity: 'MAJOR', location: 'src/a.rs:1', problem: 'own finding' },
+        { task_id: 't99', severity: 'BLOCKER', location: 'src/b.rs:1', problem: 'stray finding' },
+      ],
+    },
+  );
+  const wordy = await runWorkflow(
+    { ...twoTasks(), profile: 'full', max_rounds: 2 },
+    { reviewVerdict: 'REQUEST_CHANGES', reviewReport: long },
+  );
+  for (const dev of ['dev:A', 'dev:B']) {
+    const last = (r) => r.prompts.filter((p) => p.label === dev).at(-1).prompt;
+    assert.match(last(stray), /stray finding/);
+    assert.match(last(wordy), /LAST-WORDS/);
+  }
+  assert.match(wordy.pending_followups.map((f) => f.problem).join(), /LAST-WORDS/);
 });
 
 test('a tester FAIL with no findings still reworks every task (safety net)', async () => {

@@ -10,7 +10,11 @@
 //! (`src/mcp/handlers/trace_readonly.rs`).
 //!
 //! CLI exit codes (§4.3/§5.3, `src/cli.rs`): `0` = no finding at or above
-//! `fail_on`, `1` = at least one, `2` = usage/config error — an unknown rule
+//! `fail_on`, `1` = at least one, `2` = no verdict: a `dev_stage_drift` run
+//! that could not read a task, or a run narrowed to rules other than
+//! `frontmatter_invalid` that could not read a document (both still list what
+//! they found), or a
+//! usage/config error — an unknown rule
 //! id in `rules`/`--rules`, an invalid `fail_on`/`format`, a `config.toml`
 //! that exists but fails to parse, a `[[trace.lint.require]]` entry with an
 //! empty/unknown `id`/`need`/`severity`, a `[trace.lint.rules]` override
@@ -29,7 +33,10 @@ use super::docs_query::{
     find_affected_requirements, git_diff_changed_files_strict, normalize_req_impact_path,
 };
 use super::trace::{with_persisted_trace_report, NFR_COVERAGE_KEY};
-use super::trace_readonly::{dedup_preserve_order, load_trace_input_fully_read_only};
+use super::trace_readonly::{
+    dedup_preserve_order, load_trace_input_fully_read_only, load_trace_input_tolerating,
+    HiddenTasks,
+};
 use super::tree_guard::collect_item_tree_text;
 use super::HandlerContext;
 use crate::storage::config::{read_config, TraceLintConfig};
@@ -182,6 +189,17 @@ pub fn handle_trace_lint(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
     }
 }
 
+/// The one rule that can be answered while a task cannot be read.
+const DEV_STAGE_DRIFT_RULE: &str = "dev_stage_drift";
+
+/// The rule that reports a document whose frontmatter cannot be read.
+const FRONTMATTER_INVALID_RULE: &str = "frontmatter_invalid";
+
+/// `exit_code` of a run that could not check everything it was asked to,
+/// whatever it found: the CLI's code for "no verdict", so that a gate never
+/// passes over what nobody looked at.
+const INCOMPLETE_EXIT_CODE: i32 = 2;
+
 /// The rules `changed_only` runs when the caller names none (wiki/430 §3.6):
 /// the two checks a pre-commit / CI gate cares about.
 const CHANGED_ONLY_DEFAULT_RULES: [&str; 2] = ["code_drift", "missing_profile_layer"];
@@ -206,8 +224,7 @@ fn handle_lint(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
 
     // t360.20.32 (M2-S8 reviewer): a `rules` array that is *present* but
     // yields zero ids is a usage error, not "no filter requested" — the CLI's
-    // `--rules ""` (`cli.rs::parse_value`'s comma-split + empty-string
-    // filter, `ARRAY_FIELDS`) turns an empty string into `rules: []` before
+    // `--rules ""` (a comma-split that drops empty parts) turns an empty string into `rules: []` before
     // this handler ever sees it, so a bare `.filter(|s| !s.is_empty())` here
     // would silently fold that back into "omitted" and run with every rule
     // enabled — the exact "nothing to report" footgun the unknown-rule-id
@@ -290,7 +307,17 @@ fn handle_lint(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
 
     // E6: fully read-only load (in-memory-only resync, runs::load_latest_readonly,
     // task_ids resolved from the task side without self-repair).
-    let read_only = load_trace_input_fully_read_only(handoff, Vec::new())?;
+    // Asked for the drift alone, the lint can answer around an unreadable task;
+    // every other rule needs the whole task set.
+    let only_dev_stage_drift = rules_filter
+        .as_ref()
+        .is_some_and(|ids| ids.iter().all(|id| id == DEV_STAGE_DRIFT_RULE));
+    let hidden = if only_dev_stage_drift {
+        HiddenTasks::Tolerate
+    } else {
+        HiddenTasks::Refuse
+    };
+    let read_only = load_trace_input_tolerating(handoff, Vec::new(), hidden)?;
     let graph = TraceGraph::build(&read_only.loaded.trace_input);
     let item_meta = collect_item_lint_meta(&read_only.loaded.docs);
 
@@ -314,6 +341,7 @@ fn handle_lint(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         item_meta: &item_meta,
         unreadable: &read_only.unreadable,
         task_ids_drift: &read_only.task_ids_drift,
+        dev_stage_drift: &read_only.dev_stage_drift,
         per_doc_sync_warnings: &read_only.per_doc_sync_warnings,
         resynced_doc_slugs: &read_only.resynced_doc_slugs,
         tree_text: &tree_text,
@@ -348,7 +376,12 @@ fn handle_lint(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             .filter(|a| a.match_type != "scope_path")
             .map(|a| a.stable_id)
             .collect();
-        findings.retain(|f| f.item.as_ref().is_some_and(|id| in_scope.contains(id)));
+        // Asked for by name only: which items such a document holds, and so
+        // whether a changed file touches them, cannot be told.
+        findings.retain(|f| {
+            (f.rule == FRONTMATTER_INVALID_RULE && !changed_files.is_empty())
+                || f.item.as_ref().is_some_and(|id| in_scope.contains(id))
+        });
     }
 
     let mut counts = json!({"error": 0, "warning": 0, "info": 0});
@@ -362,7 +395,33 @@ fn handle_lint(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     // `counts` is likewise computed before truncation (a `--limit 0` run
     // must not report exit 0 while `counts.error > 0`).
     let has_failing = findings.iter().any(|f| f.severity >= fail_on_severity);
-    let exit_code = if has_failing { 1 } else { 0 };
+    // A requirement the drift rule was asked about and could not judge must not
+    // pass for a clean one.
+    let drift_unjudged = read_only.requirements_unjudged
+        && builtin_rule_is_active(DEV_STAGE_DRIFT_RULE, &trace_config, rules_filter.as_ref());
+    // An unreadable document is a finding of its own rule. A run narrowed to
+    // other rules would not mention it, and has not checked what is in it.
+    let nothing_to_lint = changed_only && changed_files.is_empty();
+    let unreported_docs = if rules_filter.is_some()
+        && !nothing_to_lint
+        && !builtin_rule_is_active(
+            FRONTMATTER_INVALID_RULE,
+            &trace_config,
+            rules_filter.as_ref(),
+        ) {
+        read_only
+            .unreadable
+            .iter()
+            .map(|u| u.slug.as_str())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let exit_code = if read_only.tasks_incomplete || drift_unjudged || !unreported_docs.is_empty() {
+        INCOMPLETE_EXIT_CODE
+    } else {
+        i32::from(has_failing)
+    };
 
     let matching_total = findings.len();
     // M2-08 rework (reviewer round 1 MAJOR finding): `read_only.warnings`
@@ -385,6 +444,25 @@ fn handle_lint(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         );
     }
     dedup_preserve_order(&mut warnings);
+    if read_only.tasks_incomplete {
+        warnings.push(format!(
+            "the check is incomplete because a task could not be read: \
+             exit_code {INCOMPLETE_EXIT_CODE}"
+        ));
+    }
+    if !unreported_docs.is_empty() {
+        warnings.push(format!(
+            "the check is incomplete because a document could not be read ({}): \
+             exit_code {INCOMPLETE_EXIT_CODE}",
+            unreported_docs.join(", ")
+        ));
+    }
+    if drift_unjudged {
+        warnings.push(format!(
+            "the check is incomplete because a requirement could not be judged while a document \
+             is missing or unreadable: exit_code {INCOMPLETE_EXIT_CODE}"
+        ));
+    }
     if let Some(limit) = limit {
         if findings.len() > limit {
             findings.truncate(limit);

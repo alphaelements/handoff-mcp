@@ -18,6 +18,7 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use super::docs::check_task_link_writes;
 use super::{HandlerContext, StructuredWarning, Warning};
 use crate::context::doc_corpus_cache;
 use crate::context::injection::{filter_already_injected, rank_with_cached_semantic, RankConfig};
@@ -1154,6 +1155,15 @@ pub fn handle_doc_import(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
         }
     }
 
+    // A task that cannot be written fails the whole import before its first
+    // write, as in `doc_save`: every document gets the same `task_ids`, and a
+    // second attempt after a partial import would create the documents again.
+    // An id naming no task is left to the link write, which reports it.
+    if !task_ids.is_empty() {
+        check_task_link_writes(handoff, &task_ids, &[])
+            .map_err(|e| anyhow::anyhow!("{e:#} (nothing was changed)"))?;
+    }
+
     // Pass 2: write every document. `file`/`body` are re-extracted with the
     // same `ok_or_else` shape as pass 1 (never `unwrap()`) even though pass 1
     // already rejected any entry missing either — belt-and-suspenders against
@@ -1277,6 +1287,7 @@ pub fn handle_doc_import(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
             );
             parent_doc.source.origin = "imported".to_string();
             parent_doc.children = child_doc_ids.clone();
+            parent_doc.task_ids = task_ids.clone();
             write_doc(handoff, &parent_doc)?;
 
             for child_id in &child_doc_ids {
@@ -1308,6 +1319,20 @@ pub fn handle_doc_import(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
                     "Could not resolve task id(s) for linking doc {doc_id}: {}",
                     report.unresolved.join(", ")
                 ));
+            }
+            warnings.extend(report.failure_warnings());
+            // A document lists only the tasks that link it back.
+            let not_linked: Vec<&String> = report
+                .unresolved
+                .iter()
+                .chain(report.failed.iter().map(|(t, _)| t))
+                .collect();
+            if not_linked.is_empty() {
+                continue;
+            }
+            if let Some(mut doc) = crate::storage::docs::find_doc_by_id(handoff, doc_id)? {
+                doc.task_ids.retain(|t| !not_linked.contains(&t));
+                write_doc(handoff, &doc)?;
             }
         }
     }
@@ -1429,6 +1454,36 @@ fn unique_slug(
     )
 }
 
+/// How long `doc_req_status` waits for the documents lock. Longer than an
+/// ordinary write holds it, and short because only the summary file depends on
+/// it.
+const SUMMARY_REFRESH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The warning for a summary file that was left as it was because the documents
+/// lock could not be taken or the file could not be written.
+fn summary_not_refreshed(error: &anyhow::Error) -> Warning {
+    let reason = match error.downcast_ref::<crate::storage::docs::LockTimeout>() {
+        Some(timeout) => format!(
+            "another process held the documents lock {} for the {:.1}s this call waits",
+            timeout.path.display(),
+            timeout.waited.as_secs_f64()
+        ),
+        None => format!("{error:#}"),
+    };
+    StructuredWarning {
+        severity: "warning".to_string(),
+        code: "DIAG-R003".to_string(),
+        message: format!(
+            "docs/_requirements_summary.json was not refreshed: {reason}. The figures in this \
+             answer do not come from that file."
+        ),
+        fix_hint: Some("Call doc_req_status again once the cause is gone.".to_string()),
+        affected_doc_ids: Vec::new(),
+        affected_items: Vec::new(),
+    }
+    .into()
+}
+
 /// `handoff_doc_req_status` — cross-document requirements progress summary
 /// (requirements-traceability P1 §4.1,
 /// `.handoff/docs/_doc.req-traceability-mcp-plan.md`). Filters
@@ -1445,6 +1500,10 @@ fn unique_slug(
 /// 出し時に `_requirements_summary.json` を更新") always reflects the full,
 /// *unfiltered* aggregate — it is a whole-project cache for the VSCode
 /// extension, not a per-call cache of this response.
+///
+/// The refresh waits for the documents lock only [`SUMMARY_REFRESH_WAIT`]; when
+/// it cannot take it, or cannot write the file, the answer is still returned,
+/// with a `DIAG-R003` warning.
 pub fn handle_doc_req_status(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let handoff = &ctx.handoff_dir;
 
@@ -1452,6 +1511,11 @@ pub fn handle_doc_req_status(ctx: &HandlerContext, arguments: &Value) -> Result<
     let priority_filter = arguments.get("priority").and_then(|v| v.as_str());
     let category_filter = arguments.get("category").and_then(|v| v.as_str());
 
+    // Read and written under the document lock, so this call cannot overwrite a
+    // summary newer than the documents it read. The summary is a cache: a lock
+    // that cannot be taken, or a file that cannot be written, must not fail the
+    // read, it only skips the refresh.
+    let docs_lock = crate::storage::docs::lock_documents_within(handoff, SUMMARY_REFRESH_WAIT);
     let all_docs = read_all_docs(handoff)?;
 
     // wiki/280 §3.2: same layer-unset/matrix-less diagnostic as
@@ -1465,7 +1529,12 @@ pub fn handle_doc_req_status(ctx: &HandlerContext, arguments: &Value) -> Result<
 
     // Side effect first: the cache file always reflects the unfiltered
     // aggregate across every document, regardless of this call's filters.
-    super::docs::write_requirements_summary(handoff, &all_docs)?;
+    let refresh_skipped = match docs_lock {
+        Ok(_lock) => super::docs::write_requirements_summary(handoff, &all_docs),
+        Err(e) => Err(e),
+    }
+    .err()
+    .map(|e| summary_not_refreshed(&e));
 
     let filtered_docs: Vec<DocMetadata> = all_docs
         .into_iter()
@@ -1499,7 +1568,7 @@ pub fn handle_doc_req_status(ctx: &HandlerContext, arguments: &Value) -> Result<
 
     let summary = super::docs::aggregate_requirements(&filtered_docs);
     let mut out = serde_json::to_value(summary)?;
-    let mut warnings: Vec<Warning> = Vec::new();
+    let mut warnings: Vec<Warning> = refresh_skipped.into_iter().collect();
     if let Some(w) =
         layer_unset_no_matrix_warning(req_status_layer_unset_ids, Some(req_status_total_docs))
     {
@@ -6633,5 +6702,28 @@ mod doc_req_impact_tests {
             out.get("warnings").is_none(),
             "a match was found, so no layer-unset diagnostic is needed: {out:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod req_status_lock_tests {
+    use super::*;
+
+    /// Written after the lock is let go, the summary could overwrite a newer
+    /// one that another process wrote in between.
+    #[test]
+    fn the_summary_is_written_under_the_documents_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let handoff_dir = tmp.path().join(".handoff");
+        std::fs::create_dir_all(handoff_dir.join("docs")).unwrap();
+        let ctx = HandlerContext {
+            agent_id: None,
+            project_dir: tmp.path().to_path_buf(),
+            handoff_dir,
+        };
+
+        handle_doc_req_status(&ctx, &json!({})).unwrap();
+
+        assert_eq!(super::super::docs::summary_lock_probe::take(), Some(true));
     }
 }

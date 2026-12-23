@@ -8,8 +8,9 @@
 //! `crate::storage::tasks::sync_doc_task_links`. See
 //! `wiki/130-document-management.md` §5.1-§5.3 for the spec.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result};
@@ -21,11 +22,13 @@ use super::tree_guard::{
 };
 use super::{HandlerContext, StructuredWarning, Warning};
 use crate::context::injection::{rank_by_bm25_and_scope, RankConfig};
+use crate::storage::check_dir_writable;
 use crate::storage::config::{
     push_config_warning, read_config, read_config_lenient, read_trace_config_lenient,
 };
 use crate::storage::docs::code_hash;
 use crate::storage::docs::doc_type::infer_doc_type;
+use crate::storage::docs::docset::DOC_SET_MAX_RETRIES;
 use crate::storage::docs::filter::DocFilter;
 use crate::storage::docs::layer::LayerRegistry;
 use crate::storage::docs::layer_parse::{
@@ -43,15 +46,20 @@ use crate::storage::docs::split::{
     compose_doc_hash, compute_sections, compute_sections_after_splice, split,
 };
 use crate::storage::docs::{
-    delete_doc, delete_doc_body, docs_dir, ensure_docs_dir, find_doc_by_id, read_all_docs,
-    read_all_docs_with_unreadable, read_doc, read_doc_body, read_doc_hashed,
-    read_doc_with_body_hashed, validate_slug, write_doc, write_doc_body, write_doc_with_body,
-    CodeRef, DocMetadata, DocRelation, DocSet, SubItem, UnreadableDoc, Verification,
-    VerificationItem,
+    delete_doc, delete_doc_body, docs_dir, ensure_docs_dir, find_doc_by_id, find_doc_by_id_fresh,
+    lock_documents, read_all_docs, read_all_docs_with_unreadable, read_doc, read_doc_body,
+    read_doc_hashed, read_doc_with_body_hashed, validate_slug, write_doc, write_doc_body,
+    write_doc_with_body, CodeRef, DocMetadata, DocRelation, DocSet, DocSetConflict, SubItem,
+    UnreadableDoc, Verification, VerificationItem,
 };
 use crate::storage::tasks::{
-    find_task_dir_by_id, read_modify_write_task, read_task, sync_doc_task_links, TaskLink,
+    check_task_writable, find_task_dir_by_id, read_modify_write_task, read_task, scan_task_links,
+    sync_doc_task_links, TaskData, TaskLink,
 };
+use crate::trace::dev_stage::{
+    dev_stage_change, follows_tasks, link_counts, recorded_dev_stage, LinkedTask, RequirementOwners,
+};
+use crate::trace::lint::DevStageDrift;
 use crate::trace::tree_validate::{validate_tree_edits, TreeEdit, TreeNodePrevious, TreeWritePath};
 
 /// What [`validate_layer_tree`] needs to know about a layer document's
@@ -340,8 +348,15 @@ fn requirement_removed_prefix(stable_id: &str) -> String {
 pub(crate) struct RequirementUnlinkReport {
     /// removed stable_id -> ids of the tasks whose link to it was removed.
     unlinked: std::collections::BTreeMap<String, Vec<String>>,
+    /// removed stable_id -> ids of the tasks whose link to it stays because it
+    /// may point into a document that could not be read.
+    kept: std::collections::BTreeMap<String, Vec<String>>,
+    /// The slugs of the documents that could not be read.
+    unreadable: String,
     /// `(task_id, title)` of tasks left with no requirement link at all.
     orphaned_tasks: Vec<(String, String)>,
+    /// Links that were left in place, and why.
+    warnings: Vec<String>,
 }
 
 impl RequirementUnlinkReport {
@@ -356,25 +371,48 @@ impl RequirementUnlinkReport {
     }
 
     /// Rewrites the `REQUIREMENT_REMOVED` warning of every id whose task links
-    /// were just removed: the sync-time text ("links are never deleted
-    /// automatically") is only true for ids this report did not unlink.
+    /// were just removed or had to be kept: the sync-time text ("links are
+    /// never deleted automatically", "use handoff_update_task") is only true
+    /// for the other ids.
     fn annotate_removed_warnings(&self, warnings: &mut [StructuredWarning]) {
-        for (stable_id, tasks) in &self.unlinked {
+        let ids: BTreeSet<&String> = self.unlinked.keys().chain(self.kept.keys()).collect();
+        for stable_id in ids {
             let prefix = requirement_removed_prefix(stable_id);
-            for w in warnings
-                .iter_mut()
-                .filter(|w| w.code == CODE_REQUIREMENT_REMOVED && w.message.starts_with(&prefix))
-            {
-                w.message = format!(
-                    "{prefix} Unlinked tasks: [{}]. Task status was not changed.",
+            let mut message = prefix.clone();
+            let mut hints = Vec::new();
+            if let Some(tasks) = self.unlinked.get(stable_id) {
+                message.push_str(&format!(
+                    " Unlinked tasks: [{}]. Task status was not changed.",
                     tasks.join(", ")
-                );
-                w.fix_hint = Some(
+                ));
+                hints.push(
                     "Task-side requirement links to the removed requirement were removed \
                      automatically; tasks left without any requirement link are listed in \
                      orphaned_tasks. Close or relink them as appropriate."
                         .to_string(),
                 );
+            }
+            if let Some(tasks) = self.kept.get(stable_id) {
+                message.push_str(&format!(
+                    " Links kept for tasks [{}]: they may belong to a document that is missing \
+                     or unreadable ({}).",
+                    tasks.join(", "),
+                    self.unreadable
+                ));
+                hints.push(format!(
+                    "Make the document(s) {} readable first: handoff_update_task does not \
+                     unlink these while they cannot be read. If the requirement turns out not \
+                     to be defined there either, remove the links with \
+                     handoff_update_task(requirement_ids).",
+                    self.unreadable
+                ));
+            }
+            for w in warnings
+                .iter_mut()
+                .filter(|w| w.code == CODE_REQUIREMENT_REMOVED && w.message.starts_with(&prefix))
+            {
+                w.message = message.clone();
+                w.fix_hint = Some(hints.join(" "));
             }
         }
     }
@@ -397,47 +435,92 @@ fn unlink_removed_requirements(
         return Ok(report);
     }
 
-    let docs = read_all_docs(handoff)?;
+    let (docs, unreadable) = read_all_docs_with_unreadable(handoff)?;
     let (_, gone, _) = resolve_stable_ids_in(&docs, removed);
     if gone.is_empty() {
         return Ok(report);
     }
+    let read = ReadDocs::new(&docs, &unreadable);
+    report.unreadable = read.unreadable();
 
+    // The document is already saved: whatever cannot be read or written is
+    // reported and the other tasks are still unlinked.
     let tasks_dir = handoff.join("tasks");
-    let mut by_stable_id: HashMap<String, std::collections::BTreeSet<String>> = HashMap::new();
-    collect_requirement_task_links(&tasks_dir, &mut by_stable_id)?;
+    let scan = TaskScan::load(&tasks_dir)?;
+    for reason in &scan.unreadable {
+        report.warnings.push(format!(
+            "could not read a task ({reason}): if it links a removed requirement ({}), that \
+             link is still there; remove it once the task can be read \
+             (handoff_trace_lint's task_link_dangling rule reports it)",
+            gone.join(", ")
+        ));
+    }
 
-    let mut gone_by_task: std::collections::BTreeMap<String, Vec<&str>> =
+    let mut gone_by_task: std::collections::BTreeMap<&str, Vec<&str>> =
         std::collections::BTreeMap::new();
     for stable_id in &gone {
-        for task_id in by_stable_id.get(stable_id).into_iter().flatten() {
+        for (task_id, task) in scan.tasks.get(stable_id).into_iter().flatten() {
+            if read.links_into_unread(&task.task_links, stable_id) {
+                report.warnings.push(format!(
+                    "{stable_id} was not unlinked from task {task_id}: its link may belong to a \
+                     document that is missing or unreadable ({})",
+                    read.unreadable()
+                ));
+                report
+                    .kept
+                    .entry(stable_id.to_string())
+                    .or_default()
+                    .push(task_id.to_string());
+                continue;
+            }
             gone_by_task
-                .entry(task_id.clone())
+                .entry(task_id.as_str())
                 .or_default()
                 .push(stable_id.as_str());
-            report
-                .unlinked
-                .entry(stable_id.clone())
-                .or_default()
-                .push(task_id.clone());
         }
     }
 
     for (task_id, labels) in &gone_by_task {
-        if !apply_requirement_reverse_links(handoff, task_id, &[], labels)? {
-            // The task vanished between the scan and the write; nothing to unlink.
-            continue;
-        }
-        let Some(task_dir) = find_task_dir_by_id(&tasks_dir, task_id)? else {
-            continue;
-        };
-        if let Some((data, _status)) = read_task(&task_dir)? {
-            if !data.task_links.iter().any(|l| l.link_type == "requirement") {
-                report.orphaned_tasks.push((data.id, data.title));
+        match unlink_task_from(handoff, task_id, labels) {
+            Ok(None) => continue,
+            Ok(Some(task)) => {
+                if !task.task_links.iter().any(|l| l.link_type == "requirement") {
+                    report.orphaned_tasks.push((task.id, task.title));
+                }
             }
+            Err(e) => {
+                report.warnings.push(format!(
+                    "could not unlink {} from task {task_id}: {e:#}",
+                    labels.join(", ")
+                ));
+                continue;
+            }
+        }
+        for label in labels {
+            report
+                .unlinked
+                .entry(label.to_string())
+                .or_default()
+                .push(task_id.to_string());
         }
     }
     Ok(report)
+}
+
+/// Removes the requirement links to `labels` from `task_id` and returns the
+/// task as written; `None` when it no longer exists.
+fn unlink_task_from(handoff: &Path, task_id: &str, labels: &[&str]) -> Result<Option<TaskData>> {
+    let changes = TaskLinkChanges {
+        remove_labels: labels.to_vec(),
+        ..Default::default()
+    };
+    if !apply_requirement_reverse_links(handoff, task_id, &changes)? {
+        return Ok(None);
+    }
+    let Some(task_dir) = find_task_dir_by_id(&handoff.join("tasks"), task_id)? else {
+        return Ok(None);
+    };
+    Ok(read_task(&task_dir)?.map(|(data, _status)| data))
 }
 
 /// t391.3 (DS-P4-004/005): builds the structured diagnostics for one layer
@@ -721,17 +804,25 @@ pub(crate) fn sync_layer_items_local(
     // t391.3: `removed` ids need the same task-corpus scan (to name every task
     // still linking them in `REQUIREMENT_REMOVED`), so one scan serves both.
     let mut by_stable_id: HashMap<String, std::collections::BTreeSet<String>> = HashMap::new();
-    let mut task_scan_failed = false;
+    let mut task_scan = None;
     if !outcome.added.is_empty() || !outcome.removed.is_empty() {
-        if let Err(e) = collect_requirement_task_links(&handoff.join("tasks"), &mut by_stable_id) {
-            task_scan_failed = true;
-            warnings.push(format!(
+        match TaskScan::load_complete(&handoff.join("tasks")) {
+            Ok(scan) => {
+                for (stable_id, linked) in &scan.tasks {
+                    by_stable_id.insert(stable_id.clone(), linked.keys().cloned().collect());
+                }
+                task_scan = Some(scan);
+            }
+            Err(e) => warnings.push(format!(
                 "failed to scan task links for added/removed requirement(s) {:?}/{:?}: {e:#}",
                 outcome.added, outcome.removed
-            ));
+            )),
         }
     }
-    if !outcome.added.is_empty() && !task_scan_failed {
+    if let Some(scan) = task_scan.as_ref().filter(|_| !outcome.added.is_empty()) {
+        // An added id may also be defined by a document that cannot be read;
+        // the tasks linking that copy stay with it.
+        let read = read_docs_if_linked_elsewhere(handoff, scan, &outcome.added, &doc.id, warnings);
         if let Some(v) = doc.verification.as_mut() {
             let wanted: HashSet<&str> = outcome.added.iter().map(String::as_str).collect();
             for item in v.items.iter_mut() {
@@ -740,6 +831,22 @@ pub(crate) fn sync_layer_items_local(
                         continue;
                     };
                     if !wanted.contains(id) {
+                        continue;
+                    }
+                    let elsewhere = read.as_ref().is_some_and(|read| {
+                        scan.tasks.get(id).into_iter().flatten().any(|(_, task)| {
+                            task.task_links.iter().any(|l| {
+                                l.target != doc.id
+                                    && link_counts(l, id, None)
+                                    && read.may_be_unread(&l.target)
+                            })
+                        })
+                    });
+                    if elsewhere {
+                        warnings.push(format!(
+                            "task_ids of {id} were not restored: a task links it in a document \
+                             that is missing or unreadable"
+                        ));
                         continue;
                     }
                     if let Some(task_ids) = by_stable_id.get(id) {
@@ -785,6 +892,7 @@ pub(crate) fn sync_layer_items_local(
     // Unknown is not "unlinked": announce nothing (the scan failure itself was
     // already pushed to `warnings`). `REQUIREMENT_REMOVED` still goes out — it
     // is built from `removed_task_ids`, which does not depend on the scan.
+    let task_scan_failed = task_scan.is_none();
     let announced = if task_scan_failed {
         Vec::new()
     } else {
@@ -1652,8 +1760,8 @@ fn resolve_doc_for_verify(
 /// Only `"check"`/`"check_all"` read a section's `content_hash` (to record
 /// `content_hash_at_verify`, see [`resolve_doc_for_verify`]'s doc comment).
 /// Every other currently-known action only mutates `SubItem`/
-/// `VerificationItem` metadata fields (`"generate"`, `"skip"`, `"sync"`,
-/// `"set_refs"`, `"set_dev_stage"`, `"set_priority"`, `"add_item"`,
+/// `VerificationItem` metadata fields (`"generate"`, `"skip"`, `"uncheck"`,
+/// `"sync"`, `"set_refs"`, `"set_dev_stage"`, `"set_priority"`, `"add_item"`,
 /// `"backfill_stable_ids"`) or reads no document state at all
 /// (`"suggest_refs"`).
 fn action_needs_content_hash(action: &str) -> bool {
@@ -1661,6 +1769,7 @@ fn action_needs_content_hash(action: &str) -> bool {
         action,
         "generate"
             | "skip"
+            | "uncheck"
             | "sync"
             | "set_refs"
             | "set_dev_stage"
@@ -1732,11 +1841,147 @@ fn unregistered_milestone_warning(subject: &str, name: &str) -> String {
     format!("{subject}: milestone {name:?} has no [milestones.{name}] definition in config.toml")
 }
 
+/// Whether the task exists and is not known to link the document `doc_id`. A
+/// task that cannot be read counts, so that the write check reports it.
+fn lacks_document_link(tasks_dir: &Path, task_id: &str, doc_id: &str) -> bool {
+    match read_linked_task(tasks_dir, task_id) {
+        Ok(Some(task)) => !task
+            .task_links
+            .iter()
+            .any(|l| l.link_type == "doc" && l.target == doc_id),
+        Ok(None) => false,
+        Err(_) => true,
+    }
+}
+
+/// Fails unless every existing task in `link_ids` and `unlink_ids` can be read
+/// and rewritten and the documents directory can be written to. An id naming no
+/// task is left to the write, which reports it.
+pub(super) fn check_task_link_writes(
+    handoff: &Path,
+    link_ids: &[String],
+    unlink_ids: &[String],
+) -> Result<()> {
+    let tasks_dir = handoff.join("tasks");
+    for task_id in link_ids.iter().chain(unlink_ids) {
+        check_task_writable(&tasks_dir, task_id)
+            .with_context(|| format!("cannot update the links of task {task_id}"))?;
+    }
+    check_dir_writable(&docs_dir(handoff)).context("cannot write the document")
+}
+
+/// The `doc_save` arguments that replace a stored list. A value of another
+/// shape must be an error: read as an empty list it would clear the list (and,
+/// for `task_ids`, unlink every task).
+fn check_replacing_lists(arguments: &Value) -> Result<()> {
+    for key in ["task_ids", "tags", "scope_paths"] {
+        let Some(value) = arguments.get(key) else {
+            continue;
+        };
+        let is_string_list = value.as_array().is_some_and(|items| {
+            items.iter().all(|item| {
+                item.as_str()
+                    .is_some_and(|s| key != "task_ids" || !s.is_empty())
+            })
+        });
+        if !is_string_list {
+            anyhow::bail!(
+                "'{key}' must be an array of strings (got {value}); omit it to keep the \
+                 stored value, pass [] to clear it"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `add_task_ids` / `remove_task_ids` of `doc_save`: a change to single members
+/// of the stored `task_ids`, unlike `task_ids`, which replaces the whole set and
+/// so can drop a link another process has just added.
+struct TaskIdDelta {
+    add: Vec<String>,
+    remove: Vec<String>,
+}
+
+impl TaskIdDelta {
+    /// `None` when the call carries neither argument. Every error is raised
+    /// before the call reads or writes anything.
+    fn from_arguments(arguments: &Value) -> Result<Option<Self>> {
+        if arguments.get("add_task_ids").is_none() && arguments.get("remove_task_ids").is_none() {
+            return Ok(None);
+        }
+        if arguments.get("task_ids").is_some() {
+            anyhow::bail!(
+                "'task_ids' cannot be combined with 'add_task_ids' / 'remove_task_ids': \
+                 'task_ids' replaces the whole set"
+            );
+        }
+        let ids = |key: &str| -> Result<Vec<String>> {
+            let Some(value) = arguments.get(key) else {
+                return Ok(Vec::new());
+            };
+            value
+                .as_array()
+                .and_then(|items| {
+                    items
+                        .iter()
+                        .map(|item| item.as_str().filter(|id| !id.is_empty()).map(String::from))
+                        .collect()
+                })
+                .ok_or_else(|| anyhow::anyhow!("'{key}' must be an array of task id strings"))
+        };
+        let delta = Self {
+            add: ids("add_task_ids")?,
+            remove: ids("remove_task_ids")?,
+        };
+        let both: Vec<&str> = delta
+            .add
+            .iter()
+            .filter(|id| delta.remove.contains(id))
+            .map(String::as_str)
+            .collect();
+        if !both.is_empty() {
+            anyhow::bail!(
+                "task id(s) given in both 'add_task_ids' and 'remove_task_ids': {}",
+                both.join(", ")
+            );
+        }
+        Ok(Some(delta))
+    }
+
+    /// `current` without the removed ids, then each added id it lacks.
+    fn apply(&self, current: &[String]) -> Vec<String> {
+        let mut result: Vec<String> = current
+            .iter()
+            .filter(|id| !self.remove.contains(id))
+            .cloned()
+            .collect();
+        for id in &self.add {
+            if !result.contains(id) {
+                result.push(id.clone());
+            }
+        }
+        result
+    }
+}
+
+/// Whether the call asks for nothing but a `task_ids` delta on one document.
+fn is_task_id_delta_only(arguments: &Value) -> bool {
+    arguments.as_object().is_some_and(|map| {
+        map.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "doc_id" | "add_task_ids" | "remove_task_ids" | "project_dir"
+            )
+        })
+    })
+}
+
 /// `handoff_doc_save` — create or update a document from a full Markdown
 /// body: split into in-memory sections, persist the body + metadata as a
 /// slug-named pair, and sync the task<->doc bidirectional link.
 pub fn handle_doc_save(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let handoff = &ctx.handoff_dir;
+    check_replacing_lists(arguments)?;
     ensure_docs_dir(handoff)?;
 
     let body_arg = arguments.get("body").and_then(|v| v.as_str());
@@ -1751,11 +1996,18 @@ pub fn handle_doc_save(ctx: &HandlerContext, arguments: &Value) -> Result<String
             "'append_body' requires 'doc_id' (appending to a new document is not meaningful)"
         );
     }
+    let task_id_delta = TaskIdDelta::from_arguments(arguments)?;
     let existing = match doc_id {
-        Some(id) => Some(
-            find_doc_by_id(handoff, id)?
-                .ok_or_else(|| anyhow::anyhow!("Document not found: {id}"))?,
-        ),
+        Some(id) => {
+            // A delta is applied to the set as it is now, under the lock the
+            // dispatcher holds, never to an earlier cached copy.
+            let found = if task_id_delta.is_some() {
+                find_doc_by_id_fresh(handoff, id)?
+            } else {
+                find_doc_by_id(handoff, id)?
+            };
+            Some(found.ok_or_else(|| anyhow::anyhow!("Document not found: {id}"))?)
+        }
         None => None,
     };
 
@@ -2037,8 +2289,13 @@ pub fn handle_doc_save(ctx: &HandlerContext, arguments: &Value) -> Result<String
         }
     }
 
-    doc.has_bom = split_doc.has_bom;
-    doc.line_ending = split_doc.line_ending.to_string();
+    // A metadata-only update leaves the body file alone, and the stored body
+    // text no longer carries its byte-order mark, so neither value can be
+    // re-derived from it.
+    if !is_metadata_only {
+        doc.has_bom = split_doc.has_bom;
+        doc.line_ending = split_doc.line_ending.to_string();
+    }
     doc.split_level = split_level;
     doc.updated_at = now.clone();
 
@@ -2052,6 +2309,52 @@ pub fn handle_doc_save(ctx: &HandlerContext, arguments: &Value) -> Result<String
     // skipped (nothing textual changed, so there's nothing to persist) and
     // the heading-format warning is suppressed (it would otherwise reproduce
     // on every metadata-only update of a body that predates this check).
+    // Which task links this call adds and removes, decided and checked before
+    // anything is written, so that a task or a document that cannot be written
+    // fails the call instead of leaving a link on one side only.
+    let new_task_ids = match &task_id_delta {
+        Some(delta) => delta.apply(&doc.task_ids),
+        None => arguments
+            .get("task_ids")
+            .map(string_array_value)
+            .unwrap_or_else(|| doc.task_ids.clone()),
+    };
+    let task_ids_requested = arguments.get("task_ids").is_some() || task_id_delta.is_some();
+    let (mut link_ids, unlink_ids): (Vec<String>, Vec<String>) = if !task_ids_requested {
+        (Vec::new(), Vec::new())
+    } else if doc_id.is_some() {
+        (
+            new_task_ids
+                .iter()
+                .filter(|t| !doc.task_ids.contains(t))
+                .cloned()
+                .collect(),
+            doc.task_ids
+                .iter()
+                .filter(|t| !new_task_ids.contains(t))
+                .cloned()
+                .collect(),
+        )
+    } else {
+        (new_task_ids.clone(), Vec::new())
+    };
+    // Adding a listed id again writes the task's side of the link if missing.
+    if let (Some(delta), true) = (&task_id_delta, doc_id.is_some()) {
+        let tasks_dir = handoff.join("tasks");
+        for task_id in &delta.add {
+            if doc.task_ids.contains(task_id)
+                && !link_ids.contains(task_id)
+                && lacks_document_link(&tasks_dir, task_id, &doc.id)
+            {
+                link_ids.push(task_id.clone());
+            }
+        }
+    }
+    if !link_ids.is_empty() || !unlink_ids.is_empty() {
+        check_task_link_writes(handoff, &link_ids, &unlink_ids)
+            .map_err(|e| anyhow::anyhow!("{e:#} (nothing was changed)"))?;
+    }
+
     let body_after_strip: String = split_doc.fragments.iter().map(|f| f.body).collect();
     if !is_metadata_only && !body_after_strip.starts_with("# ") {
         warnings.push(
@@ -2111,30 +2414,10 @@ pub fn handle_doc_save(ctx: &HandlerContext, arguments: &Value) -> Result<String
     );
     let layer_synced = def_changed.is_some();
 
-    let new_task_ids = arguments
-        .get("task_ids")
-        .map(string_array_value)
-        .unwrap_or_else(|| doc.task_ids.clone());
+    let stored_task_ids = doc.task_ids.clone();
     let task_ids_before: BTreeSet<String> = doc.task_ids.iter().cloned().collect();
 
-    if arguments.get("task_ids").is_some() {
-        let (link_ids, unlink_ids) = if doc_id.is_some() {
-            let previous: Vec<String> = doc.task_ids.clone();
-            let link: Vec<String> = new_task_ids
-                .iter()
-                .filter(|t| !previous.contains(t))
-                .cloned()
-                .collect();
-            let unlink: Vec<String> = previous
-                .iter()
-                .filter(|t| !new_task_ids.contains(t))
-                .cloned()
-                .collect();
-            (link, unlink)
-        } else {
-            (new_task_ids.clone(), Vec::new())
-        };
-
+    if task_ids_requested {
         let tasks_dir = handoff.join("tasks");
         let report = sync_doc_task_links(&tasks_dir, &id, &title, &link_ids, &unlink_ids)?;
         if !report.unresolved.is_empty() {
@@ -2143,6 +2426,7 @@ pub fn handle_doc_save(ctx: &HandlerContext, arguments: &Value) -> Result<String
                 report.unresolved.join(", ")
             ));
         }
+        warnings.extend(report.failure_warnings());
         // M2-15 (wiki/260 §4.8/FR-601): `doc.task_ids` is derived from the
         // task side the write above just produced, not echoed back from
         // the caller's argument verbatim — a `link_ids` entry that
@@ -2157,22 +2441,37 @@ pub fn handle_doc_save(ctx: &HandlerContext, arguments: &Value) -> Result<String
         // asked to remove it), so `report.unresolved` entries that came
         // from `unlink_ids` are simply the "couldn't find the task to
         // detach it from" case, with nothing left to filter here.
-        let newly_unresolved: HashSet<&String> = report
+        let not_linked: HashSet<&String> = report
             .unresolved
             .iter()
+            .chain(report.failed.iter().map(|(t, _)| t))
             .filter(|t| link_ids.contains(t))
             .collect();
-        doc.task_ids = if newly_unresolved.is_empty() {
-            new_task_ids
-        } else {
-            new_task_ids
-                .into_iter()
-                .filter(|t| !newly_unresolved.contains(t))
-                .collect()
-        };
+        let mut task_ids: Vec<String> = new_task_ids
+            .into_iter()
+            .filter(|t| !not_linked.contains(t))
+            .collect();
+        // A task that kept its link stays listed.
+        task_ids.extend(
+            report
+                .failed
+                .iter()
+                .map(|(t, _)| t)
+                .filter(|t| unlink_ids.contains(t))
+                .cloned(),
+        );
+        doc.task_ids = task_ids;
     }
 
-    write_doc(handoff, &doc)?;
+    // A delta that changes nothing (adding a present id, removing an absent
+    // one) leaves the document file as it is.
+    let unchanged_delta = task_id_delta.is_some()
+        && is_task_id_delta_only(arguments)
+        && !layer_synced
+        && doc.task_ids == stored_task_ids;
+    if !unchanged_delta {
+        write_doc(handoff, &doc)?;
+    }
 
     // Keep the family tree's `children` list in sync with `parent_id`: if the
     // parent changed (including unset -> set on first save), push this doc's
@@ -2218,6 +2517,7 @@ pub fn handle_doc_save(ctx: &HandlerContext, arguments: &Value) -> Result<String
     // `_requirements_summary.json` stays the last write of this call.
     let unlink_report = unlink_removed_requirements(handoff, &requirement_diag.removed)?;
     unlink_report.annotate_removed_warnings(&mut requirement_diag.warnings);
+    warnings.extend(unlink_report.warnings.iter().cloned());
     let orphaned = orphaned_children_after_removal(handoff, &requirement_diag.removed)?;
 
     let mut suspect_introduced: Option<Value> = None;
@@ -2260,6 +2560,9 @@ pub fn handle_doc_save(ctx: &HandlerContext, arguments: &Value) -> Result<String
         "scaffold_suggestions": scaffold_suggestions(&doc),
         "schedule_stale": schedule_stale,
     });
+    if task_id_delta.is_some() {
+        out["task_ids"] = json!(doc.task_ids);
+    }
     if let Some(si) = suspect_introduced {
         out["suspect_introduced"] = si;
     }
@@ -2342,6 +2645,30 @@ fn validate_section_splice_range(
     Ok((start, end))
 }
 
+/// `new_content` as it can stand in place of `body[start..end]`. Without a line
+/// break at its end the next section's heading would join its last line and
+/// stop being a heading, which also shifts the number of every later section.
+/// Callers lose that break without noticing (a shell's `$(...)` strips it), so
+/// the line breaks the old section ended with are put back, or a blank line
+/// where it was empty (the preamble of a body that starts with a heading).
+fn with_section_break<'a>(
+    body: &str,
+    start: usize,
+    end: usize,
+    new_content: &'a str,
+) -> std::borrow::Cow<'a, str> {
+    if end == body.len() || new_content.is_empty() || new_content.ends_with('\n') {
+        return new_content.into();
+    }
+    let old = &body[start..end];
+    let breaks = match &old[old.trim_end_matches(['\r', '\n']).len()..] {
+        "" if body.contains("\r\n") => "\r\n\r\n",
+        "" => "\n\n",
+        breaks => breaks,
+    };
+    format!("{new_content}{breaks}").into()
+}
+
 /// `handoff_doc_update_section` — replace a single section's body by `seq`
 /// without requiring the caller to re-send the whole document (partial
 /// update API, t123.4). Computes sections on-demand from the current body
@@ -2409,6 +2736,7 @@ pub fn handle_doc_update_section(ctx: &HandlerContext, arguments: &Value) -> Res
         doc_id,
         seq,
     )?;
+    let new_content = &with_section_break(&body, start, end, new_content);
     let mut new_body = String::with_capacity(body.len() - (end - start) + new_content.len());
     new_body.push_str(&body[..start]);
     new_body.push_str(new_content);
@@ -2655,7 +2983,7 @@ fn optional_exact_string<'a>(arguments: &'a Value, key: &str) -> Result<Option<&
 }
 
 /// `handoff_doc_list` — list/search documents with optional `doc_type` /
-/// `tags` (AND) / `task_id` filters, exact `doc_id` / `slug` match, BM25
+/// `tags` (AND) / `task_id` / `layer` filters, exact `doc_id` / `slug` match, BM25
 /// `query` ranking, a `limit` on the ranked result, a `fields` projection of
 /// the metadata, and optional reassembled `body` inclusion.
 ///
@@ -2669,6 +2997,7 @@ pub fn handle_doc_list(ctx: &HandlerContext, arguments: &Value) -> Result<String
     let limit = super::list_args::parse_limit(arguments)?;
     let exact_doc_id = optional_exact_string(arguments, "doc_id")?;
     let exact_slug = optional_exact_string(arguments, "slug")?;
+    let layer = optional_exact_string(arguments, "layer")?;
 
     let filter = DocFilter {
         doc_type: arguments
@@ -2726,6 +3055,7 @@ pub fn handle_doc_list(ctx: &HandlerContext, arguments: &Value) -> Result<String
                 d.id == id
             }
         }) && exact_slug.is_none_or(|s| d.slug == s)
+            && layer.is_none_or(|l| d.layer.as_deref() == Some(l))
     });
 
     let mut ordered_indices: Vec<usize> = if let Some(q) = query {
@@ -2828,6 +3158,7 @@ pub fn handle_doc_delete(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
                 report.unresolved.join(", ")
             ));
         }
+        warnings.extend(report.failure_warnings());
     }
 
     if let Some(parent_id) = &doc.parent_id {
@@ -3873,8 +4204,7 @@ fn stat_tasks_input(tasks_dir: &Path) -> Result<(u64, usize)> {
                 top_level_dirs.push(entry.path());
             }
         } else if file_type.is_file() && name.starts_with("_task.") && name.ends_with(".json") {
-            max_ns = max_ns.max(mtime_ns(&entry.metadata()?)?);
-            count += 1;
+            stat_task_file(&entry, &mut max_ns, &mut count)?;
         }
     }
 
@@ -3922,9 +4252,14 @@ fn stat_tasks_input(tasks_dir: &Path) -> Result<(u64, usize)> {
 }
 
 fn stat_tasks_input_recursive(dir: &Path, max_ns: &mut u64, count: &mut usize) -> Result<()> {
-    for entry in
-        std::fs::read_dir(dir).with_context(|| format!("Failed to read dir: {}", dir.display()))?
-    {
+    let entries = match std::fs::read_dir(dir) {
+        // Moved or removed since its parent was listed, or not readable: its
+        // files are then left out, and counting them again once they can be
+        // read changes the fingerprint.
+        Err(e) if is_skipped_by_fingerprint(&e) => return Ok(()),
+        entries => entries.with_context(|| format!("Failed to read dir: {}", dir.display()))?,
+    };
+    for entry in entries {
         let entry = entry?;
         let file_type = entry.file_type()?;
         let name = entry.file_name().to_string_lossy().to_string();
@@ -3934,10 +4269,31 @@ fn stat_tasks_input_recursive(dir: &Path, max_ns: &mut u64, count: &mut usize) -
             }
             stat_tasks_input_recursive(&entry.path(), max_ns, count)?;
         } else if file_type.is_file() && name.starts_with("_task.") && name.ends_with(".json") {
-            *max_ns = (*max_ns).max(mtime_ns(&entry.metadata()?)?);
-            *count += 1;
+            stat_task_file(&entry, max_ns, count)?;
         }
     }
+    Ok(())
+}
+
+/// The task-tree read errors the fingerprint passes over: one unreadable task
+/// must not stop every write that records it.
+fn is_skipped_by_fingerprint(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+    )
+}
+
+/// Adds one `_task.<status>.json` to the fingerprint. A status change may have
+/// renamed it since it was listed; skipping it at worst makes the fingerprint
+/// look stale to the next reader, which recomputes.
+fn stat_task_file(entry: &std::fs::DirEntry, max_ns: &mut u64, count: &mut usize) -> Result<()> {
+    let metadata = match entry.metadata() {
+        Err(e) if is_skipped_by_fingerprint(&e) => return Ok(()),
+        metadata => metadata?,
+    };
+    *max_ns = (*max_ns).max(mtime_ns(&metadata)?);
+    *count += 1;
     Ok(())
 }
 
@@ -4198,6 +4554,27 @@ pub(crate) fn record_derived_write_for_test(path: &Path, bytes_written: usize) {
     }
 }
 
+/// Whether the thread's last summary write ran under the documents lock, so a
+/// test can tell a writer that lets go of it first.
+#[cfg(test)]
+pub(crate) mod summary_lock_probe {
+    use std::cell::Cell;
+    use std::path::Path;
+
+    thread_local! {
+        static LOCKED: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn record(handoff_dir: &Path) {
+        let held = crate::storage::docs::lock::held_by_this_thread(handoff_dir);
+        LOCKED.with(|locked| locked.set(Some(held)));
+    }
+
+    pub(crate) fn take() -> Option<bool> {
+        LOCKED.with(Cell::take)
+    }
+}
+
 /// Writes `.handoff/docs/_requirements_summary.json` for the VSCode
 /// extension (P0 §2.7 — the extension never calls MCP tools, it only reads
 /// `.handoff/` files directly). Called after every `handoff_doc_verify`
@@ -4260,6 +4637,8 @@ pub(crate) fn write_requirements_summary_with_inputs(
     docs: &[DocMetadata],
     inputs: DerivedInputs,
 ) -> Result<()> {
+    #[cfg(test)]
+    summary_lock_probe::record(handoff_dir);
     let summary = aggregate_requirements(docs);
     let path = docs_dir(handoff_dir).join("_requirements_summary.json");
     // t360.42 N1 (M1 adversarial review, wiki/220 §4.3): the delete
@@ -4578,7 +4957,7 @@ pub(crate) fn collect_all_stable_ids(
 /// `add_item` action and `handoff_doc_req_import` — the two places that mint
 /// or reuse a `stable_id` for a single document without already holding a
 /// whole-corpus `DocSet` (contrast `apply_requirement_links`/
-/// `propagate_dev_stage_for_task`, which already load one and pass
+/// `recompute_requirement_dev_stages`, which already load one and pass
 /// `doc_set.docs()` into `collect_all_stable_ids` directly with no
 /// additional read).
 pub(crate) fn cross_document_collision_warning(
@@ -4610,7 +4989,7 @@ pub(crate) fn cross_document_collision_warning(
 /// `stable_ids` against it — see [`resolve_stable_ids_in`]. Every production
 /// call site holds a loaded [`DocSet`] for the request already (P-M3:
 /// `link_requirements_to_task` / `unlink_requirements_from_task` /
-/// `propagate_dev_stage_for_task` all call [`resolve_stable_ids_in`]
+/// `recompute_dev_stages_in_doc_set` all call [`resolve_stable_ids_in`]
 /// directly so the corpus isn't read twice) — this wrapper survives only as
 /// a test convenience for cases that don't need a `DocSet`.
 #[cfg(test)]
@@ -4643,33 +5022,90 @@ fn infer_role_from_category(category: &str) -> &'static str {
 // own equivalent append/remove logic via the function below
 // (`apply_requirement_reverse_links`/`mutate_requirement_link_diff`).
 
-/// One read-modify-write of `task_id`'s own task file that applies every
-/// `link_requirements_to_task` or `unlink_requirements_from_task` call
-/// (t370.3 / wiki/240 §4 P-M3: those two used to open+rewrite the same task
-/// file once per resolved `stable_id`/document instead of once per call).
-/// Returns `false` (with nothing applied) when `task_id` doesn't resolve to
-/// a task directory; `to_add`/`to_remove` being simultaneously empty is a
-/// no-op success (nothing to do, task existence isn't even checked).
+/// What one requirement-link call changes on a task's own `task_links`. The
+/// same value is applied in memory (for the dev_stage derivation, which runs
+/// before the task file is written) and to the task file itself.
+///
 /// t360.7 (wiki/220 §2.5): `label` (the stable_id) is the join key for a
-/// requirement `task_links` entry — `target` (the owning document id) is
-/// only a hint, refreshed opportunistically on add but never part of the
-/// match. `to_add` carries the `role` (`"implements"` | `"executes"`,
-/// already resolved by the caller — explicit `requirement_roles` override or
-/// inferred from the SubItem's effective-layer side) to stamp onto each
-/// added/refreshed entry, plus (M2-04, wiki/260 §2.3/§3.2) the resolved
-/// item's current `def_hash` — stamped onto `TaskLink::baseline_hash` only
-/// when this call actually *creates* a new `task_links` entry, never when it
-/// re-touches an existing one (§2.5: "role 変更では保持"). `to_remove_labels`
-/// matches purely by label so a stable_id whose owning `SubItem` no longer
-/// resolves (deleted item) can still be unlinked — see
-/// [`apply_requirement_links`]'s `unresolved_remove` handling.
+/// requirement `task_links` entry — `target` (the owning document id) is only
+/// a hint, refreshed opportunistically on add but never part of the match.
+#[derive(Default)]
+struct TaskLinkChanges<'a> {
+    /// `(doc_id, stable_id, role, def_hash)`, the role already resolved by
+    /// the caller (explicit `requirement_roles` override or inferred from the
+    /// SubItem's effective-layer side). `def_hash` (M2-04, wiki/260
+    /// §2.3/§3.2) is stamped onto `TaskLink::baseline_hash` only when a new
+    /// entry is created, never when an existing one is re-touched (§2.5:
+    /// "role 変更では保持").
+    add: Vec<(&'a str, &'a str, &'a str, Option<&'a str>)>,
+    /// Matched purely by label, so a stable_id whose owning `SubItem` no
+    /// longer resolves (deleted item) can still be unlinked — see
+    /// [`apply_requirement_links`]'s `unresolved_remove` handling.
+    remove_labels: Vec<&'a str>,
+    /// `(stable_id, role)` for links whose membership is unchanged.
+    role_changes: &'a [(String, String)],
+}
+
+impl TaskLinkChanges<'_> {
+    fn is_empty(&self) -> bool {
+        self.add.is_empty() && self.remove_labels.is_empty() && self.role_changes.is_empty()
+    }
+
+    fn apply(&self, task_links: &mut Vec<TaskLink>) {
+        for (stable_id, role) in self.role_changes {
+            for link in task_links.iter_mut() {
+                if link.link_type == "requirement"
+                    && link.label.as_deref() == Some(stable_id.as_str())
+                {
+                    link.role = Some(role.clone());
+                }
+            }
+        }
+        for (doc_id, stable_id, role, def_hash) in &self.add {
+            let same_id = |l: &TaskLink| {
+                l.link_type == "requirement" && l.label.as_deref() == Some(*stable_id)
+            };
+            // The link to this very document, when the task has several copies.
+            let existing = task_links
+                .iter()
+                .position(|l| same_id(l) && l.target == *doc_id)
+                .or_else(|| task_links.iter().position(same_id));
+            match existing.map(|i| &mut task_links[i]) {
+                Some(existing) => {
+                    existing.target = (*doc_id).to_string();
+                    existing.role = Some((*role).to_string());
+                }
+                None => task_links.push(TaskLink {
+                    target: (*doc_id).to_string(),
+                    link_type: "requirement".to_string(),
+                    label: Some((*stable_id).to_string()),
+                    role: Some((*role).to_string()),
+                    baseline_hash: def_hash.map(str::to_string),
+                }),
+            }
+        }
+        if !self.remove_labels.is_empty() {
+            task_links.retain(|l| {
+                !(l.link_type == "requirement"
+                    && l.label
+                        .as_deref()
+                        .is_some_and(|lbl| self.remove_labels.contains(&lbl)))
+            });
+        }
+    }
+}
+
+/// One read-modify-write of `task_id`'s own task file that applies all of
+/// `changes` (t370.3 / wiki/240 §4 P-M3: once per call, not once per
+/// stable_id). Returns `false` (with nothing applied) when `task_id` doesn't
+/// resolve to a task directory; empty `changes` are a no-op success (the task
+/// is not even looked up).
 fn apply_requirement_reverse_links(
     handoff: &Path,
     task_id: &str,
-    to_add: &[(&str, &str, &str, Option<&str>)],
-    to_remove_labels: &[&str],
+    changes: &TaskLinkChanges,
 ) -> Result<bool> {
-    if to_add.is_empty() && to_remove_labels.is_empty() {
+    if changes.is_empty() {
         return Ok(true);
     }
     let tasks_dir = handoff.join("tasks");
@@ -4677,39 +5113,7 @@ fn apply_requirement_reverse_links(
         return Ok(false);
     };
     read_modify_write_task(&task_dir, |data, status| {
-        for (doc_id, stable_id, role, def_hash) in to_add {
-            match data
-                .task_links
-                .iter_mut()
-                .find(|l| l.link_type == "requirement" && l.label.as_deref() == Some(*stable_id))
-            {
-                Some(existing) => {
-                    existing.target = (*doc_id).to_string();
-                    existing.role = Some((*role).to_string());
-                    // M2 (wiki/260 §2.5: "role 変更では保持"): a link this
-                    // call re-touches (already present on the task side)
-                    // never has its `baseline_hash` overwritten here — only
-                    // a brand-new link (the `None` arm below) ever sets it.
-                }
-                None => {
-                    data.task_links.push(TaskLink {
-                        target: (*doc_id).to_string(),
-                        link_type: "requirement".to_string(),
-                        label: Some((*stable_id).to_string()),
-                        role: Some((*role).to_string()),
-                        baseline_hash: def_hash.map(str::to_string),
-                    });
-                }
-            }
-        }
-        if !to_remove_labels.is_empty() {
-            data.task_links.retain(|l| {
-                !(l.link_type == "requirement"
-                    && l.label
-                        .as_deref()
-                        .is_some_and(|lbl| to_remove_labels.contains(&lbl)))
-            });
-        }
+        changes.apply(&mut data.task_links);
         data.updated_at = Some(chrono::Utc::now().to_rfc3339());
         Ok(status.to_string())
     })?;
@@ -4720,33 +5124,19 @@ fn apply_requirement_reverse_links(
 /// `requirement_ids` membership is unchanged (t360.7, wiki/220 §2.5): updates
 /// only the `role` field of the matching `task_links` entry — no `DocSet`
 /// load, no `SubItem.task_ids` mutation, since `role` lives only on the task
-/// side. A no-op (no task read-modify-write at all) when `role_changes` is
-/// empty or `task_id` doesn't resolve to a task directory.
+/// side. A no-op when `role_changes` is empty or `task_id` doesn't resolve to
+/// a task directory.
 pub(crate) fn apply_requirement_role_changes(
     handoff: &Path,
     task_id: &str,
     role_changes: &[(String, String)],
 ) -> Result<()> {
-    if role_changes.is_empty() {
-        return Ok(());
-    }
-    let tasks_dir = handoff.join("tasks");
-    let Some(task_dir) = find_task_dir_by_id(&tasks_dir, task_id)? else {
-        return Ok(());
+    let changes = TaskLinkChanges {
+        role_changes,
+        ..Default::default()
     };
-    read_modify_write_task(&task_dir, |data, status| {
-        for (stable_id, role) in role_changes {
-            for link in data.task_links.iter_mut() {
-                if link.link_type == "requirement"
-                    && link.label.as_deref() == Some(stable_id.as_str())
-                {
-                    link.role = Some(role.clone());
-                }
-            }
-        }
-        data.updated_at = Some(chrono::Utc::now().to_rfc3339());
-        Ok(status.to_string())
-    })
+    apply_requirement_reverse_links(handoff, task_id, &changes)?;
+    Ok(())
 }
 
 /// Resolves each of `stable_ids`' current SubItem `category` from `docs` —
@@ -4979,17 +5369,14 @@ fn unresolved_prefix_hint_from_config(handoff: &Path, unresolved: &[String]) -> 
     unresolved_prefix_hint(unresolved, &registry, &trace_config.id_prefixes)
 }
 
-/// The `DocSet`-mutation core of a `requirement_ids` add/remove diff —
-/// extracted from [`apply_requirement_links`] (t370.10) so the combined
-/// diff+propagate path ([`apply_requirement_diff_and_propagate`]) can run it
-/// against the *same* `DocSet` snapshot a subsequent
-/// [`propagate_dev_stage_within_doc_set`] call also mutates, instead of each
-/// paying for its own `DocSet::load`/`flush`. Resolves `to_add`/`to_remove`
-/// stable_ids against `doc_set`, mutates each resolved `SubItem.task_ids`
-/// (marking the owning document dirty), and returns the resolution outcome
-/// — it does **not** touch the task's own `task_links` (that is
-/// [`apply_reverse_links_for_outcome`]'s job) or write the summary (the
-/// caller decides that once, after whatever else it also did to `doc_set`).
+/// The `DocSet`-mutation core of a `requirement_ids` add/remove diff, run by
+/// [`apply_requirement_diff_and_propagate`] against the same `DocSet`
+/// snapshot the following dev_stage recompute mutates (t370.10). Resolves
+/// `to_add`/`to_remove` stable_ids against `doc_set`, mutates each resolved
+/// `SubItem.task_ids` (marking the owning document dirty), and returns the
+/// resolution outcome — it does **not** touch the task's own `task_links`
+/// (see [`link_changes_for_outcome`]) or write the summary (the caller
+/// decides that once, after whatever else it also did to `doc_set`).
 ///
 /// `own_doc_id` (t360.20.34, M2-S10 reviewer proposal 2): `Some` narrows
 /// `to_add`/`to_remove` stable_id resolution to that one document via
@@ -5046,11 +5433,7 @@ fn mutate_requirement_link_diff(
         ));
     }
     if !ambiguous_add.is_empty() {
-        warnings.push(format!(
-            "Requirement stable_id(s) are ambiguous (found in more than one document) and were \
-             not linked: {}",
-            ambiguous_add.join(", ")
-        ));
+        warnings.push(ambiguous_not_linked(&ambiguous_add.join(", ")));
     }
     let (resolved_remove, unresolved_remove, ambiguous_remove) =
         resolve_stable_ids_scoped(doc_set.docs(), own_doc_id, to_remove);
@@ -5175,21 +5558,14 @@ fn compute_add_roles(
         .collect()
 }
 
-/// Mirrors a resolved [`LinkMutationOutcome`] onto `task_id`'s own
-/// `task_links` in a single `read_modify_write_task` call (t360.7's
-/// `apply_requirement_reverse_links`) and returns the accumulated warnings.
-/// Deliberately does **not** write `_requirements_summary.json` — callers
-/// decide that themselves once, after whatever else they also did to the
-/// `DocSet` this outcome came from (t370.10: the combined diff+propagate
-/// path must write it at most once per call, not once per sub-step).
-fn apply_reverse_links_for_outcome(
-    handoff: &Path,
-    task_id: &str,
-    outcome: &LinkMutationOutcome,
-    to_add_roles: &[String],
-) -> Result<Vec<String>> {
-    let mut warnings = outcome.warnings.clone();
-    let to_add_entries: Vec<(&str, &str, &str, Option<&str>)> = outcome
+/// The task-side counterpart of a resolved [`LinkMutationOutcome`].
+/// `to_add_roles` is [`compute_add_roles`]'s result for the same outcome.
+fn link_changes_for_outcome<'a>(
+    outcome: &'a LinkMutationOutcome,
+    to_add_roles: &'a [String],
+    role_changes: &'a [(String, String)],
+) -> TaskLinkChanges<'a> {
+    let add = outcome
         .resolved_add
         .iter()
         .zip(to_add_roles.iter())
@@ -5207,98 +5583,88 @@ fn apply_reverse_links_for_outcome(
         })
         .collect();
     // t360.7: unresolved removes (item deleted) are unlinked on the task
-    // side too, by label, even though there is no SubItem left to touch —
-    // see `apply_requirement_reverse_links`'s doc comment ("key is label").
-    let to_remove_labels: Vec<&str> = outcome
+    // side too, by label, even though there is no SubItem left to touch.
+    let remove_labels = outcome
         .resolved_remove
         .iter()
         .map(|r| r.stable_id.as_str())
         .chain(outcome.unresolved_remove.iter().map(String::as_str))
         .collect();
-    if !apply_requirement_reverse_links(handoff, task_id, &to_add_entries, &to_remove_labels)? {
-        // `task_id` is the caller's own task (already resolved by
-        // update_task before calling this function), so this should never
-        // happen — surfaced as a warning rather than silently dropped in
-        // case of a race with a concurrent task deletion.
-        warnings.push(format!(
-            "Could not resolve task id {task_id} while updating reverse requirement links"
-        ));
+    TaskLinkChanges {
+        add,
+        remove_labels,
+        role_changes,
     }
-    Ok(warnings)
 }
 
-/// `handoff_update_task(task.requirement_ids=[...], task.requirement_roles={...})`.
-/// `roles` maps a stable_id in `to_add` to an explicit `"implements"` |
-/// `"executes"` override (t360.7, wiki/220 §2.5); a stable_id in `to_add`
-/// with no entry here has its role inferred from its SubItem's effective
-/// layer side once resolved (`add_categories`, right -> `"executes"`,
-/// otherwise -> `"implements"`). Stable_ids in `to_remove` are ignored by
-/// `roles` — a removed link carries no role.
-///
-/// Used when this call does **not** also change the task's `status` in the
-/// same request — see [`apply_requirement_diff_and_propagate`] for the
-/// combined path used when it does (t370.10).
-///
-/// Whole-corpus stable_id resolution (`own_doc_id: None` in
-/// [`apply_requirement_links_scoped`]). `handoff_doc_verify(action="link_task")`
-/// (removed at the M3 release, wiki/270-vmodel-m3-design.md §4.8) used to
-/// have its own doc-scoped sibling entry point here
-/// (`apply_requirement_links_for_doc`); every remaining caller goes through
-/// this whole-corpus path.
+/// What one call changes about a task's requirement links.
+pub(crate) struct LinkDiff<'a> {
+    /// The links to add and remove.
+    pub(crate) plan: LinkPlan,
+    /// Explicit role per added stable_id.
+    pub(crate) roles: &'a HashMap<String, String>,
+    /// New roles for links the task keeps, besides the plan's own.
+    pub(crate) role_changes: &'a [(String, String)],
+    /// Other requirements the caller's change affects.
+    pub(crate) also_recompute: &'a [String],
+}
+
+/// [`change_requirement_links`], for its warnings.
+#[cfg(test)]
 pub(crate) fn apply_requirement_links(
     handoff: &Path,
     task_id: &str,
     to_add: &[String],
     to_remove: &[String],
     roles: &HashMap<String, String>,
+    scan: &mut Option<TaskScan>,
 ) -> Result<Vec<String>> {
-    apply_requirement_links_scoped(handoff, task_id, None, to_add, to_remove, roles)
+    Ok(change_requirement_links(handoff, task_id, to_add, to_remove, roles, scan)?.warnings)
 }
 
-/// Shared core behind [`apply_requirement_links`] (`own_doc_id: None`,
-/// the only caller since `handoff_doc_verify(action="link_task")`'s
-/// doc-scoped sibling was removed at the M3 release) — see
-/// [`mutate_requirement_link_diff`]'s own doc comment for what `own_doc_id`
-/// changes about resolution.
-fn apply_requirement_links_scoped(
+/// What [`change_requirement_links`] would do, decided and not written.
+pub(crate) fn preview_link_change(
     handoff: &Path,
     task_id: &str,
-    own_doc_id: Option<&str>,
     to_add: &[String],
     to_remove: &[String],
     roles: &HashMap<String, String>,
-) -> Result<Vec<String>> {
-    if to_add.is_empty() && to_remove.is_empty() {
-        return Ok(Vec::new());
-    }
+    scan: &mut Option<TaskScan>,
+) -> Result<LinkPlan> {
+    let links = read_linked_task(&handoff.join("tasks"), task_id)?
+        .map(|task| task.task_links)
+        .unwrap_or_default();
+    plan_link_change(handoff, &links, to_add, to_remove, roles, scan)
+}
 
-    // P-M7 (wiki/240 §4, NFR-007): retries the whole
-    // load-resolve-mutate-flush cycle against a freshly reloaded `DocSet` if
-    // `flush()` detects another process wrote one of these documents in
-    // between (wiki/240 §3 C9 "link/unlink/propagate の文書 RMW には楽観ロッ
-    // クがない").
-    let (doc_set, outcome) =
-        crate::storage::docs::load_mutate_flush_with_retry(handoff, |doc_set| {
-            mutate_requirement_link_diff(handoff, doc_set, own_doc_id, task_id, to_add, to_remove)
-        })?;
-
-    let to_add_roles = compute_add_roles(&outcome.resolved_add, &outcome.add_categories, roles);
-    let has_add_or_remove = !outcome.resolved_add.is_empty() || !outcome.resolved_remove.is_empty();
-    let warnings = apply_reverse_links_for_outcome(handoff, task_id, &outcome, &to_add_roles)?;
-
-    if has_add_or_remove {
-        write_requirements_summary(handoff, doc_set.docs())?;
-    }
-
-    Ok(warnings)
+/// `handoff_trace_update`'s `link`/`unlink` ops on one task, already on disk:
+/// [`plan_link_change`], then [`apply_requirement_diff_and_propagate`] with
+/// nothing extra to recompute.
+pub(crate) fn change_requirement_links(
+    handoff: &Path,
+    task_id: &str,
+    to_add: &[String],
+    to_remove: &[String],
+    roles: &HashMap<String, String>,
+    scan: &mut Option<TaskScan>,
+) -> Result<AppliedLinkDiff> {
+    // The plan must still hold when it is written.
+    let _lock = lock_documents(handoff)?;
+    let plan = preview_link_change(handoff, task_id, to_add, to_remove, roles, scan)?;
+    let diff = LinkDiff {
+        plan,
+        roles,
+        role_changes: &[],
+        also_recompute: &[],
+    };
+    apply_requirement_diff_and_propagate(handoff, task_id, diff, scan)
 }
 
 /// M2-13 rework (review round 2 MAJOR, wiki/260 §3.4): read-only preview of
 /// the `TaskLink`s a `to_add` list would become once actually linked via
-/// [`apply_requirement_links`] — used by `update_task`'s `block`-mode
-/// done-guard pre-check (and `handle_create`/`handle_upsert_create`'s own
-/// pre-check) to gate on the task's *post*-diff requirement links before any
-/// write happens, the same set `warn` mode already gates on after the write.
+/// [`apply_requirement_links`] — [`plan_link_change`] keeps them in
+/// [`LinkPlan::added`] so that the guards which run before the write judge the
+/// links it is going to make.
 ///
 /// Resolves `to_add` against `docs` via [`resolve_stable_ids_in`] (no
 /// `DocSet` mutation, no resync — same read-only posture as every other E6
@@ -5313,7 +5679,7 @@ fn apply_requirement_links_scoped(
 /// time, so a brand-new link is correctly "not yet suspect" in the preview
 /// too (see `crate::trace::suspect`'s `task_suspects_and_unbaselined`: a
 /// baseline equal to the current hash never produces a suspect).
-pub(crate) fn preview_added_requirement_links(
+fn preview_added_requirement_links(
     docs: &[DocMetadata],
     to_add: &[String],
     roles: &HashMap<String, String>,
@@ -5364,7 +5730,14 @@ pub(crate) fn link_requirements_to_task(
     task_id: &str,
     stable_ids: &[String],
 ) -> Result<Vec<String>> {
-    apply_requirement_links(handoff, task_id, stable_ids, &[], &HashMap::new())
+    apply_requirement_links(
+        handoff,
+        task_id,
+        stable_ids,
+        &[],
+        &HashMap::new(),
+        &mut None,
+    )
 }
 
 /// One-sided wrapper over [`apply_requirement_links`] — the inverse of
@@ -5383,350 +5756,669 @@ pub(crate) fn unlink_requirements_from_task(
     task_id: &str,
     removed_stable_ids: &[String],
 ) -> Result<Vec<String>> {
-    apply_requirement_links(handoff, task_id, &[], removed_stable_ids, &HashMap::new())
+    apply_requirement_links(
+        handoff,
+        task_id,
+        &[],
+        removed_stable_ids,
+        &HashMap::new(),
+        &mut None,
+    )
 }
 
-/// Maps a task status to an implied `dev_stage` ordinal for the
-/// min-of-linked-tasks computation. Higher = further along.
-/// `skipped` returns `None` — excluded from the computation.
-fn implied_dev_stage_ord(task_status: &str) -> Option<u8> {
-    match task_status {
-        "todo" | "blocked" => Some(0),
-        "in_progress" => Some(1),
-        "review" | "done" => Some(2),
-        _ => None,
-    }
+/// Outcome of one dev_stage recompute pass.
+#[derive(Default)]
+pub(crate) struct DevStagePropagation {
+    /// The `DocSet` the pass loaded (or was handed) and flushed; `None` when
+    /// there was nothing to recompute and none was handed in. The done guard
+    /// reuses it instead of loading a second one.
+    pub(crate) doc_set: Option<DocSet>,
+    /// Every value the pass changed.
+    pub(crate) changes: Vec<DevStageDrift>,
+    /// One line per requirement that could not be derived.
+    pub(crate) warnings: Vec<String>,
+    /// The task scan the pass derived from; `None` when there was nothing to
+    /// recompute.
+    pub(crate) scan: Option<TaskScan>,
 }
 
-fn dev_stage_from_ord(ord: u8) -> &'static str {
-    match ord {
-        0 => "not_started",
-        1 => "in_progress",
-        _ => "implemented",
-    }
+/// The warning of a recompute that failed after the task write had committed
+/// (lock timeout, unwritable document).
+pub(crate) fn propagation_failed_warning(error: &anyhow::Error) -> String {
+    format!(
+        "Warning: dev_stage propagation failed: {error:#} (the task change is saved; \
+         handoff_doc_repair_task_ids recomputes dev_stage)"
+    )
 }
 
-/// Propagates task-status changes to the `dev_stage` of linked requirement
-/// SubItems using a min-of-linked-tasks strategy: the SubItem's `dev_stage`
-/// is set to the minimum implied `dev_stage` across all non-skipped linked
-/// tasks. If a SubItem's current `dev_stage` is `"tested"` or `"verified"`,
-/// it is protected (those stages are manual-only).
-///
-/// Called from `update_task` after a status transition.
-///
-/// P-M3/P-M5 (wiki/240 §4): loads a single [`DocSet`] instead of resolving
-/// stable_ids via a fresh `read_all_docs` and then re-reading each touched
-/// document again, writes back only documents whose `dev_stage` actually
-/// changed, recomputes the summary from that same in-memory `DocSet`, and
-/// memoizes each co-linked task's status the first time it's looked up
-/// rather than re-reading the same task file once per `SubItem` that happens
-/// to share it.
-///
-/// Returns the `DocSet` this call actually loaded and flushed, or `None`
-/// when it never loaded one at all (no `"implements"`-role requirement link
-/// to propagate — the PR-2 "リンクなし" fast path). M2-13's `update_task`
-/// done-guard `warn` mode reuses this return value to compute blockers
-/// without a second `DocSet::load` (wiki/260 §3.4: "`warn` は、状態変更後に
-/// `propagate_dev_stage_for_task` がすでに読み込む DocSet を使う") — see
-/// [`propagate_dev_stage_for_task_from`] for the `block`-mode counterpart,
-/// which instead *supplies* an already-loaded `DocSet` to reuse.
+/// The requirement links whose `dev_stage` a status change of the task holding
+/// `task_links` can move: every requirement link but the `"executes"` ones (a
+/// verification task finishing must never move the requirement it *tests*).
+pub(crate) fn status_dependent_requirement_links(task_links: &[TaskLink]) -> Vec<TaskLink> {
+    task_links
+        .iter()
+        .filter(|l| l.link_type == "requirement")
+        .filter(|l| l.role.as_deref() != Some("executes"))
+        .cloned()
+        .collect()
+}
+
+/// Recomputes `dev_stage` (FR-V0512-003, [`crate::trace::dev_stage`]) after
+/// the status of the task holding `task_links` changed. Call it once the task
+/// write has committed.
 pub(crate) fn propagate_dev_stage_for_task(
     handoff: &Path,
     task_links: &[TaskLink],
-) -> Result<Option<DocSet>> {
-    // t360.7 (wiki/220 §2.5): restricted to `role == "implements"` links —
-    // `None` (pre-M1 links, and any link a caller never re-inferred a role
-    // for) is treated as `"implements"` for backward compatibility; only an
-    // explicit `"executes"` role is excluded. A verification/test-execution
-    // task completing must never move the requirement it *tests*.
-    let requirement_stable_ids: Vec<String> = task_links
-        .iter()
-        .filter(|l| l.link_type == "requirement")
-        .filter(|l| l.role.as_deref() != Some("executes"))
-        .filter_map(|l| l.label.clone())
-        .collect();
-    if requirement_stable_ids.is_empty() {
-        return Ok(None);
-    }
-
-    let tasks_dir = handoff.join("tasks");
-
-    // P-M7 (wiki/240 §4, NFR-007): retries the whole load-resolve-mutate-
-    // flush cycle against a freshly reloaded `DocSet` if `flush()` detects a
-    // concurrent external write (wiki/240 §3 C9).
-    let (doc_set, any_changed) =
-        crate::storage::docs::load_mutate_flush_with_retry(handoff, |doc_set| {
-            propagate_dev_stage_within_doc_set(doc_set, &tasks_dir, &requirement_stable_ids)
-        })?;
-
-    if any_changed {
-        write_requirements_summary(handoff, doc_set.docs())?;
-    }
-
-    Ok(Some(doc_set))
+) -> Result<DevStagePropagation> {
+    recompute_requirement_dev_stages(
+        handoff,
+        None,
+        &status_dependent_requirement_links(task_links),
+    )
 }
 
-/// M2-13 (wiki/260 §3.4): the `block`-mode counterpart to
-/// [`propagate_dev_stage_for_task`] — identical propagation logic, except
-/// the *first* attempt reuses `initial` (a `DocSet` the caller already
-/// loaded, e.g. `update_task`'s done-guard `block` check, which must load
-/// one *before* the status write to decide whether to reject the call at
-/// all) instead of a fresh `DocSet::load` (wiki/260 §3.4: "`block` は...
-/// タスクの RMW の前に DocSet を1回読み込み、それを propagate にも渡す" — one
-/// load total, not two). Falls back to the normal fresh-reload retry loop
-/// ([`crate::storage::docs::load_mutate_flush_with_retry`]) if `initial`'s
-/// flush hits a [`crate::storage::docs::DocSetConflict`] (another process
-/// wrote to the project between the done-guard's load and this flush) — the
-/// shared `DocSet` is purely a performance optimization, never a
-/// correctness dependency; `initial` is otherwise simply dropped unused on
-/// that (rare) path, as a fresh `DocSet` replaces it entirely.
-///
-/// Returns `None` (dropping `initial` unused) when `task_links` has no
-/// `"implements"`-role requirement link — same fast path as
-/// `propagate_dev_stage_for_task`.
-pub(crate) fn propagate_dev_stage_for_task_from(
+/// Recomputes the `dev_stage` of the requirements `links` name from the
+/// committed task files in a single `DocSet` load/flush, writing the summary
+/// only when a value changed, all under the document lock. `preloaded` (a
+/// `DocSet` the caller already holds, e.g. the done guard's) is used when its
+/// files are unchanged on disk; a document written while the pass ran makes it
+/// start over, also when there was nothing to write. Nothing is loaded when
+/// `links` is empty.
+pub(crate) fn recompute_requirement_dev_stages(
     handoff: &Path,
-    initial: DocSet,
-    task_links: &[TaskLink],
-) -> Result<Option<DocSet>> {
-    let requirement_stable_ids: Vec<String> = task_links
-        .iter()
-        .filter(|l| l.link_type == "requirement")
-        .filter(|l| l.role.as_deref() != Some("executes"))
-        .filter_map(|l| l.label.clone())
-        .collect();
-    if requirement_stable_ids.is_empty() {
-        return Ok(None);
+    preloaded: Option<DocSet>,
+    links: &[TaskLink],
+) -> Result<DevStagePropagation> {
+    if links.is_empty() {
+        return Ok(DevStagePropagation {
+            doc_set: preloaded,
+            ..Default::default()
+        });
     }
 
+    let _lock = lock_documents(handoff)?;
     let tasks_dir = handoff.join("tasks");
-    let mut doc_set = initial;
-    let any_changed =
-        propagate_dev_stage_within_doc_set(&mut doc_set, &tasks_dir, &requirement_stable_ids)?;
-
-    match doc_set.flush() {
-        Ok(()) => {
-            if any_changed {
-                write_requirements_summary(handoff, doc_set.docs())?;
+    let stable_ids: Vec<String> = links.iter().filter_map(|l| l.label.clone()).collect();
+    let mut preloaded = preloaded;
+    // Task files only change hands through the document lock's holder
+    // afterwards, so one scan serves every attempt.
+    let mut scan = None;
+    let mut attempt = 0u32;
+    loop {
+        let mut doc_set = match preloaded.take() {
+            // A stale one is caught by the check below, like any other.
+            Some(doc_set) => doc_set,
+            None => DocSet::load(handoff)?,
+        };
+        let mut warnings = Vec::new();
+        let changes = recompute_dev_stages_in_doc_set(
+            &mut doc_set,
+            scanned_once(&mut scan, &tasks_dir)?,
+            &stable_ids,
+            links,
+            Copies::OnlyLinked,
+            &mut warnings,
+        );
+        // A writer that does not take the lock (an editor, a hand edit): the
+        // derived values may be stale even if none of them differed.
+        let may_retry = attempt < DOC_SET_MAX_RETRIES;
+        attempt += 1;
+        if !doc_set.is_current()? {
+            if may_retry {
+                continue;
             }
-            Ok(Some(doc_set))
+            anyhow::bail!(
+                "documents kept changing on disk while dev_stage was being recomputed; \
+                 handoff_doc_repair_task_ids brings it up to date"
+            );
         }
-        Err(e)
-            if e.downcast_ref::<crate::storage::docs::DocSetConflict>()
-                .is_some() =>
-        {
-            let (doc_set, any_changed) =
-                crate::storage::docs::load_mutate_flush_with_retry(handoff, |doc_set| {
-                    propagate_dev_stage_within_doc_set(doc_set, &tasks_dir, &requirement_stable_ids)
-                })?;
-            if any_changed {
-                write_requirements_summary(handoff, doc_set.docs())?;
+        match doc_set.flush() {
+            Ok(()) => {
+                if !changes.is_empty() {
+                    write_requirements_summary(handoff, doc_set.docs())?;
+                }
+                return Ok(DevStagePropagation {
+                    doc_set: Some(doc_set),
+                    changes,
+                    warnings,
+                    scan,
+                });
             }
-            Ok(Some(doc_set))
+            Err(e) if may_retry && e.downcast_ref::<DocSetConflict>().is_some() => {}
+            Err(e) => return Err(e),
         }
-        Err(e) => Err(e),
     }
 }
 
-/// The `DocSet`-mutation core of dev_stage propagation — extracted from
-/// [`propagate_dev_stage_for_task`] (t370.10) so
-/// [`apply_requirement_diff_and_propagate`] can run it against the *same*
-/// `DocSet` snapshot a preceding [`mutate_requirement_link_diff`] call also
-/// mutated in the same request, instead of each paying for its own
-/// `DocSet::load`/`flush`/summary write. `requirement_stable_ids` must
-/// already be filtered by the caller to the `role != "executes"` set
-/// (§2.5) — this function applies no role filtering of its own beyond the
-/// belt-and-suspenders `category == "check"` skip below. Returns whether
-/// anything actually changed (the caller's summary-write gate).
-fn propagate_dev_stage_within_doc_set(
+/// Which copies of a stable_id defined in several documents a recompute covers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Copies {
+    All,
+    /// Only those in a document that one of the given links targets.
+    OnlyLinked,
+}
+
+/// The `DocSet`-mutation core of a dev_stage recompute, shared by
+/// [`recompute_requirement_dev_stages`] and
+/// [`apply_requirement_diff_and_propagate`]. Membership and the derived value
+/// come from the task side through [`sub_item_dev_stage_drift`], exactly as
+/// lint and repair compute them. When some task cannot be read,
+/// `SubItem.task_ids` tells which requirements may depend on it
+/// ([`TaskScan::hidden_reason`]): those keep their value (a partial task set
+/// could derive the wrong one) and are reported in `warnings`, which also
+/// names what could not be read. Returns what changed.
+fn recompute_dev_stages_in_doc_set(
     doc_set: &mut DocSet,
-    tasks_dir: &Path,
-    requirement_stable_ids: &[String],
-) -> Result<bool> {
-    if requirement_stable_ids.is_empty() {
-        return Ok(false);
-    }
+    scan: &TaskScan,
+    stable_ids: &[String],
+    links: &[TaskLink],
+    copies: Copies,
+    warnings: &mut Vec<String>,
+) -> Vec<DevStageDrift> {
+    let wanted: HashSet<&str> = stable_ids.iter().map(String::as_str).collect();
+    let owners = RequirementOwners::from_docs(doc_set.docs());
 
-    let (resolved, _unresolved, _ambiguous) =
-        resolve_stable_ids_in(doc_set.docs(), requirement_stable_ids);
-    if resolved.is_empty() {
-        return Ok(false);
-    }
-
-    // P-M5: build the task_id -> status map lazily, once per distinct
-    // task_id per attempt, instead of re-reading the same task file
-    // for every SubItem that happens to share it (wiki/240 §4).
-    let mut status_cache: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
-
-    let mut by_doc: std::collections::BTreeMap<String, Vec<&ResolvedSubItem>> =
-        std::collections::BTreeMap::new();
-    for r in &resolved {
-        by_doc.entry(r.doc_id.clone()).or_default().push(r);
-    }
-
-    let mut any_changed = false;
-
-    for (doc_id, items) in by_doc {
-        let Some(doc) = doc_set.get_mut(&doc_id) else {
+    let mut unmatched: BTreeMap<&str, String> = BTreeMap::new();
+    for link in links {
+        let Some(stable_id) = link.label.as_deref() else {
             continue;
         };
+        if !wanted.contains(stable_id) || !owners.is_orphan_target(stable_id, &link.target) {
+            continue;
+        }
+        let docs: Vec<&str> = owners
+            .duplicates(stable_id)
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        unmatched.insert(
+            stable_id,
+            format!(
+                "dev_stage of {stable_id} was not recomputed: it is defined in several \
+                 documents ({}) and the task's link targets {:?}, none of them",
+                docs.join(", "),
+                link.target
+            ),
+        );
+    }
+    warnings.extend(unmatched.into_values());
+    warnings.extend(scan.unreadable_warnings());
+
+    let mut changes = Vec::new();
+    let read = ReadDocs::of(doc_set);
+    let doc_ids: Vec<String> = doc_set.docs().iter().map(|d| d.id.clone()).collect();
+
+    for doc_id in &doc_ids {
+        let Some(doc) = doc_set.get_mut(doc_id) else {
+            continue;
+        };
+        let slug = doc.slug.clone();
         let Some(v) = doc.verification.as_mut() else {
             continue;
         };
 
         let mut doc_changed = false;
-        for r in &items {
-            // FR-806 (§4.1): resolve by stable_id (freeform-aware)
-            // rather than assuming `Some(fragment_seq)` — missing
-            // item/sub_item is treated the same defensive way as
-            // before (skip, don't fail the whole propagate call).
-            let sub = match resolved_sub_item_mut(v, r, &doc_id) {
-                Ok(s) => s,
-                Err(_) => continue,
+        for sub in v.items.iter_mut().flat_map(|i| i.sub_items.iter_mut()) {
+            let Some(stable_id) = sub.stable_id.as_deref().filter(|id| wanted.contains(id)) else {
+                continue;
             };
-
-            // §2.5: belt-and-suspenders alongside the caller's `role` filter
-            // — a right-side (`category == "check"`) verification item
-            // never gets its dev_stage propagated even if some link into it
-            // was (incorrectly) tagged `role: "implements"`.
-            if sub.category == "check" {
+            let scope = owners.scope(stable_id, doc_id);
+            if copies == Copies::OnlyLinked
+                && !links.iter().any(|l| link_counts(l, stable_id, scope))
+            {
                 continue;
             }
-
-            let current = sub.dev_stage.as_deref().unwrap_or("not_started");
-            if current == "tested" || current == "verified" {
+            if let Some(reason) = read.unjudged_reason(scan, scope, stable_id, &slug) {
+                warnings.push(format!(
+                    "dev_stage of {stable_id} was not recomputed: {reason}"
+                ));
                 continue;
             }
-
-            let mut min_ord: Option<u8> = None;
-            for tid in &sub.task_ids {
-                let status = match status_cache.get(tid) {
-                    Some(s) => s.clone(),
-                    None => match task_status_from_dir(tasks_dir, tid) {
-                        Ok(s) => {
-                            status_cache.insert(tid.clone(), s.clone());
-                            s
-                        }
-                        Err(_) => continue,
-                    },
-                };
-                if let Some(ord) = implied_dev_stage_ord(&status) {
-                    min_ord = Some(match min_ord {
-                        Some(m) => m.min(ord),
-                        None => ord,
-                    });
-                }
+            if let Some(reason) = hidden_from_derivation(scan, sub) {
+                warnings.push(format!(
+                    "dev_stage of {stable_id} was not recomputed: {reason}"
+                ));
+                continue;
             }
-
-            if let Some(ord) = min_ord {
-                let new_stage = dev_stage_from_ord(ord);
-                if current != new_stage {
-                    sub.dev_stage = Some(new_stage.to_string());
-                    doc_changed = true;
-                }
+            if let Some(drift) = sub_item_dev_stage_drift(doc_id, &slug, sub, &scan.tasks, &owners)
+            {
+                sub.dev_stage = Some(drift.to.clone());
+                changes.push(drift);
+                doc_changed = true;
             }
         }
 
         if doc_changed {
             v.updated_at = chrono::Utc::now().to_rfc3339();
             v.status = recompute_verification_status(&v.items);
-            doc_set.mark_dirty(&doc_id);
-            any_changed = true;
+            doc_set.mark_dirty(doc_id);
         }
     }
 
-    Ok(any_changed)
+    changes
 }
 
-/// `handoff_update_task` when a single call changes **both** `status` and
-/// `requirement_ids` (t370.10, wiki/240 §6 PR-8 revision "1 request, 1 file,
-/// at most once"). Before this function existed, such a call ran
-/// [`apply_requirement_links`] (its own `DocSet::load`/`flush` and its own
-/// `_requirements_summary.json` write) followed by
-/// [`propagate_dev_stage_for_task`] (a second, independent `DocSet::load`/
-/// `flush` and a second summary write) as two fully separate passes —
-/// measured `writes=2` in M-S7. `update_task.rs` now calls this instead
-/// whenever both change in the same request: one `DocSet::load`, the
-/// link-diff mutation ([`mutate_requirement_link_diff`]) and the dev_stage
-/// propagation ([`propagate_dev_stage_within_doc_set`]) applied to that
-/// *same* in-memory snapshot in sequence (mutate first, so a stable_id
-/// added by this same call already carries `task_id` in its `task_ids` by
-/// the time propagation reads it), one `flush`, and — only if either step
-/// actually changed something — exactly one summary write.
+/// Status and typed links of one task; `Ok(None)` when it does not exist.
+fn read_linked_task(tasks_dir: &Path, task_id: &str) -> Result<Option<LinkedTask>> {
+    let Some(task_dir) = find_task_dir_by_id(tasks_dir, task_id)? else {
+        return Ok(None);
+    };
+    Ok(crate::storage::tasks::task_status_and_links(&task_dir)?
+        .map(|(status, task_links)| LinkedTask { status, task_links }))
+}
+
+/// The one path that writes a task's requirement links
+/// (`handoff_update_task(requirement_ids=...)` on create and update, and
+/// `handoff_trace_update`'s `link`/`unlink` ops): one `DocSet` load, the
+/// link diff ([`mutate_requirement_link_diff`]) applied to the documents, the
+/// dev_stage recompute on that same snapshot, one `flush`, then one write of
+/// the task's `task_links` and at most one summary write (t370.10, "1
+/// request, 1 file, at most once").
 ///
-/// `retained_requirement_stable_ids` is the caller-computed set of
-/// `"implements"`-role requirement stable_ids this task stays linked to
-/// across the update (present in both the old and new `requirement_ids`,
-/// already reflecting any `requirement_roles` change applied via
-/// `apply_requirement_role_changes` before this call, and already excluding
-/// `role == "executes"` links) — combined here with `to_add`'s own
-/// (explicit-or-inferred) roles to form the complete propagation set,
-/// matching exactly what two separate calls to `apply_requirement_links` +
-/// `propagate_dev_stage_for_task` would have covered between them. Removed
-/// stable_ids are never propagated, in either the old two-call path or
-/// this one — a task that just unlinked from a requirement no longer
-/// affects that requirement's dev_stage.
+/// The documents are written before the task file on purpose: callers compute
+/// their diff from `task_links`, so after a failed document write the same
+/// call yields the same diff again and repairs both sides.
+///
+/// `roles` maps a stable_id in `to_add` to an explicit `"implements"` |
+/// `"executes"` role (t360.7, wiki/220 §2.5); without an entry the role is
+/// inferred from the SubItem's effective-layer side (right -> `"executes"`,
+/// otherwise `"implements"`). A removed link carries no role. `role_changes`
+/// are new roles for links the task keeps.
+///
+/// Every requirement whose link or role this call touches is recomputed
+/// (FR-V0512-001). `also_recompute` names the others the caller's change
+/// affects: when the call also changes the task's status, the links it keeps.
+///
+/// Whole-corpus stable_id resolution (`own_doc_id: None` in
+/// [`mutate_requirement_link_diff`]).
 pub(crate) fn apply_requirement_diff_and_propagate(
     handoff: &Path,
     task_id: &str,
-    to_add: &[String],
-    to_remove: &[String],
-    roles: &HashMap<String, String>,
-    retained_requirement_stable_ids: &[String],
-) -> Result<Vec<String>> {
+    diff: LinkDiff<'_>,
+    scan: &mut Option<TaskScan>,
+) -> Result<AppliedLinkDiff> {
+    let LinkDiff {
+        plan,
+        roles,
+        role_changes,
+        also_recompute,
+    } = diff;
+    let LinkPlan {
+        to_add,
+        to_remove,
+        role_changes: planned_role_changes,
+        added: _,
+        warnings: plan_warnings,
+        kept,
+        not_added,
+        doc_set: planned_doc_set,
+    } = plan;
+    let role_changes: Vec<(String, String)> = role_changes
+        .iter()
+        .cloned()
+        .chain(planned_role_changes)
+        .collect();
+    let role_changes = role_changes.as_slice();
+    if to_add.is_empty()
+        && to_remove.is_empty()
+        && role_changes.is_empty()
+        && also_recompute.is_empty()
+    {
+        return Ok(AppliedLinkDiff {
+            warnings: plan_warnings.iter().map(|w| w.for_task(task_id)).collect(),
+            kept,
+            not_added,
+        });
+    }
+    // Held across the task write below too: between the document flush and that
+    // write, another process would derive from a task set without this change.
+    let _lock = lock_documents(handoff)?;
     let tasks_dir = handoff.join("tasks");
 
-    let (doc_set, (outcome, to_add_roles, dev_stage_changed)) =
-        crate::storage::docs::load_mutate_flush_with_retry(handoff, |doc_set| {
+    // P-M7 (wiki/240 §4, NFR-007): retries the whole
+    // load-resolve-mutate-flush cycle against a freshly reloaded `DocSet` if
+    // `flush()` detects another process wrote one of these documents in
+    // between (wiki/240 §3 C9).
+    let (doc_set, (outcome, to_add_roles, mut warnings, dev_stage_changed)) =
+        crate::storage::docs::mutate_flush_with_retry(handoff, planned_doc_set, |doc_set| {
             let outcome =
-                mutate_requirement_link_diff(handoff, doc_set, None, task_id, to_add, to_remove)?;
+                mutate_requirement_link_diff(handoff, doc_set, None, task_id, &to_add, &to_remove)?;
             let to_add_roles =
                 compute_add_roles(&outcome.resolved_add, &outcome.add_categories, roles);
+            let mut warnings = outcome.warnings.clone();
+            let read = ReadDocs::of(doc_set);
+            warnings.extend(plan_warnings.iter().map(|w| w.for_task(task_id)));
 
-            let mut propagate_ids: Vec<String> = retained_requirement_stable_ids.to_vec();
-            propagate_ids.extend(
-                outcome
-                    .resolved_add
-                    .iter()
-                    .zip(to_add_roles.iter())
-                    .filter(|(_, role)| role.as_str() != "executes")
-                    .map(|(r, _)| r.stable_id.clone()),
-            );
+            // The task file is not written yet, so the derivation is given
+            // this task's links as they are going to be.
+            let scan = scanned_once(scan, &tasks_dir)?;
+            let mut links = Vec::new();
+            if let Some(mut task) = read_linked_task(&tasks_dir, task_id)? {
+                warnings.extend(unchecked_link_warnings(
+                    &read,
+                    &task.task_links,
+                    &outcome.resolved_add,
+                ));
+                link_changes_for_outcome(&outcome, &to_add_roles, role_changes)
+                    .apply(&mut task.task_links);
+                links = task.task_links.clone();
+                scan.set_task(task_id, task);
+            }
 
-            let dev_stage_changed =
-                propagate_dev_stage_within_doc_set(doc_set, &tasks_dir, &propagate_ids)?;
+            let affected: Vec<String> = outcome
+                .resolved_add
+                .iter()
+                .chain(outcome.resolved_remove.iter())
+                .map(|r| r.stable_id.clone())
+                .chain(role_changes.iter().map(|(id, _)| id.clone()))
+                .chain(also_recompute.iter().cloned())
+                .collect();
+            // `links` no longer has the removed ones, whose requirements are
+            // affected too.
+            let dev_stage_changed = !recompute_dev_stages_in_doc_set(
+                doc_set,
+                scan,
+                &affected,
+                &links,
+                Copies::All,
+                &mut warnings,
+            )
+            .is_empty();
 
-            Ok((outcome, to_add_roles, dev_stage_changed))
+            Ok((outcome, to_add_roles, warnings, dev_stage_changed))
         })?;
 
-    let has_add_or_remove = !outcome.resolved_add.is_empty() || !outcome.resolved_remove.is_empty();
-    let warnings = apply_reverse_links_for_outcome(handoff, task_id, &outcome, &to_add_roles)?;
+    let changes = link_changes_for_outcome(&outcome, &to_add_roles, role_changes);
+    let written = apply_requirement_reverse_links(handoff, task_id, &changes).map_err(|e| {
+        // One message with the whole cause: the tool response shows only the
+        // outermost error text.
+        anyhow::anyhow!(
+            "the documents were updated, but task {task_id} could not be written: {e:#}. Once \
+             it can be, retry the same call to finish the change \
+             (handoff_doc_repair_task_ids instead brings the documents back in line with the \
+             task files)"
+        )
+    })?;
+    if !written {
+        // `task_id` is the caller's own task (already resolved by
+        // update_task before calling this function), so this should never
+        // happen — surfaced as a warning rather than silently dropped in
+        // case of a race with a concurrent task deletion.
+        warnings.push(format!(
+            "Could not resolve task id {task_id} while updating reverse requirement links"
+        ));
+    }
 
+    let has_add_or_remove = !outcome.resolved_add.is_empty() || !outcome.resolved_remove.is_empty();
     if has_add_or_remove || dev_stage_changed {
         write_requirements_summary(handoff, doc_set.docs())?;
     }
 
-    Ok(warnings)
+    Ok(AppliedLinkDiff {
+        warnings,
+        kept,
+        not_added,
+    })
 }
 
-/// Reads the current status of a task by its id. Returns the status string
-/// (e.g. "done", "in_progress").
-///
-/// t360.20.24 (perf_budget JA regression follow-up): uses
-/// `tasks::task_status_only` rather than `read_task` — this call's only
-/// output is the status string, which is already encoded in the task's
-/// filename (`_task.<status>.json`), so the full `TaskData` file
-/// read+parse `read_task` pays (including the slow `#[serde(flatten)]`
-/// extra catch-all path) is pure waste here. Called once per distinct
-/// co-linked task id per `propagate_dev_stage_for_task` invocation
-/// (memoized by `status_cache` in the caller) — see that function's own
-/// dev-report note for the measured before/after.
-fn task_status_from_dir(tasks_dir: &Path, task_id: &str) -> Result<String> {
-    let task_dir = find_task_dir_by_id(tasks_dir, task_id)?
-        .ok_or_else(|| anyhow::anyhow!("Task not found: {task_id}"))?;
-    crate::storage::tasks::task_status_only(&task_dir)?
-        .ok_or_else(|| anyhow::anyhow!("Task file not found: {task_id}"))
+/// What [`apply_requirement_diff_and_propagate`] did beyond the requested
+/// change.
+#[derive(Default)]
+pub(crate) struct AppliedLinkDiff {
+    pub(crate) warnings: Vec<String>,
+    /// stable_ids of `to_remove` whose link was left in place because it may
+    /// point into a document that could not be read.
+    pub(crate) kept: Vec<String>,
+    /// stable_ids of `to_add` that were not linked, for that reason or because
+    /// several documents define them.
+    pub(crate) not_added: Vec<String>,
+}
+
+/// Why `stable_id` must not be linked to the only copy that was read, if so: a
+/// link says a document that was not read defines it too. A task that already
+/// links that copy had made the choice before, so nothing is refused to it.
+fn link_refusal(
+    read: &ReadDocs,
+    docs: &[DocMetadata],
+    task_links: &[TaskLink],
+    scan: &TaskScan,
+    stable_id: &str,
+) -> Option<&'static str> {
+    let (resolved, _, _) = resolve_stable_ids_in(docs, &[stable_id.to_string()]);
+    if resolved.iter().any(|r| {
+        task_links
+            .iter()
+            .any(|l| l.target == r.doc_id && link_counts(l, stable_id, None))
+    }) {
+        return None;
+    }
+    if read.links_into_unread(task_links, stable_id) {
+        return Some(
+            "the task already links it in a document that is missing or unreadable, and that \
+             link was kept",
+        );
+    }
+    scan.tasks
+        .get(stable_id)
+        .into_iter()
+        .flat_map(|tasks| tasks.values())
+        .any(|task| read.links_into_unread(&task.task_links, stable_id))
+        .then_some(
+            "another task links it in a document that is missing or unreadable, so which \
+             document's item is meant cannot be told",
+        )
+}
+
+fn ambiguous_not_linked(ids: &str) -> String {
+    format!(
+        "Requirement stable_id(s) are ambiguous (found in more than one document) and were not \
+         linked: {ids}"
+    )
+}
+
+/// Why part of a requested link change is left out.
+enum PlanWarning {
+    /// Ids several documents define, whose links stay.
+    AmbiguousRemoval(String),
+    Kept {
+        stable_id: String,
+        unreadable: String,
+    },
+    AmbiguousAddition(String),
+    NotAdded {
+        stable_id: String,
+        reason: &'static str,
+        unreadable: String,
+    },
+}
+
+impl PlanWarning {
+    fn for_task(&self, task_id: &str) -> String {
+        match self {
+            Self::AmbiguousRemoval(ids) => format!(
+                "Requirement stable_id(s) are ambiguous (found in more than one document) and \
+                 were not unlinked: {ids}"
+            ),
+            Self::AmbiguousAddition(ids) => ambiguous_not_linked(ids),
+            Self::Kept {
+                stable_id,
+                unreadable,
+            } => format!(
+                "{stable_id} was not unlinked from task {task_id}: its link may belong to a \
+                 document that is missing or unreadable ({unreadable}). The rest of the change \
+                 was applied; retry once that document can be read"
+            ),
+            Self::NotAdded {
+                stable_id,
+                reason,
+                unreadable,
+            } => format!(
+                "{stable_id} was not linked to task {task_id}: {reason} ({unreadable}). Retry \
+                 once that document can be read"
+            ),
+        }
+    }
+}
+
+/// A requirement link change as it is going to be written: what was asked for,
+/// less what is refused. Decided once per call, under the document lock, by
+/// [`plan_link_change`]; the done guard, the orphan guard and the write all
+/// read this one result.
+#[derive(Default)]
+pub(crate) struct LinkPlan {
+    /// The ids to link. One that resolves to no single item is left in, for
+    /// the write to report.
+    pub(crate) to_add: Vec<String>,
+    /// The ids to unlink.
+    pub(crate) to_remove: Vec<String>,
+    /// Roles asked for links that stay as they are: a `link` naming a role for
+    /// a link into an unreadable document, or to one of several copies, changes
+    /// the role, not the target.
+    role_changes: Vec<(String, String)>,
+    /// The links `to_add` is going to create.
+    pub(crate) added: Vec<TaskLink>,
+    warnings: Vec<PlanWarning>,
+    /// Ids whose link stays although its removal was asked for.
+    pub(crate) kept: Vec<String>,
+    /// Ids not linked although asked for, for an unreadable document or because
+    /// several documents define them.
+    pub(crate) not_added: Vec<String>,
+    /// The documents the plan was decided from, reused by the write.
+    pub(crate) doc_set: Option<DocSet>,
+}
+
+impl LinkPlan {
+    /// One line per part of the request that is left out.
+    pub(crate) fn warnings_for(&self, task_id: &str) -> impl Iterator<Item = String> + '_ {
+        let task_id = task_id.to_string();
+        self.warnings.iter().map(move |w| w.for_task(&task_id))
+    }
+}
+
+/// Splits a requested link change of a task holding `task_links` into what is
+/// written and what is refused. Call it under the document lock and hold the
+/// lock until the write.
+pub(crate) fn plan_link_change(
+    handoff: &Path,
+    task_links: &[TaskLink],
+    to_add: &[String],
+    to_remove: &[String],
+    roles: &HashMap<String, String>,
+    scan: &mut Option<TaskScan>,
+) -> Result<LinkPlan> {
+    let mut plan = LinkPlan::default();
+    if to_add.is_empty() && to_remove.is_empty() {
+        return Ok(plan);
+    }
+    let doc_set = DocSet::load(handoff)?;
+    let read = ReadDocs::of(&doc_set);
+
+    let (_, _, ambiguous) = resolve_stable_ids_in(doc_set.docs(), to_remove);
+    let mut ambiguous_kept = Vec::new();
+    for stable_id in to_remove {
+        if read.links_into_unread(task_links, stable_id) {
+            plan.warnings.push(PlanWarning::Kept {
+                stable_id: stable_id.clone(),
+                unreadable: read.unreadable(),
+            });
+            plan.kept.push(stable_id.clone());
+        } else if ambiguous.contains(stable_id) {
+            ambiguous_kept.push(stable_id.clone());
+        } else {
+            plan.to_remove.push(stable_id.clone());
+        }
+    }
+    if !ambiguous_kept.is_empty() {
+        plan.warnings
+            .push(PlanWarning::AmbiguousRemoval(ambiguous_kept.join(", ")));
+        plan.kept.extend(ambiguous_kept);
+    }
+
+    // Asked before the ambiguity: an id linked into an unread document can
+    // still change its role.
+    let mut candidates = Vec::new();
+    if to_add.is_empty() || read.unreadable.is_empty() {
+        candidates = to_add.to_vec();
+    } else {
+        let scan = scanned_once(scan, &handoff.join("tasks"))?;
+        for stable_id in to_add {
+            let Some(reason) = link_refusal(&read, doc_set.docs(), task_links, scan, stable_id)
+            else {
+                candidates.push(stable_id.clone());
+                continue;
+            };
+            match roles.get(stable_id) {
+                Some(role) if read.links_into_unread(task_links, stable_id) => {
+                    plan.role_changes.push((stable_id.clone(), role.clone()));
+                }
+                _ => {
+                    plan.warnings.push(PlanWarning::NotAdded {
+                        stable_id: stable_id.clone(),
+                        reason,
+                        unreadable: read.unreadable(),
+                    });
+                    plan.not_added.push(stable_id.clone());
+                }
+            }
+        }
+    }
+
+    let (_, _, mut ambiguous) = resolve_stable_ids_in(doc_set.docs(), &candidates);
+    // A task that already links one of the copies has made the choice: the link
+    // stays, and a role asked for is set on it.
+    ambiguous.retain(|id| {
+        let linked = task_links
+            .iter()
+            .any(|l| link_counts(l, id, None) && doc_set.docs().iter().any(|d| d.id == l.target));
+        if linked {
+            candidates.retain(|c| c != id);
+            let role = roles.get(id).map(|role| (id.clone(), role.clone()));
+            plan.role_changes.extend(role);
+        }
+        !linked
+    });
+    if !ambiguous.is_empty() {
+        plan.warnings
+            .push(PlanWarning::AmbiguousAddition(ambiguous.join(", ")));
+        candidates.retain(|id| !ambiguous.contains(id));
+        plan.not_added.extend(ambiguous);
+    }
+    plan.to_add = candidates;
+
+    plan.added = preview_added_requirement_links(doc_set.docs(), &plan.to_add, roles);
+    plan.doc_set = Some(doc_set);
+    Ok(plan)
+}
+
+/// One warning per link just made to the only copy that was read, while a
+/// document that could not be read might define the id too. A task that
+/// already linked that copy had made the choice before.
+fn unchecked_link_warnings(
+    read: &ReadDocs,
+    links_before: &[TaskLink],
+    added: &[ResolvedSubItem],
+) -> Vec<String> {
+    if read.unreadable.is_empty() {
+        return Vec::new();
+    }
+    added
+        .iter()
+        .filter(|r| {
+            !links_before
+                .iter()
+                .any(|l| l.target == r.doc_id && link_counts(l, &r.stable_id, None))
+        })
+        .map(|r| {
+            format!(
+                "{} was linked to its item in {:?}, but whether a document that is missing or \
+                 unreadable ({}) defines it too could not be checked",
+                r.stable_id,
+                r.doc_slug,
+                read.unreadable()
+            )
+        })
+        .collect()
 }
 
 /// Outcome of one [`rebuild_item_task_ids_full`] call.
@@ -5736,8 +6428,7 @@ pub(crate) struct FullRebuildOutcome {
     /// (no task has changed since the fingerprint recorded in the dedicated
     /// last-full-rebuild fingerprint file, [`read_task_ids_rebuild_fingerprint`])
     /// — `sub_items_changed`/`docs_changed`/`doc_task_ids_appended` are `0` in
-    /// that case. Always `true` when `force: true` was passed (the explicit
-    /// repair tool).
+    /// that case. Always `true` for the explicit repair, which has no gate.
     pub(crate) ran: bool,
     pub(crate) sub_items_changed: usize,
     pub(crate) docs_changed: usize,
@@ -5748,85 +6439,313 @@ pub(crate) struct FullRebuildOutcome {
     /// removed here (`trace_lint`'s `task_ids_drift` rule reports it
     /// instead) — this field only counts documents that gained ids.
     pub(crate) doc_task_ids_appended: usize,
+    /// One per requirement left as it is because a document that could not be
+    /// read may hold the copy its tasks link.
+    pub(crate) unjudged: Vec<String>,
 }
 
-/// Recursively scans every task under `tasks_dir` and folds each
-/// `link_type == "requirement"` `task_links` entry into `by_stable_id`
-/// (stable_id -> the set of task ids that currently declare it) —
-/// `TaskData.task_links` is the source of truth (D3, wiki/220 §2.5), so this
-/// is the authoritative membership every requirement `SubItem.task_ids`
-/// should mirror.
-pub(crate) fn collect_requirement_task_links(
-    tasks_dir: &Path,
-    by_stable_id: &mut HashMap<String, std::collections::BTreeSet<String>>,
-) -> Result<()> {
-    if !tasks_dir.exists() {
-        return Ok(());
-    }
-    for entry in std::fs::read_dir(tasks_dir)
-        .with_context(|| format!("Failed to read dir: {}", tasks_dir.display()))?
-    {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() {
-            continue;
-        }
-        let task_dir = entry.path();
-        if let Some((data, _status)) = read_task(&task_dir)? {
-            for link in &data.task_links {
-                if link.link_type == "requirement" {
-                    if let Some(label) = &link.label {
-                        by_stable_id
-                            .entry(label.clone())
-                            .or_default()
-                            .insert(data.id.clone());
-                    }
+/// Every task that declares a requirement link, per linked stable_id and then
+/// task id, with what the dev_stage derivation needs to know about it.
+pub(crate) type RequirementTasks = HashMap<String, BTreeMap<String, Rc<LinkedTask>>>;
+
+/// The task side of requirement membership: `TaskData.task_links` is the
+/// source of truth (D3, wiki/220 §2.5), so propagation, lint and repair all
+/// derive from this one scan.
+///
+/// A scan can be incomplete: a task file may be corrupt or unreadable, and a
+/// directory that cannot be listed hides subtasks whose ids say nothing about
+/// where they are (`move_to` keeps an id). The only record of what a hidden
+/// task links is then the `task_ids` stored on the requirement, so an id listed
+/// there and not read may be hidden. The limit: a hidden task that a
+/// requirement does not list (a link written into a task file by hand, or a
+/// requirement first synced from its document while the task was hidden) cannot
+/// be known about.
+#[derive(Default)]
+pub(crate) struct TaskScan {
+    pub(crate) tasks: RequirementTasks,
+    /// Per document id, the tasks declaring a `TaskLink{doc}` to it (M2-15,
+    /// wiki/260 §4.8/FR-601): the source of truth of `DocMetadata.task_ids`.
+    pub(crate) doc_links: HashMap<String, BTreeSet<String>>,
+    /// Id of every task that was read, linked or not.
+    read_ids: HashSet<String>,
+    /// Why each task file or directory that could not be read was not; names
+    /// its path.
+    unreadable: Vec<String>,
+}
+
+impl TaskScan {
+    pub(crate) fn load(tasks_dir: &Path) -> Result<Self> {
+        let mut scan = Self::default();
+        for (_, task) in scan_task_links(tasks_dir)? {
+            match task {
+                Ok((id, status, task_links)) => {
+                    scan.add_task(&id, LinkedTask { status, task_links });
                 }
+                Err(e) => scan.unreadable.push(format!("{e:#}")),
             }
         }
-        collect_requirement_task_links(&task_dir, by_stable_id)?;
+        Ok(scan)
     }
-    Ok(())
-}
 
-/// Recursively scans every task under `tasks_dir` and folds each
-/// `link_type == "doc"` `task_links` entry into `by_doc_id` (doc id -> the
-/// set of task ids that currently declare it) — M2-15 (wiki/260 §4.8/
-/// FR-601): `TaskData.task_links` is the source of truth for
-/// `DocMetadata.task_ids` too, exactly as [`collect_requirement_task_links`]
-/// already treats it for requirement `SubItem.task_ids`. Mirrors that
-/// function's own recursive-walk shape (kept as a separate function rather
-/// than a shared generic helper — the two differ in which `TaskLink` field
-/// keys the map, `label` vs `target`, and duplicating ~15 lines of directory
-/// walk is cheaper to read than a closure-parameterized one for two
-/// call sites).
-pub(crate) fn collect_doc_task_links(
-    tasks_dir: &Path,
-    by_doc_id: &mut HashMap<String, std::collections::BTreeSet<String>>,
-) -> Result<()> {
-    if !tasks_dir.exists() {
-        return Ok(());
-    }
-    for entry in std::fs::read_dir(tasks_dir)
-        .with_context(|| format!("Failed to read dir: {}", tasks_dir.display()))?
-    {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() {
-            continue;
+    /// [`TaskScan::load`] for the callers that must see every task: an
+    /// unreadable one fails the call.
+    pub(crate) fn load_complete(tasks_dir: &Path) -> Result<Self> {
+        let scan = Self::load(tasks_dir)?;
+        if let Some(reason) = scan.unreadable.first() {
+            anyhow::bail!("{reason}");
         }
-        let task_dir = entry.path();
-        if let Some((data, _status)) = read_task(&task_dir)? {
-            for link in &data.task_links {
-                if link.link_type == "doc" {
-                    by_doc_id
-                        .entry(link.target.clone())
+        Ok(scan)
+    }
+
+    pub(crate) fn is_complete(&self) -> bool {
+        self.unreadable.is_empty()
+    }
+
+    /// Records `task_id` with exactly the links `task` has.
+    fn set_task(&mut self, task_id: &str, task: LinkedTask) {
+        for tasks in self.tasks.values_mut() {
+            tasks.remove(task_id);
+        }
+        for tasks in self.doc_links.values_mut() {
+            tasks.remove(task_id);
+        }
+        self.add_task(task_id, task);
+    }
+
+    /// Records a task not in the scan yet.
+    fn add_task(&mut self, task_id: &str, task: LinkedTask) {
+        self.read_ids.insert(task_id.to_string());
+        let task = Rc::new(task);
+        for link in &task.task_links {
+            if link.link_type == "requirement" {
+                if let Some(label) = &link.label {
+                    self.tasks
+                        .entry(label.clone())
                         .or_default()
-                        .insert(data.id.clone());
+                        .insert(task_id.to_string(), Rc::clone(&task));
                 }
+            } else if link.link_type == "doc" {
+                self.doc_links
+                    .entry(link.target.clone())
+                    .or_default()
+                    .insert(task_id.to_string());
             }
         }
-        collect_doc_task_links(&task_dir, by_doc_id)?;
     }
-    Ok(())
+
+    /// Whether `task_id`, recorded somewhere else, may name a task that exists
+    /// but could not be read.
+    pub(crate) fn may_be_hidden(&self, task_id: &str) -> bool {
+        !self.is_complete() && !self.read_ids.contains(task_id)
+    }
+
+    /// Why a requirement recorded with `task_ids` may depend on a task that
+    /// could not be read, if it may.
+    pub(crate) fn hidden_reason(&self, task_ids: &[String]) -> Option<String> {
+        let hidden: Vec<&str> = task_ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| self.may_be_hidden(id))
+            .collect();
+        (!hidden.is_empty()).then(|| {
+            format!(
+                "its task_ids list {}, not found among the readable tasks while some task \
+                 could not be read",
+                hidden.join(", ")
+            )
+        })
+    }
+
+    /// One line per task file or directory that could not be read.
+    pub(crate) fn unreadable_warnings(&self) -> impl Iterator<Item = String> + '_ {
+        self.unreadable.iter().map(|reason| {
+            format!(
+                "could not read a task ({reason}): the requirements it links are unknown, so \
+                 only a requirement listing it in task_ids is known to depend on it"
+            )
+        })
+    }
+}
+
+/// Which documents of the corpus were read. One that could not be read may
+/// define a requirement too, which then only looks unique, and a task link to a
+/// document that was not read may belong to that copy. Propagation, repair (and
+/// its preview), the report's self-repair and lint all ask here before they
+/// change or judge a requirement.
+pub(crate) struct ReadDocs {
+    ids: HashSet<String>,
+    /// Slugs of the documents that could not be read.
+    unreadable: Vec<String>,
+}
+
+impl ReadDocs {
+    pub(crate) fn new(docs: &[DocMetadata], unreadable: &[UnreadableDoc]) -> Self {
+        Self {
+            ids: docs.iter().map(|d| d.id.clone()).collect(),
+            unreadable: unreadable.iter().map(|u| u.slug.clone()).collect(),
+        }
+    }
+
+    pub(crate) fn of(doc_set: &DocSet) -> Self {
+        Self::new(doc_set.docs(), doc_set.unreadable())
+    }
+
+    /// The slugs of the documents that were not read.
+    pub(crate) fn unreadable(&self) -> String {
+        self.unreadable.join(", ")
+    }
+
+    /// Whether a link targeting `target` may point into a document that was not
+    /// read.
+    pub(crate) fn may_be_unread(&self, target: &str) -> bool {
+        !self.unreadable.is_empty() && !self.ids.contains(target)
+    }
+
+    /// Whether `links` hold one for `stable_id` that may point into a document
+    /// that was not read.
+    pub(crate) fn links_into_unread(&self, links: &[TaskLink], stable_id: &str) -> bool {
+        links
+            .iter()
+            .any(|l| link_counts(l, stable_id, None) && self.may_be_unread(&l.target))
+    }
+
+    /// Why nothing about `stable_id`'s item in `slug` can be derived, if so.
+    /// `scope` is [`RequirementOwners::scope`]: an id that several of the read
+    /// documents define is already matched by link target alone.
+    pub(crate) fn unjudged_reason(
+        &self,
+        scan: &TaskScan,
+        scope: Option<&str>,
+        stable_id: &str,
+        slug: &str,
+    ) -> Option<String> {
+        let elsewhere = scope.is_none()
+            && scan
+                .tasks
+                .get(stable_id)
+                .into_iter()
+                .flat_map(|tasks| tasks.values())
+                .any(|task| self.links_into_unread(&task.task_links, stable_id));
+        elsewhere.then(|| {
+            format!(
+                "a task links it in a document that is missing or unreadable, so the item in \
+                 {slug:?} may be another one"
+            )
+        })
+    }
+}
+
+/// [`ReadDocs`] for a layer sync that is about to give the items `added` to the
+/// document `own_doc_id` their tasks. The corpus is read only when one of them
+/// is linked to another document.
+fn read_docs_if_linked_elsewhere(
+    handoff: &Path,
+    scan: &TaskScan,
+    added: &[String],
+    own_doc_id: &str,
+    warnings: &mut Vec<String>,
+) -> Option<ReadDocs> {
+    let elsewhere = added.iter().any(|id| {
+        scan.tasks.get(id).into_iter().flatten().any(|(_, task)| {
+            task.task_links
+                .iter()
+                .any(|l| l.target != own_doc_id && link_counts(l, id, None))
+        })
+    });
+    if !elsewhere {
+        return None;
+    }
+    match read_all_docs_with_unreadable(handoff) {
+        Ok((docs, unreadable)) => Some(ReadDocs::new(&docs, &unreadable)),
+        Err(e) => {
+            warnings.push(format!(
+                "could not check which documents are readable ({e:#}): a task link into an \
+                 unreadable document may have been counted for this one"
+            ));
+            None
+        }
+    }
+}
+
+/// Why `sub`'s `dev_stage` cannot be derived from `scan`, when the tasks decide
+/// it and one of them may be missing from the scan.
+pub(crate) fn hidden_from_derivation(scan: &TaskScan, sub: &SubItem) -> Option<String> {
+    follows_tasks(sub)
+        .then(|| scan.hidden_reason(&sub.task_ids))
+        .flatten()
+}
+
+/// `scan`, loading it on first use so one operation reads the tasks once.
+fn scanned_once<'a>(scan: &'a mut Option<TaskScan>, tasks_dir: &Path) -> Result<&'a mut TaskScan> {
+    Ok(match scan {
+        Some(scan) => scan,
+        empty => empty.insert(TaskScan::load(tasks_dir)?),
+    })
+}
+
+/// The `dev_stage` correction `sub` (in document `doc`) needs, or `None`. Lint
+/// and repair both ask here, so what is reported is what gets rewritten.
+pub(crate) fn sub_item_dev_stage_drift(
+    doc_id: &str,
+    doc_slug: &str,
+    sub: &SubItem,
+    tasks: &RequirementTasks,
+    owners: &RequirementOwners,
+) -> Option<DevStageDrift> {
+    let stable_id = sub.stable_id.as_deref()?;
+    let linked = tasks.get(stable_id)?;
+    let scope = owners.scope(stable_id, doc_id);
+    let to = dev_stage_change(sub, scope, linked.values().map(Rc::as_ref))?;
+    Some(DevStageDrift {
+        doc_id: doc_id.to_string(),
+        stable_id: stable_id.to_string(),
+        doc_slug: doc_slug.to_string(),
+        from: recorded_dev_stage(sub).to_string(),
+        to: to.to_string(),
+    })
+}
+
+/// The `task_ids` the task side gives `sub` in document `doc_id`, sorted
+/// ([`RequirementOwners`]). A task whose link targets none of a duplicated
+/// id's documents is kept where it already is and added nowhere. An id that may
+/// name an unreadable task is kept too: its absence from the scan says nothing.
+pub(crate) fn expected_task_ids(
+    doc_id: &str,
+    sub: &SubItem,
+    scan: &TaskScan,
+    owners: &RequirementOwners,
+) -> Vec<String> {
+    let Some(stable_id) = sub.stable_id.as_deref() else {
+        return Vec::new();
+    };
+    let scope = owners.scope(stable_id, doc_id);
+    let mut expected: BTreeSet<String> = sub
+        .task_ids
+        .iter()
+        .filter(|id| scan.may_be_hidden(id))
+        .cloned()
+        .collect();
+    let linked = scan
+        .tasks
+        .get(stable_id)
+        .into_iter()
+        .flatten()
+        .filter(|(task_id, task)| {
+            scope.is_none()
+                || task
+                    .task_links
+                    .iter()
+                    .any(|l| link_counts(l, stable_id, scope))
+                || (sub.task_ids.contains(task_id)
+                    && task
+                        .task_links
+                        .iter()
+                        .filter(|l| link_counts(l, stable_id, None))
+                        .all(|l| owners.is_orphan_target(stable_id, &l.target)))
+        })
+        .map(|(task_id, _)| task_id.clone());
+    expected.extend(linked);
+    expected.into_iter().collect()
 }
 
 /// Derived-file path recording the `tasks_*` fingerprint as of the last
@@ -5899,161 +6818,340 @@ fn write_task_ids_rebuild_fingerprint(handoff: &Path, inputs: &DerivedInputs) ->
 /// memory of the id once it was dropped), so this rescan is what
 /// reconnects the two from the surviving task-side links.
 ///
-/// Reserved for two callers: `trace_report`'s self-repair (t360.10, `force:
-/// false`) and the explicit `handoff_doc_repair_task_ids` tool (`force:
-/// true`) — never a live link-change path.
+/// This is `trace_report`'s self-repair (t360.10) — never a live link-change
+/// path, and `task_ids` only: the explicit `handoff_doc_repair_task_ids` tool
+/// ([`repair_task_ids_and_dev_stage`]) runs the same rebuild without the gate
+/// below and also derives `dev_stage`.
 ///
-/// `force: false` (self-repair) is gated on the §4.3 `tasks_*` input
-/// fingerprint (`tasks_max_mtime_ns`/`tasks_count` from
-/// [`compute_derived_inputs`]) against the fingerprint recorded by the last
-/// full rebuild ([`read_task_ids_rebuild_fingerprint`] — a dedicated derived
-/// file, t360.42 B1, deliberately *not* `_requirements_summary.json`; see
-/// that function's doc comment for why). An unchanged fingerprint means no
-/// task has changed since the corpus was last fully rescanned, making
-/// another full rescan redundant: `ran: false` and a no-op in that case.
-/// `force: true` (the explicit repair tool) always rescans regardless of the
-/// fingerprint — "explicit repair tool runs unconditionally" per wiki/220
-/// §2.5, since a caller reaching for it has already decided drift is
-/// suspected and wants a guaranteed rescan, not a best-effort one.
+/// It is gated on the §4.3 `tasks_*` input fingerprint
+/// (`tasks_max_mtime_ns`/`tasks_count` from [`compute_derived_inputs`])
+/// against the fingerprint recorded by the last full rebuild
+/// ([`read_task_ids_rebuild_fingerprint`] — a dedicated derived file, t360.42
+/// B1, deliberately *not* `_requirements_summary.json`; see that function's
+/// doc comment for why). An unchanged fingerprint means no task has changed
+/// since the corpus was last fully rescanned, making another full rescan
+/// redundant: `ran: false` and a no-op in that case.
 ///
-/// Either way, once run this rescans every task once, corrects every
-/// `SubItem.task_ids` that has drifted from that scan's result, rewrites the
-/// summary (only when something actually changed — `write_requirements_summary`
-/// already no-ops on unchanged content), and always records the fresh
-/// fingerprint to the dedicated rebuild-fingerprint file.
-pub(crate) fn rebuild_item_task_ids_full(
-    handoff: &Path,
-    force: bool,
-) -> Result<FullRebuildOutcome> {
+/// Once run this rescans every task once, corrects every `SubItem.task_ids`
+/// that has drifted from that scan's result, rewrites the summary (only when
+/// something actually changed — `write_requirements_summary` already no-ops
+/// on unchanged content), and records the fresh fingerprint to the dedicated
+/// rebuild-fingerprint file.
+pub(crate) fn rebuild_item_task_ids_full(handoff: &Path) -> Result<FullRebuildOutcome> {
     let current_inputs = compute_derived_inputs(handoff)?;
-    if !force {
-        if let Some(persisted) = read_task_ids_rebuild_fingerprint(handoff)? {
-            if persisted.tasks_max_mtime_ns == current_inputs.tasks_max_mtime_ns
-                && persisted.tasks_count == current_inputs.tasks_count
-            {
-                return Ok(FullRebuildOutcome {
-                    ran: false,
-                    sub_items_changed: 0,
-                    docs_changed: 0,
-                    doc_task_ids_appended: 0,
-                });
-            }
+    if let Some(persisted) = read_task_ids_rebuild_fingerprint(handoff)? {
+        if persisted.tasks_max_mtime_ns == current_inputs.tasks_max_mtime_ns
+            && persisted.tasks_count == current_inputs.tasks_count
+        {
+            return Ok(FullRebuildOutcome {
+                ran: false,
+                sub_items_changed: 0,
+                docs_changed: 0,
+                doc_task_ids_appended: 0,
+                unjudged: Vec::new(),
+            });
         }
     }
 
-    let mut by_stable_id: HashMap<String, std::collections::BTreeSet<String>> = HashMap::new();
-    collect_requirement_task_links(&handoff.join("tasks"), &mut by_stable_id)?;
-    // M2-15 (wiki/260 §4.8/FR-601): the document-level counterpart of
-    // `by_stable_id` above — `DocMetadata.task_ids`'s source of truth.
-    let mut by_doc_id: HashMap<String, std::collections::BTreeSet<String>> = HashMap::new();
-    collect_doc_task_links(&handoff.join("tasks"), &mut by_doc_id)?;
+    // The task files are read under the lock the documents are written under.
+    let _lock = lock_documents(handoff)?;
+    let scan = TaskScan::load_complete(&handoff.join("tasks"))?;
 
-    let (doc_set, (sub_items_changed, docs_changed, doc_task_ids_appended)) =
+    let (doc_set, changes) =
         crate::storage::docs::load_mutate_flush_with_retry(handoff, |doc_set| {
-            let doc_ids: Vec<String> = doc_set.docs().iter().map(|d| d.id.clone()).collect();
-            let mut sub_items_changed = 0usize;
-            let mut docs_changed = 0usize;
-            let mut doc_task_ids_appended = 0usize;
-            for doc_id in doc_ids {
-                let Some(doc) = doc_set.get_mut(&doc_id) else {
-                    continue;
-                };
-
-                let mut doc_changed = false;
-
-                // M2-15: document-level `task_ids` self-repair — append-only
-                // (§4.8: "文書単位の自己修復は追加だけ"). Runs for every
-                // document (not gated on having a verification matrix,
-                // unlike the per-SubItem pass below), since any document can
-                // carry `doc_save(task_ids=...)` links. An id present in
-                // `doc.task_ids` with no matching `TaskLink{doc}` is left in
-                // place — never removed here — only reported by
-                // `trace_lint`'s `task_ids_drift` rule (the read-only E6
-                // counterpart, `trace_readonly::load_trace_input_fully_read_only`,
-                // computes the identical union in memory for that purpose).
-                if let Some(derived) = by_doc_id.get(&doc.id) {
-                    let mut current_sorted = doc.task_ids.clone();
-                    current_sorted.sort();
-                    current_sorted.dedup();
-                    let mut union_sorted = current_sorted.clone();
-                    for id in derived {
-                        if let Err(pos) = union_sorted.binary_search(id) {
-                            union_sorted.insert(pos, id.clone());
-                        }
-                    }
-                    if union_sorted != current_sorted {
-                        doc.task_ids = union_sorted;
-                        doc_task_ids_appended += 1;
-                        doc_changed = true;
-                    }
-                }
-
-                if let Some(v) = doc.verification.as_mut() {
-                    let mut items_changed = false;
-                    for item in v.items.iter_mut() {
-                        for sub in item.sub_items.iter_mut() {
-                            let Some(stable_id) = sub.stable_id.as_deref() else {
-                                continue;
-                            };
-                            let expected: Vec<String> = by_stable_id
-                                .get(stable_id)
-                                .map(|ids| ids.iter().cloned().collect())
-                                .unwrap_or_default();
-                            // t360.42 S5 (M1 adversarial review): compare as a
-                            // *set*, not an order-sensitive `Vec` `!=`. `expected`
-                            // is always sorted (built from a `BTreeSet`), but
-                            // `sub.task_ids` may have been appended to in
-                            // insertion order by the differential apply path
-                            // (`rebuild_item_task_ids`) — a membership-identical
-                            // but differently-ordered `task_ids` must not be
-                            // treated as drift (which would falsely mark the
-                            // document dirty and rewrite it on every self-repair
-                            // call). Once corrected, `sub.task_ids` is left in
-                            // `expected`'s sorted, deduped form, which the
-                            // differential path's sorted-insertion (see
-                            // `rebuild_item_task_ids`) is written to preserve.
-                            let mut current_sorted = sub.task_ids.clone();
-                            current_sorted.sort();
-                            current_sorted.dedup();
-                            if current_sorted != expected {
-                                sub.task_ids = expected;
-                                sub_items_changed += 1;
-                                items_changed = true;
-                            }
-                        }
-                    }
-                    if items_changed {
-                        v.updated_at = chrono::Utc::now().to_rfc3339();
-                        v.status = recompute_verification_status(&v.items);
-                        doc_changed = true;
-                    }
-                }
-
-                if doc_changed {
-                    doc_set.mark_dirty(&doc_id);
-                    docs_changed += 1;
-                }
-            }
-            Ok((sub_items_changed, docs_changed, doc_task_ids_appended))
+            Ok(rebuild_in_doc_set(doc_set, &scan, DevStage::Keep))
         })?;
 
-    // Refresh the summary from the post-rescan `DocSet` (`write_requirements_summary`
-    // already no-ops when nothing actually changed, P-M4).
+    let complete = scan.is_complete() && changes.outcome.unjudged.is_empty();
+    write_full_rebuild_derived(handoff, &doc_set, complete, &current_inputs)?;
+
+    Ok(changes.outcome)
+}
+
+/// Whether a full rebuild also brings `dev_stage` in line with the tasks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DevStage {
+    Keep,
+    Derive,
+}
+
+struct FullRebuildChanges {
+    outcome: FullRebuildOutcome,
+    /// Sorted by stable_id; empty under [`DevStage::Keep`].
+    dev_stage: Vec<DevStageDrift>,
+    /// One per document or task that could not be read, and one per requirement
+    /// left as it is because of one.
+    warnings: Vec<String>,
+}
+
+/// The in-memory half of a full rebuild: corrects `doc_set` and marks the
+/// changed documents dirty. `task_ids` is corrected first and `dev_stage`
+/// derived from the same task set. A preview runs exactly this and never
+/// flushes.
+fn rebuild_in_doc_set(
+    doc_set: &mut DocSet,
+    scan: &TaskScan,
+    dev_stage: DevStage,
+) -> FullRebuildChanges {
+    let doc_ids: Vec<String> = doc_set.docs().iter().map(|d| d.id.clone()).collect();
+    let mut sub_items_changed = 0usize;
+    let mut docs_changed = 0usize;
+    let mut doc_task_ids_appended = 0usize;
+    let mut dev_stage_changes: Vec<DevStageDrift> = Vec::new();
+    let mut warnings = unreadable_doc_warnings(doc_set.unreadable());
+    warnings.extend(scan.unreadable_warnings());
+    let owners = RequirementOwners::from_docs(doc_set.docs());
+    let read = ReadDocs::of(doc_set);
+    let mut unjudged = Vec::new();
+    let what = match dev_stage {
+        DevStage::Keep => "task_ids",
+        DevStage::Derive => "task_ids and dev_stage",
+    };
+    for doc_id in doc_ids {
+        let Some(doc) = doc_set.get_mut(&doc_id) else {
+            continue;
+        };
+
+        let mut doc_changed = false;
+
+        // M2-15: document-level `task_ids` self-repair — append-only
+        // (§4.8: "文書単位の自己修復は追加だけ"). Runs for every
+        // document (not gated on having a verification matrix,
+        // unlike the per-SubItem pass below), since any document can
+        // carry `doc_save(task_ids=...)` links. An id present in
+        // `doc.task_ids` with no matching `TaskLink{doc}` is left in
+        // place — never removed here — only reported by
+        // `trace_lint`'s `task_ids_drift` rule (the read-only E6
+        // counterpart, `trace_readonly::load_trace_input_fully_read_only`,
+        // computes the identical union in memory for that purpose).
+        if let Some(derived) = scan.doc_links.get(&doc.id) {
+            let mut current_sorted = doc.task_ids.clone();
+            current_sorted.sort();
+            current_sorted.dedup();
+            let mut union_sorted = current_sorted.clone();
+            for id in derived {
+                if let Err(pos) = union_sorted.binary_search(id) {
+                    union_sorted.insert(pos, id.clone());
+                }
+            }
+            if union_sorted != current_sorted {
+                doc.task_ids = union_sorted;
+                doc_task_ids_appended += 1;
+                doc_changed = true;
+            }
+        }
+
+        if let Some(v) = doc.verification.as_mut() {
+            let mut items_changed = false;
+            for item in v.items.iter_mut() {
+                for sub in item.sub_items.iter_mut() {
+                    let Some(stable_id) = sub.stable_id.as_deref() else {
+                        continue;
+                    };
+                    let scope = owners.scope(stable_id, &doc_id);
+                    if let Some(reason) = read.unjudged_reason(scan, scope, stable_id, &doc.slug) {
+                        unjudged.push(format!(
+                            "{what} of {stable_id} were not recomputed: {reason}"
+                        ));
+                        continue;
+                    }
+                    let expected = expected_task_ids(&doc_id, sub, scan, &owners);
+                    // t360.42 S5 (M1 adversarial review): compare as a
+                    // *set*, not an order-sensitive `Vec` `!=`. `expected`
+                    // is always sorted (built from a `BTreeSet`), but
+                    // `sub.task_ids` may have been appended to in
+                    // insertion order by the differential apply path
+                    // (`rebuild_item_task_ids`) — a membership-identical
+                    // but differently-ordered `task_ids` must not be
+                    // treated as drift (which would falsely mark the
+                    // document dirty and rewrite it on every self-repair
+                    // call). Once corrected, `sub.task_ids` is left in
+                    // `expected`'s sorted, deduped form, which the
+                    // differential path's sorted-insertion (see
+                    // `rebuild_item_task_ids`) is written to preserve.
+                    let mut current_sorted = sub.task_ids.clone();
+                    current_sorted.sort();
+                    current_sorted.dedup();
+                    if current_sorted != expected {
+                        sub.task_ids = expected;
+                        sub_items_changed += 1;
+                        items_changed = true;
+                    }
+                    if dev_stage == DevStage::Keep {
+                        continue;
+                    }
+                    if let Some(reason) = hidden_from_derivation(scan, sub) {
+                        let stable_id = sub.stable_id.as_deref().unwrap_or_default();
+                        warnings.push(format!(
+                            "dev_stage of {stable_id} was not recomputed: {reason}"
+                        ));
+                    } else if let Some(drift) =
+                        sub_item_dev_stage_drift(&doc_id, &doc.slug, sub, &scan.tasks, &owners)
+                    {
+                        sub.dev_stage = Some(drift.to.clone());
+                        dev_stage_changes.push(drift);
+                        items_changed = true;
+                    }
+                }
+            }
+            if items_changed {
+                v.updated_at = chrono::Utc::now().to_rfc3339();
+                v.status = recompute_verification_status(&v.items);
+                doc_changed = true;
+            }
+        }
+
+        if doc_changed {
+            doc_set.mark_dirty(&doc_id);
+            docs_changed += 1;
+        }
+    }
+    dev_stage_changes.sort_by(|a, b| (&a.stable_id, &a.doc_slug).cmp(&(&b.stable_id, &b.doc_slug)));
+    warnings.extend(unjudged.iter().cloned());
+    FullRebuildChanges {
+        outcome: FullRebuildOutcome {
+            ran: true,
+            sub_items_changed,
+            docs_changed,
+            doc_task_ids_appended,
+            unjudged,
+        },
+        dev_stage: dev_stage_changes,
+        warnings,
+    }
+}
+
+/// The derived files a full rebuild refreshes after its documents are written.
+fn write_full_rebuild_derived(
+    handoff: &Path,
+    doc_set: &DocSet,
+    complete: bool,
+    inputs: &DerivedInputs,
+) -> Result<()> {
+    // `write_requirements_summary` already no-ops when nothing changed (P-M4).
     write_requirements_summary(handoff, doc_set.docs())?;
 
-    // Record this scan's `tasks_*` fingerprint to the dedicated rebuild
-    // fingerprint file (t360.42 B1) — unconditionally, since a full rescan
-    // just ran (whether or not it found any drift to correct) and no task
-    // file was touched by this function itself, so `current_inputs`'
-    // `tasks_*` fields are still accurate as of "just after this rescan".
-    write_task_ids_rebuild_fingerprint(handoff, &current_inputs)?;
+    // Recorded to the dedicated rebuild fingerprint file (t360.42 B1) whether
+    // or not any drift was found: a full rescan just ran, and it touched no
+    // task file, so `inputs`' `tasks_*` fields still describe it. Not recorded after
+    // an incomplete rebuild: making a task or document readable again need not
+    // change the fingerprint, and the next self-repair must not skip it.
+    if !complete {
+        return Ok(());
+    }
+    write_task_ids_rebuild_fingerprint(handoff, inputs)
+}
 
-    Ok(FullRebuildOutcome {
-        ran: true,
-        sub_items_changed,
-        docs_changed,
-        doc_task_ids_appended,
+/// The explicit repair behind `handoff_doc_repair_task_ids`: an ungated full
+/// rebuild of `task_ids` that then derives `dev_stage`, which also covers the
+/// requirements a layer sync or a failed document write left stale.
+/// `dry_run` reports the same changes and writes nothing at all.
+fn repair_task_ids_and_dev_stage(handoff: &Path, dry_run: bool) -> Result<FullRebuildChanges> {
+    // A preview writes nothing, so it takes no lock either.
+    let _lock = (!dry_run).then(|| lock_documents(handoff)).transpose()?;
+    let current_inputs = compute_derived_inputs(handoff)?;
+    let scan = TaskScan::load(&handoff.join("tasks"))?;
+
+    if dry_run {
+        let mut doc_set = DocSet::load_without_migration(handoff)?;
+        return Ok(rebuild_in_doc_set(&mut doc_set, &scan, DevStage::Derive));
+    }
+
+    let (doc_set, changes) =
+        crate::storage::docs::load_mutate_flush_with_retry(handoff, |doc_set| {
+            Ok(rebuild_in_doc_set(doc_set, &scan, DevStage::Derive))
+        })?;
+    let complete = scan.is_complete() && changes.outcome.unjudged.is_empty();
+    write_full_rebuild_derived(handoff, &doc_set, complete, &current_inputs)?;
+    Ok(changes)
+}
+
+/// The repair limited to given tasks (FR-V0512-007): derives the `dev_stage` of
+/// the requirements they link and touches nothing else, `task_ids` included.
+fn repair_dev_stage_of_tasks(
+    handoff: &Path,
+    task_ids: &[String],
+    dry_run: bool,
+) -> Result<DevStagePropagation> {
+    // A preview writes nothing, so it takes no lock either.
+    let _lock = (!dry_run).then(|| lock_documents(handoff)).transpose()?;
+    let tasks_dir = handoff.join("tasks");
+    let mut links = Vec::new();
+    for task_id in task_ids {
+        let task = read_linked_task(&tasks_dir, task_id)?
+            .ok_or_else(|| anyhow::anyhow!("Task not found: {task_id} (nothing was changed)"))?;
+        links.extend(
+            task.task_links
+                .into_iter()
+                .filter(|l| l.link_type == "requirement"),
+        );
+    }
+    if !dry_run {
+        let mut repair = recompute_requirement_dev_stages(handoff, None, &links)?;
+        if let Some(doc_set) = &repair.doc_set {
+            repair.warnings.extend(unseen_requirements(doc_set, &links));
+        }
+        return Ok(repair);
+    }
+
+    let mut doc_set = DocSet::load_without_migration(handoff)?;
+    let stable_ids: Vec<String> = links.iter().filter_map(|l| l.label.clone()).collect();
+    let mut warnings = Vec::new();
+    let changes = recompute_dev_stages_in_doc_set(
+        &mut doc_set,
+        &TaskScan::load(&tasks_dir)?,
+        &stable_ids,
+        &links,
+        Copies::OnlyLinked,
+        &mut warnings,
+    );
+    warnings.extend(unseen_requirements(&doc_set, &links));
+    Ok(DevStagePropagation {
+        changes,
+        warnings,
+        ..Default::default()
     })
+}
+
+/// Why a repair of `links` may be incomplete: the documents that could not be
+/// read, and the linked requirements that no readable one defines.
+fn unseen_requirements(doc_set: &DocSet, links: &[TaskLink]) -> Vec<String> {
+    let owners = RequirementOwners::from_docs(doc_set.docs());
+    let undefined: BTreeSet<&str> = links
+        .iter()
+        .filter_map(|l| l.label.as_deref())
+        .filter(|id| !owners.is_defined(id))
+        .collect();
+    let mut warnings = unreadable_doc_warnings(doc_set.unreadable());
+    warnings.extend(undefined.into_iter().map(|id| {
+        format!("dev_stage of {id} was not recomputed: no readable document defines it")
+    }));
+    warnings
+}
+
+/// The `task_id` argument of the repair: one ID or an array of them, `None`
+/// when absent. Anything else is an error, because falling back to `None`
+/// would turn a mistake into a repair of the whole project.
+fn repair_task_id_argument(arguments: &Value) -> Result<Option<Vec<String>>> {
+    let Some(value) = arguments.get("task_id") else {
+        return Ok(None);
+    };
+    let ids = match value {
+        Value::Array(ids) => ids.iter().collect(),
+        single => vec![single],
+    };
+    let ids: Option<Vec<String>> = ids
+        .into_iter()
+        .map(|id| id.as_str().map(str::trim).filter(|id| !id.is_empty()))
+        .map(|id| id.map(str::to_string))
+        .collect();
+    match ids {
+        Some(ids) if !ids.is_empty() => Ok(Some(ids)),
+        _ => anyhow::bail!(
+            "task_id: must be a task ID or a non-empty array of task IDs, got {value}; omit it \
+             to repair the whole project"
+        ),
+    }
 }
 
 /// `handoff_doc_verify` — generate/check/skip/sync/set_refs a document's
@@ -6134,14 +7232,16 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
     // `VerificationItem` status, which the trace model ignores), and warn so
     // the caller knows nothing was approved.
     let layer_doc = doc.layer.is_some();
-    if layer_doc && (action == "check" || action == "check_all") {
+    if layer_doc && matches!(action, "check" | "check_all" | "uncheck") {
         warnings.push(
-            "doc_verify check/check_all does not feed layer aggregation on a layer \
-             document — SubItem status/approval were left unchanged; approve items with \
-             handoff_trace_update(set approval=...)"
+            "doc_verify check/check_all/uncheck does not feed layer aggregation on a layer \
+             document — SubItem status/approval were left unchanged; set an item's approval \
+             with handoff_trace_update(set approval=...)"
                 .to_string(),
         );
     }
+    // Set by an action that found nothing to change, so nothing is written.
+    let mut unchanged = false;
     // t373: set by the layer "sync" arm once it has already written `doc`
     // and run `refresh_after_layer_sync` itself (which needs `doc` on disk
     // first so the fresh `DocSet::load` it does internally sees this sync's
@@ -6208,14 +7308,7 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
                 .get("notes")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
-            let sub_item_id = arguments
-                .get("sub_item_id")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            let sub_item_index = arguments
-                .get("sub_item_index")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as usize);
+            let (sub_item_id, sub_item_index) = sub_item_address(arguments)?;
 
             // FR-806 (§4.1): `fragment_seq` is optional when `sub_item_id`
             // is given — freeform SubItems (`fragment_seq: None`) have no
@@ -6223,17 +7316,7 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
             // of fragment_seqs for. When `fragment_seq` IS given (with or
             // without `sub_item_id`), behavior is unchanged from before this
             // task: batch over the given fragment_seq(s).
-            let fragment_seqs: Vec<Option<usize>> = if arguments.get("fragment_seq").is_some() {
-                required_fragment_seqs(arguments)?.into_iter().map(Some).collect()
-            } else if sub_item_id.is_some() {
-                vec![None]
-            } else {
-                // No fragment_seq and no sub_item_id: surface the original
-                // required-fragment_seq error instead of silently no-op-ing.
-                required_fragment_seqs(arguments)?.into_iter().map(Some).collect()
-            };
-
-            for fragment_seq in fragment_seqs {
+            for fragment_seq in addressed_fragment_seqs(arguments, sub_item_id.as_deref())? {
                 let section_hash = fragment_seq.and_then(|seq| {
                     doc.sections
                         .iter()
@@ -6281,7 +7364,82 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
                 v.status = recompute_verification_status(&v.items);
             }
         }
+        "uncheck" => {
+            let (sub_item_id, sub_item_index) = sub_item_address(arguments)?;
+            let sub_item_id = sub_item_id.as_deref();
+            let mut changed = false;
+
+            let label = freeform_label(arguments)?;
+            let fragment_seqs = match label {
+                Some(_) => Vec::new(),
+                None => addressed_fragment_seqs(arguments, sub_item_id)?,
+            };
+            let v = verification_mut(&mut doc, doc_id)?;
+            if let Some(label) = label {
+                let mut matched = 0usize;
+                for item in v
+                    .items
+                    .iter_mut()
+                    .filter(|i| i.fragment_seq.is_none() && i.label.as_deref() == Some(label))
+                {
+                    matched += 1;
+                    changed |= uncheck_item(item);
+                }
+                if matched == 0 {
+                    anyhow::bail!("No freeform item with label {label:?} in document {doc_id}");
+                }
+                if matched > 1 {
+                    warnings.push(format!(
+                        "{matched} freeform items have the label {label:?}; all of them were \
+                         addressed"
+                    ));
+                }
+            }
+            for fragment_seq in fragment_seqs {
+                let item = locate_item_for_sub_item_action(v, fragment_seq, sub_item_id, doc_id)?;
+                if sub_item_id.is_some() || sub_item_index.is_some() {
+                    let (sub, warning) = find_sub_item_mut_by_id(
+                        item,
+                        sub_item_id,
+                        sub_item_index,
+                        fragment_seq,
+                        doc_id,
+                    )?;
+                    if let Some(w) = warning {
+                        warnings.push(w);
+                    }
+                    // Same rule as `check`: a layer document's SubItem status
+                    // is not a verification record, so it is left alone. The
+                    // exception is `skipped`, which `skip` writes there too.
+                    if layer_doc && sub.status == "skipped" {
+                        sub.status = "pending".to_string();
+                        changed = true;
+                    } else if !layer_doc && sub.status != "pending" {
+                        sub.status = "pending".to_string();
+                        sub.verified_at = None;
+                        sub.reviewer = None;
+                        changed = true;
+                    }
+                } else {
+                    changed |= uncheck_item(item);
+                }
+            }
+            if changed {
+                v.updated_at = now.clone();
+                v.status = recompute_verification_status(&v.items);
+            }
+            unchanged = !changed;
+        }
         "check_all" => {
+            if let Some(key) = ["fragment_seq", "sub_item_id", "sub_item_index"]
+                .into_iter()
+                .find(|key| arguments.get(key).is_some_and(|v| !v.is_null()))
+            {
+                anyhow::bail!(
+                    "'check_all' verifies the whole document and takes no '{key}'; use \
+                     action='check' for one section or item"
+                );
+            }
             let reviewer = arguments
                 .get("reviewer")
                 .and_then(|v| v.as_str())
@@ -6330,18 +7488,8 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
         "skip" => {
             // FR-806 (§4.1): fragment_seq is optional when sub_item_id is
             // given (see locate_item_for_sub_item_action).
-            let fragment_seq = arguments
-                .get("fragment_seq")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as usize);
-            let sub_item_id = arguments
-                .get("sub_item_id")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            let sub_item_index = arguments
-                .get("sub_item_index")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as usize);
+            let fragment_seq = optional_fragment_seq(arguments)?;
+            let (sub_item_id, sub_item_index) = sub_item_address(arguments)?;
 
             let v = verification_mut(&mut doc, doc_id)?;
             let item =
@@ -6367,7 +7515,7 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
         "add_item" => {
             let doc_slug = doc.slug.clone();
             let v = verification_mut(&mut doc, doc_id)?;
-            match arguments.get("fragment_seq").and_then(|v| v.as_u64()) {
+            match optional_fragment_seq(arguments)? {
                 None => {
                     // Freeform top-level item (spec §7.2): fragment_seq
                     // omitted/null, label required.
@@ -6403,7 +7551,7 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
                 Some(seq) => {
                     // Sub-item on an existing section item (spec §7.2):
                     // fragment_seq given, description required.
-                    let fragment_seq = seq as usize;
+                    let fragment_seq = seq;
                     let description = arguments
                         .get("description")
                         .and_then(|v| v.as_str())
@@ -6578,10 +7726,7 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
         "set_refs" => {
             // FR-806 (§4.1): fragment_seq is optional when sub_item_id is
             // given (see locate_item_for_sub_item_action).
-            let fragment_seq = arguments
-                .get("fragment_seq")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as usize);
+            let fragment_seq = optional_fragment_seq(arguments)?;
             let ref_root = code_hash::project_root(handoff);
             let impl_refs = arguments
                 .get("impl_refs")
@@ -6589,14 +7734,7 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
             let test_refs = arguments
                 .get("test_refs")
                 .map(|v| code_refs_from_value(ref_root, v));
-            let sub_item_id = arguments
-                .get("sub_item_id")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            let sub_item_index = arguments
-                .get("sub_item_index")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as usize);
+            let (sub_item_id, sub_item_index) = sub_item_address(arguments)?;
 
             let v = verification_mut(&mut doc, doc_id)?;
             let item =
@@ -6632,10 +7770,7 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
         "set_dev_stage" => {
             // FR-806 (§4.1): fragment_seq is optional when sub_item_id is
             // given (see locate_item_for_sub_item_action).
-            let fragment_seq = arguments
-                .get("fragment_seq")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as usize);
+            let fragment_seq = optional_fragment_seq(arguments)?;
             let dev_stage = arguments
                 .get("dev_stage")
                 .and_then(|v| v.as_str())
@@ -6645,14 +7780,7 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
                     "Invalid dev_stage '{dev_stage}'; expected one of {VALID_DEV_STAGES:?}"
                 );
             }
-            let sub_item_id = arguments
-                .get("sub_item_id")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            let sub_item_index = arguments
-                .get("sub_item_index")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as usize);
+            let (sub_item_id, sub_item_index) = sub_item_address(arguments)?;
             if sub_item_id.is_none() && sub_item_index.is_none() {
                 anyhow::bail!(
                     "set_dev_stage requires 'sub_item_id' or 'sub_item_index'; dev_stage is a SubItem-only field"
@@ -6679,25 +7807,16 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
         "set_priority" => {
             // FR-806 (§4.1): fragment_seq is optional when sub_item_id is
             // given (see locate_item_for_sub_item_action).
-            let fragment_seq = arguments
-                .get("fragment_seq")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as usize);
-            let priority = arguments
-                .get("priority")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("'priority' is required for set_priority"))?;
-            if !VALID_PRIORITIES.contains(&priority) {
-                anyhow::bail!("Invalid priority '{priority}'; expected one of {VALID_PRIORITIES:?}");
-            }
-            let sub_item_id = arguments
-                .get("sub_item_id")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            let sub_item_index = arguments
-                .get("sub_item_index")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as usize);
+            let fragment_seq = optional_fragment_seq(arguments)?;
+            let priority = arguments.get("priority").ok_or_else(|| {
+                anyhow::anyhow!("'priority' is required for set_priority (null clears it)")
+            })?;
+            let priority = priority_update(priority).map_err(|rejected| {
+                anyhow::anyhow!(
+                    "Invalid priority {rejected}; expected one of {VALID_PRIORITIES:?} or null"
+                )
+            })?;
+            let (sub_item_id, sub_item_index) = sub_item_address(arguments)?;
             if sub_item_id.is_none() && sub_item_index.is_none() {
                 anyhow::bail!(
                     "set_priority requires 'sub_item_id' or 'sub_item_index'; priority is a SubItem-only field"
@@ -6717,7 +7836,7 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
             if let Some(w) = warning {
                 warnings.push(w);
             }
-            sub.priority = Some(priority.to_string());
+            sub.priority = priority;
             v.updated_at = now.clone();
             v.status = recompute_verification_status(&v.items);
         }
@@ -6768,7 +7887,7 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
             })));
         }
         other => anyhow::bail!(
-            "Unknown action '{other}'; expected one of generate, check, check_all, skip, sync, set_refs, set_dev_stage, set_priority, add_item, backfill_stable_ids, suggest_refs"
+            "Unknown action '{other}'; expected one of generate, check, check_all, skip, uncheck, sync, set_refs, set_dev_stage, set_priority, add_item, backfill_stable_ids, suggest_refs"
         ),
     }
 
@@ -6777,7 +7896,7 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
     // load) so it can also run the cross-document collision check — skip
     // both here to avoid writing `doc` twice and loading the corpus twice
     // for that one action.
-    if !layer_sync_already_refreshed {
+    if !layer_sync_already_refreshed && !unchanged {
         write_doc(handoff, &doc)?;
     }
 
@@ -6795,18 +7914,19 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
     // differs from every other action's mutation-count summary. `link_task`
     // (M2-15, wiki/260 §4.8) was removed at the M3 release (wiki/270
     // §4.8) — see `handoff_update_task(requirement_ids=...)` instead.
-    const SUMMARY_REFRESH_ACTIONS: [&str; 9] = [
+    const SUMMARY_REFRESH_ACTIONS: [&str; 10] = [
         "generate",
         "check",
         "check_all",
         "skip",
+        "uncheck",
         "sync",
         "set_refs",
         "set_dev_stage",
         "set_priority",
         "add_item",
     ];
-    if SUMMARY_REFRESH_ACTIONS.contains(&action) && !layer_sync_already_refreshed {
+    if SUMMARY_REFRESH_ACTIONS.contains(&action) && !layer_sync_already_refreshed && !unchanged {
         let all_docs = read_all_docs(handoff)?;
         write_requirements_summary(handoff, &all_docs)?;
     }
@@ -6829,6 +7949,96 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
     })))
 }
 
+/// Returns a section or freeform item to `pending`; `false` when it already is.
+/// Its SubItems are addressed separately and are left as they are.
+fn uncheck_item(item: &mut VerificationItem) -> bool {
+    if item.status == "pending" {
+        return false;
+    }
+    item.status = "pending".to_string();
+    item.verified_at = None;
+    item.reviewer = None;
+    item.content_hash_at_verify = None;
+    true
+}
+
+/// `uncheck`'s `label`, which addresses a freeform item (no section number).
+/// It excludes the other addressing arguments rather than being ignored.
+fn freeform_label(arguments: &Value) -> Result<Option<&str>> {
+    let Some(value) = arguments.get("label") else {
+        return Ok(None);
+    };
+    let label = value
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("'label' must be a string (got {value})"))?;
+    if ["fragment_seq", "sub_item_id", "sub_item_index"]
+        .iter()
+        .any(|key| arguments.get(key).is_some())
+    {
+        anyhow::bail!(
+            "'label' addresses a freeform item and cannot be combined with 'fragment_seq', \
+             'sub_item_id' or 'sub_item_index'"
+        );
+    }
+    Ok(Some(label))
+}
+
+/// The SubItem a call names, by stable_id and by position. A value of another
+/// type is an error: read as absent it would widen the action from one item
+/// to its whole section.
+fn sub_item_address(arguments: &Value) -> Result<(Option<String>, Option<usize>)> {
+    let id = match arguments.get("sub_item_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) => Some(id.clone()),
+        Some(other) => anyhow::bail!("'sub_item_id' must be a string (got {other})"),
+    };
+    Ok((id, optional_index(arguments, "sub_item_index")?))
+}
+
+/// The one section a call names, if it names any.
+fn optional_fragment_seq(arguments: &Value) -> Result<Option<usize>> {
+    optional_index(arguments, "fragment_seq")
+}
+
+fn optional_index(arguments: &Value, key: &str) -> Result<Option<usize>> {
+    match arguments.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| {
+                anyhow::anyhow!("'{key}' must be one non-negative integer (got {value})")
+            }),
+    }
+}
+
+/// The sections a `check`/`uncheck` call addresses: one `None` when only
+/// `sub_item_id` is given (FR-806: the SubItem is found by stable_id),
+/// otherwise the required `fragment_seq` (a single seq or a batch).
+fn addressed_fragment_seqs(
+    arguments: &Value,
+    sub_item_id: Option<&str>,
+) -> Result<Vec<Option<usize>>> {
+    if arguments.get("fragment_seq").is_none_or(Value::is_null) && sub_item_id.is_some() {
+        return Ok(vec![None]);
+    }
+    Ok(required_fragment_seqs(arguments)?
+        .into_iter()
+        .map(Some)
+        .collect())
+}
+
+/// A `priority` argument: `null` clears a SubItem's priority, P0-P3 sets it.
+/// The error carries the rejected value. An absent key is the caller's concern.
+pub(crate) fn priority_update(value: &Value) -> std::result::Result<Option<String>, &Value> {
+    match value {
+        Value::Null => Ok(None),
+        Value::String(p) if VALID_PRIORITIES.contains(&p.as_str()) => Ok(Some(p.clone())),
+        other => Err(other),
+    }
+}
+
 fn required_fragment_seq(arguments: &Value) -> Result<usize> {
     arguments
         .get("fragment_seq")
@@ -6842,11 +8052,13 @@ fn required_fragment_seq(arguments: &Value) -> Result<usize> {
 fn required_fragment_seqs(arguments: &Value) -> Result<Vec<usize>> {
     match arguments.get("fragment_seq") {
         Some(Value::Array(arr)) => {
-            let seqs: Vec<usize> = arr
+            let seqs = arr
                 .iter()
-                .filter_map(|v| v.as_u64())
-                .map(|n| n as usize)
-                .collect();
+                .map(|v| v.as_u64().map(|n| n as usize))
+                .collect::<Option<Vec<usize>>>()
+                .ok_or_else(|| {
+                    anyhow::anyhow!("'fragment_seq' must contain only non-negative integers")
+                })?;
             if seqs.is_empty() {
                 anyhow::bail!("'fragment_seq' array must contain at least one section seq");
             }
@@ -7281,27 +8493,53 @@ fn find_sub_item_mut_by_id<'a>(
     }
 }
 
-/// `handoff_doc_repair_task_ids` — the explicit-repair entry point for
-/// [`rebuild_item_task_ids_full`] (t360.7, wiki/220 §2.5 / §4.3 r3). Every
+/// `handoff_doc_repair_task_ids` — the explicit-repair entry point
+/// ([`repair_task_ids_and_dev_stage`], t360.7, wiki/220 §2.5 / §4.3 r3). Every
 /// live link-change path (`handoff_update_task(requirement_ids=...)`,
 /// `handoff_doc_verify(action="link_task")`) and layer sync already keep
 /// `SubItem.task_ids` in sync differentially as they run; this tool exists
-/// for the rare case that state has drifted anyway (manual edits, a bug, a
-/// corpus imported from elsewhere) and a caller wants to force a full,
-/// all-tasks-scanning resync across every document. t360.42 B1 (M1
-/// adversarial review): unlike `trace_report`'s self-repair, this explicit
-/// tool passes `force: true` — it always runs a full rescan unconditionally,
-/// with no fingerprint gate, since a caller reaching for it has already
-/// decided a repair is needed and wants a guaranteed rescan rather than a
-/// best-effort one that might report a no-op if the corpus happens to look
-/// unchanged; takes no arguments beyond the standard `project_dir`.
-pub fn handle_doc_repair_task_ids(ctx: &HandlerContext, _arguments: &Value) -> Result<String> {
-    let outcome = rebuild_item_task_ids_full(&ctx.handoff_dir, true)?;
+/// for the case that state has drifted anyway (manual edits, a bug, a corpus
+/// imported from elsewhere). Unlike `trace_report`'s self-repair it always
+/// runs a full rescan, with no fingerprint gate (t360.42 B1): a caller
+/// reaching for it wants a guaranteed rescan. `dry_run` (default `false`)
+/// previews the changes without writing.
+pub fn handle_doc_repair_task_ids(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
+    // Anything but a boolean is an error: falling back to `false` would turn a
+    // mistyped preview into a real run.
+    let dry_run = match arguments.get("dry_run") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(other) => anyhow::bail!("dry_run: must be a boolean, got {other}"),
+    };
+    if let Some(task_ids) = repair_task_id_argument(arguments)? {
+        let mut repair = repair_dev_stage_of_tasks(&ctx.handoff_dir, &task_ids, dry_run)?;
+        repair
+            .changes
+            .sort_by(|a, b| (&a.stable_id, &a.doc_slug).cmp(&(&b.stable_id, &b.doc_slug)));
+        let docs: HashSet<&str> = repair.changes.iter().map(|c| c.doc_id.as_str()).collect();
+        return Ok(to_json(&json!({
+            "ran": true,
+            "dry_run": dry_run,
+            "sub_items_changed": 0,
+            "docs_changed": docs.len(),
+            "doc_task_ids_appended": 0,
+            "dev_stage_changes": repair.changes,
+            "warnings": repair.warnings,
+        })));
+    }
+    let FullRebuildChanges {
+        outcome,
+        dev_stage,
+        warnings,
+    } = repair_task_ids_and_dev_stage(&ctx.handoff_dir, dry_run)?;
     Ok(to_json(&json!({
         "ran": outcome.ran,
+        "dry_run": dry_run,
         "sub_items_changed": outcome.sub_items_changed,
         "docs_changed": outcome.docs_changed,
         "doc_task_ids_appended": outcome.doc_task_ids_appended,
+        "dev_stage_changes": dev_stage,
+        "warnings": warnings,
     })))
 }
 
@@ -9624,17 +10862,17 @@ mod propagate_dev_stage_tests {
     }
 
     fn make_task(handoff: &std::path::Path, id: &str, status: &str, req_links: &[&str]) {
+        make_task_with_links(handoff, id, status, task_links_for(req_links));
+    }
+
+    fn make_task_with_links(
+        handoff: &std::path::Path,
+        id: &str,
+        status: &str,
+        task_links: Vec<TaskLink>,
+    ) {
         let task_dir = handoff.join("tasks").join(id);
         std::fs::create_dir_all(&task_dir).unwrap();
-        let task_links: Vec<TaskLink> = req_links
-            .iter()
-            .map(|stable_id| TaskLink {
-                target: "doc-1".to_string(),
-                link_type: "requirement".to_string(),
-                label: Some(stable_id.to_string()),
-                ..Default::default()
-            })
-            .collect();
         let data = TaskData {
             id: id.to_string(),
             title: format!("Task {id}"),
@@ -9836,7 +11074,7 @@ mod propagate_dev_stage_tests {
     }
 
     #[test]
-    fn multi_task_min_strategy_one_todo() {
+    fn done_and_todo_implements_tasks_are_in_progress() {
         let tmp = tempfile::tempdir().unwrap();
         let handoff = setup_handoff(tmp.path());
 
@@ -9857,9 +11095,111 @@ mod propagate_dev_stage_tests {
 
         assert_eq!(
             read_sub_item_dev_stage(&handoff, 0),
-            Some("not_started".to_string()),
-            "min of done + todo = not_started"
+            Some("in_progress".to_string()),
+            "done + todo = in_progress"
         );
+    }
+
+    /// FR-V0512-003 AC1 (S4): the role is looked up on each co-linked task,
+    /// not only on the task whose change triggered the recompute.
+    #[test]
+    fn co_linked_executes_task_is_not_counted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let handoff = setup_handoff(tmp.path());
+
+        make_task(&handoff, "t1", "done", &["REQ-1"]);
+        make_task_with_links(
+            &handoff,
+            "t2",
+            "todo",
+            vec![task_link_with_role("REQ-1", "executes")],
+        );
+        make_doc_with_sub_items(
+            &handoff,
+            vec![SubItem {
+                index: 0,
+                description: "req 1".to_string(),
+                stable_id: Some("REQ-1".to_string()),
+                task_ids: vec!["t1".to_string(), "t2".to_string()],
+                ..Default::default()
+            }],
+        );
+
+        propagate_dev_stage_for_task(&handoff, &task_links_for(&["REQ-1"])).unwrap();
+
+        assert_eq!(
+            read_sub_item_dev_stage(&handoff, 0),
+            Some("implemented".to_string())
+        );
+    }
+
+    #[test]
+    fn unreadable_co_linked_task_leaves_the_value_and_warns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let handoff = setup_handoff(tmp.path());
+
+        make_task(&handoff, "t1", "done", &["REQ-1"]);
+        let broken = handoff.join("tasks").join("t2");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join("_task.todo.json"), "{ not json").unwrap();
+        make_doc_with_sub_items(
+            &handoff,
+            vec![SubItem {
+                index: 0,
+                description: "req 1".to_string(),
+                stable_id: Some("REQ-1".to_string()),
+                task_ids: vec!["t1".to_string(), "t2".to_string()],
+                dev_stage: Some("in_progress".to_string()),
+                ..Default::default()
+            }],
+        );
+
+        let out = propagate_dev_stage_for_task(&handoff, &task_links_for(&["REQ-1"])).unwrap();
+
+        assert_eq!(
+            read_sub_item_dev_stage(&handoff, 0),
+            Some("in_progress".to_string())
+        );
+        assert!(
+            out.warnings.iter().any(|w| w.contains("REQ-1")),
+            "warnings={:?}",
+            out.warnings
+        );
+    }
+
+    /// The unreadable directory's name says nothing about `t9`, which the
+    /// requirement lists: a moved subtask keeps its id.
+    #[test]
+    fn a_listed_task_that_was_not_read_keeps_the_value_whatever_the_directory_is_called() {
+        let tmp = tempfile::tempdir().unwrap();
+        let handoff = setup_handoff(tmp.path());
+
+        make_task(&handoff, "t1", "done", &["REQ-1"]);
+        let broken = handoff.join("tasks").join("t5-elsewhere");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join("_task.todo.json"), "{ not json").unwrap();
+        make_doc_with_sub_items(
+            &handoff,
+            vec![SubItem {
+                index: 0,
+                description: "req 1".to_string(),
+                stable_id: Some("REQ-1".to_string()),
+                task_ids: vec!["t1".to_string(), "t9".to_string()],
+                dev_stage: Some("in_progress".to_string()),
+                ..Default::default()
+            }],
+        );
+
+        let out = propagate_dev_stage_for_task(&handoff, &task_links_for(&["REQ-1"])).unwrap();
+
+        assert_eq!(
+            read_sub_item_dev_stage(&handoff, 0),
+            Some("in_progress".to_string())
+        );
+        let warnings = out.warnings.join("\n");
+        for needle in ["REQ-1", "t9", "t5-elsewhere"] {
+            assert!(warnings.contains(needle), "{needle}: {warnings}");
+        }
     }
 
     #[test]
@@ -10002,7 +11342,7 @@ mod propagate_dev_stage_tests {
         assert_eq!(
             read_sub_item_dev_stage(&handoff, 0),
             Some("in_progress".to_string()),
-            "min of done + in_progress = in_progress"
+            "done + in_progress is in_progress"
         );
     }
 
@@ -10172,6 +11512,75 @@ mod freeform_sub_item_resolution_tests {
         assert_eq!(resolved[0].stable_id, "FREEFORM-1");
     }
 
+    /// A status change renames `_task.<status>.json` while the fingerprint
+    /// walk is between listing it and reading its metadata.
+    #[test]
+    fn stat_tasks_input_tolerates_task_files_renamed_under_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let handoff = setup_handoff(tmp.path());
+        for i in 0..40 {
+            make_task(&handoff, &format!("t{i}"), "todo");
+        }
+        let tasks = handoff.join("tasks");
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (mut from, mut to) = ("todo", "done");
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    for i in 0..40 {
+                        let dir = tasks.join(format!("t{i}"));
+                        std::fs::rename(
+                            dir.join(format!("_task.{from}.json")),
+                            dir.join(format!("_task.{to}.json")),
+                        )
+                        .unwrap();
+                    }
+                    std::mem::swap(&mut from, &mut to);
+                }
+            });
+            let failure = (0..2000).find_map(|_| stat_tasks_input(&tasks).err());
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(failure.is_none(), "{failure:?}");
+        });
+    }
+
+    /// A preloaded set made stale by another writer must be reloaded even when
+    /// the value recomputed from it equals the value it holds.
+    #[test]
+    fn a_stale_preloaded_doc_set_is_reloaded_even_when_it_leaves_nothing_to_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let handoff = setup_handoff(tmp.path());
+        make_doc_with_freeform_sub_items(
+            &handoff,
+            vec![SubItem {
+                stable_id: Some("FR-1".to_string()),
+                category: "requirement".to_string(),
+                ..Default::default()
+            }],
+        );
+        make_task(&handoff, "t1", "todo");
+        link_requirements_to_task(&handoff, "t1", &["FR-1".to_string()]).unwrap();
+        let preloaded = DocSet::load(&handoff).unwrap();
+
+        // Another process records a stage the todo task does not derive.
+        let mut doc = read_doc(&handoff, "req-freeform").unwrap().unwrap();
+        doc.verification.as_mut().unwrap().items[0].sub_items[0].dev_stage =
+            Some("implemented".to_string());
+        write_doc(&handoff, &doc).unwrap();
+
+        let links = [TaskLink {
+            target: "doc-1".to_string(),
+            link_type: "requirement".to_string(),
+            label: Some("FR-1".to_string()),
+            ..Default::default()
+        }];
+        recompute_requirement_dev_stages(&handoff, Some(preloaded), &links).unwrap();
+
+        let doc = read_doc(&handoff, "req-freeform").unwrap().unwrap();
+        let stage = &doc.verification.unwrap().items[0].sub_items[0].dev_stage;
+        assert_eq!(stage.as_deref(), Some("not_started"));
+    }
+
     #[test]
     fn link_requirements_to_task_links_freeform_sub_item() {
         let tmp = tempfile::tempdir().unwrap();
@@ -10234,13 +11643,20 @@ mod freeform_sub_item_resolution_tests {
             }],
         );
         make_task(&handoff, "t1", "done");
-
         let task_links = vec![TaskLink {
             target: "doc-1".to_string(),
             link_type: "requirement".to_string(),
             label: Some("FREEFORM-1".to_string()),
             ..Default::default()
         }];
+        // The derivation reads each listed task's own link to the item.
+        let task_dir = handoff.join("tasks").join("t1");
+        let (mut data, status) = crate::storage::tasks::read_task(&task_dir)
+            .unwrap()
+            .unwrap();
+        data.task_links = task_links.clone();
+        write_task(&task_dir, &status, &data).unwrap();
+
         propagate_dev_stage_for_task(&handoff, &task_links).unwrap();
 
         let sub = read_freeform_sub_item(&handoff);
@@ -10378,6 +11794,7 @@ mod apply_requirement_links_tests {
             &["REQ-A".to_string()],
             &["REQ-B".to_string()],
             &HashMap::new(),
+            &mut None,
         )
         .unwrap();
         assert!(warnings.is_empty(), "warnings={warnings:?}");
@@ -10420,8 +11837,15 @@ mod apply_requirement_links_tests {
         let task_dir = make_task(&handoff, "t1", &[]);
         let writes_before = task_file_write_count(&task_dir);
 
-        apply_requirement_links(&handoff, "t1", &["REQ-A".to_string()], &[], &HashMap::new())
-            .unwrap();
+        apply_requirement_links(
+            &handoff,
+            "t1",
+            &["REQ-A".to_string()],
+            &[],
+            &HashMap::new(),
+            &mut None,
+        )
+        .unwrap();
 
         assert_eq!(task_file_write_count(&task_dir) - writes_before, 1);
     }
@@ -10485,8 +11909,15 @@ mod apply_requirement_links_tests {
         make_doc_with_sub_item_category(&handoff, "doc-a", "req-a", "REQ-A", "requirement");
         make_task(&handoff, "t1", &[]);
 
-        apply_requirement_links(&handoff, "t1", &["REQ-A".to_string()], &[], &HashMap::new())
-            .unwrap();
+        apply_requirement_links(
+            &handoff,
+            "t1",
+            &["REQ-A".to_string()],
+            &[],
+            &HashMap::new(),
+            &mut None,
+        )
+        .unwrap();
 
         let (data, _) = read_task(&handoff.join("tasks").join("t1"))
             .unwrap()
@@ -10512,6 +11943,7 @@ mod apply_requirement_links_tests {
             &["ST-001".to_string()],
             &[],
             &HashMap::new(),
+            &mut None,
         )
         .unwrap();
 
@@ -10535,7 +11967,15 @@ mod apply_requirement_links_tests {
 
         let mut roles = HashMap::new();
         roles.insert("REQ-A".to_string(), "executes".to_string());
-        apply_requirement_links(&handoff, "t1", &["REQ-A".to_string()], &[], &roles).unwrap();
+        apply_requirement_links(
+            &handoff,
+            "t1",
+            &["REQ-A".to_string()],
+            &[],
+            &roles,
+            &mut None,
+        )
+        .unwrap();
 
         let (data, _) = read_task(&handoff.join("tasks").join("t1"))
             .unwrap()
@@ -10565,6 +12005,7 @@ mod apply_requirement_links_tests {
             &[],
             &["GONE-1".to_string()],
             &HashMap::new(),
+            &mut None,
         )
         .unwrap();
         assert!(
@@ -10621,7 +12062,8 @@ mod apply_requirement_links_tests {
         let task_dir = make_task(&handoff, "t1", &[]);
         let writes_before = task_file_write_count(&task_dir);
 
-        let warnings = apply_requirement_links(&handoff, "t1", &[], &[], &HashMap::new()).unwrap();
+        let warnings =
+            apply_requirement_links(&handoff, "t1", &[], &[], &HashMap::new(), &mut None).unwrap();
 
         assert!(warnings.is_empty());
         assert_eq!(task_file_write_count(&task_dir) - writes_before, 0);
@@ -10688,8 +12130,15 @@ mod apply_requirement_links_tests {
         make_doc_with_def_hash(&handoff, "doc-a", "req-a", "REQ-A", Some("defhash123"));
         let task_dir = make_task(&handoff, "t1", &[]);
 
-        apply_requirement_links(&handoff, "t1", &["REQ-A".to_string()], &[], &HashMap::new())
-            .unwrap();
+        apply_requirement_links(
+            &handoff,
+            "t1",
+            &["REQ-A".to_string()],
+            &[],
+            &HashMap::new(),
+            &mut None,
+        )
+        .unwrap();
 
         let (data, _status) = read_task(&task_dir).unwrap().unwrap();
         let link = requirement_link(&data.task_links, "REQ-A");
@@ -10706,8 +12155,15 @@ mod apply_requirement_links_tests {
         make_doc_with_def_hash(&handoff, "doc-a", "req-a", "REQ-A", None);
         let task_dir = make_task(&handoff, "t1", &[]);
 
-        apply_requirement_links(&handoff, "t1", &["REQ-A".to_string()], &[], &HashMap::new())
-            .unwrap();
+        apply_requirement_links(
+            &handoff,
+            "t1",
+            &["REQ-A".to_string()],
+            &[],
+            &HashMap::new(),
+            &mut None,
+        )
+        .unwrap();
 
         let (data, _status) = read_task(&task_dir).unwrap().unwrap();
         let link = requirement_link(&data.task_links, "REQ-A");
@@ -10723,8 +12179,15 @@ mod apply_requirement_links_tests {
         let handoff = setup_handoff(tmp.path());
         make_doc_with_def_hash(&handoff, "doc-a", "req-a", "REQ-A", Some("defhash123"));
         let task_dir = make_task(&handoff, "t1", &[]);
-        apply_requirement_links(&handoff, "t1", &["REQ-A".to_string()], &[], &HashMap::new())
-            .unwrap();
+        apply_requirement_links(
+            &handoff,
+            "t1",
+            &["REQ-A".to_string()],
+            &[],
+            &HashMap::new(),
+            &mut None,
+        )
+        .unwrap();
 
         apply_requirement_role_changes(
             &handoff,
@@ -10746,9 +12209,8 @@ mod apply_requirement_links_tests {
 
 /// t360.7 (wiki/220 §2.5 full rebuild / §4.3 r3): `rebuild_item_task_ids_full`
 /// is the expensive, all-tasks-scanning repair reserved for `trace_report`
-/// self-repair and the explicit `handoff_doc_repair_task_ids` tool — gated on
-/// the `tasks_*` input fingerprint so calling it twice in a row with no task
-/// changes in between is a no-op.
+/// self-repair — gated on the `tasks_*` input fingerprint so calling it twice
+/// in a row with no task changes in between is a no-op.
 #[cfg(test)]
 mod full_rebuild_tests {
     use super::*;
@@ -10863,11 +12325,54 @@ mod full_rebuild_tests {
             vec!["ghost".to_string()],
         );
 
-        let outcome = rebuild_item_task_ids_full(&handoff, false).unwrap();
+        let outcome = rebuild_item_task_ids_full(&handoff).unwrap();
 
         assert!(outcome.ran, "must run when no prior fingerprint exists");
         assert_eq!(outcome.sub_items_changed, 1);
         assert_eq!(sub_item_task_ids(&handoff, "req-a"), vec!["t1".to_string()]);
+    }
+
+    /// A requirement `REQ-A` listing `t1`, which links it, beside a task file
+    /// that does not parse.
+    fn with_a_corrupt_task(handoff: &std::path::Path) {
+        make_task_with_links(handoff, "t1", &[("doc-a", "REQ-A")]);
+        make_doc_with_sub_item(handoff, "doc-a", "req-a", "REQ-A", Vec::new());
+        let broken = handoff.join("tasks").join("t2");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join("_task.todo.json"), "{ broken").unwrap();
+    }
+
+    #[test]
+    fn self_repair_fails_rather_than_rebuild_from_a_partial_task_set() {
+        let tmp = tempfile::tempdir().unwrap();
+        let handoff = setup_handoff(tmp.path());
+        with_a_corrupt_task(&handoff);
+
+        let Err(error) = rebuild_item_task_ids_full(&handoff) else {
+            panic!("a partial task set was accepted");
+        };
+
+        assert!(
+            format!("{error:#}").contains("_task.todo.json"),
+            "{error:#}"
+        );
+        assert!(sub_item_task_ids(&handoff, "req-a").is_empty());
+    }
+
+    /// Making a task readable again need not change the tasks fingerprint, so
+    /// recording it would make the next self-repair skip that task for good.
+    #[test]
+    fn an_incomplete_repair_records_no_rebuild_fingerprint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let handoff = setup_handoff(tmp.path());
+        with_a_corrupt_task(&handoff);
+
+        let repaired = repair_task_ids_and_dev_stage(&handoff, false).unwrap();
+
+        assert_eq!(repaired.outcome.sub_items_changed, 1, "the repair ran");
+        assert!(read_task_ids_rebuild_fingerprint(&handoff)
+            .unwrap()
+            .is_none());
     }
 
     /// t360.20.36: `label` (the stable_id) is the only join key of a
@@ -10876,18 +12381,17 @@ mod full_rebuild_tests {
     /// task-side scan. (`link_task`'s old doc-scoped baseline scan that
     /// matched on `target` was removed at the M3 release.)
     #[test]
-    fn collect_requirement_task_links_sees_a_legacy_link_with_an_empty_target() {
+    fn the_task_scan_sees_a_legacy_link_with_an_empty_target() {
         let tmp = tempfile::tempdir().unwrap();
         let handoff = setup_handoff(tmp.path());
         make_task_with_links(&handoff, "t1", &[("", "REQ-A")]);
 
-        let mut by_stable_id = HashMap::new();
-        collect_requirement_task_links(&handoff.join("tasks"), &mut by_stable_id).unwrap();
+        let scan = TaskScan::load_complete(&handoff.join("tasks")).unwrap();
 
         assert_eq!(
-            by_stable_id
+            scan.tasks
                 .get("REQ-A")
-                .map(|s| s.iter().cloned().collect::<Vec<_>>()),
+                .map(|s| s.keys().cloned().collect::<Vec<_>>()),
             Some(vec!["t1".to_string()])
         );
     }
@@ -10902,10 +12406,10 @@ mod full_rebuild_tests {
         make_task_with_links(&handoff, "t1", &[("doc-a", "REQ-A")]);
         make_doc_with_sub_item(&handoff, "doc-a", "req-a", "REQ-A", Vec::new());
 
-        let first = rebuild_item_task_ids_full(&handoff, false).unwrap();
+        let first = rebuild_item_task_ids_full(&handoff).unwrap();
         assert!(first.ran);
 
-        let second = rebuild_item_task_ids_full(&handoff, false).unwrap();
+        let second = rebuild_item_task_ids_full(&handoff).unwrap();
         assert!(
             !second.ran,
             "a second call with no task changes must be a no-op"
@@ -10934,7 +12438,7 @@ mod full_rebuild_tests {
         make_task_with_links(&handoff, "t2", &[]);
         make_doc_with_sub_item(&handoff, "doc-a", "req-a", "REQ-A", Vec::new());
 
-        let first = rebuild_item_task_ids_full(&handoff, false).unwrap();
+        let first = rebuild_item_task_ids_full(&handoff).unwrap();
         assert!(first.ran);
         assert_eq!(sub_item_task_ids(&handoff, "req-a"), vec!["t1".to_string()]);
 
@@ -10952,7 +12456,7 @@ mod full_rebuild_tests {
         );
         assert_eq!(after.1, before.1 - 1, "tasks_count must drop by one");
 
-        let second = rebuild_item_task_ids_full(&handoff, false).unwrap();
+        let second = rebuild_item_task_ids_full(&handoff).unwrap();
         assert!(
             second.ran,
             "tasks_count alone changed (max_mtime unchanged); a full rebuild must still run"
@@ -10973,13 +12477,13 @@ mod full_rebuild_tests {
         make_task_with_links(&handoff, "t1", &[("doc-a", "REQ-A")]);
         make_doc_with_sub_item(&handoff, "doc-a", "req-a", "REQ-A", Vec::new());
 
-        let first = rebuild_item_task_ids_full(&handoff, false).unwrap();
+        let first = rebuild_item_task_ids_full(&handoff).unwrap();
         assert!(first.ran);
         assert_eq!(sub_item_task_ids(&handoff, "req-a"), vec!["t1".to_string()]);
 
         // A new task linking the same requirement changes tasks_count.
         make_task_with_links(&handoff, "t2", &[("doc-a", "REQ-A")]);
-        let second = rebuild_item_task_ids_full(&handoff, false).unwrap();
+        let second = rebuild_item_task_ids_full(&handoff).unwrap();
         assert!(second.ran, "tasks_count changed; must run again");
         let ids = sub_item_task_ids(&handoff, "req-a");
         assert_eq!(ids.len(), 2);
@@ -11011,7 +12515,7 @@ mod full_rebuild_tests {
             vec!["t2".to_string(), "t1".to_string()],
         );
 
-        let outcome = rebuild_item_task_ids_full(&handoff, false).unwrap();
+        let outcome = rebuild_item_task_ids_full(&handoff).unwrap();
 
         assert!(outcome.ran, "must run when no prior fingerprint exists");
         assert_eq!(
@@ -11093,7 +12597,7 @@ mod full_rebuild_tests {
             vec!["manual-extra".to_string()],
         );
 
-        let outcome = rebuild_item_task_ids_full(&handoff, false).unwrap();
+        let outcome = rebuild_item_task_ids_full(&handoff).unwrap();
 
         assert!(outcome.ran);
         assert_eq!(
@@ -11118,7 +12622,7 @@ mod full_rebuild_tests {
         make_task_with_doc_link(&handoff, "t1", "doc-a");
         make_plain_doc(&handoff, "doc-a", "plain-a", vec!["t1".to_string()]);
 
-        let outcome = rebuild_item_task_ids_full(&handoff, false).unwrap();
+        let outcome = rebuild_item_task_ids_full(&handoff).unwrap();
 
         assert!(outcome.ran);
         assert_eq!(outcome.doc_task_ids_appended, 0);
@@ -11266,9 +12770,15 @@ mod stable_id_collision_tests {
         make_doc_with_sub_item(&handoff, "doc-b", "req-b", "DUP-1");
         make_task(&handoff, "t1");
 
-        let warnings =
-            apply_requirement_links(&handoff, "t1", &["DUP-1".to_string()], &[], &HashMap::new())
-                .unwrap();
+        let warnings = apply_requirement_links(
+            &handoff,
+            "t1",
+            &["DUP-1".to_string()],
+            &[],
+            &HashMap::new(),
+            &mut None,
+        )
+        .unwrap();
 
         assert!(
             warnings
@@ -11476,6 +12986,7 @@ mod doc_verify_hash_reuse_tests {
         for safe in [
             "generate",
             "skip",
+            "uncheck",
             "sync",
             "set_refs",
             "set_dev_stage",
@@ -11512,6 +13023,47 @@ mod layer_sync_wiring_tests {
         let handoff = tmp.path().join(".handoff");
         std::fs::create_dir_all(handoff.join("docs")).unwrap();
         (tmp, handoff)
+    }
+
+    #[test]
+    fn a_task_id_delta_is_applied_to_the_file_not_to_a_cached_copy() {
+        let (_tmp, handoff) = setup();
+        let c = ctx(handoff.clone());
+        let task_dir = handoff.join("tasks").join("t1-task");
+        std::fs::create_dir_all(&task_dir).unwrap();
+        std::fs::write(
+            task_dir.join("_task.todo.json"),
+            r#"{"id":"t1","title":"Task"}"#,
+        )
+        .unwrap();
+        let saved: Value = serde_json::from_str(
+            &handle_doc_save(
+                &c,
+                &json!({"slug": "spec", "title": "Spec", "tags": ["aaaa"], "body": "# Spec\n"}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let doc_id = saved["doc_id"].as_str().unwrap();
+        find_doc_by_id(&handoff, doc_id).unwrap();
+
+        // Another writer: same length, same timestamp.
+        let path = handoff.join("docs").join("_doc.spec.md");
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace("- aaaa", "- bbbb")).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+
+        handle_doc_save(&c, &json!({"doc_id": doc_id, "add_task_ids": ["t1"]})).unwrap();
+
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("- bbbb"), "{written}");
+        assert!(written.contains("- t1"), "{written}");
     }
 
     /// `VALID_DOC_TYPES` is the storage-layer default vocabulary, not an

@@ -205,6 +205,44 @@ fn done_transition_on_plan_linked_task_reports_plan_update_needed() {
     assert!(entries[0]["current_dev_stage"].is_string(), "{resp}");
 }
 
+/// FR-V0512-003: the suggestion follows the derived value, so an item with an
+/// unfinished implementing task is not suggested as `implemented`.
+#[test]
+fn plan_update_needed_omits_items_with_an_unfinished_implementer() {
+    let (_tmp, dir, mut server) = project();
+    save_doc(
+        &mut server,
+        &dir,
+        "rollout-plan",
+        "plan",
+        "# Plan\n\n### FR-PLAN-001 First\n\nA.\n\n### FR-PLAN-002 Second\n\nB.\n",
+    );
+    let t1 = create_task(&mut server, &dir, "Implement both");
+    let t2 = create_task(&mut server, &dir, "Implement the rest of FR-PLAN-001");
+    update(
+        &mut server,
+        &dir,
+        json!({ "id": t1, "requirement_ids": ["FR-PLAN-001", "FR-PLAN-002"] }),
+    );
+    link(&mut server, &dir, &t2, "FR-PLAN-001");
+
+    let resp = update(&mut server, &dir, json!({ "id": t1, "status": "done" }));
+    let needed =
+        plan_update_needed(&resp).unwrap_or_else(|| panic!("no plan_update_needed: {resp}"));
+    let entries = needed.as_array().expect("array");
+    assert_eq!(entries.len(), 1, "{resp}");
+    assert_eq!(entries[0]["stable_id"], "FR-PLAN-002", "{resp}");
+
+    let resp = update(&mut server, &dir, json!({ "id": t2, "status": "done" }));
+    let needed =
+        plan_update_needed(&resp).unwrap_or_else(|| panic!("no plan_update_needed: {resp}"));
+    let entries = needed.as_array().expect("array");
+    assert_eq!(entries.len(), 1, "{resp}");
+    assert_eq!(entries[0]["stable_id"], "FR-PLAN-001", "{resp}");
+    assert_eq!(entries[0]["current_dev_stage"], "implemented", "{resp}");
+    assert_eq!(entries[0]["suggested_dev_stage"], "implemented", "{resp}");
+}
+
 #[test]
 fn done_transition_without_plan_link_has_no_plan_update_needed() {
     let (_tmp, dir, mut server) = project();

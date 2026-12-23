@@ -94,6 +94,19 @@ fn replace_file(tmp: &Path, dest: &Path) -> std::io::Result<()> {
     std::fs::rename(tmp, dest)
 }
 
+/// Fails unless a file can be created in `dir`, which [`atomic_write`] into it
+/// needs. Leaves nothing behind.
+pub fn check_dir_writable(dir: &Path) -> Result<()> {
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let probe = dir.join(format!(".write-check.tmp.{}.{seq}", std::process::id()));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .and_then(|_| std::fs::remove_file(&probe))
+        .with_context(|| format!("Cannot write to {}", dir.display()))
+}
+
 /// Write `content` to `path` atomically: write to a sibling temp file, fsync,
 /// then rename over the target. A reader therefore observes either the old or
 /// the new contents, never a partially-written file.

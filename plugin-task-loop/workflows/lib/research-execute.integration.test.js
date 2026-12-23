@@ -199,6 +199,24 @@ test('standard: REINVESTIGATE loops up to max_investigation_rounds, REVISE up to
   assert.equal(r.review_escalation.rounds_attempted, 1);
 });
 
+test('standard: reports are handed on whole, sub-headings and all', async () => {
+  const long = `${'x'.repeat(5000)} LAST-WORDS`;
+  const r = await run(baseArgs({ max_investigation_rounds: 2, max_revision_rounds: 1 }), {
+    inv: () => long,
+    ver: () => long,
+    gate: () => `**verdict**: REINVESTIGATE\n\n### Gaps requiring re-investigation\n#### Facet 1\n${long}\n\n### Other\nELSEWHERE\n`,
+    review: ({ label }) =>
+      label === 'director:review' ? `**verdict**: REVISE\n${long}` : `**verdict**: REVISE\n\n### Specific issues\n#### One\n${long}`,
+  });
+  const secondInv = roleCalls(r, 'inv')[2].prompt;
+  assert.match(secondInv, /Facet 1[\s\S]*LAST-WORDS/);
+  assert.doesNotMatch(secondInv, /ELSEWHERE/);
+  assert.match(roleCalls(r, 'drafter')[1].prompt, /REVISE[\s\S]*LAST-WORDS/);
+  const words = roleCalls(r, 'review')[0].prompt.match(/LAST-WORDS/g) || [];
+  assert.equal(words.length, 4, 'two investigation and two verification reports');
+  assert.match(r.review_escalation.final_review, /LAST-WORDS/);
+});
+
 test('standard: a director that returns nothing stops the run without a pass', async () => {
   const r = await run(baseArgs(), { gate: () => { throw new Error('x'); } });
   assert.equal(r.gate_passed, false);

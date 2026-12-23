@@ -2,6 +2,10 @@ use handoff_mcp::storage::tasks::*;
 use std::fs;
 use tempfile::TempDir;
 
+fn expired_task_ids(expired: &[ExpiredLease]) -> Vec<&str> {
+    expired.iter().map(|lease| lease.task_id.as_str()).collect()
+}
+
 fn setup() -> TempDir {
     tempfile::tempdir().expect("failed to create temp dir")
 }
@@ -712,8 +716,9 @@ fn build_task_index_reclaims_expired_lease_in_one_pass() {
     });
     write_task(&task_dir, "in_progress", &data).unwrap();
 
-    let (tree, _summary, expired_ids) = build_task_index_with_expiry(&tasks_dir, 10).unwrap();
-    assert_eq!(expired_ids, vec!["t1".to_string()]);
+    let mut expired = Vec::new();
+    let (tree, _summary) = build_task_index_with_expiry(&tasks_dir, 10, &mut expired).unwrap();
+    assert_eq!(expired_task_ids(&expired), ["t1"]);
 
     let node = tree.iter().find(|t| t.id == "t1").unwrap();
     assert_eq!(
@@ -775,8 +780,9 @@ fn build_task_index_ignores_non_expired_and_unlocked_tasks() {
     let tasks_dir = dir.path().join("tasks");
     create_task_dir(&tasks_dir, "t1-plain", "todo", &make_task("t1", "Plain"));
 
-    let (_tree, _summary, expired_ids) = build_task_index_with_expiry(&tasks_dir, 10).unwrap();
-    assert!(expired_ids.is_empty());
+    let mut expired = Vec::new();
+    let (_tree, _summary) = build_task_index_with_expiry(&tasks_dir, 10, &mut expired).unwrap();
+    assert!(expired.is_empty());
 }
 
 #[test]
@@ -857,13 +863,14 @@ fn build_task_index_with_expiry_reclaims_lease_under_truncated_done_parent() {
     write_task(&child_dir, "in_progress", &child_data).unwrap();
 
     // done_task_limit=0: the done parent is truncated out of `tree` on sight.
-    let (tree, _summary, expired_ids) = build_task_index_with_expiry(&tasks_dir, 0).unwrap();
+    let mut expired = Vec::new();
+    let (tree, _summary) = build_task_index_with_expiry(&tasks_dir, 0, &mut expired).unwrap();
     assert!(
         tree.iter().all(|t| t.id != "t1"),
         "the done parent must still be truncated out of the returned tree"
     );
     assert_eq!(
-        expired_ids,
+        expired_task_ids(&expired),
         vec!["t1.1".to_string()],
         "the truncated parent's child lease must still be reclaimed"
     );
@@ -904,10 +911,11 @@ fn build_task_index_with_expiry_unreadable_task_under_truncated_done_parent_is_b
     });
     write_task(&child_dir, "in_progress", &child_data).unwrap();
 
-    let (_tree, _summary, expired_ids) = build_task_index_with_expiry(&tasks_dir, 0).expect(
+    let mut expired = Vec::new();
+    let (_tree, _summary) = build_task_index_with_expiry(&tasks_dir, 0, &mut expired).expect(
         "an unreadable task in a truncated subtree must not fail build_task_index_with_expiry",
     );
-    assert_eq!(expired_ids, vec!["t1.2".to_string()]);
+    assert_eq!(expired_task_ids(&expired), ["t1.2"]);
 }
 
 #[cfg(unix)]
@@ -943,17 +951,18 @@ fn build_task_index_with_expiry_reclaim_failure_is_best_effort() {
     readonly_perms.set_mode(0o555);
     fs::set_permissions(&task_dir, readonly_perms).unwrap();
 
-    let result = build_task_index_with_expiry(&tasks_dir, 10);
+    let mut expired = Vec::new();
+    let result = build_task_index_with_expiry(&tasks_dir, 10, &mut expired);
 
     // Restore permissions before any assertion can panic and leak a
     // non-writable temp dir.
     fs::set_permissions(&task_dir, original_perms).unwrap();
 
-    let (tree, _summary, expired_ids) = result.expect(
+    let (tree, _summary) = result.expect(
         "a reclaim failure on one task must not fail the whole build_task_index_with_expiry call",
     );
     assert!(
-        expired_ids.is_empty(),
+        expired.is_empty(),
         "a task whose reclaim failed must not be reported as expired"
     );
     let node = tree.iter().find(|t| t.id == "t1").unwrap();
@@ -1205,6 +1214,22 @@ fn validate_priority_invalid_is_err() {
 
 // ---- TaskLock / claim_task / release_task (t240.6) ----
 
+/// `release_task_checked` with no guard on the status change.
+fn release_task(
+    task_dir: &std::path::Path,
+    agent_id: &str,
+    revert_status: &str,
+    handoff_dir: &std::path::Path,
+) -> anyhow::Result<(TaskData, bool)> {
+    release_task_checked(
+        task_dir,
+        agent_id,
+        revert_status,
+        handoff_dir,
+        |_, _| Ok(()),
+    )
+}
+
 #[test]
 fn task_lock_serde_round_trip() {
     let lock = TaskLock {
@@ -1255,7 +1280,7 @@ fn claim_task_sets_lock_and_moves_to_in_progress() {
     fs::create_dir_all(&task_dir).unwrap();
     write_task(&task_dir, "todo", &make_task("t1", "Test")).unwrap();
 
-    let data = claim_task(&task_dir, "agent-1", "session-1", 1800, dir.path()).unwrap();
+    let (data, _) = claim_task(&task_dir, "agent-1", "session-1", 1800, dir.path()).unwrap();
 
     assert!(data.lock.is_some());
     let lock = data.lock.unwrap();
@@ -1296,7 +1321,7 @@ fn claim_task_with_expired_lease_is_overwritten() {
     });
     write_task(&task_dir, "in_progress", &data).unwrap();
 
-    let claimed = claim_task(&task_dir, "agent-new", "session-new", 1800, dir.path()).unwrap();
+    let (claimed, _) = claim_task(&task_dir, "agent-new", "session-new", 1800, dir.path()).unwrap();
     assert_eq!(claimed.lock.unwrap().agent_id, "agent-new");
 }
 
@@ -1361,7 +1386,7 @@ fn release_task_by_unknown_identity_is_rejected_even_if_lock_owner_is_also_unkno
 }
 
 #[test]
-fn claim_then_release_appends_events_jsonl_with_two_lines() {
+fn claim_then_release_appends_their_events_to_events_jsonl() {
     let dir = setup();
     let task_dir = dir.path().join("t1-test");
     fs::create_dir_all(&task_dir).unwrap();
@@ -1373,7 +1398,12 @@ fn claim_then_release_appends_events_jsonl_with_two_lines() {
     let events_path = dir.path().join("events.jsonl");
     let content = fs::read_to_string(&events_path).unwrap();
     let lines: Vec<&str> = content.lines().collect();
-    assert_eq!(lines.len(), 2);
+    assert_eq!(lines.len(), 3);
+
+    let changed: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+    assert_eq!(changed["event"], "task.status_changed");
+    assert_eq!(changed["agent_id"], "agent-1");
+    assert_eq!(changed["detail"], r#"{"from":"todo","to":"in_progress"}"#);
 
     let claimed: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
     assert_eq!(claimed["event"], "task.claimed");
@@ -1381,7 +1411,7 @@ fn claim_then_release_appends_events_jsonl_with_two_lines() {
     assert_eq!(claimed["agent_id"], "agent-1");
     assert_eq!(claimed["session_id"], "session-1");
 
-    let released: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+    let released: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
     assert_eq!(released["event"], "task.released");
     assert_eq!(released["task_id"], "t1");
     assert_eq!(released["agent_id"], "agent-1");
@@ -1404,8 +1434,9 @@ fn scan_expired_leases_reverts_expired_task_to_todo_and_clears_lock() {
     });
     write_task(&task_dir, "in_progress", &data).unwrap();
 
-    let expired = scan_expired_leases(&tasks_dir).unwrap();
-    assert_eq!(expired, vec!["t1".to_string()]);
+    let mut expired = Vec::new();
+    scan_expired_leases(&tasks_dir, &mut expired).unwrap();
+    assert_eq!(expired_task_ids(&expired), ["t1"]);
 
     let (after, status) = read_task(&task_dir).unwrap().unwrap();
     assert!(after.lock.is_none());
@@ -1465,8 +1496,9 @@ fn scan_expired_leases_removes_task_from_previous_owners_claimed_tasks() {
     });
     write_task(&task_dir, "in_progress", &data).unwrap();
 
-    let expired = scan_expired_leases(&tasks_dir).unwrap();
-    assert_eq!(expired, vec!["t1".to_string()]);
+    let mut expired = Vec::new();
+    scan_expired_leases(&tasks_dir, &mut expired).unwrap();
+    assert_eq!(expired_task_ids(&expired), ["t1"]);
 
     let record = handoff_mcp::storage::agents::read_agent(dir.path(), "agent-old")
         .unwrap()
@@ -1502,7 +1534,8 @@ fn scan_expired_leases_ignores_non_expired_and_unlocked_tasks() {
     });
     write_task(&active_dir, "in_progress", &active_data).unwrap();
 
-    let expired = scan_expired_leases(&tasks_dir).unwrap();
+    let mut expired = Vec::new();
+    scan_expired_leases(&tasks_dir, &mut expired).unwrap();
     assert!(expired.is_empty());
 
     let (_, active_status) = read_task(&active_dir).unwrap().unwrap();
@@ -1765,4 +1798,21 @@ fn task_summary_by_status_serializes_in_ascending_key_order_every_time() {
         let (_tree, again) = build_task_index(&tasks_dir, 100).unwrap();
         assert_eq!(serde_json::to_string(&again.by_status).unwrap(), first);
     }
+}
+
+/// A child whose status this version does not know is still a child, so its
+/// parent needs no estimate of its own.
+#[test]
+fn a_child_of_unknown_status_makes_its_parent_a_parent() {
+    let dir = setup();
+    let parent = dir.path().join("t1-parent");
+    create_task_dir(dir.path(), "t1-parent", "todo", &make_task("t1", "Parent"));
+    fs::create_dir_all(parent.join("notes")).unwrap();
+    assert!(!task_has_children(&parent).unwrap());
+
+    let child = parent.join("t1.1-child");
+    fs::create_dir_all(&child).unwrap();
+    fs::write(child.join("_task.wip.json"), "{}").unwrap();
+
+    assert!(task_has_children(&parent).unwrap());
 }

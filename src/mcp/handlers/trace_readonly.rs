@@ -35,13 +35,15 @@ use std::path::Path;
 use anyhow::Result;
 
 use super::docs::{
-    collect_doc_task_links, collect_requirement_task_links, plain_requirement_messages_read_only,
-    sync_layer_items_local, unreadable_doc_warnings,
+    expected_task_ids, hidden_from_derivation, plain_requirement_messages_read_only,
+    sub_item_dev_stage_drift, sync_layer_items_local, unreadable_doc_warnings, ReadDocs, TaskScan,
 };
 use super::trace::{load_trace_input_from_docs, LoadedTrace};
 use crate::storage::docs::{read_doc_body, DocSet, UnreadableDoc};
 use crate::storage::runs;
-use crate::trace::lint::TaskIdsDrift;
+use crate::trace::dev_stage::follows_tasks;
+use crate::trace::dev_stage::RequirementOwners;
+use crate::trace::lint::{DevStageDrift, TaskIdsDrift};
 
 /// Full result of [`load_trace_input_fully_read_only`].
 pub(super) struct ReadOnlyTraceLoad {
@@ -55,6 +57,15 @@ pub(super) struct ReadOnlyTraceLoad {
     pub(super) warnings: Vec<String>,
     pub(super) unreadable: Vec<UnreadableDoc>,
     pub(super) task_ids_drift: Vec<TaskIdsDrift>,
+    /// Over the documents as stored (before the in-memory resync), i.e. what
+    /// `handoff_doc_repair_task_ids` would rewrite.
+    pub(super) dev_stage_drift: Vec<DevStageDrift>,
+    /// A task could not be read ([`HiddenTasks::Tolerate`] only), so
+    /// `dev_stage_drift` may not cover every requirement.
+    pub(super) tasks_incomplete: bool,
+    /// A requirement's `dev_stage` was not checked because a document that could
+    /// not be read may hold the copy its tasks link.
+    pub(super) requirements_unjudged: bool,
     /// Every in-memory resync warning, attributed to the document slug it
     /// came from — `handoff_trace_lint`'s `id_like_heading`/
     /// `unlabeled_acceptance`/`invalid_waiver`/`attribute_after_body` rules
@@ -87,16 +98,38 @@ pub(super) fn dedup_preserve_order(items: &mut Vec<String>) {
     items.retain(|w| seen.insert(w.clone()));
 }
 
+/// What [`load_trace_input_tolerating`] does about a task it cannot read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HiddenTasks {
+    /// Fail: every answer here depends on the whole task set.
+    Refuse,
+    /// Only for a caller whose sole task-derived output is `dev_stage_drift`
+    /// (and the `task_ids` behind it). A requirement that may depend on a
+    /// hidden task is left out of the drift and reported, and the returned
+    /// trace input holds no task at all, so that no rule can read a partial
+    /// set as the whole one.
+    Tolerate,
+}
+
 /// E6's full read-only load (see this module's doc comment). Never writes
 /// anything — no `DocSet::flush`, no `runs::sync`, no
 /// `rebuild_item_task_ids_full` — by construction: every document mutation
 /// below only ever touches the in-memory `DocSet` this function itself drops
 /// at the end, and the two owning-system reads it does (`runs::
-/// load_latest_readonly`, `collect_requirement_task_links`) are themselves
+/// load_latest_readonly`, `collect_requirement_tasks`) are themselves
 /// read-only.
 pub(super) fn load_trace_input_fully_read_only(
     handoff: &Path,
     layers_arg: Vec<String>,
+) -> Result<ReadOnlyTraceLoad> {
+    load_trace_input_tolerating(handoff, layers_arg, HiddenTasks::Refuse)
+}
+
+/// [`load_trace_input_fully_read_only`] with a choice about unreadable tasks.
+pub(super) fn load_trace_input_tolerating(
+    handoff: &Path,
+    layers_arg: Vec<String>,
+    hidden: HiddenTasks,
 ) -> Result<ReadOnlyTraceLoad> {
     let mut warnings: Vec<String> = Vec::new();
     let mut per_doc_sync_warnings: Vec<(String, String)> = Vec::new();
@@ -105,6 +138,42 @@ pub(super) fn load_trace_input_fully_read_only(
     let mut doc_set = DocSet::load(handoff)?;
     let unreadable = doc_set.unreadable().to_vec();
     warnings.extend(unreadable_doc_warnings(&unreadable));
+
+    let tasks_dir = handoff.join("tasks");
+    let scan = match hidden {
+        HiddenTasks::Refuse => TaskScan::load_complete(&tasks_dir)?,
+        HiddenTasks::Tolerate => TaskScan::load(&tasks_dir)?,
+    };
+    warnings.extend(scan.unreadable_warnings());
+    let owners = RequirementOwners::from_docs(doc_set.docs());
+    let read = ReadDocs::of(&doc_set);
+    let mut requirements_unjudged = false;
+    let mut dev_stage_drift: Vec<DevStageDrift> = doc_set
+        .docs()
+        .iter()
+        .flat_map(|doc| {
+            doc.verification
+                .iter()
+                .flat_map(|v| &v.items)
+                .flat_map(|i| &i.sub_items)
+                .filter_map(|sub| {
+                    let linked = sub.stable_id.as_deref()?;
+                    let scope = owners.scope(linked, &doc.id);
+                    if let Some(reason) = read.unjudged_reason(&scan, scope, linked, &doc.slug) {
+                        requirements_unjudged |= follows_tasks(sub);
+                        warnings.push(format!("dev_stage of {linked} was not checked: {reason}"));
+                        return None;
+                    }
+                    if let Some(reason) = hidden_from_derivation(&scan, sub) {
+                        warnings.push(format!("dev_stage of {linked} was not checked: {reason}"));
+                        return None;
+                    }
+                    sub_item_dev_stage_drift(&doc.id, &doc.slug, sub, &scan.tasks, &owners)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    dev_stage_drift.sort_by(|a, b| (&a.stable_id, &a.doc_slug).cmp(&(&b.stable_id, &b.doc_slug)));
 
     // E6 (1): memory-only resync of every directly-edited (or
     // sync-affecting-config-changed, E7) layer document.
@@ -186,10 +255,10 @@ pub(super) fn load_trace_input_fully_read_only(
     // E6 (3): `SubItem.task_ids` resolved from the task side (the
     // authority, D3) rather than self-repaired on disk — any disagreement is
     // reported as drift, not silently corrected.
-    let mut derived_task_ids: HashMap<String, std::collections::BTreeSet<String>> = HashMap::new();
-    collect_requirement_task_links(&handoff.join("tasks"), &mut derived_task_ids)?;
     let mut task_ids_drift: Vec<TaskIdsDrift> = Vec::new();
     let doc_ids: Vec<String> = doc_set.docs().iter().map(|d| d.id.clone()).collect();
+    // Again: the resync above may have added or removed items.
+    let owners = RequirementOwners::from_docs(doc_set.docs());
     for doc_id in &doc_ids {
         let Some(doc) = doc_set.get_mut(doc_id) else {
             continue;
@@ -202,10 +271,13 @@ pub(super) fn load_trace_input_fully_read_only(
                 let Some(id) = sub.stable_id.clone() else {
                     continue;
                 };
-                let derived: Vec<String> = derived_task_ids
-                    .get(&id)
-                    .map(|s| s.iter().cloned().collect())
-                    .unwrap_or_default();
+                // Already reported above, or gained by the resync with no task
+                // of its own yet.
+                let scope = owners.scope(&id, doc_id);
+                if read.unjudged_reason(&scan, scope, &id, &doc.slug).is_some() {
+                    continue;
+                }
+                let derived = expected_task_ids(doc_id, sub, &scan, &owners);
                 let mut stored_sorted = sub.task_ids.clone();
                 stored_sorted.sort();
                 stored_sorted.dedup();
@@ -229,9 +301,6 @@ pub(super) fn load_trace_input_fully_read_only(
     // dropped — §4.8: "文書単位の自己修復は追加だけ") and reported as drift
     // instead, exactly mirroring [`crate::mcp::handlers::docs::rebuild_item_task_ids_full`]'s
     // on-disk counterpart.
-    let mut derived_doc_task_ids: HashMap<String, std::collections::BTreeSet<String>> =
-        HashMap::new();
-    collect_doc_task_links(&handoff.join("tasks"), &mut derived_doc_task_ids)?;
     for doc_id in &doc_ids {
         let Some(doc) = doc_set.get_mut(doc_id) else {
             continue;
@@ -241,7 +310,8 @@ pub(super) fn load_trace_input_fully_read_only(
         // document whose *only* `task_ids` entries are orphans (an id M1's
         // `doc_save` could not resolve, or every task-side link removed by
         // hand — §4.8's two named cases) would never be reported.
-        let derived: Vec<String> = derived_doc_task_ids
+        let derived: Vec<String> = scan
+            .doc_links
             .get(&doc.id)
             .map(|s| s.iter().cloned().collect())
             .unwrap_or_default();
@@ -266,13 +336,16 @@ pub(super) fn load_trace_input_fully_read_only(
 
     let docs = doc_set.docs().to_vec();
     let latest_cache = runs::load_latest_readonly(handoff)?;
-    let loaded = load_trace_input_from_docs(handoff, layers_arg, docs, latest_cache)?;
+    let loaded = load_trace_input_from_docs(handoff, layers_arg, docs, latest_cache, hidden)?;
 
     Ok(ReadOnlyTraceLoad {
         loaded,
         warnings,
         unreadable,
         task_ids_drift,
+        dev_stage_drift,
+        tasks_incomplete: !scan.is_complete(),
+        requirements_unjudged,
         per_doc_sync_warnings,
         resynced_doc_slugs,
     })

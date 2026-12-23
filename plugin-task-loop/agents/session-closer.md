@@ -207,8 +207,13 @@ number, and record it in `hours_logged`.
 
 The `handoff_update_task` response from Step 4 may end with a line
 `plan_update_needed: [{doc_id, stable_id, current_dev_stage, suggested_dev_stage}]` (present
-only when the task just moved to `done` and is linked to items of a `plan` document). It may
-also end with `schedule_stale: true`.
+only when the task just moved to `done` and is linked to items of a `plan` document whose
+implementing tasks are all `done`/`review`). It may also end with `schedule_stale: true`.
+
+The server derives `dev_stage` from a requirement's implementing tasks on every task and link
+change, so `current_dev_stage` normally equals the suggestion already. Never write a
+`dev_stage` for an item the line does not name: an item with unfinished implementing tasks is
+left out on purpose.
 
 - **No `plan_update_needed` line → skip this step.** Projects without a plan document are
   unaffected; do not call anything and leave `plan_updates` empty.
