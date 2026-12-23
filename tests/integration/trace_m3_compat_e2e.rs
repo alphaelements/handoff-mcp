@@ -24,15 +24,7 @@ use handoff_mcp::storage::docs::model::DocMetadata;
 use handoff_mcp::storage::docs::{write_doc, write_doc_body};
 
 fn binary() -> std::path::PathBuf {
-    let mut path = std::env::current_exe()
-        .expect("current_exe")
-        .parent()
-        .expect("parent")
-        .parent()
-        .expect("parent")
-        .to_path_buf();
-    path.push("handoff-mcp");
-    path
+    env!("CARGO_BIN_EXE_handoff-mcp").into()
 }
 
 struct Server {

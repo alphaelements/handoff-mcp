@@ -15,6 +15,7 @@ const REPAIR: &str = "handoff_doc_repair_task_ids";
 const LINT: &str = "handoff_trace_lint";
 
 /// What names a requirement left as it is because of an unread document.
+#[cfg(unix)]
 const UNREAD: &str = "missing or unreadable";
 
 struct Project {
@@ -31,6 +32,7 @@ impl Project {
 
     /// `FR-1` defined in the documents `aa` and `bb`; the done task `t1` links
     /// `bb`'s copy, which is up to date with it.
+    #[cfg(unix)]
     fn with_two_copies() -> Self {
         let mut p = Self::empty();
         p.doc("aa", &["FR-1"]);
@@ -122,6 +124,7 @@ impl Project {
             .unwrap_or_else(|| panic!("no directory for task {id}"))
     }
 
+    #[cfg(unix)]
     fn has_task(&self, id: &str) -> bool {
         std::fs::read_dir(self.sandbox.handoff().join("tasks"))
             .expect("tasks")
@@ -168,6 +171,7 @@ impl Project {
         std::fs::read(self.doc_file(slug)).unwrap()
     }
 
+    #[cfg(unix)]
     fn sub(&mut self, slug: &str, stable_id: &str) -> Value {
         let status = self.server.call(
             "handoff_doc_verify_status",
@@ -275,6 +279,7 @@ fn assert_mentions(text: &str, parts: &[&str]) {
     }
 }
 
+#[cfg(unix)]
 fn rules(response: &Value) -> Vec<&str> {
     response["findings"]
         .as_array()

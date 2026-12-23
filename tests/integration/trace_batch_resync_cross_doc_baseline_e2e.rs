@@ -27,15 +27,7 @@ use handoff_mcp::storage::docs::{write_doc, write_doc_body};
 const TS: &str = "2026-09-01T00:00:00.000000000+00:00";
 
 fn binary() -> PathBuf {
-    let mut path = std::env::current_exe()
-        .expect("current_exe")
-        .parent()
-        .expect("parent")
-        .parent()
-        .expect("parent")
-        .to_path_buf();
-    path.push("handoff-mcp");
-    path
+    PathBuf::from(env!("CARGO_BIN_EXE_handoff-mcp"))
 }
 
 struct Server {

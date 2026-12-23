@@ -16,15 +16,7 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 
 fn binary() -> PathBuf {
-    let mut path = std::env::current_exe()
-        .expect("current_exe")
-        .parent()
-        .expect("parent")
-        .parent()
-        .expect("parent")
-        .to_path_buf();
-    path.push("handoff-mcp");
-    path
+    PathBuf::from(env!("CARGO_BIN_EXE_handoff-mcp"))
 }
 
 struct Server {

@@ -29,15 +29,7 @@ use handoff_mcp::storage::docs::model::DocMetadata;
 use handoff_mcp::storage::docs::{read_doc, write_doc, write_doc_body};
 
 fn binary() -> PathBuf {
-    let mut path = std::env::current_exe()
-        .expect("current_exe")
-        .parent()
-        .expect("parent")
-        .parent()
-        .expect("parent")
-        .to_path_buf();
-    path.push("handoff-mcp");
-    path
+    PathBuf::from(env!("CARGO_BIN_EXE_handoff-mcp"))
 }
 
 /// Copies `src` to `dst` recursively — same technique as
