@@ -320,7 +320,7 @@ pub fn suspect_req_body(lang: Lang, variant: usize) -> String {
         if lang == Lang::Ja {
             let mut line = format!("rev{variant}: ");
             for _ in 0..3 {
-                line.push_str(rng.pick(JA_PHRASES));
+                line.push_str(rng.pick::<&str>(JA_PHRASES));
             }
             body.push_str(&line);
         } else {
@@ -386,7 +386,7 @@ fn trace_item_block(
     if lang == Lang::Ja {
         let mut line = String::new();
         for _ in 0..3 {
-            line.push_str(rng.pick(JA_PHRASES));
+            line.push_str(rng.pick::<&str>(JA_PHRASES));
         }
         block.push_str(&line);
     } else {
@@ -509,7 +509,7 @@ pub fn layer_document_body(lang: Lang, seed: u64, variant: usize) -> String {
         if lang == Lang::Ja {
             let mut line = format!("rev{variant}: ");
             for _ in 0..4 {
-                line.push_str(rng.pick(JA_PHRASES));
+                line.push_str(rng.pick::<&str>(JA_PHRASES));
             }
             body.push_str(&line);
         } else {
@@ -702,7 +702,7 @@ pub fn generate(proj_dir: &Path, opts: &FixtureOpts) -> Result<FixtureMeta> {
                 if opts.lang == Lang::Ja {
                     let mut line = format!("- 要件{k}: ");
                     for _ in 0..4 {
-                        line.push_str(rng.pick(JA_PHRASES));
+                        line.push_str(rng.pick::<&str>(JA_PHRASES));
                     }
                     body.push_str(&line);
                 } else {
