@@ -257,7 +257,7 @@ fn collect_refs_from_value(val: &Value) -> Vec<String> {
 fn resolve_target(arguments: &Value, scan_dirs: &[String]) -> Result<PathBuf> {
     if let Some(dir) = arguments.get("target_project_dir").and_then(|v| v.as_str()) {
         let path = PathBuf::from(dir);
-        return std::fs::canonicalize(&path)
+        return crate::storage::paths::canonicalize(&path)
             .with_context(|| format!("Invalid target project path: {}", path.display()));
     }
 

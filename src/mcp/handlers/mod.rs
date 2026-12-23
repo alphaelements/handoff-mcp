@@ -105,9 +105,10 @@ pub fn resolve_project_dir(arguments: &Value) -> Result<PathBuf> {
 ///
 /// This function canonicalizes for correctness (absolute path, `..`
 /// resolved, existence verified) but strips the `/private` prefix that
-/// macOS adds when the *input* did not have it.
+/// macOS adds when the *input* did not have it. On Windows the result has no
+/// `\\?\` prefix (see [`crate::storage::paths::canonicalize`]).
 pub(crate) fn normalize_project_path(raw: &std::path::Path) -> Result<PathBuf> {
-    let canon = std::fs::canonicalize(raw)
+    let canon = crate::storage::paths::canonicalize(raw)
         .with_context(|| format!("Invalid project path: {}", raw.display()))?;
 
     #[cfg(target_os = "macos")]

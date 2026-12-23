@@ -236,7 +236,8 @@ fn primary_checkout(project_dir: &Path) -> Option<PathBuf> {
     let pointer = std::fs::read_to_string(project_dir.join(".git")).ok()?;
     let admin_dir = project_dir.join(pointer.trim().strip_prefix("gitdir:")?.trim());
     let common_dir = std::fs::read_to_string(admin_dir.join("commondir")).ok()?;
-    let common_dir = std::fs::canonicalize(admin_dir.join(common_dir.trim())).ok()?;
+    let common_dir =
+        crate::storage::paths::canonicalize(&admin_dir.join(common_dir.trim())).ok()?;
     common_dir.parent().map(Path::to_path_buf)
 }
 
@@ -608,15 +609,16 @@ fn mcp_registrations(project_dir: &Path, home_dir: Option<&Path>) -> Vec<String>
         let user_scope = has_handoff_server(claude_json.get("mcpServers"));
         // `claude mcp add` without `-s user` stores the server per project,
         // keyed by the project's path.
-        let canonical = std::fs::canonicalize(project_dir).ok();
+        let canonical = crate::storage::paths::canonicalize(project_dir).ok();
         let project_scope = [Some(project_dir), canonical.as_deref()]
             .into_iter()
             .flatten()
-            .any(|dir| {
+            .flat_map(|dir| crate::storage::paths::spellings(&dir.to_string_lossy()))
+            .any(|key| {
                 has_handoff_server(
                     claude_json
                         .get("projects")
-                        .and_then(|projects| projects.get(dir.to_string_lossy().as_ref()))
+                        .and_then(|projects| projects.get(&key))
                         .and_then(|project| project.get("mcpServers")),
                 )
             });

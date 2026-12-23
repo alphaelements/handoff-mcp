@@ -2267,8 +2267,11 @@ mod tests {
     #[test]
     fn project_absolute_image_path_is_accepted() {
         let dir = project_with_image("img/a.png");
+        // Forward slashes: Markdown reads a backslash before punctuation as an
+        // escape, so a Windows path cannot be written with backslashes.
         let abs = dir.path().join("img/a.png");
-        let r = convert_in(dir.path(), &format!("![](<{}>)\n", abs.display()));
+        let abs = abs.to_string_lossy().replace('\\', "/");
+        let r = convert_in(dir.path(), &format!("![](<{abs}>)\n"));
         assert!(r.typst.contains("image(\"/img/a.png\")"), "{}", r.typst);
         let r = convert_in(dir.path(), "![](/img/a.png)\n");
         assert!(r.typst.contains("image(\"/img/a.png\")"), "{}", r.typst);

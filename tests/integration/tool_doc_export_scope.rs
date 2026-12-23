@@ -248,7 +248,10 @@ fn scope_with_bundle_merges_the_filtered_documents_into_one_pdf() {
     assert_eq!(out["exported"], 2);
     assert_eq!(slugs(&out), ["doc-a", "doc-c"]);
     let pdf = out["pdf_path"].as_str().unwrap();
-    assert!(pdf.ends_with("exports/bundle-milestone-v1.pdf"), "{pdf}");
+    assert!(
+        crate::support::paths::with_slashes(pdf).ends_with("exports/bundle-milestone-v1.pdf"),
+        "{pdf}"
+    );
     assert_pdf(pdf);
 }
 

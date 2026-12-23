@@ -1,6 +1,8 @@
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
+use crate::support::paths::reported_dir;
+
 fn send(input: &str) -> Option<Value> {
     let result = handoff_mcp::mcp::protocol::process_line(input)?;
     Some(serde_json::from_str(&result).expect("response should be valid JSON"))
@@ -4383,7 +4385,8 @@ fn save_context_active_auto_detects_primary_scope() {
         "a plain git repo (not a linked worktree) should auto-detect as primary scope"
     );
     assert_eq!(
-        session["worktree"], pd,
+        session["worktree"],
+        reported_dir(dir.path()),
         "worktree field should carry the resolved project_dir"
     );
     assert!(
@@ -4424,7 +4427,8 @@ fn save_context_new_closed_session_records_scope_and_worktree() {
         "a new closed session should carry the auto-detected scope: {session}"
     );
     assert_eq!(
-        session["worktree"], pd,
+        session["worktree"],
+        reported_dir(dir.path()),
         "a new closed session should carry its worktree: {session}"
     );
     assert!(
@@ -4528,7 +4532,7 @@ fn list_sessions_includes_scope_and_worktree_fields() {
         .find(|s| s["summary"] == "scoped session")
         .expect("should find the session");
     assert_eq!(session["scope"], "primary");
-    assert_eq!(session["worktree"], pd);
+    assert_eq!(session["worktree"], reported_dir(dir.path()));
 }
 
 // ---------------------------------------------------------------------------

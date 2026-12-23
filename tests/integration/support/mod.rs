@@ -3,4 +3,5 @@
 
 pub mod isolated;
 pub mod onboarding_e2e;
+pub mod paths;
 pub mod perf_fixture;

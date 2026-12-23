@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`output_file` of `handoff_trace_matrix` could leave the project on Windows**: a path that starts with a slash (`/tmp/x.csv`) or names a drive without a root (`C:x.csv`) was accepted. Both are now refused, like any other absolute path.
+- **Files written from the built-in templates on Windows no longer contain CRLF**: reports, the generated `CLAUDE.md` sections and the PDF templates were embedded with CRLF in the Windows binaries. PDF templates already generated in a project are left as they are.
+- **Local drive paths on Windows no longer start with `\\?\`**: session worktrees, `pdf_path` and other returned paths now use the usual `C:\...` form, and `handoff_doctor` finds a server registered for one project in `~/.claude.json`. Sessions saved with the old form are still recognised.
+- **A broken `.handoff` link in a worktree is repaired on Windows**: removing it failed, so every call in that worktree failed until it was deleted by hand.
+- **The Codex memory hook is no longer stalled by a hung query on macOS**: `HANDOFF_MEMORY_TIMEOUT` had no effect on systems without a `timeout` command, which includes a stock macOS. Copy `handoff-memory-inject.sh` to `~/.codex/` again to get the fix.
+
 ## [0.51.2] - 2026-12-23
 
 ### Added
