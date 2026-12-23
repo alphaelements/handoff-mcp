@@ -68,6 +68,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - When a task file cannot be written after the documents were updated, the error says so and how to finish the change.
 - **A requirement ID defined in several documents** is now handled the same way by `dev_stage` updates, `trace_lint` and the repair: only the document a task's link targets counts it.
 
+### Security
+
+- Updated `serde_json` to 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659) and `rustix` to 1.1.7 (RUSTSEC-2026-0486).
+
 ## [0.51.1] - 2026-12-02
 
 ### Changed
