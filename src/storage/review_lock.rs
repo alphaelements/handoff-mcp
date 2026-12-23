@@ -12,12 +12,15 @@
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use fs2::FileExt;
 
 /// File name of the lock inside `.handoff/`.
 pub const LOCK_FILE: &str = "review_board.lock";
+
+const MAX_WAIT: Duration = Duration::from_secs(5);
 
 /// Path of the lock file for a `.handoff/` directory.
 pub fn lock_path(handoff_dir: &Path) -> PathBuf {
@@ -31,7 +34,9 @@ pub struct BoardLock {
 }
 
 impl BoardLock {
-    /// Blocks until the exclusive lock is held. The lock file is created on
+    /// Waits until the exclusive lock is held, but not longer than
+    /// [`MAX_WAIT`]: a write takes milliseconds, so the holder is then stuck,
+    /// and calls that only read tasks can end up here too. The lock file is created on
     /// demand and is never removed (removing it would let two writers lock
     /// two different inodes).
     pub fn acquire(handoff_dir: &Path) -> Result<Self> {
@@ -42,8 +47,21 @@ impl BoardLock {
             .write(true)
             .open(&path)
             .with_context(|| format!("Failed to open lock file {}", path.display()))?;
-        file.lock_exclusive()
-            .with_context(|| format!("Failed to lock {}", path.display()))?;
+        let start = Instant::now();
+        while let Err(e) = file.try_lock_exclusive() {
+            if e.raw_os_error() != fs2::lock_contended_error().raw_os_error() {
+                return Err(e).with_context(|| format!("Failed to lock {}", path.display()));
+            }
+            if start.elapsed() >= MAX_WAIT {
+                anyhow::bail!(
+                    "timed out after {}s waiting for {}: another handoff-mcp process is holding \
+                     it. Stop that process if it is stuck (do not delete the lock file)",
+                    MAX_WAIT.as_secs(),
+                    path.display()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
         Ok(Self { file })
     }
 }
@@ -61,7 +79,6 @@ impl Drop for BoardLock {
 mod tests {
     use super::*;
     use std::sync::mpsc;
-    use std::time::Duration;
 
     fn dir() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()

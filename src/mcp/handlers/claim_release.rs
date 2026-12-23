@@ -9,12 +9,15 @@
 //! (see its doc comment) rather than through `release_task_checked`, since
 //! it intentionally skips the ownership check that function enforces.
 
+use std::io::Write;
+use std::time::{Duration, Instant};
+
 use anyhow::{Context, Result};
 use chrono::Utc;
 use serde_json::Value;
 
 use super::{update_task, HandlerContext};
-use crate::storage::tasks::{TaskLink, UNKNOWN_IDENTITY};
+use crate::storage::tasks::{ExpiredLease, TaskData, TaskLink, UNKNOWN_IDENTITY};
 
 /// Default lease TTL (seconds) applied when `lease_ttl` is omitted: 30 minutes.
 const DEFAULT_LEASE_TTL_SECONDS: u64 = 1800;
@@ -34,7 +37,7 @@ pub fn handle_claim(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     // Lazy scan (spec 3.3.5, 7.2): reclaim any expired leases before this
     // claim attempt reads lock state, so a stale expired lock never blocks
     // (or is raced against) a fresh claim.
-    let _ = crate::storage::tasks::scan_expired_leases(&tasks_dir);
+    let lease_warnings = reclaim_expired_leases(&ctx.handoff_dir, &tasks_dir);
 
     let task_id = arguments
         .get("task_id")
@@ -75,10 +78,16 @@ pub fn handle_claim(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     if !warnings.is_empty() {
         response["warnings"] = serde_json::to_value(&warnings)?;
     }
+    if !lease_warnings.is_empty() {
+        response["lease_warnings"] = serde_json::to_value(&lease_warnings)?;
+    }
     if status_changed {
         let dev_stage_warnings = propagate_dev_stage(&ctx.handoff_dir, &data.task_links);
         if !dev_stage_warnings.is_empty() {
             response["dev_stage_warnings"] = serde_json::to_value(&dev_stage_warnings)?;
+        }
+        if crate::storage::config::schedule_stale_notice_enabled(&ctx.handoff_dir) {
+            response["schedule_stale"] = Value::Bool(true);
         }
     }
 
@@ -88,7 +97,7 @@ pub fn handle_claim(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
 pub fn handle_release(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let tasks_dir = ctx.handoff_dir.join("tasks");
     // Lazy scan (spec 3.3.5, 7.2): see handle_claim.
-    let _ = crate::storage::tasks::scan_expired_leases(&tasks_dir);
+    let lease_warnings = reclaim_expired_leases(&ctx.handoff_dir, &tasks_dir);
 
     let task_id = arguments
         .get("task_id")
@@ -188,6 +197,9 @@ pub fn handle_release(ctx: &HandlerContext, arguments: &Value) -> Result<String>
         };
         followups.append(&ctx.handoff_dir, &tasks_dir, task_id, &mut msg);
     }
+    for warning in lease_warnings {
+        msg.push_str(&format!("\nWarning: {warning}"));
+    }
     Ok(msg)
 }
 
@@ -214,8 +226,8 @@ pub fn handle_reclaim(ctx: &HandlerContext, arguments: &Value) -> Result<String>
     fs2::FileExt::lock_exclusive(&lock_file)
         .with_context(|| format!("Failed to acquire flock on {}", task_dir.display()))?;
 
-    // The previous owner, and the task's links when its status changed.
-    let result = (|| -> Result<(String, Option<Vec<TaskLink>>)> {
+    // The previous owner, the previous status, and the task as written.
+    let result = (|| -> Result<(String, String, TaskData)> {
         let (mut data, status) = crate::storage::tasks::read_task(&task_dir)?
             .ok_or_else(|| anyhow::anyhow!("Task not found in {}", task_dir.display()))?;
 
@@ -233,13 +245,12 @@ pub fn handle_reclaim(ctx: &HandlerContext, arguments: &Value) -> Result<String>
         }
         crate::storage::tasks::write_task(&task_dir, "todo", &data)?;
 
-        let changed_links = (status != "todo").then_some(data.task_links);
-        Ok((previous_owner, changed_links))
+        Ok((previous_owner, status, data))
     })();
 
     let _ = fs2::FileExt::unlock(&lock_file);
 
-    let (previous_owner, changed_links) = result?;
+    let (previous_owner, from, data) = result?;
 
     // Mirror of the update in claim_task/release_task_checked (storage::tasks): a
     // forced reclaim also ends the previous owner's claim, so their
@@ -271,12 +282,118 @@ pub fn handle_reclaim(ctx: &HandlerContext, arguments: &Value) -> Result<String>
     if let Some(r) = reason {
         msg.push_str(&format!(" Reason: {r}"));
     }
-    if let Some(task_links) = changed_links {
-        for warning in propagate_dev_stage(&ctx.handoff_dir, &task_links) {
+    if from != "todo" {
+        let _ = crate::storage::events::append_status_changed(
+            &ctx.handoff_dir,
+            task_id,
+            &from,
+            "todo",
+            Some(reclaimer_agent_id),
+        );
+        for warning in propagate_dev_stage(&ctx.handoff_dir, &data.task_links) {
             msg.push_str(&format!("\n{warning}"));
         }
+        back_to_todo(&from, &data).append(&ctx.handoff_dir, &tasks_dir, task_id, &mut msg);
     }
     Ok(msg)
+}
+
+/// The follow-ups of a claim that ended without its owner, which puts the task
+/// (`data`, as written) back to `todo`.
+fn back_to_todo(from: &str, data: &TaskData) -> update_task::StatusFollowups<'static> {
+    update_task::StatusFollowups {
+        schedule_stale: true,
+        entered_done: false,
+        scan: None,
+        review_transition: update_task::ReviewTransition::of(from, "todo", data),
+    }
+}
+
+/// Clears expired leases before a claim or a release reads the lock state, so
+/// a stale lock never blocks a fresh claim. Best-effort: the call has its own
+/// task to work on. Returns what went wrong afterwards.
+fn reclaim_expired_leases(
+    handoff_dir: &std::path::Path,
+    tasks_dir: &std::path::Path,
+) -> Vec<String> {
+    let mut expired = Vec::new();
+    let _ = crate::storage::tasks::scan_expired_leases(tasks_dir, &mut expired);
+    follow_up_expired_leases(handoff_dir, &expired, reader_deadline())
+}
+
+/// How long a call that merely came across expired leases waits, in all, for
+/// the documents lock.
+const READER_LOCK_WAIT: Duration = Duration::from_secs(5);
+
+/// [`READER_LOCK_WAIT`] from now, for the [`follow_up_expired_leases`] calls
+/// of one request.
+pub(crate) fn reader_deadline() -> Instant {
+    Instant::now() + READER_LOCK_WAIT
+}
+
+/// What a status change is followed by, for the tasks an expired lease put
+/// back to `todo`: the `task.status_changed` event, the linked requirements'
+/// `dev_stage` and the review board. To be called by every reader that
+/// reclaims leases, before it gives up on an error of its own: the leases are
+/// gone, so no later call would do it. The answer is one warning per problem;
+/// each is also written to standard error, because the reader may fail.
+pub(crate) fn follow_up_expired_leases(
+    handoff_dir: &std::path::Path,
+    expired: &[ExpiredLease],
+    deadline: Instant,
+) -> Vec<String> {
+    let changed: Vec<&ExpiredLease> = expired.iter().filter(|e| e.from != "todo").collect();
+    if changed.is_empty() {
+        return Vec::new();
+    }
+    let mut problems = String::new();
+    let mut links = Vec::new();
+    for lease in changed {
+        let _ = crate::storage::events::append_status_changed(
+            handoff_dir,
+            &lease.task_id,
+            &lease.from,
+            "todo",
+            None,
+        );
+        links.extend(lease.data.task_links.iter().cloned());
+        let followups = update_task::StatusFollowups {
+            schedule_stale: false,
+            ..back_to_todo(&lease.from, &lease.data)
+        };
+        followups.append(
+            handoff_dir,
+            &handoff_dir.join("tasks"),
+            &lease.task_id,
+            &mut problems,
+        );
+    }
+    if links.iter().any(|l| l.link_type == "requirement") {
+        // Taken here for its shorter wait; the propagation finds it held.
+        let wait = deadline.saturating_duration_since(Instant::now());
+        match crate::storage::docs::lock_documents_within(handoff_dir, wait) {
+            Ok(_lock) => {
+                for warning in propagate_dev_stage(handoff_dir, &links) {
+                    problems.push_str(&format!("\n{warning}"));
+                }
+            }
+            Err(e) => {
+                problems.push_str(&format!(
+                    "\n{}",
+                    super::docs::propagation_failed_warning(&e)
+                ));
+            }
+        }
+    }
+    let problems: Vec<String> = problems
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| format!("after a lease expired: {line}"))
+        .collect();
+    for problem in &problems {
+        let _ = writeln!(std::io::stderr(), "handoff: {problem}");
+    }
+    problems
 }
 
 /// FR-V0512-002: recomputes the linked requirements' dev_stage after a status

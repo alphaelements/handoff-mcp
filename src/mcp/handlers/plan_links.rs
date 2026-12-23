@@ -98,20 +98,21 @@ pub(crate) fn resolve_plan_sub_items(
 /// to `done` — one per plan `SubItem` it links to whose `dev_stage`, derived
 /// from all its implementing tasks, is `implemented`, so a suggestion never
 /// contradicts the derived value. Empty (and no document is loaded) when the
-/// task has no requirement link.
+/// task has no requirement link. The second list names the items that could
+/// not be judged and why; the others are answered all the same.
 pub(crate) fn plan_update_needed(
     handoff_dir: &Path,
     links: &[TaskLink],
     scan: Option<&TaskScan>,
-) -> Result<Vec<Value>> {
+) -> Result<(Vec<Value>, Vec<String>)> {
     let stable_ids = linked_stable_ids(links, false);
     if stable_ids.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Default::default());
     }
     let doc_set = DocSet::load(handoff_dir).context("Failed to load documents")?;
     let items = resolve_plan_sub_items(doc_set.docs(), &stable_ids);
     if items.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Default::default());
     }
     // The propagation that preceded this already scanned the tasks.
     let own_scan;
@@ -125,9 +126,11 @@ pub(crate) fn plan_update_needed(
     let owners = RequirementOwners::from_docs(doc_set.docs());
     let read = ReadDocs::of(&doc_set);
     let mut needed = Vec::new();
+    let mut unjudged = Vec::new();
     for item in items {
         if let Some(reason) = scan.hidden_reason(&item.task_ids) {
-            anyhow::bail!("{reason}");
+            unjudged.push(format!("{}: {reason}", item.stable_id));
+            continue;
         }
         let linked = scan.tasks.get(&item.stable_id).into_iter().flatten();
         let scope = owners.scope(&item.stable_id, &item.doc_id);
@@ -137,7 +140,8 @@ pub(crate) fn plan_update_needed(
             .find(|d| d.id == item.doc_id)
             .map_or(item.doc_id.as_str(), |d| d.slug.as_str());
         if let Some(reason) = read.unjudged_reason(scan, scope, &item.stable_id, slug) {
-            anyhow::bail!("{}: {reason}", item.stable_id);
+            unjudged.push(format!("{}: {reason}", item.stable_id));
+            continue;
         }
         let derived = derive_dev_stage(&item.stable_id, scope, linked.map(|(_, t)| t.as_ref()));
         if derived != Some(IMPLEMENTED) {
@@ -150,7 +154,7 @@ pub(crate) fn plan_update_needed(
             "suggested_dev_stage": IMPLEMENTED,
         }));
     }
-    Ok(needed)
+    Ok((needed, unjudged))
 }
 
 /// Result of [`plan_orders`]: the orders found plus anything that kept the
@@ -311,33 +315,38 @@ mod tests {
         // A nonexistent handoff dir would fail DocSet::load; empty links must
         // short-circuit before it.
         let got = plan_update_needed(Path::new("/nonexistent/handoff"), &[], None).unwrap();
-        assert!(got.is_empty());
+        assert_eq!(got, Default::default());
     }
 
     /// `t9`, listed on the plan item, may be the task that cannot be read, so
     /// `t1` being done does not make the item `implemented`.
     #[test]
-    fn plan_update_needed_is_not_derived_without_a_hidden_task() {
+    fn plan_update_needed_skips_only_the_item_with_a_hidden_task() {
         let tmp = tempfile::tempdir().unwrap();
         let handoff = tmp.path();
         std::fs::create_dir_all(handoff.join("docs")).unwrap();
         let mut item = sub("P-1", Some("in_progress"), None);
         item.task_ids = vec!["t1".to_string(), "t9".to_string()];
-        write_doc(handoff, &doc("d-plan", "plan", vec![item])).unwrap();
+        let mut judged = sub("P-2", Some("in_progress"), None);
+        judged.task_ids = vec!["t1".to_string()];
+        write_doc(handoff, &doc("d-plan", "plan", vec![item, judged])).unwrap();
         let write_task_file = |dir: &str, content: &str| {
             let dir = handoff.join("tasks").join(dir);
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("_task.done.json"), content).unwrap();
         };
         let done = TaskData {
-            task_links: vec![link("P-1", None)],
+            task_links: vec![link("P-1", None), link("P-2", None)],
             ..serde_json::from_value(json!({ "id": "t1", "title": "t1" })).unwrap()
         };
         write_task_file("t1", &serde_json::to_string(&done).unwrap());
         write_task_file("elsewhere", "{ broken");
 
-        let error = plan_update_needed(handoff, &done.task_links, None).unwrap_err();
+        let (needed, unjudged) = plan_update_needed(handoff, &done.task_links, None).unwrap();
 
-        assert!(error.to_string().contains("t9"), "{error:#}");
+        assert_eq!(needed.len(), 1, "{needed:?}");
+        assert_eq!(needed[0]["stable_id"], "P-2");
+        assert_eq!(unjudged.len(), 1, "{unjudged:?}");
+        assert!(unjudged[0].starts_with("P-1: ") && unjudged[0].contains("t9"));
     }
 }

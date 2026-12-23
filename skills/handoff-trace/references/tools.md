@@ -608,7 +608,7 @@ nothing. The result reports the written `doc_id`.
 - A layer that later stops being `verified` is demoted by the next `trace_report`.
 - Not allowed with `propose`.
 
-**Bug flow:** a `fail` result demotes the layer automatically. Open a bug with `handoff_update_task(labels:["bug","bug:<fix|defer|waive|not_a_bug>"], requirement_ids:[...])`. For a `waive` disposition, record the structured waiver with `set`. See `verification.md`.
+**Bug flow:** a `fail` result demotes the layer automatically. Open a bug with `handoff_update_task(task:{title:"...", labels:["bug","bug:<fix|defer|waive|not_a_bug>"], requirement_ids:[...]})`. For a `waive` disposition, record the structured waiver with `set`. See `verification.md`.
 
 ```json
 {"ops": [

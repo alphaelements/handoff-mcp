@@ -547,3 +547,78 @@ fn a_top_level_number_named_by_an_orphaned_dotted_id_is_not_allocated() {
         "t4"
     );
 }
+
+/// Eight processes at once, half choosing the next number and half asking for
+/// the same id: every task gets an id of its own.
+#[test]
+fn concurrent_creations_never_share_an_id() {
+    let (sandbox, mut server) = project();
+    create(&mut server, json!({ "task": { "title": "Parent" } }));
+    for round in 0..5 {
+        let wanted = format!("same-{round}");
+        let children: Vec<_> = (0..8)
+            .map(|n| {
+                let title = format!("Round {round} worker {n}");
+                let mut command = sandbox.command();
+                command.args(["task", "update", "--title", &title]);
+                match n % 4 {
+                    0 => {}
+                    1 => drop(command.args(["--parent-id", "t1"])),
+                    _ => drop(command.args(["--id", &wanted])),
+                }
+                command
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .spawn()
+                    .expect("spawn")
+            })
+            .collect();
+        for child in children {
+            let output = child.wait_with_output().expect("output");
+            assert!(output.status.success(), "{output:?}");
+        }
+    }
+    let tasks = listed(&mut server);
+    // The parent; per round two numbered tasks, two children and one `same-N`.
+    assert_eq!(tasks.len(), 1 + 5 * 5, "{tasks:?}");
+    for (id, _) in &tasks {
+        assert_eq!(count_of(&tasks, id), 1, "{id}: {tasks:?}");
+    }
+    assert_eq!(task_dirs(&sandbox).len(), tasks.len());
+}
+
+/// Without a shared lock a child could be created below the path its parent
+/// had just left, which brought that directory back without a task in it.
+#[test]
+fn a_child_created_while_its_parent_moves_stays_with_the_parent() {
+    let (sandbox, mut server) = project();
+    create(&mut server, json!({ "task": { "title": "Target" } }));
+    for round in 0..12 {
+        let parent = create(&mut server, json!({ "task": { "title": "Moving" } }));
+        let start = |args: &[&str]| {
+            sandbox
+                .command()
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn")
+        };
+        let child = ["task", "update", "--title", "Child", "--parent-id", &parent];
+        let calls = [
+            start(&child),
+            start(&["task", "update", "--id", &parent, "--move-to", "t1"]),
+            start(&child),
+        ];
+        for call in calls {
+            let output = call.wait_with_output().expect("output");
+            assert!(output.status.success(), "{output:?}");
+        }
+        let tasks = listed(&mut server);
+        assert_eq!(parent_of(&tasks, &parent).as_deref(), Some("t1"), "{round}");
+        for n in 1..=2 {
+            let child = format!("{parent}.{n}");
+            assert_eq!(parent_of(&tasks, &child), Some(parent.clone()), "{round}");
+        }
+    }
+}

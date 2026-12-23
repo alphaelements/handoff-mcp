@@ -15,10 +15,13 @@ const RELEASE: &str = "handoff_release_task";
 const RECLAIM: &str = "handoff_reclaim_task";
 const UPDATE: &str = "handoff_update_task";
 
+/// Whether the tool takes `--agent-id` on the command line.
+pub(super) fn takes_identity(tool_name: &str) -> bool {
+    matches!(tool_name, CLAIM | RELEASE | RECLAIM | UPDATE)
+}
+
 /// Takes `--agent-id` out of a claim or task update operation's arguments and
-/// returns it. `None` for every other tool, whose arguments are left alone. On
-/// a claim operation it also rejects flag values the handler would silently
-/// replace with a default.
+/// returns it. `None` for every other tool, whose arguments are left alone.
 ///
 /// `claim` and `release` need an identity: an unowned claim could not be
 /// released again. `reclaim` ignores ownership, so it may go without one, and
@@ -28,24 +31,12 @@ pub(super) fn take_identity(
     tool_name: &str,
     arguments: &mut Value,
 ) -> anyhow::Result<Option<String>> {
-    if !matches!(tool_name, CLAIM | RELEASE | RECLAIM | UPDATE) {
+    if !takes_identity(tool_name) {
         return Ok(None);
     }
     let Some(flags) = arguments.as_object_mut() else {
         return Ok(None);
     };
-    if tool_name != UPDATE {
-        for key in ["task_id", "session_id", "revert_status"] {
-            if flags.get(key).is_some_and(|v| !v.is_string()) {
-                anyhow::bail!("--{} needs a value", key.replace('_', "-"));
-            }
-        }
-        if let Some(ttl) = flags.get("lease_ttl") {
-            if !ttl.is_u64() {
-                anyhow::bail!("--lease-ttl needs a whole number of seconds");
-            }
-        }
-    }
     match flags.remove("agent_id") {
         None if matches!(tool_name, RECLAIM | UPDATE) => Ok(None),
         None => anyhow::bail!(

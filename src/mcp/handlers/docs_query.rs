@@ -1460,7 +1460,7 @@ fn unique_slug(
 const SUMMARY_REFRESH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The warning for a summary file that was left as it was because the documents
-/// lock could not be taken.
+/// lock could not be taken or the file could not be written.
 fn summary_not_refreshed(error: &anyhow::Error) -> Warning {
     let reason = match error.downcast_ref::<crate::storage::docs::LockTimeout>() {
         Some(timeout) => format!(
@@ -1468,7 +1468,7 @@ fn summary_not_refreshed(error: &anyhow::Error) -> Warning {
             timeout.path.display(),
             timeout.waited.as_secs_f64()
         ),
-        None => format!("the documents lock could not be taken: {error:#}"),
+        None => format!("{error:#}"),
     };
     StructuredWarning {
         severity: "warning".to_string(),
@@ -1502,7 +1502,8 @@ fn summary_not_refreshed(error: &anyhow::Error) -> Warning {
 /// extension, not a per-call cache of this response.
 ///
 /// The refresh waits for the documents lock only [`SUMMARY_REFRESH_WAIT`]; when
-/// it cannot take it the answer is still returned, with a `DIAG-R003` warning.
+/// it cannot take it, or cannot write the file, the answer is still returned,
+/// with a `DIAG-R003` warning.
 pub fn handle_doc_req_status(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let handoff = &ctx.handoff_dir;
 
@@ -1512,7 +1513,8 @@ pub fn handle_doc_req_status(ctx: &HandlerContext, arguments: &Value) -> Result<
 
     // Read and written under the document lock, so this call cannot overwrite a
     // summary newer than the documents it read. The summary is a cache: a lock
-    // that cannot be taken must not fail the read, it only skips the refresh.
+    // that cannot be taken, or a file that cannot be written, must not fail the
+    // read, it only skips the refresh.
     let docs_lock = crate::storage::docs::lock_documents_within(handoff, SUMMARY_REFRESH_WAIT);
     let all_docs = read_all_docs(handoff)?;
 
@@ -1528,12 +1530,11 @@ pub fn handle_doc_req_status(ctx: &HandlerContext, arguments: &Value) -> Result<
     // Side effect first: the cache file always reflects the unfiltered
     // aggregate across every document, regardless of this call's filters.
     let refresh_skipped = match docs_lock {
-        Ok(_lock) => {
-            super::docs::write_requirements_summary(handoff, &all_docs)?;
-            None
-        }
-        Err(e) => Some(summary_not_refreshed(&e)),
-    };
+        Ok(_lock) => super::docs::write_requirements_summary(handoff, &all_docs),
+        Err(e) => Err(e),
+    }
+    .err()
+    .map(|e| summary_not_refreshed(&e));
 
     let filtered_docs: Vec<DocMetadata> = all_docs
         .into_iter()
@@ -6701,5 +6702,28 @@ mod doc_req_impact_tests {
             out.get("warnings").is_none(),
             "a match was found, so no layer-unset diagnostic is needed: {out:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod req_status_lock_tests {
+    use super::*;
+
+    /// Written after the lock is let go, the summary could overwrite a newer
+    /// one that another process wrote in between.
+    #[test]
+    fn the_summary_is_written_under_the_documents_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let handoff_dir = tmp.path().join(".handoff");
+        std::fs::create_dir_all(handoff_dir.join("docs")).unwrap();
+        let ctx = HandlerContext {
+            agent_id: None,
+            project_dir: tmp.path().to_path_buf(),
+            handoff_dir,
+        };
+
+        handle_doc_req_status(&ctx, &json!({})).unwrap();
+
+        assert_eq!(super::super::docs::summary_lock_probe::take(), Some(true));
     }
 }

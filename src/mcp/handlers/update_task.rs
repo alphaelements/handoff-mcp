@@ -51,8 +51,27 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         .get("task")
         .ok_or_else(|| anyhow::anyhow!("'task' parameter is required"))?;
 
+    if !task_val.is_object() {
+        anyhow::bail!("'task' must be an object (got {task_val})");
+    }
+    check_list_arguments(task_val)?;
+    for field in ["task", "parent_id", "move_to", "force"] {
+        super::arg_check::reject_undeclared("handoff_update_task", field, arguments)?;
+    }
+    if task_val
+        .get("title")
+        .and_then(Value::as_str)
+        .is_some_and(|title| title.trim().is_empty())
+    {
+        anyhow::bail!("'task.title' must not be blank; omit it to keep the stored title");
+    }
+
     let task_id = task_val.get("id").and_then(|v| v.as_str());
     let move_to = arguments.get("move_to").and_then(|v| v.as_str());
+
+    if move_to.is_some() {
+        check_move_only(&tasks_dir, task_val, arguments)?;
+    }
 
     // A link change (`requirement_ids`; roles alone change nothing) writes the
     // task and documents, so the document lock is taken before anything is
@@ -69,9 +88,9 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         if let Some(new_parent_id) = move_to {
             return handle_move(&tasks_dir, existing_id, new_parent_id);
         }
-        let task_exists = find_task_dir_by_id(&tasks_dir, existing_id)?.is_some();
-        if task_exists {
-            return handle_update(
+        let update = || {
+            check_parent_of_existing(&tasks_dir, existing_id, arguments)?;
+            handle_update(
                 &tasks_dir,
                 existing_id,
                 task_val,
@@ -80,9 +99,19 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
                 handoff,
                 &done_guard,
                 force,
-            );
+            )
+        };
+        if find_task_dir_by_id(&tasks_dir, existing_id)?.is_some() {
+            return update();
+        }
+        let creation = lock_task_creation(&tasks_dir)?;
+        // Another process may have created it before the lock was taken.
+        if find_task_dir_by_id(&tasks_dir, existing_id)?.is_some() {
+            drop(creation);
+            return update();
         }
         return handle_upsert_create(
+            creation,
             &tasks_dir,
             existing_id,
             task_val,
@@ -112,6 +141,108 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         &mut None,
     )
     .map(|(new_id, msg)| with_creation_guidance(handoff, &new_id, task_val, msg))
+}
+
+/// Rejects a list field of another shape. Each of these replaces the stored
+/// list, so reading such a value as an empty list would clear it, and dropping
+/// single entries would lose them, both under a success message.
+fn check_list_arguments(task_val: &Value) -> Result<()> {
+    for key in [
+        "labels",
+        "links",
+        "scope_paths",
+        "dependencies",
+        "requirement_ids",
+    ] {
+        let Some(value) = task_val.get(key) else {
+            continue;
+        };
+        if !value
+            .as_array()
+            .is_some_and(|items| items.iter().all(Value::is_string))
+        {
+            anyhow::bail!(
+                "'task.{key}' must be an array of strings (got {value}); omit it to keep the \
+                 stored value, pass [] to clear it"
+            );
+        }
+    }
+    let Some(criteria) = task_val.get("done_criteria") else {
+        return Ok(());
+    };
+    let is_criterion = |c: &Value| {
+        c.get("item").is_some_and(Value::is_string)
+            && c.get("checked")
+                .is_none_or(|v| v.is_boolean() || v.is_null())
+    };
+    if !criteria
+        .as_array()
+        .is_some_and(|items| items.iter().all(is_criterion))
+    {
+        anyhow::bail!(
+            "'task.done_criteria' must be an array of {{item: string, checked?: boolean}} (got \
+             {criteria}); omit it to keep the stored value, pass [] to clear it"
+        );
+    }
+    Ok(())
+}
+
+/// `move_to` moves and does nothing else, so whatever else the call asks for
+/// would be lost, and without an id there is nothing to move.
+fn check_move_only(tasks_dir: &std::path::Path, task_val: &Value, arguments: &Value) -> Result<()> {
+    let Some(id) = task_val.get("id").and_then(Value::as_str) else {
+        anyhow::bail!("'move_to' needs 'task.id', the task to move");
+    };
+    let stored_title = match find_task_dir_by_id(tasks_dir, id)? {
+        Some(dir) => read_task(&dir)?.map(|(data, _)| data.title),
+        None => None,
+    };
+    // The title it has may be repeated, as a label for the reader.
+    let is_stored_title =
+        |key: &str, value: &Value| key == "title" && value.as_str() == stored_title.as_deref();
+    let mut others: Vec<&str> = task_val
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, value)| *key != "id" && !value.is_null() && !is_stored_title(key, value))
+        .map(|(key, _)| key.as_str())
+        .collect();
+    let parent_id = arguments.get("parent_id").filter(|v| !v.is_null());
+    others.extend(parent_id.map(|_| "parent_id"));
+    if !others.is_empty() {
+        anyhow::bail!(
+            "'move_to' cannot be combined with other changes ({}); send them in a second call. \
+             Nothing was changed.",
+            others.join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// `parent_id` places a new task. On an existing one it may only repeat where
+/// the task is; anything else asks for a move that would not happen.
+fn check_parent_of_existing(
+    tasks_dir: &std::path::Path,
+    task_id: &str,
+    arguments: &Value,
+) -> Result<()> {
+    let Some(parent_id) = arguments.get("parent_id").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let task_dir = find_task_dir_by_id(tasks_dir, task_id)?;
+    let parent_dir = task_dir.as_deref().and_then(std::path::Path::parent);
+    let is_parent = match find_task_dir_by_id(tasks_dir, parent_id)? {
+        Some(named) => parent_dir == Some(named.as_path()),
+        None => false,
+    };
+    // A child an older version stored beside its parent still belongs to it.
+    if !is_parent && implied_parent_id(task_id) != Some(parent_id) {
+        anyhow::bail!(
+            "Task {task_id} exists and '{parent_id}' is not its parent. parent_id only places a \
+             new task; use move_to to move this one. Nothing was changed."
+        );
+    }
+    Ok(())
 }
 
 /// Appends the requirement-link guidance (REQ-TRC-003 / REQ-TRC-004) to the
@@ -730,6 +861,7 @@ pub(super) fn handle_create(
 ) -> Result<(String, String)> {
     let parent_id = arguments.get("parent_id").and_then(|v| v.as_str());
 
+    let creation = lock_task_creation(tasks_dir)?;
     let (new_id, parent_dir) = match parent_id {
         Some(pid) => {
             let parent_dir = find_task_dir_by_id(tasks_dir, pid)?
@@ -838,6 +970,7 @@ pub(super) fn handle_create(
     create_task_dir_all(&task_dir, &new_id)?;
 
     write_task(&task_dir, status, &data)?;
+    drop(creation);
 
     // Requirements-traceability P0 (t330.1 rework): `requirement_ids` must be
     // honored on create too, not only on a follow-up update. Runs after
@@ -867,6 +1000,7 @@ fn completed_at_on_create(status: &str, created_at: &str) -> Option<String> {
 
 #[allow(clippy::too_many_arguments)] // established codebase convention (6 other call sites use this attribute); these parameters are independent request-shaped values, not something a struct would meaningfully group without adding indirection for its own sake.
 fn handle_upsert_create(
+    creation: TaskCreationLock,
     tasks_dir: &std::path::Path,
     task_id: &str,
     task_val: &Value,
@@ -977,6 +1111,7 @@ fn handle_upsert_create(
     create_task_dir_all(&task_dir, task_id)?;
 
     write_task(&task_dir, status, &data)?;
+    drop(creation);
 
     // Requirements-traceability P0 (t330.1 rework): same rationale as
     // `handle_create` above — upsert-create is a create path too and must
@@ -1316,7 +1451,7 @@ fn append_plan_update_needed(
     if !transitioned_to_done {
         return;
     }
-    let needed = (|| -> Result<Vec<Value>> {
+    let needed = (|| -> Result<(Vec<Value>, Vec<String>)> {
         let task_dir = find_task_dir_by_id(tasks_dir, task_id)?
             .ok_or_else(|| anyhow::anyhow!("task {task_id} not found"))?;
         let (data, _) = read_task(&task_dir)?
@@ -1324,10 +1459,16 @@ fn append_plan_update_needed(
         crate::mcp::handlers::plan_links::plan_update_needed(handoff_dir, &data.task_links, scan)
     })();
     match needed {
-        Ok(entries) if entries.is_empty() => {}
-        Ok(entries) => {
-            msg.push_str("\nplan_update_needed: ");
-            msg.push_str(&Value::Array(entries).to_string());
+        Ok((entries, unjudged)) => {
+            if !entries.is_empty() {
+                msg.push_str("\nplan_update_needed: ");
+                msg.push_str(&Value::Array(entries).to_string());
+            }
+            for reason in unjudged {
+                msg.push_str(&format!(
+                    "\nWarning: plan_update_needed not checked for {reason}"
+                ));
+            }
         }
         Err(e) => msg.push_str(&format!("\nWarning: plan_update_needed check failed: {e}")),
     }
@@ -1632,11 +1773,12 @@ fn handle_update_locked(
         // the patch — e.g. actual_hours/remaining_hours accrued by the VSCode timer —
         // are preserved. Mirrors bulk_update_tasks. (referral ref-20260623-232823)
         let schedule = data.schedule.get_or_insert_with(Default::default);
+        // An empty string clears a date, the milestone or a baseline.
         if let Some(sd) = sched_val.get("start_date").and_then(|v| v.as_str()) {
-            schedule.start_date = Some(sd.to_string());
+            schedule.start_date = non_empty(sd);
         }
         if let Some(dd) = sched_val.get("due_date").and_then(|v| v.as_str()) {
-            schedule.due_date = Some(dd.to_string());
+            schedule.due_date = non_empty(dd);
         }
         if let Some(eh) = sched_val.get("estimate_hours").and_then(|v| v.as_f64()) {
             schedule.estimate_hours = Some(eh);
@@ -1648,7 +1790,7 @@ fn handle_update_locked(
             schedule.remaining_hours = Some(rh);
         }
         if let Some(ms) = sched_val.get("milestone").and_then(|v| v.as_str()) {
-            schedule.milestone = Some(ms.to_string());
+            schedule.milestone = non_empty(ms);
         }
         if let Some(p) = sched_val.get("pinned").and_then(|v| v.as_bool()) {
             schedule.pinned = Some(p);
@@ -2088,6 +2230,8 @@ pub(super) fn propagate_and_check_done_guard(
 }
 
 fn handle_move(tasks_dir: &std::path::Path, task_id: &str, new_parent_id: &str) -> Result<String> {
+    // A child being created below the task needs the directory to stay.
+    let _creation = lock_task_creation(tasks_dir)?;
     let task_dir = find_task_dir_by_id(tasks_dir, task_id)?
         .ok_or_else(|| anyhow::anyhow!("{}", suggest_task_id(tasks_dir, task_id)))?;
 
@@ -2180,7 +2324,7 @@ fn extract_done_criteria(val: &Value) -> Vec<DoneCriterion> {
         .unwrap_or_default()
 }
 
-fn extract_schedule(val: &Value) -> Option<Schedule> {
+pub(super) fn extract_schedule(val: &Value) -> Option<Schedule> {
     let sched = val.get("schedule")?;
     if sched.is_null() {
         return None;
@@ -2189,18 +2333,18 @@ fn extract_schedule(val: &Value) -> Option<Schedule> {
         start_date: sched
             .get("start_date")
             .and_then(|v| v.as_str())
-            .map(String::from),
+            .and_then(non_empty),
         due_date: sched
             .get("due_date")
             .and_then(|v| v.as_str())
-            .map(String::from),
+            .and_then(non_empty),
         estimate_hours: sched.get("estimate_hours").and_then(|v| v.as_f64()),
         actual_hours: sched.get("actual_hours").and_then(|v| v.as_f64()),
         remaining_hours: sched.get("remaining_hours").and_then(|v| v.as_f64()),
         milestone: sched
             .get("milestone")
             .and_then(|v| v.as_str())
-            .map(String::from),
+            .and_then(non_empty),
         pinned: sched.get("pinned").and_then(|v| v.as_bool()),
         baseline_start: sched
             .get("baseline_start")
@@ -2214,7 +2358,7 @@ fn extract_schedule(val: &Value) -> Option<Schedule> {
 }
 
 /// `Some(s)` for a non-empty string, `None` for `""` (the explicit-reset
-/// sentinel used by the baseline schedule fields).
+/// sentinel of the schedule's text fields).
 pub(super) fn non_empty(s: &str) -> Option<String> {
     (!s.is_empty()).then(|| s.to_string())
 }
@@ -2610,15 +2754,15 @@ mod lease_tests {
         let events_path = tmp.path().join("events.jsonl");
         let content = std::fs::read_to_string(&events_path).unwrap();
         let lines: Vec<&str> = content.lines().collect();
-        // Line 0: task.claimed (from claim_task above). Line 1: task.released
-        // (from this done transition). Line 2: task.status_changed
-        // (in_progress -> done, FR-502).
-        assert_eq!(lines.len(), 3);
-        let released: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        // Lines 0-1: task.claimed and task.status_changed (from claim_task
+        // above). Line 2: task.released (from this done transition). Line 3:
+        // task.status_changed (in_progress -> done, FR-502).
+        assert_eq!(lines.len(), 4);
+        let released: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
         assert_eq!(released["event"], "task.released");
         assert_eq!(released["task_id"], "t1");
         assert_eq!(released["agent_id"], "agent-1");
-        let changed: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
+        let changed: serde_json::Value = serde_json::from_str(lines[3]).unwrap();
         assert_eq!(changed["event"], "task.status_changed");
         assert_eq!(changed["agent_id"], "agent-1");
         let detail: serde_json::Value =
@@ -2818,6 +2962,7 @@ mod lease_tests {
         std::fs::create_dir_all(&tasks_dir).unwrap();
 
         let msg = handle_upsert_create(
+            lock_task_creation(&tasks_dir).unwrap(),
             &tasks_dir,
             "t5",
             &serde_json::json!({ "title": "New", "dependencies": ["t99"] }),
@@ -2965,12 +3110,7 @@ mod flock_released_before_propagate_tests {
     use crate::storage::docs::{write_doc, DocMetadata, SubItem, Verification, VerificationItem};
 
     /// Writes `count` small requirement documents (`doc-0`..`doc-{count-1}`),
-    /// each with one `SubItem`. Only `doc-0`'s `REQ-0` is actually linked to
-    /// the test's task — the rest exist purely so `propagate_dev_stage_for_task`'s
-    /// `DocSet::load` (a full `read_all_docs` pass) has enough real work to
-    /// take measurably longer than the task's own (single small JSON file)
-    /// read-modify-write. This is what makes the timing assertions below a
-    /// genuine structural asymmetry rather than sleep-based luck.
+    /// each with one `SubItem`; `doc-0`'s `REQ-0` is linked to the test's task.
     fn make_req_docs(handoff: &std::path::Path, count: usize) {
         for i in 0..count {
             let now = Utc::now().to_rfc3339();
@@ -3025,30 +3165,10 @@ mod flock_released_before_propagate_tests {
             .clone()
     }
 
-    /// Deterministic (no sleep-based timing luck for *ordering* — only a
-    /// relative-margin comparison for the timing asymmetry, backed by real
-    /// structural work, not a guessed delay):
-    ///
-    /// 1. Main pre-locks the task's flock itself, then spawns the worker
-    ///    thread that calls `handle_update` — the worker blocks queued on
-    ///    the flock as the *sole* contender (guaranteed, since the waiter
-    ///    thread below doesn't exist yet).
-    /// 2. Main releases its pre-lock. The worker (only contender) acquires
-    ///    it and proceeds into its own read-modify-write.
-    /// 3. Main confirms (bounded polling — proving *that* the worker holds
-    ///    it, not catching any narrow window) that the flock is now held,
-    ///    then spawns the waiter thread, which blocks on its own
-    ///    `lock_exclusive()` call with no other contender — so its wake-up
-    ///    is deterministically exactly the worker's `unlock()` call (P-M7:
-    ///    unlock happens *before* `propagate_dev_stage_for_task`, not after).
-    /// 4. If the flock were (incorrectly) held across propagate, the waiter
-    ///    could not acquire it until the *entire* call (RMW + propagate)
-    ///    finished, so `waiter_acquired_at` would sit right next to
-    ///    `call_end`. Because `make_req_docs` gives propagate real,
-    ///    proportional work (a `DocSet::load` over many documents) while the
-    ///    task's own RMW touches a single small JSON file, the correct
-    ///    (current) behavior instead leaves a comfortable, structural gap:
-    ///    the waiter acquires well before the call as a whole finishes.
+    /// The test holds the documents lock, which the propagation needs, so the
+    /// call stops exactly between its task write and its propagation. The task
+    /// lock must be free there: were it held across the propagation, nobody
+    /// could take it before the documents lock is let go.
     #[test]
     fn propagate_dev_stage_runs_after_task_flock_is_released() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3057,7 +3177,7 @@ mod flock_released_before_propagate_tests {
         std::fs::create_dir_all(&tasks_dir).unwrap();
         std::fs::create_dir_all(handoff.join("docs")).unwrap();
 
-        make_req_docs(&handoff, 40);
+        make_req_docs(&handoff, 1);
         assert_eq!(
             read_req0_dev_stage(&handoff),
             Some("not_started".to_string())
@@ -3092,12 +3212,7 @@ mod flock_released_before_propagate_tests {
         };
         write_task(&task_dir, "todo", &data).unwrap();
 
-        // Step 1: main pre-locks, guaranteeing the worker below is the sole
-        // contender once it tries to acquire the same flock.
-        let pre_lock = open_lock_file(&task_dir).unwrap();
-        pre_lock.lock_exclusive().unwrap();
-
-        let call_start = std::time::Instant::now();
+        let docs_lock = crate::storage::docs::lock_documents(&handoff).unwrap();
         let worker_tasks_dir = tasks_dir.clone();
         let worker_handoff = handoff.clone();
         let worker = std::thread::spawn(move || {
@@ -3113,61 +3228,30 @@ mod flock_released_before_propagate_tests {
             )
         });
 
-        // Step 2: release the pre-lock — the worker now acquires it.
-        FileExt::unlock(&pre_lock).unwrap();
-
-        // Step 3: bounded polling confirms *that* the worker holds the
-        // flock (not a narrow-window race — the worker holds it for the
-        // whole RMW, plenty of time for this to observe).
-        let confirm_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // Below the 20 s after which the propagation gives up on its lock.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         loop {
             let probe = open_lock_file(&task_dir).unwrap();
-            if probe.try_lock_exclusive().is_err() {
+            let free = probe.try_lock_exclusive().is_ok();
+            let written = task_dir.join("_task.in_progress.json").exists()
+                && !task_dir.join("_task.todo.json").exists();
+            drop(probe);
+            if free && written {
                 break;
             }
-            FileExt::unlock(&probe).unwrap();
             assert!(
-                std::time::Instant::now() < confirm_deadline,
-                "worker never acquired the task flock after main released its pre-lock"
+                std::time::Instant::now() < deadline,
+                "the task lock is held while the propagation waits (written: {written})"
             );
-            std::thread::yield_now();
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
-
-        let waiter_task_dir = task_dir.clone();
-        let waiter = std::thread::spawn(move || {
-            let lock_file = open_lock_file(&waiter_task_dir).unwrap();
-            // Blocks until the worker's `handle_update` calls unlock() —
-            // deterministic: no other contender exists at this point.
-            lock_file.lock_exclusive().unwrap();
-            let acquired_at = std::time::Instant::now();
-            FileExt::unlock(&lock_file).unwrap();
-            acquired_at
-        });
-
-        let waiter_acquired_at = waiter.join().unwrap();
+        assert_eq!(
+            read_req0_dev_stage(&handoff),
+            Some("not_started".to_string()),
+            "the propagation has not run yet"
+        );
+        drop(docs_lock);
         worker.join().unwrap().unwrap();
-        let call_end = std::time::Instant::now();
-
-        let total = call_end.duration_since(call_start);
-        let until_waiter_acquired = waiter_acquired_at.duration_since(call_start);
-        assert!(
-            until_waiter_acquired < total,
-            "waiter must acquire the flock before the overall call finishes: \
-             until_waiter_acquired={until_waiter_acquired:?} total={total:?}"
-        );
-        // Relative margin (not an absolute ms threshold, to stay robust on a
-        // slower/busier machine): the waiter must get in well before the
-        // *whole* call (RMW + propagate over 40 documents) finishes. If the
-        // flock were instead held across propagate, `until_waiter_acquired`
-        // would sit right next to `total` (propagate dominates the call's
-        // duration), not comfortably under it.
-        assert!(
-            until_waiter_acquired.as_secs_f64() < total.as_secs_f64() * 0.7,
-            "flock does not appear to have been released before propagate ran: \
-             until_waiter_acquired={until_waiter_acquired:?} total={total:?} \
-             (expected the waiter to acquire the flock well before the full \
-             RMW+propagate call finished)"
-        );
 
         // And propagate did genuinely run (not skipped): the linked
         // SubItem's dev_stage reflects the "in_progress" status change.

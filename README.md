@@ -531,6 +531,10 @@ appends any missing line the first time it writes the matching kind of file
 `.handoff/.gitignore` is ever changed — never the project's own repository or
 `.gitignore`).
 
+Creating or moving a task takes `.handoff/tasks.lock` for a moment, so that two
+handoff-mcp processes never give two tasks the same ID. A program that writes
+task directories itself is not covered unless it locks that file too.
+
 Commands that rewrite documents take `.handoff/docs.lock`, so that several
 server and CLI processes can share one `.handoff/`. The operating system releases
 it when a process exits. On Unix the `.handoff/` directory is locked as well, so
@@ -553,8 +557,9 @@ nothing to write they do not take it. So does `handoff_trace_lint` with
 `action: "nfr_check"` (CLI: `trace lint --action nfr_check`) when it first has to
 rebuild a missing `docs/_trace_report.json` and a document needs that sync. `handoff_doc_req_status` never fails for the lock: it waits at
 most 5 seconds (less if `HANDOFF_DOCS_LOCK_TIMEOUT_MS` is lower) to refresh
-`docs/_requirements_summary.json`, and otherwise answers anyway with a
-`DIAG-R003` warning saying that the file was not refreshed. A
+`docs/_requirements_summary.json`, and when it cannot take the lock or write the
+file it answers anyway with a `DIAG-R003` warning saying that the file was not
+refreshed. A
 `HANDOFF_DOCS_LOCK_TIMEOUT_MS` that is not a number is reported once on standard
 error and the 20-second default is used.
 
@@ -997,6 +1002,9 @@ was not read (or no longer exists), and only one readable document defines it,
 that copy is left as it is and a warning names it: status and link changes, the
 repair and its dry run, the self-repair of `trace report`, and `dev_stage_drift`
 all follow this, and a lint run that could not judge a `dev_stage` exits 2.
+So does any run narrowed with `--rules` that leaves out `frontmatter_invalid`,
+the rule that reports such a document: what is in it was not checked. This
+includes `--changed-only`, which runs two other rules by default.
 Removing such a link is refused too: saving a document without the requirement,
 `requirement_ids` of `handoff_update_task` and `unlink` of `handoff_trace_update`
 keep it and say so (the rest of the call applies). A new link to such an ID,
@@ -1789,6 +1797,22 @@ handoff-mcp metrics
 handoff-mcp dashboard
 ```
 
+**Flags** follow the tool's own arguments (`tools/list`): `--due-date` is
+`due_date`.
+
+- An unknown flag, or a value of the wrong type (`--hours soon`), is an error,
+  and nothing is written.
+- A list takes one value, a comma-separated list or a JSON array
+  (`--labels a`, `--labels a,b`, `--labels '["a, b"]'`). Where the list replaces
+  a stored one, a blank value is an error and `'[]'` clears it.
+- Text is passed on as typed. Write `--title=--force` for a value that starts
+  with `--`.
+- A flag given twice with different values is an error.
+- `--dry-run` and other booleans need no value; every other flag does.
+- `task update` takes the fields of the task as flags, `--task '{...}'`, or
+  both. `--task-id` is the same as `--id`, and `--milestone ""`,
+  `--start-date ""` and `--due-date ""` clear the value.
+
 **Available groups:** `init`, `task`, `session`, `config`, `memory`,
 `referral`, `assignee`, `milestone`, `release-check`, `calendar`, `labels`,
 `project`, `metrics`, `capacity`, `schedule`, `dashboard`, `next-step`,
@@ -1810,9 +1834,10 @@ finished (finishing drops the claim) or whose lease has lapsed is refused and
 changes nothing. A `--revert-status` other than the current status passes the
 same checks as a status update (the estimate requirement, the orphan guard, the
 done guard, and for `done` checked criteria and finished children), with no
-`--force`; `done` records `completed_at`. A release that changes the status is
-followed up like a status update (`task.status_changed` event, review board,
-`plan_update_needed`, `schedule_stale`).
+`--force`; `done` records `completed_at`. A claim, release or reclaim that
+changes the status, and a lease that expires, is followed up like a status update
+(`task.status_changed` event, `dev_stage`, review board; a release also answers
+`plan_update_needed`). The answers of the three commands carry `schedule_stale`.
 
 Run `handoff-mcp --help` to see all groups, or `handoff-mcp <group> --help`
 for actions within a group. See the

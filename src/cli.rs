@@ -12,6 +12,9 @@ use crate::mcp::handlers;
 
 mod claim;
 mod doc_lock;
+mod flags;
+
+use flags::parse_flags;
 
 /// Entry point called from `main()` when `args[1]` matches a known CLI group.
 /// Returns the exit code — 0 = success, 1 = error, **except** for `trace
@@ -132,10 +135,10 @@ fn render_tree_text(output: &str) -> anyhow::Result<String> {
     if let Some(warnings) = response.get("warnings").and_then(Value::as_array) {
         for warning in warnings {
             match warning {
-                Value::String(message) => eprintln!("warning: {message}"),
+                Value::String(message) => warn_on_stderr(message),
                 other => {
                     let text = |key: &str| other.get(key).and_then(Value::as_str).unwrap_or("");
-                    eprintln!("warning: {} {}", text("code"), text("message"));
+                    warn_on_stderr(&format!("{} {}", text("code"), text("message")));
                 }
             }
         }
@@ -173,13 +176,18 @@ fn print_trace_lint_output(output: &str) -> i32 {
         .unwrap_or(0) as i32
 }
 
-/// `trace lint --format text`'s warnings. `eprintln!` panics when standard
-/// error is closed, which would replace the exit code; a warning nobody can
-/// read is dropped and the exit code still carries the verdict.
+/// `eprintln!` panics when standard error is closed, which would replace the
+/// exit code; a warning nobody can read is dropped and the exit code still
+/// carries the verdict.
+fn warn_on_stderr(message: &str) {
+    let _ = writeln!(std::io::stderr(), "warning: {message}");
+}
+
+/// `trace lint --format text`'s warnings.
 fn print_lint_warnings(response: &Value) {
     let warnings = response.get("warnings").and_then(Value::as_array);
     for warning in warnings.into_iter().flatten().filter_map(Value::as_str) {
-        let _ = writeln!(std::io::stderr(), "warning: {warning}");
+        warn_on_stderr(warning);
     }
 }
 
@@ -212,6 +220,9 @@ fn dispatch(args: &[String]) -> anyhow::Result<String> {
             .and_then(Value::as_str)
             .map(String::from)
         {
+            if arguments.get("body").is_some() {
+                anyhow::bail!("--body and --body-file cannot be combined");
+            }
             let body = std::fs::read_to_string(&path)
                 .map_err(|e| anyhow::anyhow!("cannot read --body-file {path}: {e}"))?;
             arguments.as_object_mut().unwrap().remove("body_file");
@@ -399,7 +410,7 @@ fn resolve_tool_name(group: &str, action: &str) -> anyhow::Result<String> {
         // a,b | --layers a,b --gap-kinds x,y --dev-stage s] [--parent-id ID]
         // [--estimate-hours N] [--mode preview|apply] [--limit N]`. The flat
         // `--layers`/`--gap-kinds`/`--dev-stage` flags nest into the tool's
-        // `select` object (see `insert_value` below) — unlike every other
+        // `select` object (see `flags::route`) — unlike every other
         // `--layers` consumer in this table, this tool's own argument shape
         // is `select.layers`, not a top-level `layers`.
         ("trace", "tasks") => "handoff_trace_tasks",
@@ -411,25 +422,19 @@ fn resolve_tool_name(group: &str, action: &str) -> anyhow::Result<String> {
         // M2-09 (wiki/260-vmodel-m2-design.md §5.3): `trace matrix --format
         // markdown|csv [--shape tree|edges] [--output FILE]`. §5.3 names the
         // flag `--output` (not `--output-file`, unlike `trace ingest`) while
-        // the underlying tool's argument is `output_file` — `insert_value`
-        // below renames the `output` key for this one tool so both spellings
-        // reach the handler.
+        // the underlying tool's argument is `output_file` — `flags::argument_name`
+        // maps it for this one tool so both spellings reach the handler.
         ("trace", "matrix") => "handoff_trace_matrix",
         // M2-10 (wiki/260-vmodel-m2-design.md §5.3): `trace next [--task-id
         // T] [--limit N] [--kinds a,b] [--layers a,b]`. M3 (wiki/270 §4.5,
-        // M3-02) added `[--assignee KEY]` — `assignee` is already a plain
-        // `STRING_FIELDS` entry, so no `insert_value`/`ARRAY_FIELDS` special
-        // case is needed for it. M3-13 (wiki/270 §4.7, FR-204) added the
+        // M3-02) added `[--assignee KEY]` — M3-13 (wiki/270 §4.7, FR-204) added the
         // `relink_candidate` kind (no new CLI flag — reachable via the
         // existing `--kinds relink_candidate`).
         ("trace", "next") => "handoff_trace_next",
         // M2-14 (wiki/260-vmodel-m2-design.md §5.3): `trace update --ops
         // '[{"op":"upsert_item",...}, ...]' [--task-id ID] [--dry-run]
         // [--executor-kind ai|human] [--executor-id ID] [--commit SHA]`.
-        // `--ops` is a JSON array string (each op is itself a JSON object —
-        // `parse_value`'s own "try serde_json::from_str first" branch
-        // handles this generically, no `ARRAY_FIELDS`/`insert_value` special
-        // case needed, unlike `trace suspect`'s `--targets`).
+        // `--ops` is a JSON array of objects.
         ("trace", "update") => "handoff_trace_update",
         // FR-520 (t531): `trace test-run --action create|list|get|progress|
         // record_check|add_evidence|set_status ...` — the verification campaign
@@ -442,7 +447,7 @@ fn resolve_tool_name(group: &str, action: &str) -> anyhow::Result<String> {
         // [--filter-priority P,..] [--filter-suspect] [--gaps-only]
         // [--filter-kind K,..] [--fields F,..] [--format json|text]`. The
         // `--filter-*` / `--gaps-only` flags nest into the tool's `filter`
-        // object (see `insert_value`); `--format` is CLI-only.
+        // object (see `flags::route`); `--format` is CLI-only.
         ("trace", "tree") => "handoff_trace_tree",
 
         // doc — document management (needed by workflow subagents that lack
@@ -488,461 +493,6 @@ fn resolve_tool_name(group: &str, action: &str) -> anyhow::Result<String> {
         }
     };
     Ok(name.to_string())
-}
-
-/// Free-text flags whose value is always the next argument, even when it
-/// starts with `--`, and which must not be given without a value.
-const VALUE_REQUIRED_FLAGS: &[&str] = &["reason"];
-
-/// Parse `--key value` flags into a JSON object.
-///
-/// Conventions:
-/// - `--key value` → `{"key": "value"}` (string)
-/// - `--key 42` → `{"key": 42}` (number if parseable)
-/// - `--key true/false` → `{"key": true}` (bool)
-/// - `--key a,b,c` → `{"key": ["a","b","c"]}` (comma-separated → array)
-/// - `--json-key '{"a":1}'` → parsed as JSON value (for nested objects)
-/// - `--key=value` → `{"key": "value"}` (value taken verbatim, may start with `--`)
-/// - `--reason <text>` → always consumes the next argument, even one starting
-///   with `--` (see `VALUE_REQUIRED_FLAGS`)
-/// - `--flag` (no value or next arg starts with `--`) → `{"flag": true}`
-///
-/// Dashes in key names are converted to underscores (e.g. `--project-dir` →
-/// `project_dir`) to match the MCP parameter naming.
-fn parse_flags(args: &[String], tool_name: &str) -> anyhow::Result<Value> {
-    let mut map = serde_json::Map::new();
-    let mut i = 0;
-
-    while i < args.len() {
-        let arg = &args[i];
-        if !arg.starts_with("--") {
-            anyhow::bail!("Unexpected positional argument: {arg}");
-        }
-        // `--key=value` carries its value inline, so the value is taken
-        // verbatim (it may itself start with `--`) and never consumes the next
-        // argument. Only the first `=` splits, so a value may contain more.
-        if let Some((raw_key, raw_value)) = arg[2..].split_once('=') {
-            let key = raw_key.replace('-', "_");
-            let value = parse_flag_value(raw_value, &key, tool_name)?;
-            insert_value(&mut map, &key, value, tool_name);
-            i += 1;
-            continue;
-        }
-        let key = arg[2..].replace('-', "_");
-
-        // Free-text flags always take the next argument as their value, even
-        // when it starts with `--`: a reason like "--force is not working" is
-        // text, not the next flag. A bare boolean makes no sense for them, so
-        // a missing value is an error rather than a silent `true`.
-        if VALUE_REQUIRED_FLAGS.contains(&key.as_str()) {
-            let Some(raw_value) = args.get(i + 1) else {
-                anyhow::bail!("--{} requires a value", arg[2..].replace('_', "-"));
-            };
-            let value = parse_flag_value(raw_value, &key, tool_name)?;
-            insert_value(&mut map, &key, value, tool_name);
-            i += 2;
-            continue;
-        }
-
-        // `--key -- <value>` forces the next argument to be read as a value even
-        // when it starts with `--`. Without this, user-supplied text that begins
-        // with a dash (a pasted flag, "--force is not working") is silently
-        // swallowed as a boolean flag instead of reaching the tool.
-        let forced = i + 2 < args.len() && args[i + 1] == "--";
-        let value = if forced {
-            i += 2;
-            parse_flag_value(&args[i], &key, tool_name)?
-        } else if i + 1 < args.len() && !args[i + 1].starts_with("--") {
-            i += 1;
-            parse_flag_value(&args[i], &key, tool_name)?
-        } else {
-            Value::Bool(true)
-        };
-
-        // Nest into a `task` or `updates` object for tools that expect it.
-        insert_value(&mut map, &key, value, tool_name);
-        i += 1;
-    }
-
-    Ok(Value::Object(map))
-}
-
-/// Insert a value into the correct position in the JSON object.
-///
-/// Some MCP tools expect nested objects (e.g. `handoff_update_task` wants
-/// `{"task": {"id": ..., "title": ...}}`). This function routes known fields
-/// into the right nesting level so the CLI user writes flat flags:
-/// `--id t1 --title "foo"` instead of `--task '{"id":"t1","title":"foo"}'`.
-fn insert_value(
-    map: &mut serde_json::Map<String, Value>,
-    key: &str,
-    value: Value,
-    tool_name: &str,
-) {
-    match tool_name {
-        "handoff_update_task" => {
-            // Fields that go into the top-level `task` object.
-            let task_fields = [
-                "id",
-                "title",
-                "status",
-                "notes",
-                "priority",
-                "labels",
-                "links",
-                "done_criteria",
-                "assignee",
-                "dependencies",
-                "order",
-                "requirement_ids",
-                "requirement_roles",
-            ];
-            // Fields that go into `task.schedule`.
-            let schedule_fields = [
-                "start_date",
-                "due_date",
-                "estimate_hours",
-                "actual_hours",
-                "remaining_hours",
-                "milestone",
-                "pinned",
-            ];
-
-            if task_fields.contains(&key) {
-                let task = map
-                    .entry("task")
-                    .or_insert_with(|| json!({}))
-                    .as_object_mut()
-                    .expect("task must be object");
-                task.insert(key.to_string(), value);
-            } else if schedule_fields.contains(&key) {
-                let task = map
-                    .entry("task")
-                    .or_insert_with(|| json!({}))
-                    .as_object_mut()
-                    .expect("task must be object");
-                let schedule = task
-                    .entry("schedule")
-                    .or_insert_with(|| json!({}))
-                    .as_object_mut()
-                    .expect("schedule must be object");
-                schedule.insert(key.to_string(), value);
-            } else {
-                map.insert(key.to_string(), value);
-            }
-        }
-        // M2-09 (wiki/260-vmodel-m2-design.md §5.3): `trace matrix`'s CLI flag
-        // is `--output` (this function's own `dashes -> underscores` already
-        // ran, so `key` here is `"output"`), but the tool argument it must
-        // populate is `output_file` (§4.4, shared with `trace ingest`'s own
-        // read-side argument of the same name).
-        "handoff_trace_matrix" if key == "output" => {
-            map.insert("output_file".to_string(), value);
-        }
-        // M2-16 (wiki/260-vmodel-m2-design.md §4.9/§5.3): `handoff_trace_tasks`'s
-        // filter argument is `select: {layers?, gap_kinds?, dev_stage?}`, not
-        // a top-level `layers`/`gap_kinds`/`dev_stage` like every other tool
-        // these three flag names otherwise feed (`trace report`/`trace lint`,
-        // etc.) — nest the three flat CLI flags into `select` for this tool
-        // only, same pattern as `handoff_update_task`'s `task`/`schedule`
-        // nesting above.
-        // Requirement tree (wiki/300 SPEC-TREE-008/009): the tool's filter
-        // conditions live in a `filter` object; the flat CLI flags
-        // `--filter-state` / `--filter-priority` / `--filter-suspect` /
-        // `--filter-kind` / `--gaps-only` nest into it.
-        "handoff_trace_tree"
-            if matches!(
-                key,
-                "filter_state" | "filter_priority" | "filter_suspect" | "filter_kind" | "gaps_only"
-            ) =>
-        {
-            let name = key.strip_prefix("filter_").unwrap_or(key);
-            let filter = map
-                .entry("filter".to_string())
-                .or_insert_with(|| json!({}))
-                .as_object_mut()
-                .expect("filter must be object");
-            filter.insert(name.to_string(), value);
-        }
-        "handoff_trace_tasks" if key == "layers" || key == "gap_kinds" || key == "dev_stage" => {
-            let select = map
-                .entry("select".to_string())
-                .or_insert_with(|| json!({}))
-                .as_object_mut()
-                .expect("select must be object");
-            select.insert(key.to_string(), value);
-        }
-        _ => {
-            map.insert(key.to_string(), value);
-        }
-    }
-}
-
-/// Fields that are always strings even when they look like numbers. Handlers
-/// call `.as_str()` on these, so coercing "42" to `Number(42)` would silently
-/// break them.
-const STRING_FIELDS: &[&str] = &[
-    "task_id",
-    "id",
-    "session_id",
-    // task claim / release / reclaim: an owner id such as "42" is still text.
-    "agent_id",
-    "referral_id",
-    "key",
-    "name",
-    "text",
-    "kind",
-    "summary",
-    "status",
-    "status_filter",
-    "assignee_filter",
-    "milestone_filter",
-    "priority_filter",
-    "label_filter",
-    "assignee",
-    "priority",
-    "project_dir",
-    "project_name",
-    "preset",
-    "description",
-    "notes",
-    "title",
-    "display_name",
-    "color",
-    "target_project",
-    "target_project_dir",
-    "referral_type",
-    "details",
-    "merge_into",
-    "tool_name",
-    "start_date",
-    "due_date",
-    "date",
-    "end_date",
-    "schedule_mode",
-    "session_status",
-    "close_session_id",
-    "pause_session_id",
-    "move_to",
-    "parent_id",
-    // trace propose --parent (requirement tree): a stable_id, never a number.
-    "parent",
-    // trace propose / update (requirement tree): a free-text branch label
-    // such as "yes", "true" or "1" must stay a string, never a bool/number.
-    "condition",
-    // trace tree (requirement tree): an id / id prefix / layer id, never a
-    // number or bool.
-    "root",
-    "scope",
-    "layer",
-    "milestone",
-    // trace test-run (FR-520): free text / ids that must never be coerced
-    // (a note "true" or "a,b" would otherwise become a bool / an array).
-    "test_run_id",
-    "item_id",
-    "result",
-    "note",
-    "label",
-    "approved_by",
-    "verified_by",
-    // report (FR-513)
-    "report_id",
-    "report_type",
-    "reviewer",
-    "comment",
-];
-
-/// Fields that are always numeric. Only these are coerced from string to number.
-const NUMERIC_FIELDS: &[&str] = &[
-    "hours",
-    "estimate_hours",
-    "actual_hours",
-    "remaining_hours",
-    "limit",
-    "criterion_index",
-    "order",
-    "work_hours_per_day",
-    "overwork_limit_percent",
-    "max_utilization",
-    "work_start_hour",
-    "work_end_hour",
-    "max_parallel_tasks",
-    // task claim: the lease length in seconds, an integer in the tool schema.
-    "lease_ttl",
-    "stale_days",
-    "checklist_index",
-    // trace (wiki/220-vmodel-integration-design.md §3.4: "depth / max_items /
-    // limit を NUMERIC_FIELDS に加える" — limit was already numeric above).
-    "depth",
-    "max_items",
-    // `doc update-section` / `doc get`: section sequence number (integer in the
-    // tool schema; a string "1" is rejected as "'seq' is required").
-    "seq",
-    // `doc verify`: section and sub-item positions, integers in the schema.
-    "fragment_seq",
-    "sub_item_index",
-];
-
-/// Fields whose tool input is always a string array. A single value (no
-/// comma, e.g. `--expand REQ-001`) must still become a one-element array —
-/// the generic comma-split fallback below only fires when the value contains
-/// a comma, and the trace handlers read these keys via `as_array()`, so a
-/// bare string would otherwise be silently ignored (wiki/220 §3.4: the
-/// `trace` CLI is handoff-vscode's contract, where one-item `--expand` is
-/// the common case).
-const ARRAY_FIELDS: &[&str] = &[
-    "layers",
-    "gap_kinds",
-    "expand",
-    // M2-12 (wiki/260-vmodel-m2-design.md §4.7): `handoff_trace_scaffold`'s
-    // `items` reads via `as_array()` — a single source id (`--items
-    // REQ-003`, no comma) must still arrive as a one-element array, same
-    // rationale as `expand` above.
-    "items",
-    // M2-05 (wiki/260-vmodel-m2-design.md §4.1): `handoff_trace_suspect`'s
-    // `kinds` filter (`--kinds link`, no comma) reads via `as_array()` too.
-    "kinds",
-    // M2-08 (wiki/260-vmodel-m2-design.md §4.3): `handoff_trace_lint`'s
-    // `rules` filter (`--rules unverified`, no comma) reads via
-    // `as_array()` too.
-    "rules",
-    // Requirement tree (`trace tree`): the filter lists and the `fields`
-    // projection are read via `as_array()`, so one value (`--filter-state
-    // failing`) must still become a one-element array.
-    "filter_state",
-    "filter_priority",
-    "filter_kind",
-    "fields",
-    // Milestone CRUD: `depends_on` reads via `as_array()` — a single
-    // dependency (`--depends-on base`, no comma) must arrive as a
-    // one-element array, same rationale as `expand` above.
-    "depends_on",
-    // `doc export --doc-ids a` (no comma) must still be a one-element array.
-    "doc_ids",
-    // `session load --task-scope t75` (no comma) must still be a one-element
-    // array: `load_context` reads `task_scope` as a list of task ids.
-    "task_scope",
-    // `task list --ids t75` (no comma) must still be a one-element array.
-    "ids",
-    // `doc save --add-task-ids t1` / `--remove-task-ids t1` (no comma) must
-    // still be one-element arrays.
-    "add_task_ids",
-    "remove_task_ids",
-    // `doc save` REPLACES these stored lists, `memory save`, `doc list` and
-    // `doc query` read them with `as_array()`, and no tool takes them as a
-    // string, so one value must arrive as a one-element array.
-    "task_ids",
-    "tags",
-    "scope_paths",
-    // `task update --requirement-ids FR-1` (no comma) must still be a
-    // one-element array: it REPLACES the task's whole requirement link set.
-    "requirement_ids",
-];
-
-/// `parse_value` plus the validations that need the tool name: a blank value
-/// of a flag that REPLACES a stored list (`task update --requirement-ids`,
-/// `doc save --task-ids` / `--tags` / `--scope-paths`) is an error, so an unset
-/// shell variable or a stray comma cannot silently clear the list. An explicit
-/// JSON `[]` still clears it on purpose.
-fn parse_flag_value(raw: &str, key: &str, tool_name: &str) -> anyhow::Result<Value> {
-    // The one `task_id` that takes several IDs; everywhere else a comma is part
-    // of the string.
-    if tool_name == "handoff_doc_repair_task_ids"
-        && key == "task_id"
-        && raw.contains(',')
-        && !raw.trim_start().starts_with('[')
-    {
-        return Ok(raw.split(',').map(str::trim).collect());
-    }
-    // `priority` is a string field, so `null` needs this to reach the handler
-    // as JSON null, which clears a requirement's priority.
-    if tool_name == "handoff_doc_verify" && key == "priority" && raw == "null" {
-        return Ok(Value::Null);
-    }
-    let value = parse_value(raw, key);
-    let replaces_list = match tool_name {
-        "handoff_update_task" => key == "requirement_ids",
-        "handoff_doc_save" => matches!(key, "task_ids" | "tags" | "scope_paths"),
-        _ => false,
-    };
-    if replaces_list
-        && matches!(&value, Value::Array(items) if items.is_empty())
-        && !raw.trim_start().starts_with('[')
-    {
-        anyhow::bail!(
-            "--{} needs at least one value: an empty one would clear the whole list. \
-             Pass '[]' to clear it on purpose.",
-            key.replace('_', "-")
-        );
-    }
-    Ok(value)
-}
-
-/// Parse a CLI flag value into a JSON type, using the field name to decide
-/// whether numeric coercion is appropriate.
-fn parse_value(s: &str, key: &str) -> Value {
-    // Free-text flags are always plain strings — not even a JSON-looking
-    // reason (`{"a":1}`) may be reinterpreted as a structured value.
-    if VALUE_REQUIRED_FLAGS.contains(&key) {
-        return Value::String(s.to_string());
-    }
-
-    // Try JSON parse first (handles objects, arrays, quoted strings).
-    if let Ok(v) = serde_json::from_str::<Value>(s) {
-        if v.is_object() || v.is_array() {
-            return v;
-        }
-    }
-
-    if ARRAY_FIELDS.contains(&key) {
-        return Value::Array(
-            s.split(',')
-                .map(str::trim)
-                .filter(|p| !p.is_empty())
-                .map(|p| Value::String(p.to_string()))
-                .collect(),
-        );
-    }
-
-    // Known string fields — never coerce to number/bool.
-    if STRING_FIELDS.contains(&key) {
-        return Value::String(s.to_string());
-    }
-
-    // Boolean.
-    if s == "true" {
-        return Value::Bool(true);
-    }
-    if s == "false" {
-        return Value::Bool(false);
-    }
-
-    // Numeric coercion — only for known numeric fields.
-    if NUMERIC_FIELDS.contains(&key) {
-        // `doc verify --fragment-seq 1,2` checks several sections at once.
-        if s.contains(',') {
-            let numbers: Result<Vec<i64>, _> = s.split(',').map(|n| n.trim().parse()).collect();
-            if let Ok(numbers) = numbers {
-                return numbers.into();
-            }
-        }
-        if let Ok(n) = s.parse::<i64>() {
-            return Value::Number(n.into());
-        }
-        if let Ok(f) = s.parse::<f64>() {
-            if let Some(n) = serde_json::Number::from_f64(f) {
-                return Value::Number(n);
-            }
-        }
-    }
-
-    // Comma-separated array (only if no spaces and contains comma).
-    if s.contains(',') && !s.contains(' ') {
-        let arr: Vec<Value> = s.split(',').map(|p| Value::String(p.to_string())).collect();
-        return Value::Array(arr);
-    }
-
-    Value::String(s.to_string())
 }
 
 /// All known CLI groups (for help display).
@@ -1030,7 +580,34 @@ pub fn print_group_help(group: &str) {
         println!("{}", crate::release::cli::USAGE);
         return;
     }
-    let actions: &[(&str, &str)] = match group {
+    let Some(actions) = group_actions(group) else {
+        eprintln!("Unknown command group: {group}");
+        eprintln!("Run `handoff-mcp --help` for available commands.");
+        return;
+    };
+
+    let desc = GROUPS
+        .iter()
+        .find(|(n, _)| *n == group)
+        .map(|(_, d)| *d)
+        .unwrap_or("");
+    println!("handoff-mcp {group} — {desc}\n");
+    println!("ACTIONS:");
+    for (action, help) in actions {
+        if action.is_empty() {
+            println!("    (default)       {help}");
+        } else {
+            println!("    {action:<24}{help}");
+        }
+    }
+    println!(
+        "\nGLOBAL OPTIONS:\n    --project-dir <path>    Project directory (default: current directory)"
+    );
+}
+
+/// The `(action, help)` lines of a group that is dispatched to MCP tools.
+fn group_actions(group: &str) -> Option<&'static [(&'static str, &'static str)]> {
+    Some(match group {
         "init" => &[(
             "",
             "Initialize handoff tracking (--project-name <name> [--preset beginner])",
@@ -1130,24 +707,24 @@ pub fn print_group_help(group: &str) {
         "doc" => &[
             ("save", "Create or update a document (--slug, --title, --layer, --body or --body-file <path>)"),
             ("get", "Read a document (--doc-id, --format full|meta|section, --seq)"),
-            ("list", "List documents (--layer, --tag, --limit)"),
-            ("query", "Search documents (--text, --layer, --limit)"),
+            ("list", "List documents (--layer, --doc-type, --tags, --query, --limit)"),
+            ("query", "Search documents (--text, --task-id, --limit)"),
             ("tree", "Document hierarchy tree (--doc-id)"),
             ("verify", "Verify a document's sections and sub-items (--doc-id, --action check|uncheck|skip|..., --fragment-seq N[,M], --sub-item-id ID | --sub-item-index N, --priority P0..P3|null, --notes)"),
             ("verify-status", "Get verification status of a document (--doc-id)"),
             ("req-list", "List requirement items (--category, --dev-stage, --sort, --limit)"),
             ("req-scan", "Scan for requirements in a document (--doc-id)"),
             ("req-status", "Requirement status summary"),
-            ("req-impact", "Requirement impact analysis (--stable-ids)"),
+            ("req-impact", "Requirements affected by a file or the uncommitted changes (--file, --git-diff)"),
             ("req-import", "Import requirements from a document (--doc-id)"),
-            ("import", "Import a document from file (--source-path, --slug)"),
+            ("import", "Import the files `doc analyze` found (--analyzed '{...}' with its output, --overrides, --task-ids)"),
             ("delete", "Delete a document (--doc-id)"),
-            ("analyze", "Analyze document structure (--doc-id)"),
+            ("analyze", "Analyze the document files under a directory (--path)"),
             ("graph", "Document relationship graph"),
-            ("update-section", "Update one section (--doc-id, --seq, --body)"),
+            ("update-section", "Update one section (--doc-id, --seq, --new-content, --expected-hash)"),
             ("reassemble", "Reassemble document from sections (--doc-id)"),
             ("export", "Export documents as PDF (--doc-id <id> | --doc-ids a,b,c, --format pdf, --output-dir, --template, --include-toc, --cover-version/--cover-status/--cover-organization, --bundle [--bundle-title <t>] to merge --doc-ids into one PDF, --enrich false for plain output without requirement meta blocks)"),
-            ("repair-frontmatter", "Repair document frontmatter (--doc-id)"),
+            ("repair-frontmatter", "Repair document frontmatter (--slug, --dry-run)"),
             ("repair-task-ids", "Repair requirement task_ids and dev_stage (--dry-run previews without writing; --task-id t1,t2 only recomputes the dev_stage of the requirements those tasks link)"),
             (doc_lock::ACTION, doc_lock::HELP_SUMMARY),
         ],
@@ -1169,30 +746,8 @@ pub fn print_group_help(group: &str) {
             ("tree", "Nested requirement tree with per-node roll-up; exit code 2 on invalid parameters (--root ID | --scope PREFIX, --depth N, --layer L, --filter-state S,.., --filter-priority P,.., --filter-suspect, --gaps-only, --filter-kind K,.., --fields own.x,subtree.y, --format json|text)"),
             ("test-run", "Verification campaigns (--action create|list|get|progress|record_check|add_evidence|set_status|delete, --test-run-id, --item-id, --result, --note, --evidence, --status, --scope, --label)"),
         ],
-        _ => {
-            eprintln!("Unknown command group: {group}");
-            eprintln!("Run `handoff-mcp --help` for available commands.");
-            return;
-        }
-    };
-
-    let desc = GROUPS
-        .iter()
-        .find(|(n, _)| *n == group)
-        .map(|(_, d)| *d)
-        .unwrap_or("");
-    println!("handoff-mcp {group} — {desc}\n");
-    println!("ACTIONS:");
-    for (action, help) in actions {
-        if action.is_empty() {
-            println!("    (default)       {help}");
-        } else {
-            println!("    {action:<24}{help}");
-        }
-    }
-    println!(
-        "\nGLOBAL OPTIONS:\n    --project-dir <path>    Project directory (default: current directory)"
-    );
+        _ => return None,
+    })
 }
 
 /// Check if this group/action is a known CLI command.
@@ -1222,15 +777,6 @@ mod tests {
             parse_flags(&args, "handoff_init").unwrap(),
             json!({ "project_name": "demo", "preset": "beginner" })
         );
-    }
-
-    #[test]
-    fn condition_values_stay_strings() {
-        for raw in ["yes", "true", "false", "1", "no", "default"] {
-            let args = vec!["--condition".to_string(), raw.to_string()];
-            let flags = parse_flags(&args, "handoff_trace_update").unwrap();
-            assert_eq!(flags["condition"], Value::String(raw.to_string()), "{raw}");
-        }
     }
 
     #[test]
@@ -1375,13 +921,10 @@ mod tests {
 
     #[test]
     fn equals_form_keeps_later_equals_signs_and_empty_values() {
-        let flags = parse_flags(
-            &strs(&["--reason=a=b", "--notes="]),
-            "handoff_trace_suspect",
-        )
-        .unwrap();
+        let flags =
+            parse_flags(&strs(&["--reason=a=b", "--item="]), "handoff_trace_suspect").unwrap();
         assert_eq!(flags["reason"], "a=b");
-        assert_eq!(flags["notes"], "");
+        assert_eq!(flags["item"], "");
     }
 
     #[test]
@@ -1460,5 +1003,27 @@ mod tests {
         .unwrap();
         assert_eq!(flags["dry_run"], Value::Bool(true));
         assert_eq!(flags["action"], "list");
+    }
+    /// Every flag the help names must be one the command accepts, now that an
+    /// unknown flag is an error.
+    #[test]
+    fn every_flag_in_the_help_is_accepted_by_its_command() {
+        for (group, _) in GROUPS.iter().filter(|(g, _)| *g != RELEASE_CHECK_COMMAND) {
+            for (action, help) in group_actions(group).unwrap() {
+                if *action == doc_lock::ACTION {
+                    continue;
+                }
+                let tool = resolve_tool_name(group, action).unwrap();
+                for flag in help
+                    .split(|c: char| !(c.is_ascii_lowercase() || c == '-'))
+                    .filter(|word| word.strip_prefix("--").is_some_and(|f| !f.is_empty()))
+                {
+                    assert!(
+                        flags::accepts_flag(&tool, &flag[2..]),
+                        "{group} {action}: help names {flag}"
+                    );
+                }
+            }
+        }
     }
 }

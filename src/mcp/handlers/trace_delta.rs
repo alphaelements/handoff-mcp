@@ -136,6 +136,22 @@ fn expand_default_task_id(ops: &[Value], default_task_id: Option<&str>) -> Vec<V
         .collect()
 }
 
+/// The op an `applied` / `refused` entry of `trace_update` is about.
+fn op_index_of(entry: &Value) -> usize {
+    entry
+        .get("op_index")
+        .and_then(Value::as_u64)
+        .unwrap_or_default() as usize
+}
+
+/// A delta just saved, with what the dry run of its ops said.
+pub struct ValidatedDelta {
+    pub record: DeltaRecord,
+    pub warnings: Vec<String>,
+    /// The ops an apply would refuse as things are, if any.
+    pub refused: Option<Value>,
+}
+
 /// Shared `action="create"` / `trace_update(propose=true)` path (§4.2/§4.3):
 /// runs `ops` through `trace_update`'s own `dry_run: true` phase-1 validation
 /// and preview generation, then persists the result as a new pending
@@ -153,7 +169,7 @@ pub fn create_delta_from_validated_ops(
     executor_kind: &str,
     executor_id: Option<&str>,
     extra_update_args: &Value,
-) -> Result<(DeltaRecord, Vec<String>)> {
+) -> Result<ValidatedDelta> {
     if ops.is_empty() {
         bail!("'ops' must not be empty");
     }
@@ -214,9 +230,8 @@ pub fn create_delta_from_validated_ops(
 
     let previews: Vec<DeltaPreview> = applied
         .iter()
-        .enumerate()
-        .map(|(i, a)| DeltaPreview {
-            op_index: i,
+        .map(|a| DeltaPreview {
+            op_index: op_index_of(a),
             diff: a
                 .get("result")
                 .and_then(|r| r.get("diff"))
@@ -244,7 +259,11 @@ pub fn create_delta_from_validated_ops(
         resolution_reason: None,
     };
     write_delta_record(&ctx.handoff_dir, &mut record)?;
-    Ok((record, warnings))
+    Ok(ValidatedDelta {
+        record,
+        warnings,
+        refused: dry_run_val.get("refused").cloned(),
+    })
 }
 
 fn handle_create(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
@@ -270,7 +289,11 @@ fn handle_create(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         Some(tid) => json!({"task_id": tid}),
         None => json!({}),
     };
-    let (record, warnings) = create_delta_from_validated_ops(
+    let ValidatedDelta {
+        record,
+        warnings,
+        refused,
+    } = create_delta_from_validated_ops(
         ctx,
         &ops,
         description,
@@ -284,12 +307,15 @@ fn handle_create(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         .iter()
         .map(|p| json!({"op_index": p.op_index, "diff": p.diff}))
         .collect();
-    let out = json!({
+    let mut out = json!({
         "delta_id": record.delta_id,
         "ops_count": record.ops.len(),
         "previews": previews,
         "warnings": warnings,
     });
+    if let Some(refused) = refused {
+        out["refused"] = refused;
+    }
     Ok(serde_json::to_string_pretty(&out).unwrap_or_else(|_| out.to_string()))
 }
 
@@ -432,10 +458,6 @@ fn handle_apply(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     }
 
     let selected_ops: Vec<Value> = op_indices.iter().map(|&i| record.ops[i].clone()).collect();
-    let remaining_ops: Vec<Value> = (0..total_ops)
-        .filter(|i| !op_indices.contains(i))
-        .map(|i| record.ops[i].clone())
-        .collect();
 
     let write_args = json!({
         "ops": selected_ops,
@@ -461,11 +483,44 @@ fn handle_apply(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             }
         }
     }
-    let applied_results = write_val
-        .get("applied")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    // `trace_update` counts positions within the selected ops; the answer
+    // counts them within this delta.
+    let by_delta_position = |key: &str| -> Vec<Value> {
+        write_val
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                let mut entry = entry.clone();
+                entry["op_index"] = json!(op_indices.get(op_index_of(&entry))?);
+                Some(entry)
+            })
+            .collect()
+    };
+    let applied_results = by_delta_position("applied");
+
+    // A refused op is not done: it stays pending with the ops that were not
+    // selected.
+    let refused = by_delta_position("refused");
+    let done: Vec<usize> = op_indices
+        .iter()
+        .copied()
+        .filter(|i| !refused.iter().any(|r| op_index_of(r) == *i))
+        .collect();
+    if done.is_empty() {
+        warnings.push(format!(
+            "nothing was applied: delta '{delta_id}' stays pending and can be applied again"
+        ));
+        let out = json!({
+            "applied": [],
+            "refused": refused,
+            "remainder_delta_id": delta_id,
+            "warnings": warnings,
+        });
+        return Ok(serde_json::to_string_pretty(&out).unwrap_or_else(|_| out.to_string()));
+    }
+    let remaining: Vec<usize> = (0..total_ops).filter(|i| !done.contains(i)).collect();
 
     let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     record.status = "applied".to_string();
@@ -476,22 +531,22 @@ fn handle_apply(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     });
     write_delta_record_in_place(&ctx.handoff_dir, &record)?;
 
-    // §2.5/§4.2: a partial apply (op_indices narrower than the full set)
-    // leaves the remaining ops as a brand-new pending delta, renumbered from
+    // §2.5/§4.2: a partial apply (op_indices narrower than the full set, or an
+    // op that was refused) leaves the remaining ops as a brand-new pending delta, renumbered from
     // 0 — the original delta is still marked "applied" (it no longer
     // represents anything actionable on its own; the remainder delta is
     // where the still-pending ops now live).
-    let remainder_delta_id = if remaining_ops.is_empty() {
+    let remainder_delta_id = if remaining.is_empty() {
         None
     } else {
-        let remainder_previews: Vec<DeltaPreview> = remaining_ops
+        let remainder_previews: Vec<DeltaPreview> = remaining
             .iter()
             .enumerate()
-            .filter_map(|(new_idx, op)| {
+            .filter_map(|(new_idx, old_idx)| {
                 record
                     .previews
                     .iter()
-                    .find(|p| record.ops.get(p.op_index) == Some(op))
+                    .find(|p| p.op_index == *old_idx)
                     .map(|p| DeltaPreview {
                         op_index: new_idx,
                         diff: p.diff.clone(),
@@ -499,10 +554,28 @@ fn handle_apply(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
                     })
             })
             .collect();
-        let remainder_baseline_hashes: std::collections::BTreeMap<String, String> = remaining_ops
+        // An item this call has just changed is compared with what it is now:
+        // the remainder is not stale because of its own delta.
+        let changed_here: std::collections::HashSet<String> = done
             .iter()
-            .flat_map(op_target_ids)
-            .filter_map(|id| record.baseline_hashes.get(&id).cloned().map(|h| (id, h)))
+            .flat_map(|&i| op_target_ids(&record.ops[i]))
+            .collect();
+        let hashes_now = current_def_hashes(&ctx.handoff_dir)?;
+        let remainder_baseline_hashes: std::collections::BTreeMap<String, String> = remaining
+            .iter()
+            .flat_map(|&i| op_target_ids(&record.ops[i]))
+            .filter_map(|id| {
+                let hashes_of = |changed: bool| {
+                    if changed {
+                        hashes_now.get(&id)
+                    } else {
+                        record.baseline_hashes.get(&id)
+                    }
+                };
+                hashes_of(changed_here.contains(&id))
+                    .cloned()
+                    .map(|h| (id, h))
+            })
             .collect();
         let mut remainder = DeltaRecord {
             delta_id: String::new(),
@@ -513,7 +586,7 @@ fn handle_apply(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
                 .description
                 .as_ref()
                 .map(|d| format!("{d} (remainder after partial apply of {delta_id})")),
-            ops: remaining_ops,
+            ops: remaining.iter().map(|&i| record.ops[i].clone()).collect(),
             previews: remainder_previews,
             baseline_hashes: remainder_baseline_hashes,
             resolved_at: None,
@@ -524,11 +597,14 @@ fn handle_apply(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         Some(remainder.delta_id)
     };
 
-    let out = json!({
+    let mut out = json!({
         "applied": applied_results,
         "remainder_delta_id": remainder_delta_id,
         "warnings": warnings,
     });
+    if !refused.is_empty() {
+        out["refused"] = json!(refused);
+    }
     Ok(serde_json::to_string_pretty(&out).unwrap_or_else(|_| out.to_string()))
 }
 

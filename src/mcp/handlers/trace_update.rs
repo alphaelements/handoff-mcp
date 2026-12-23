@@ -65,7 +65,7 @@ use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
 use super::docs::{
-    change_requirement_links, plain_requirement_messages,
+    change_requirement_links, plain_requirement_messages, preview_link_change,
     resolve_pending_cross_doc_baselines_with_bodies, suspect_introduced_summary,
     sync_layer_items_local, write_requirements_summary, SyncChanges,
 };
@@ -435,9 +435,11 @@ fn trace_update_attempt(
     retry_hook::run(handoff, retries_used);
 
     if dry_run {
+        let refused = preview_refused_links(handoff, &plans.links, &mut warnings)?;
         return Ok(Attempt::Done(dry_run_response(
             &plans,
             &working_bodies,
+            &refused,
             &warnings,
         )));
     }
@@ -455,7 +457,11 @@ fn trace_update_attempt(
             Some(tid) => json!({"task_id": tid}),
             None => json!({}),
         };
-        let (record, _) = super::trace_delta::create_delta_from_validated_ops(
+        let super::trace_delta::ValidatedDelta {
+            record,
+            warnings,
+            refused,
+        } = super::trace_delta::create_delta_from_validated_ops(
             ctx,
             ops_val,
             description,
@@ -463,13 +469,16 @@ fn trace_update_attempt(
             executor_id.as_deref(),
             &extra_args,
         )?;
-        let out = json!({
+        let mut out = json!({
             "delta_id": record.delta_id,
             "ops_count": record.ops.len(),
             "previews": record.previews.iter().map(|p| json!({"op_index": p.op_index, "diff": p.diff})).collect::<Vec<_>>(),
             "warnings": warnings,
             "propose": true,
         });
+        if let Some(refused) = refused {
+            out["refused"] = refused;
+        }
         return Ok(Attempt::Done(
             serde_json::to_string_pretty(&out).unwrap_or_else(|_| out.to_string()),
         ));
@@ -515,14 +524,17 @@ fn trace_update_attempt(
         )));
     }
 
-    if let Err(e) = apply_link_ops(handoff, &plans.links, &mut applied, &mut warnings) {
-        return Ok(Attempt::Done(partial_failure_response(
-            plans.links.first().map(|p| p.op_index).unwrap_or(0),
-            &e.to_string(),
-            applied,
-            warnings,
-        )));
-    }
+    let refused = match apply_link_ops(handoff, &plans.links, &mut applied, &mut warnings) {
+        Ok(refused) => refused,
+        Err(e) => {
+            return Ok(Attempt::Done(partial_failure_response(
+                plans.links.first().map(|p| p.op_index).unwrap_or(0),
+                &e.to_string(),
+                applied,
+                warnings,
+            )))
+        }
+    };
 
     if let Err(e) = apply_set_ops(
         handoff,
@@ -606,12 +618,13 @@ fn trace_update_attempt(
         suspect_introduced_summary(handoff, &fresh_docs, &all_def_changed)?.unwrap_or(Value::Null)
     };
 
-    let out = json!({
+    let mut out = json!({
         "applied": applied,
         "warnings": warnings,
         "suspect_introduced": suspect_introduced,
         "orphaned_children": orphaned,
     });
+    report_refused(&mut out, &refused);
     Ok(Attempt::Done(serde_json::to_string_pretty(&out)?))
 }
 
@@ -647,6 +660,7 @@ fn partial_failure_response(
 fn dry_run_response(
     plans: &Plans,
     working_bodies: &HashMap<String, WorkingBody>,
+    refused: &[&PlannedLink],
     warnings: &[String],
 ) -> String {
     let mut applied: Vec<Value> = Vec::new();
@@ -664,11 +678,9 @@ fn dry_run_response(
         }));
     }
     for p in &plans.links {
-        applied.push(json!({
-            "op_index": p.op_index,
-            "op": if p.link { "link" } else { "unlink" },
-            "result": {"task_id": p.task_id, "item": p.item, "role": p.role},
-        }));
+        if !refused.iter().any(|r| r.op_index == p.op_index) {
+            applied.push(p.report());
+        }
     }
     for p in &plans.sets {
         applied.push(json!({
@@ -706,11 +718,12 @@ fn dry_run_response(
         }));
     }
     applied.sort_by_key(|v| v.get("op_index").and_then(|i| i.as_u64()).unwrap_or(0));
-    let out = json!({
+    let mut out = json!({
         "applied": applied,
         "warnings": warnings,
         "dry_run": true,
     });
+    report_refused(&mut out, refused);
     serde_json::to_string_pretty(&out).unwrap_or_else(|_| out.to_string())
 }
 
@@ -758,6 +771,38 @@ struct PlannedLink {
     task_id: String,
     item: String,
     role: Option<String>,
+}
+
+impl PlannedLink {
+    /// Its entry in `applied`.
+    fn report(&self) -> Value {
+        json!({
+            "op_index": self.op_index,
+            "op": if self.link { "link" } else { "unlink" },
+            "result": {"task_id": self.task_id, "item": self.item, "role": self.role},
+        })
+    }
+}
+
+/// Adds `refused` to a response: the link ops that were (or would be) left out
+/// although the call succeeds, because of a document that cannot be read or an
+/// id several documents define. The warnings say why. No key when there is
+/// none.
+fn report_refused(out: &mut Value, refused: &[&PlannedLink]) {
+    if refused.is_empty() {
+        return;
+    }
+    out["refused"] = refused
+        .iter()
+        .map(|p| {
+            json!({
+                "op_index": p.op_index,
+                "op": if p.link { "link" } else { "unlink" },
+                "task_id": p.task_id,
+                "item": p.item,
+            })
+        })
+        .collect();
 }
 
 struct PlannedSet {
@@ -2619,21 +2664,14 @@ fn apply_upsert_ops(
     Ok(())
 }
 
-/// Per-task `(to_add, to_remove, roles)` accumulator for [`apply_link_ops`] —
+/// Per-task `(to_add, to_remove, roles)` accumulator of [`links_by_task`] —
 /// named to satisfy `clippy::type_complexity` rather than for reuse
 /// elsewhere.
-type LinkDiffByTask = HashMap<String, (Vec<String>, Vec<String>, HashMap<String, String>)>;
+type LinkDiffByTask = BTreeMap<String, (Vec<String>, Vec<String>, HashMap<String, String>)>;
 
-fn apply_link_ops(
-    handoff: &Path,
-    plans: &[PlannedLink],
-    applied: &mut Vec<Value>,
-    warnings: &mut Vec<String>,
-) -> Result<()> {
-    if plans.is_empty() {
-        return Ok(());
-    }
-    let mut by_task: LinkDiffByTask = HashMap::new();
+/// One call's link ops, grouped by task.
+fn links_by_task(plans: &[PlannedLink]) -> LinkDiffByTask {
+    let mut by_task = LinkDiffByTask::new();
     for p in plans {
         let entry = by_task.entry(p.task_id.clone()).or_default();
         if p.link {
@@ -2645,28 +2683,64 @@ fn apply_link_ops(
             entry.1.push(p.item.clone());
         }
     }
+    by_task
+}
+
+/// The ops among `plans` that one task's link change left out: `kept` ids were
+/// not unlinked, `not_added` ids not linked.
+fn refused_ops<'a>(
+    plans: &'a [PlannedLink],
+    task_id: &str,
+    kept: &[String],
+    not_added: &[String],
+) -> Vec<&'a PlannedLink> {
+    plans
+        .iter()
+        .filter(|p| p.task_id == task_id)
+        .filter(|p| if p.link { not_added } else { kept }.contains(&p.item))
+        .collect()
+}
+
+/// The link ops a real call would refuse, with its warnings about them.
+/// Writes nothing.
+fn preview_refused_links<'a>(
+    handoff: &Path,
+    plans: &'a [PlannedLink],
+    warnings: &mut Vec<String>,
+) -> Result<Vec<&'a PlannedLink>> {
     let mut scan = None;
-    // Ops the documents refused, as (link, task, item).
-    let mut refused: std::collections::HashSet<(bool, &str, String)> = Default::default();
-    for (task_id, (to_add, to_remove, roles)) in &by_task {
+    let mut refused = Vec::new();
+    for (task_id, (to_add, to_remove, roles)) in &links_by_task(plans) {
+        let plan = preview_link_change(handoff, task_id, to_add, to_remove, roles, &mut scan)?;
+        warnings.extend(plan.warnings_for(task_id));
+        refused.extend(refused_ops(plans, task_id, &plan.kept, &plan.not_added));
+    }
+    refused.sort_by_key(|p| p.op_index);
+    Ok(refused)
+}
+
+/// Applies the link ops and returns the refused ones, which are not reported
+/// as done.
+fn apply_link_ops<'a>(
+    handoff: &Path,
+    plans: &'a [PlannedLink],
+    applied: &mut Vec<Value>,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<&'a PlannedLink>> {
+    let mut scan = None;
+    let mut refused = Vec::new();
+    for (task_id, (to_add, to_remove, roles)) in &links_by_task(plans) {
         let w = change_requirement_links(handoff, task_id, to_add, to_remove, roles, &mut scan)?;
         warnings.extend(w.warnings);
-        let task_id = task_id.as_str();
-        refused.extend(w.kept.into_iter().map(|item| (false, task_id, item)));
-        refused.extend(w.not_added.into_iter().map(|item| (true, task_id, item)));
+        refused.extend(refused_ops(plans, task_id, &w.kept, &w.not_added));
     }
+    refused.sort_by_key(|p| p.op_index);
     for p in plans {
-        // A refused link or unlink is not reported as done.
-        if refused.contains(&(p.link, p.task_id.as_str(), p.item.clone())) {
-            continue;
+        if !refused.iter().any(|r| r.op_index == p.op_index) {
+            applied.push(p.report());
         }
-        applied.push(json!({
-            "op_index": p.op_index,
-            "op": if p.link { "link" } else { "unlink" },
-            "result": {"task_id": p.task_id, "item": p.item, "role": p.role},
-        }));
     }
-    Ok(())
+    Ok(refused)
 }
 
 fn find_sub_item_mut<'a>(

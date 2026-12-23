@@ -262,10 +262,10 @@ fn apply_single_update(
     if let Some(sched_val) = update.get("schedule") {
         let schedule = data.schedule.get_or_insert_with(Default::default);
         if let Some(sd) = sched_val.get("start_date").and_then(|v| v.as_str()) {
-            schedule.start_date = Some(sd.to_string());
+            schedule.start_date = non_empty(sd);
         }
         if let Some(dd) = sched_val.get("due_date").and_then(|v| v.as_str()) {
-            schedule.due_date = Some(dd.to_string());
+            schedule.due_date = non_empty(dd);
         }
         if let Some(eh) = sched_val.get("estimate_hours").and_then(|v| v.as_f64()) {
             schedule.estimate_hours = Some(eh);
@@ -277,7 +277,7 @@ fn apply_single_update(
             schedule.remaining_hours = Some(rh);
         }
         if let Some(ms) = sched_val.get("milestone").and_then(|v| v.as_str()) {
-            schedule.milestone = Some(ms.to_string());
+            schedule.milestone = non_empty(ms);
         }
         if let Some(p) = sched_val.get("pinned").and_then(|v| v.as_bool()) {
             schedule.pinned = Some(p);

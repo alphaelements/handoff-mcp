@@ -11,7 +11,9 @@
 //!
 //! CLI exit codes (§4.3/§5.3, `src/cli.rs`): `0` = no finding at or above
 //! `fail_on`, `1` = at least one, `2` = no verdict: a `dev_stage_drift` run
-//! that could not read a task (it still lists what it found), or a
+//! that could not read a task, or a run narrowed to rules other than
+//! `frontmatter_invalid` that could not read a document (both still list what
+//! they found), or a
 //! usage/config error — an unknown rule
 //! id in `rules`/`--rules`, an invalid `fail_on`/`format`, a `config.toml`
 //! that exists but fails to parse, a `[[trace.lint.require]]` entry with an
@@ -190,6 +192,9 @@ pub fn handle_trace_lint(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
 /// The one rule that can be answered while a task cannot be read.
 const DEV_STAGE_DRIFT_RULE: &str = "dev_stage_drift";
 
+/// The rule that reports a document whose frontmatter cannot be read.
+const FRONTMATTER_INVALID_RULE: &str = "frontmatter_invalid";
+
 /// `exit_code` of a run that could not check everything it was asked to,
 /// whatever it found: the CLI's code for "no verdict", so that a gate never
 /// passes over what nobody looked at.
@@ -219,8 +224,7 @@ fn handle_lint(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
 
     // t360.20.32 (M2-S8 reviewer): a `rules` array that is *present* but
     // yields zero ids is a usage error, not "no filter requested" — the CLI's
-    // `--rules ""` (`cli.rs::parse_value`'s comma-split + empty-string
-    // filter, `ARRAY_FIELDS`) turns an empty string into `rules: []` before
+    // `--rules ""` (a comma-split that drops empty parts) turns an empty string into `rules: []` before
     // this handler ever sees it, so a bare `.filter(|s| !s.is_empty())` here
     // would silently fold that back into "omitted" and run with every rule
     // enabled — the exact "nothing to report" footgun the unknown-rule-id
@@ -372,7 +376,12 @@ fn handle_lint(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             .filter(|a| a.match_type != "scope_path")
             .map(|a| a.stable_id)
             .collect();
-        findings.retain(|f| f.item.as_ref().is_some_and(|id| in_scope.contains(id)));
+        // Asked for by name only: which items such a document holds, and so
+        // whether a changed file touches them, cannot be told.
+        findings.retain(|f| {
+            (f.rule == FRONTMATTER_INVALID_RULE && !changed_files.is_empty())
+                || f.item.as_ref().is_some_and(|id| in_scope.contains(id))
+        });
     }
 
     let mut counts = json!({"error": 0, "warning": 0, "info": 0});
@@ -390,7 +399,25 @@ fn handle_lint(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     // pass for a clean one.
     let drift_unjudged = read_only.requirements_unjudged
         && builtin_rule_is_active(DEV_STAGE_DRIFT_RULE, &trace_config, rules_filter.as_ref());
-    let exit_code = if read_only.tasks_incomplete || drift_unjudged {
+    // An unreadable document is a finding of its own rule. A run narrowed to
+    // other rules would not mention it, and has not checked what is in it.
+    let nothing_to_lint = changed_only && changed_files.is_empty();
+    let unreported_docs = if rules_filter.is_some()
+        && !nothing_to_lint
+        && !builtin_rule_is_active(
+            FRONTMATTER_INVALID_RULE,
+            &trace_config,
+            rules_filter.as_ref(),
+        ) {
+        read_only
+            .unreadable
+            .iter()
+            .map(|u| u.slug.as_str())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let exit_code = if read_only.tasks_incomplete || drift_unjudged || !unreported_docs.is_empty() {
         INCOMPLETE_EXIT_CODE
     } else {
         i32::from(has_failing)
@@ -421,6 +448,13 @@ fn handle_lint(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         warnings.push(format!(
             "the check is incomplete because a task could not be read: \
              exit_code {INCOMPLETE_EXIT_CODE}"
+        ));
+    }
+    if !unreported_docs.is_empty() {
+        warnings.push(format!(
+            "the check is incomplete because a document could not be read ({}): \
+             exit_code {INCOMPLETE_EXIT_CODE}",
+            unreported_docs.join(", ")
         ));
     }
     if drift_unjudged {

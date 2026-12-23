@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
+use super::claim_release::{follow_up_expired_leases, reader_deadline};
 use super::HandlerContext;
 use crate::storage::config::read_config;
 use crate::storage::tasks::{
@@ -200,7 +201,10 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         10
     };
 
-    let (tree, summary, _expired_ids) = build_task_index_with_expiry(&tasks_dir, done_task_limit)?;
+    let mut expired = Vec::new();
+    let built = build_task_index_with_expiry(&tasks_dir, done_task_limit, &mut expired);
+    let lease_warnings = follow_up_expired_leases(&ctx.handoff_dir, &expired, reader_deadline());
+    let (tree, summary) = built?;
 
     let status_filter = arguments.get("status_filter").and_then(|v| v.as_str());
     let assignee_filter = arguments.get("assignee_filter").and_then(|v| v.as_str());
@@ -262,6 +266,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             "task_summary": summary,
         });
         insert_limit_meta(&mut result, &limit_stats, limit);
+        add_lease_warnings(&mut result, &lease_warnings);
         return serde_json::to_string_pretty(&result).context("Failed to serialize task list");
     }
 
@@ -328,7 +333,15 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     });
     insert_limit_meta(&mut result, &limit_stats, limit);
 
+    add_lease_warnings(&mut result, &lease_warnings);
     serde_json::to_string_pretty(&result).context("Failed to serialize task list")
+}
+
+/// `warnings` of the answer; no key when there is none.
+fn add_lease_warnings(result: &mut Value, warnings: &[String]) {
+    if !warnings.is_empty() {
+        result["warnings"] = json!(warnings);
+    }
 }
 
 fn insert_limit_meta(result: &mut Value, stats: &LimitStats, limit: Option<usize>) {

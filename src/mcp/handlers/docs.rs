@@ -2645,6 +2645,30 @@ fn validate_section_splice_range(
     Ok((start, end))
 }
 
+/// `new_content` as it can stand in place of `body[start..end]`. Without a line
+/// break at its end the next section's heading would join its last line and
+/// stop being a heading, which also shifts the number of every later section.
+/// Callers lose that break without noticing (a shell's `$(...)` strips it), so
+/// the line breaks the old section ended with are put back, or a blank line
+/// where it was empty (the preamble of a body that starts with a heading).
+fn with_section_break<'a>(
+    body: &str,
+    start: usize,
+    end: usize,
+    new_content: &'a str,
+) -> std::borrow::Cow<'a, str> {
+    if end == body.len() || new_content.is_empty() || new_content.ends_with('\n') {
+        return new_content.into();
+    }
+    let old = &body[start..end];
+    let breaks = match &old[old.trim_end_matches(['\r', '\n']).len()..] {
+        "" if body.contains("\r\n") => "\r\n\r\n",
+        "" => "\n\n",
+        breaks => breaks,
+    };
+    format!("{new_content}{breaks}").into()
+}
+
 /// `handoff_doc_update_section` — replace a single section's body by `seq`
 /// without requiring the caller to re-send the whole document (partial
 /// update API, t123.4). Computes sections on-demand from the current body
@@ -2712,6 +2736,7 @@ pub fn handle_doc_update_section(ctx: &HandlerContext, arguments: &Value) -> Res
         doc_id,
         seq,
     )?;
+    let new_content = &with_section_break(&body, start, end, new_content);
     let mut new_body = String::with_capacity(body.len() - (end - start) + new_content.len());
     new_body.push_str(&body[..start]);
     new_body.push_str(new_content);
@@ -2958,7 +2983,7 @@ fn optional_exact_string<'a>(arguments: &'a Value, key: &str) -> Result<Option<&
 }
 
 /// `handoff_doc_list` — list/search documents with optional `doc_type` /
-/// `tags` (AND) / `task_id` filters, exact `doc_id` / `slug` match, BM25
+/// `tags` (AND) / `task_id` / `layer` filters, exact `doc_id` / `slug` match, BM25
 /// `query` ranking, a `limit` on the ranked result, a `fields` projection of
 /// the metadata, and optional reassembled `body` inclusion.
 ///
@@ -2972,6 +2997,7 @@ pub fn handle_doc_list(ctx: &HandlerContext, arguments: &Value) -> Result<String
     let limit = super::list_args::parse_limit(arguments)?;
     let exact_doc_id = optional_exact_string(arguments, "doc_id")?;
     let exact_slug = optional_exact_string(arguments, "slug")?;
+    let layer = optional_exact_string(arguments, "layer")?;
 
     let filter = DocFilter {
         doc_type: arguments
@@ -3029,6 +3055,7 @@ pub fn handle_doc_list(ctx: &HandlerContext, arguments: &Value) -> Result<String
                 d.id == id
             }
         }) && exact_slug.is_none_or(|s| d.slug == s)
+            && layer.is_none_or(|l| d.layer.as_deref() == Some(l))
     });
 
     let mut ordered_indices: Vec<usize> = if let Some(q) = query {
@@ -4527,6 +4554,27 @@ pub(crate) fn record_derived_write_for_test(path: &Path, bytes_written: usize) {
     }
 }
 
+/// Whether the thread's last summary write ran under the documents lock, so a
+/// test can tell a writer that lets go of it first.
+#[cfg(test)]
+pub(crate) mod summary_lock_probe {
+    use std::cell::Cell;
+    use std::path::Path;
+
+    thread_local! {
+        static LOCKED: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn record(handoff_dir: &Path) {
+        let held = crate::storage::docs::lock::held_by_this_thread(handoff_dir);
+        LOCKED.with(|locked| locked.set(Some(held)));
+    }
+
+    pub(crate) fn take() -> Option<bool> {
+        LOCKED.with(Cell::take)
+    }
+}
+
 /// Writes `.handoff/docs/_requirements_summary.json` for the VSCode
 /// extension (P0 §2.7 — the extension never calls MCP tools, it only reads
 /// `.handoff/` files directly). Called after every `handoff_doc_verify`
@@ -4589,6 +4637,8 @@ pub(crate) fn write_requirements_summary_with_inputs(
     docs: &[DocMetadata],
     inputs: DerivedInputs,
 ) -> Result<()> {
+    #[cfg(test)]
+    summary_lock_probe::record(handoff_dir);
     let summary = aggregate_requirements(docs);
     let path = docs_dir(handoff_dir).join("_requirements_summary.json");
     // t360.42 N1 (M1 adversarial review, wiki/220 §4.3): the delete
@@ -5383,11 +5433,7 @@ fn mutate_requirement_link_diff(
         ));
     }
     if !ambiguous_add.is_empty() {
-        warnings.push(format!(
-            "Requirement stable_id(s) are ambiguous (found in more than one document) and were \
-             not linked: {}",
-            ambiguous_add.join(", ")
-        ));
+        warnings.push(ambiguous_not_linked(&ambiguous_add.join(", ")));
     }
     let (resolved_remove, unresolved_remove, ambiguous_remove) =
         resolve_stable_ids_scoped(doc_set.docs(), own_doc_id, to_remove);
@@ -5576,6 +5622,21 @@ pub(crate) fn apply_requirement_links(
     Ok(change_requirement_links(handoff, task_id, to_add, to_remove, roles, scan)?.warnings)
 }
 
+/// What [`change_requirement_links`] would do, decided and not written.
+pub(crate) fn preview_link_change(
+    handoff: &Path,
+    task_id: &str,
+    to_add: &[String],
+    to_remove: &[String],
+    roles: &HashMap<String, String>,
+    scan: &mut Option<TaskScan>,
+) -> Result<LinkPlan> {
+    let links = read_linked_task(&handoff.join("tasks"), task_id)?
+        .map(|task| task.task_links)
+        .unwrap_or_default();
+    plan_link_change(handoff, &links, to_add, to_remove, roles, scan)
+}
+
 /// `handoff_trace_update`'s `link`/`unlink` ops on one task, already on disk:
 /// [`plan_link_change`], then [`apply_requirement_diff_and_propagate`] with
 /// nothing extra to recompute.
@@ -5589,10 +5650,7 @@ pub(crate) fn change_requirement_links(
 ) -> Result<AppliedLinkDiff> {
     // The plan must still hold when it is written.
     let _lock = lock_documents(handoff)?;
-    let links = read_linked_task(&handoff.join("tasks"), task_id)?
-        .map(|task| task.task_links)
-        .unwrap_or_default();
-    let plan = plan_link_change(handoff, &links, to_add, to_remove, roles, scan)?;
+    let plan = preview_link_change(handoff, task_id, to_add, to_remove, roles, scan)?;
     let diff = LinkDiff {
         plan,
         roles,
@@ -6112,7 +6170,8 @@ pub(crate) struct AppliedLinkDiff {
     /// stable_ids of `to_remove` whose link was left in place because it may
     /// point into a document that could not be read.
     pub(crate) kept: Vec<String>,
-    /// stable_ids of `to_add` that were not linked for the same reason.
+    /// stable_ids of `to_add` that were not linked, for that reason or because
+    /// several documents define them.
     pub(crate) not_added: Vec<String>,
 }
 
@@ -6151,6 +6210,13 @@ fn link_refusal(
         )
 }
 
+fn ambiguous_not_linked(ids: &str) -> String {
+    format!(
+        "Requirement stable_id(s) are ambiguous (found in more than one document) and were not \
+         linked: {ids}"
+    )
+}
+
 /// Why part of a requested link change is left out.
 enum PlanWarning {
     /// Ids several documents define, whose links stay.
@@ -6159,6 +6225,7 @@ enum PlanWarning {
         stable_id: String,
         unreadable: String,
     },
+    AmbiguousAddition(String),
     NotAdded {
         stable_id: String,
         reason: &'static str,
@@ -6173,6 +6240,7 @@ impl PlanWarning {
                 "Requirement stable_id(s) are ambiguous (found in more than one document) and \
                  were not unlinked: {ids}"
             ),
+            Self::AmbiguousAddition(ids) => ambiguous_not_linked(ids),
             Self::Kept {
                 stable_id,
                 unreadable,
@@ -6205,14 +6273,16 @@ pub(crate) struct LinkPlan {
     /// The ids to unlink.
     pub(crate) to_remove: Vec<String>,
     /// Roles asked for links that stay as they are: a `link` naming a role for
-    /// a link into an unreadable document changes the role, not the target.
+    /// a link into an unreadable document, or to one of several copies, changes
+    /// the role, not the target.
     role_changes: Vec<(String, String)>,
     /// The links `to_add` is going to create.
     pub(crate) added: Vec<TaskLink>,
     warnings: Vec<PlanWarning>,
     /// Ids whose link stays although its removal was asked for.
     pub(crate) kept: Vec<String>,
-    /// Ids not linked although asked for.
+    /// Ids not linked although asked for, for an unreadable document or because
+    /// several documents define them.
     pub(crate) not_added: Vec<String>,
     /// The documents the plan was decided from, reused by the write.
     pub(crate) doc_set: Option<DocSet>,
@@ -6265,14 +6335,17 @@ pub(crate) fn plan_link_change(
         plan.kept.extend(ambiguous_kept);
     }
 
+    // Asked before the ambiguity: an id linked into an unread document can
+    // still change its role.
+    let mut candidates = Vec::new();
     if to_add.is_empty() || read.unreadable.is_empty() {
-        plan.to_add = to_add.to_vec();
+        candidates = to_add.to_vec();
     } else {
         let scan = scanned_once(scan, &handoff.join("tasks"))?;
         for stable_id in to_add {
             let Some(reason) = link_refusal(&read, doc_set.docs(), task_links, scan, stable_id)
             else {
-                plan.to_add.push(stable_id.clone());
+                candidates.push(stable_id.clone());
                 continue;
             };
             match roles.get(stable_id) {
@@ -6290,6 +6363,28 @@ pub(crate) fn plan_link_change(
             }
         }
     }
+
+    let (_, _, mut ambiguous) = resolve_stable_ids_in(doc_set.docs(), &candidates);
+    // A task that already links one of the copies has made the choice: the link
+    // stays, and a role asked for is set on it.
+    ambiguous.retain(|id| {
+        let linked = task_links
+            .iter()
+            .any(|l| link_counts(l, id, None) && doc_set.docs().iter().any(|d| d.id == l.target));
+        if linked {
+            candidates.retain(|c| c != id);
+            let role = roles.get(id).map(|role| (id.clone(), role.clone()));
+            plan.role_changes.extend(role);
+        }
+        !linked
+    });
+    if !ambiguous.is_empty() {
+        plan.warnings
+            .push(PlanWarning::AmbiguousAddition(ambiguous.join(", ")));
+        candidates.retain(|id| !ambiguous.contains(id));
+        plan.not_added.extend(ambiguous);
+    }
+    plan.to_add = candidates;
 
     plan.added = preview_added_requirement_links(doc_set.docs(), &plan.to_add, roles);
     plan.doc_set = Some(doc_set);
@@ -7213,14 +7308,7 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
                 .get("notes")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
-            let sub_item_id = arguments
-                .get("sub_item_id")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            let sub_item_index = arguments
-                .get("sub_item_index")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as usize);
+            let (sub_item_id, sub_item_index) = sub_item_address(arguments)?;
 
             // FR-806 (§4.1): `fragment_seq` is optional when `sub_item_id`
             // is given — freeform SubItems (`fragment_seq: None`) have no
@@ -7277,11 +7365,8 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
             }
         }
         "uncheck" => {
-            let sub_item_id = arguments.get("sub_item_id").and_then(|v| v.as_str());
-            let sub_item_index = arguments
-                .get("sub_item_index")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as usize);
+            let (sub_item_id, sub_item_index) = sub_item_address(arguments)?;
+            let sub_item_id = sub_item_id.as_deref();
             let mut changed = false;
 
             let label = freeform_label(arguments)?;
@@ -7324,8 +7409,12 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
                         warnings.push(w);
                     }
                     // Same rule as `check`: a layer document's SubItem status
-                    // is not a verification record, so it is left alone.
-                    if !layer_doc && sub.status != "pending" {
+                    // is not a verification record, so it is left alone. The
+                    // exception is `skipped`, which `skip` writes there too.
+                    if layer_doc && sub.status == "skipped" {
+                        sub.status = "pending".to_string();
+                        changed = true;
+                    } else if !layer_doc && sub.status != "pending" {
                         sub.status = "pending".to_string();
                         sub.verified_at = None;
                         sub.reviewer = None;
@@ -7342,6 +7431,15 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
             unchanged = !changed;
         }
         "check_all" => {
+            if let Some(key) = ["fragment_seq", "sub_item_id", "sub_item_index"]
+                .into_iter()
+                .find(|key| arguments.get(key).is_some_and(|v| !v.is_null()))
+            {
+                anyhow::bail!(
+                    "'check_all' verifies the whole document and takes no '{key}'; use \
+                     action='check' for one section or item"
+                );
+            }
             let reviewer = arguments
                 .get("reviewer")
                 .and_then(|v| v.as_str())
@@ -7390,18 +7488,8 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
         "skip" => {
             // FR-806 (§4.1): fragment_seq is optional when sub_item_id is
             // given (see locate_item_for_sub_item_action).
-            let fragment_seq = arguments
-                .get("fragment_seq")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as usize);
-            let sub_item_id = arguments
-                .get("sub_item_id")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            let sub_item_index = arguments
-                .get("sub_item_index")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as usize);
+            let fragment_seq = optional_fragment_seq(arguments)?;
+            let (sub_item_id, sub_item_index) = sub_item_address(arguments)?;
 
             let v = verification_mut(&mut doc, doc_id)?;
             let item =
@@ -7427,7 +7515,7 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
         "add_item" => {
             let doc_slug = doc.slug.clone();
             let v = verification_mut(&mut doc, doc_id)?;
-            match arguments.get("fragment_seq").and_then(|v| v.as_u64()) {
+            match optional_fragment_seq(arguments)? {
                 None => {
                     // Freeform top-level item (spec §7.2): fragment_seq
                     // omitted/null, label required.
@@ -7463,7 +7551,7 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
                 Some(seq) => {
                     // Sub-item on an existing section item (spec §7.2):
                     // fragment_seq given, description required.
-                    let fragment_seq = seq as usize;
+                    let fragment_seq = seq;
                     let description = arguments
                         .get("description")
                         .and_then(|v| v.as_str())
@@ -7638,10 +7726,7 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
         "set_refs" => {
             // FR-806 (§4.1): fragment_seq is optional when sub_item_id is
             // given (see locate_item_for_sub_item_action).
-            let fragment_seq = arguments
-                .get("fragment_seq")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as usize);
+            let fragment_seq = optional_fragment_seq(arguments)?;
             let ref_root = code_hash::project_root(handoff);
             let impl_refs = arguments
                 .get("impl_refs")
@@ -7649,14 +7734,7 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
             let test_refs = arguments
                 .get("test_refs")
                 .map(|v| code_refs_from_value(ref_root, v));
-            let sub_item_id = arguments
-                .get("sub_item_id")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            let sub_item_index = arguments
-                .get("sub_item_index")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as usize);
+            let (sub_item_id, sub_item_index) = sub_item_address(arguments)?;
 
             let v = verification_mut(&mut doc, doc_id)?;
             let item =
@@ -7692,10 +7770,7 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
         "set_dev_stage" => {
             // FR-806 (§4.1): fragment_seq is optional when sub_item_id is
             // given (see locate_item_for_sub_item_action).
-            let fragment_seq = arguments
-                .get("fragment_seq")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as usize);
+            let fragment_seq = optional_fragment_seq(arguments)?;
             let dev_stage = arguments
                 .get("dev_stage")
                 .and_then(|v| v.as_str())
@@ -7705,14 +7780,7 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
                     "Invalid dev_stage '{dev_stage}'; expected one of {VALID_DEV_STAGES:?}"
                 );
             }
-            let sub_item_id = arguments
-                .get("sub_item_id")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            let sub_item_index = arguments
-                .get("sub_item_index")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as usize);
+            let (sub_item_id, sub_item_index) = sub_item_address(arguments)?;
             if sub_item_id.is_none() && sub_item_index.is_none() {
                 anyhow::bail!(
                     "set_dev_stage requires 'sub_item_id' or 'sub_item_index'; dev_stage is a SubItem-only field"
@@ -7739,10 +7807,7 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
         "set_priority" => {
             // FR-806 (§4.1): fragment_seq is optional when sub_item_id is
             // given (see locate_item_for_sub_item_action).
-            let fragment_seq = arguments
-                .get("fragment_seq")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as usize);
+            let fragment_seq = optional_fragment_seq(arguments)?;
             let priority = arguments.get("priority").ok_or_else(|| {
                 anyhow::anyhow!("'priority' is required for set_priority (null clears it)")
             })?;
@@ -7751,14 +7816,7 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
                     "Invalid priority {rejected}; expected one of {VALID_PRIORITIES:?} or null"
                 )
             })?;
-            let sub_item_id = arguments
-                .get("sub_item_id")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            let sub_item_index = arguments
-                .get("sub_item_index")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as usize);
+            let (sub_item_id, sub_item_index) = sub_item_address(arguments)?;
             if sub_item_id.is_none() && sub_item_index.is_none() {
                 anyhow::bail!(
                     "set_priority requires 'sub_item_id' or 'sub_item_index'; priority is a SubItem-only field"
@@ -7925,6 +7983,36 @@ fn freeform_label(arguments: &Value) -> Result<Option<&str>> {
     Ok(Some(label))
 }
 
+/// The SubItem a call names, by stable_id and by position. A value of another
+/// type is an error: read as absent it would widen the action from one item
+/// to its whole section.
+fn sub_item_address(arguments: &Value) -> Result<(Option<String>, Option<usize>)> {
+    let id = match arguments.get("sub_item_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) => Some(id.clone()),
+        Some(other) => anyhow::bail!("'sub_item_id' must be a string (got {other})"),
+    };
+    Ok((id, optional_index(arguments, "sub_item_index")?))
+}
+
+/// The one section a call names, if it names any.
+fn optional_fragment_seq(arguments: &Value) -> Result<Option<usize>> {
+    optional_index(arguments, "fragment_seq")
+}
+
+fn optional_index(arguments: &Value, key: &str) -> Result<Option<usize>> {
+    match arguments.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| {
+                anyhow::anyhow!("'{key}' must be one non-negative integer (got {value})")
+            }),
+    }
+}
+
 /// The sections a `check`/`uncheck` call addresses: one `None` when only
 /// `sub_item_id` is given (FR-806: the SubItem is found by stable_id),
 /// otherwise the required `fragment_seq` (a single seq or a batch).
@@ -7932,7 +8020,7 @@ fn addressed_fragment_seqs(
     arguments: &Value,
     sub_item_id: Option<&str>,
 ) -> Result<Vec<Option<usize>>> {
-    if arguments.get("fragment_seq").is_none() && sub_item_id.is_some() {
+    if arguments.get("fragment_seq").is_none_or(Value::is_null) && sub_item_id.is_some() {
         return Ok(vec![None]);
     }
     Ok(required_fragment_seqs(arguments)?

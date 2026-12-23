@@ -307,7 +307,7 @@ fn uncheck_of_an_unknown_section_is_rejected_and_writes_nothing() {
 // -- FR-V0512-014 AC3: a layer document follows the rule of `check` --
 
 #[test]
-fn uncheck_on_a_layer_document_warns_like_check_and_leaves_sub_items() {
+fn uncheck_on_a_layer_document_warns_like_check_and_undoes_only_a_skip() {
     let mut p = Project::new();
     p.layer_doc();
     p.server.ok(
@@ -336,12 +336,13 @@ fn uncheck_on_a_layer_document_warns_like_check_and_leaves_sub_items() {
         VERIFY,
         json!({ "doc_id": "reqs", "action": "check", "sub_item_id": "REQ-001" }),
     );
+    assert_eq!(p.sub_item("reqs", "REQ-001")["status"], "skipped");
     let sub_uncheck = p.server.call(
         VERIFY,
         json!({ "doc_id": "reqs", "action": "uncheck", "sub_item_id": "REQ-001" }),
     );
     assert_eq!(sub_uncheck["warnings"], sub_check["warnings"]);
-    assert_eq!(p.sub_item("reqs", "REQ-001")["status"], "skipped");
+    assert_eq!(p.sub_item("reqs", "REQ-001")["status"], "pending");
     let file = p.file("reqs");
     assert!(
         file.contains("approval: approved"),

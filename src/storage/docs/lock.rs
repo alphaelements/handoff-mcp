@@ -125,6 +125,12 @@ fn is_file_at(_file: &File, _path: &Path) -> bool {
     true
 }
 
+/// Whether the current thread holds the documents lock.
+#[cfg(test)]
+pub(crate) fn held_by_this_thread(handoff_dir: &Path) -> bool {
+    HELD.with(|held| held.borrow().contains(handoff_dir))
+}
+
 /// The file [`lock_documents`] locks.
 pub fn lock_file_path(handoff_dir: &Path) -> PathBuf {
     handoff_dir.join(LOCK_FILE_NAME)

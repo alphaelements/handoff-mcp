@@ -206,7 +206,7 @@ accepts these ids too.
 |---|---|
 | `0` | no finding at or above `fail_on` |
 | `1` | at least one finding at or above `fail_on` |
-| `2` | no verdict. A `rules: ["dev_stage_drift"]` run that could not read a task, or any run of that rule that left a requirement unchecked because a task links it in an unreadable document (the findings it could make are still listed). Or a usage or config error: an unknown rule id in `--rules`, an invalid `--fail-on`/`--format`, an unparseable `config.toml`, a `[trace.lint.rules]` entry with an unknown id or value, a `[[trace.lint.require]]` entry with a missing `id` or a missing/unknown `need`/`severity`, or any other failure |
+| `2` | no verdict. A `rules: ["dev_stage_drift"]` run that could not read a task, or any run of that rule that left a requirement unchecked because a task links it in an unreadable document. Or a run whose `rules` leave out `frontmatter_invalid` while a document could not be read. The findings that could be made are still listed. Or a usage or config error: an unknown rule id in `--rules`, an invalid `--fail-on`/`--format`, an unparseable `config.toml`, a `[trace.lint.rules]` entry with an unknown id or value, a `[[trace.lint.require]]` entry with a missing `id` or a missing/unknown `need`/`severity`, or any other failure |
 
 `handoff-mcp trace tree` also exits 2 on bad arguments; other subcommands use 0/1. The `2` exists so CI can tell
 "policy violated" apart from "lint could not run".
@@ -218,7 +218,9 @@ accepts these ids too.
 are compared normalized, and a `scope_paths` match does not count). Unless you pass `--rules`, it runs just
 `code_drift` and `missing_profile_layer`, and `--fail-on` defaults to `warning`, so any such finding exits `1`
 even though both rules are warnings by default. The JSON adds `changed_only: true` and `changed_files: [...]`.
-With no changed files it reports no findings and a `warnings` entry, and exits `0`. If git itself fails (not a
+With no changed files it reports no findings and a `warnings` entry, and exits `0`. With changed files, a document that
+cannot be read gives exit `2` whichever files changed, because the items in it cannot be matched with them; repair the
+document (`trace lint` names it). If git itself fails (not a
 repository, no commit yet) the gate fails closed with exit `2`, so it never passes blind. A direct ref match on any
 changed file counts, even when another changed file only falls under the document's `scope_paths`.
 

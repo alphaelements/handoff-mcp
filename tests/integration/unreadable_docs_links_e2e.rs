@@ -327,7 +327,7 @@ fn the_drift_lint_gives_no_verdict_on_the_other_copy() {
 
 #[cfg(unix)]
 #[test]
-fn an_unreadable_document_nothing_points_into_does_not_make_the_lint_incomplete() {
+fn an_unreadable_document_makes_a_narrowed_lint_incomplete_but_not_silent() {
     let mut p = Project::empty();
     p.doc("aa", &["FR-1"]);
     p.doc("bb", &["FR-2"]);
@@ -337,8 +337,10 @@ fn an_unreadable_document_nothing_points_into_does_not_make_the_lint_incomplete(
 
     let response = p.server.call(LINT, json!({ "rules": ["dev_stage_drift"] }));
 
+    // What could be read is still answered; what is in "bb" was not checked.
     assert_eq!(rules(&response), ["dev_stage_drift"], "{response}");
-    assert_eq!(response["exit_code"], 0, "{response}");
+    assert_eq!(response["exit_code"], 2, "{response}");
+    assert_mentions(&warnings(&response), &["bb", "incomplete"]);
     let repaired = p.server.call(REPAIR, json!({}));
     assert_eq!(
         p.sub("aa", "FR-1")["dev_stage"],
@@ -1215,4 +1217,215 @@ fn removing_a_requirement_whose_link_is_kept_says_to_make_the_document_readable(
         "{text}"
     );
     assert!(!text.contains("until you remove it via"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_preview_names_the_link_the_real_call_refuses() {
+    let mut p = Project::with_two_copies();
+    p.task("t2", "todo");
+    p.doc("cc", &["FR-3"]);
+    let before = p.files();
+    let hidden = p.hide("bb");
+    let ops = json!([
+        { "op": "link", "item": "FR-1", "task": "t2" },
+        { "op": "link", "item": "FR-3", "task": "t2" },
+        { "op": "unlink", "item": "FR-1", "task": "t1" },
+    ]);
+    let refused = json!([
+        { "op_index": 0, "op": "link", "task_id": "t2", "item": "FR-1" },
+        { "op_index": 2, "op": "unlink", "task_id": "t1", "item": "FR-1" },
+    ]);
+
+    for flag in ["dry_run", "propose"] {
+        let preview = p
+            .server
+            .call("handoff_trace_update", json!({ "ops": ops, flag: true }));
+        assert_eq!(preview["refused"], refused, "{flag}: {preview}");
+        assert_mentions(&warnings(&preview), &["FR-1", UNREAD]);
+    }
+    drop(hidden);
+    assert!(p.files() == before, "a preview writes nothing");
+    let _hidden = p.hide("bb");
+
+    let real = p.server.call("handoff_trace_update", json!({ "ops": ops }));
+    assert_eq!(real["refused"], refused, "{real}");
+    assert_eq!(real["applied"].as_array().map(Vec::len), Some(1), "{real}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_refused_op_of_a_delta_stays_pending_and_applies_later() {
+    let delta = "handoff_trace_delta";
+    let mut p = Project::with_two_copies();
+    p.task("t2", "todo");
+    p.doc("cc", &["FR-3"]);
+    let hidden = p.hide("bb");
+    let created = p.server.call(
+        delta,
+        json!({ "action": "create", "ops": [
+            { "op": "unlink", "item": "FR-1", "task": "t1" },
+            { "op": "link", "item": "FR-3", "task": "t2" },
+        ] }),
+    );
+
+    let applied = p.server.call(
+        delta,
+        json!({ "action": "apply", "delta_id": created["delta_id"] }),
+    );
+    assert_eq!(
+        applied["applied"].as_array().map(Vec::len),
+        Some(1),
+        "{applied}"
+    );
+    assert_eq!(applied["refused"][0]["op_index"], 0, "{applied}");
+    assert_eq!(applied["applied"][0]["op_index"], 1, "{applied}");
+    let rest = applied["remainder_delta_id"].clone();
+    assert!(rest.is_string(), "{applied}");
+
+    // Still refused: the delta itself stays, nothing is marked as done.
+    let again = p
+        .server
+        .call(delta, json!({ "action": "apply", "delta_id": rest }));
+    assert_eq!(again["applied"], json!([]), "{again}");
+    assert_eq!(again["remainder_delta_id"], rest, "{again}");
+    let listed = p.server.call(delta, json!({ "action": "list" }));
+    assert_eq!(
+        listed["deltas"].as_array().map(Vec::len),
+        Some(1),
+        "{listed}"
+    );
+    assert_eq!(p.links("t1", "requirement").len(), 1);
+
+    drop(hidden);
+    p.restart();
+    // Two readable documents define FR-1 now; one is left to mean.
+    p.server.ok(DELETE, json!({ "doc_id": "aa" }));
+    let last = p.server.call(
+        delta,
+        json!({ "action": "apply", "delta_id": rest, "force": true }),
+    );
+    assert_eq!(last["applied"].as_array().map(Vec::len), Some(1), "{last}");
+    assert!(last["remainder_delta_id"].is_null(), "{last}");
+    assert!(p.links("t1", "requirement").is_empty());
+}
+
+#[test]
+fn a_narrowed_lint_over_an_unparsable_document_has_no_verdict() {
+    let mut p = Project::empty();
+    p.doc("aa", &["FR-1"]);
+    std::fs::write(p.doc_file("broken"), "---\nid: [\n---\n# X\n").unwrap();
+    for (rules, code) in [
+        ("dev_stage_drift", 2),
+        ("orphan", 2),
+        ("frontmatter_invalid", 1),
+        ("orphan,frontmatter_invalid", 1),
+    ] {
+        let out = p
+            .sandbox
+            .cli(&["trace", "lint", "--rules", rules, "--fail-on", "warning"]);
+        assert_eq!(out.code, code, "{rules}: {}", out.stdout);
+    }
+
+    // The same with --changed-only, once a file has changed.
+    p.sandbox.git(&["init", "-q"]);
+    p.sandbox.write("a.rs", "one");
+    p.sandbox.git(&["add", "a.rs"]);
+    p.sandbox.git(&["commit", "-qm", "x"]);
+    let changed_only = |rules: &[&str]| {
+        let args = [&["trace", "lint", "--changed-only"], rules].concat();
+        p.sandbox.cli(&args).code
+    };
+    assert_eq!(changed_only(&[]), 0, "nothing to lint");
+    p.sandbox.write("a.rs", "two");
+    assert_eq!(changed_only(&[]), 2);
+    assert_eq!(
+        changed_only(&["--rules", "code_drift,frontmatter_invalid"]),
+        1
+    );
+    // A rule switched off in the config reports nothing, asked for or not.
+    p.sandbox
+        .append_config("[trace.lint.rules]\nfrontmatter_invalid = \"off\"\n");
+    let off = p
+        .sandbox
+        .cli(&["trace", "lint", "--rules", "orphan,frontmatter_invalid"]);
+    assert_eq!(off.code, 2, "{}", off.stdout);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_requirement_status_answers_when_its_summary_cannot_be_written() {
+    let mut p = Project::empty();
+    p.doc("aa", &["FR-1"]);
+    let summary = p.sandbox.handoff().join("docs/_requirements_summary.json");
+    std::fs::remove_file(&summary).unwrap();
+    let _read_only = Mode::set(p.sandbox.handoff().join("docs"), 0o555);
+    p.restart();
+
+    let status = p.server.call("handoff_doc_req_status", json!({}));
+
+    assert_eq!(status["total"], 1, "{status}");
+    assert_eq!(status["warnings"][0]["code"], "DIAG-R003", "{status}");
+    assert!(!summary.exists());
+}
+
+/// Two readable documents define `FR-1`: which one is meant cannot be told.
+#[test]
+fn a_link_to_an_ambiguous_id_is_refused_everywhere_and_stays_pending() {
+    let mut p = Project::empty();
+    p.doc("aa", &["FR-1"]);
+    p.doc("bb", &["FR-1"]);
+    p.doc("cc", &["FR-3"]);
+    p.task("t1", "todo");
+    let ops = json!([
+        { "op": "link", "item": "FR-3", "task": "t1" },
+        { "op": "link", "item": "FR-1", "task": "t1" },
+    ]);
+    let refused = json!([{ "op_index": 1, "op": "link", "task_id": "t1", "item": "FR-1" }]);
+
+    let preview = p.server.call(
+        "handoff_trace_update",
+        json!({ "ops": ops, "dry_run": true }),
+    );
+    assert_eq!(preview["refused"], refused, "{preview}");
+    let delta = p.server.call(
+        "handoff_trace_delta",
+        json!({ "action": "create", "ops": ops }),
+    );
+    assert_eq!(delta["refused"], refused, "{delta}");
+
+    let applied = p.server.call(
+        "handoff_trace_delta",
+        json!({ "action": "apply", "delta_id": delta["delta_id"] }),
+    );
+    assert_eq!(applied["refused"], refused, "{applied}");
+    assert!(applied["remainder_delta_id"].is_string(), "{applied}");
+    let ambiguous = warnings(&applied).matches("ambiguous").count();
+    assert_eq!(ambiguous, 1, "{applied}");
+    assert_eq!(p.links("t1", "requirement").len(), 1);
+}
+
+/// A task that links one copy keeps it when the ID becomes ambiguous.
+#[test]
+fn a_link_the_task_has_already_is_not_refused_as_ambiguous() {
+    let mut p = Project::empty();
+    p.doc("aa", &["FR-1"]);
+    p.task("t1", "todo");
+    p.server.ok(
+        UPDATE,
+        json!({ "task": { "id": "t1", "requirement_ids": ["FR-1"] } }),
+    );
+    p.doc("bb", &["FR-1"]);
+    let before = p.links("t1", "requirement");
+
+    for role in [json!(null), json!("executes")] {
+        let op = json!({ "op": "link", "item": "FR-1", "task": "t1", "role": role });
+        let out = p
+            .server
+            .call("handoff_trace_update", json!({ "ops": [op] }));
+        assert!(out["refused"].is_null(), "{out}");
+        assert!(!warnings(&out).contains("not linked"), "{out}");
+    }
+    assert_eq!(p.links("t1", "requirement"), before);
+    assert_eq!(p.stored_task("t1")["task_links"][0]["role"], "executes");
 }

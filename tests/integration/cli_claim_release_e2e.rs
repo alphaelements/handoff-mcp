@@ -523,9 +523,16 @@ fn an_mcp_update_takes_no_identity_from_its_arguments() {
     p.ok(&claim("A"));
     let expiry = expire_in(&p, 600);
 
+    for arguments in [
+        json!({ "agent_id": "A", "task": { "id": "t1", "notes": "n" } }),
+        json!({ "task": { "id": "t1", "notes": "n", "agent_id": "A" } }),
+    ] {
+        let error = p.server.err("handoff_update_task", arguments);
+        assert!(error.contains("agent_id"), "{error}");
+    }
     let message = p.server.ok(
         "handoff_update_task",
-        json!({ "agent_id": "A", "task": { "id": "t1", "notes": "n", "agent_id": "A" } }),
+        json!({ "task": { "id": "t1", "notes": "n" } }),
     );
 
     assert_eq!(p.lock()["lease_expires_at"], expiry.as_str(), "{message}");

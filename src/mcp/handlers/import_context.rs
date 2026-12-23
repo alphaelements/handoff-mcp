@@ -8,6 +8,7 @@ use super::milestones::{requested_task_milestone, unknown_milestone_warnings};
 use super::save_context::{
     append_session_event, prune_sessions_per_config, transition_group_member,
 };
+use super::update_task::extract_schedule;
 use super::{lineage, HandlerContext};
 use crate::storage::config::read_config;
 use crate::storage::git::capture_git_state;
@@ -137,6 +138,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let mut nested_count: u32 = 0;
     let mut created_top_level_ids: Vec<String> = Vec::new();
 
+    super::arg_check::reject_undeclared("handoff_import_context", "tasks", arguments)?;
     if let Some(tasks) = arguments.get("tasks").and_then(|v| v.as_array()) {
         // Validate the whole payload before creating anything. Import writes many
         // tasks in one call, so a rejection discovered mid-tree would otherwise
@@ -146,6 +148,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         // Nothing is created yet, so `next_top_level_id` keeps returning the same
         // value; project the IDs the writing pass below will assign, purely so the
         // rejection names the task the caller sent.
+        let _creation = lock_task_creation(&tasks_dir)?;
         let first_id = next_top_level_id(&tasks_dir)?;
         let first_n: u32 = first_id
             .strip_prefix('t')
@@ -390,7 +393,8 @@ fn task_title(task_val: &Value) -> Result<&str> {
     task_val
         .get("title")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow::anyhow!("Each task requires a 'title'"))
+        .filter(|title| !title.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Each task requires a 'title' that is not blank"))
 }
 
 fn task_status(task_val: &Value) -> &str {
@@ -590,37 +594,4 @@ fn extract_done_criteria(val: &Value) -> Vec<DoneCriterion> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-fn extract_schedule(val: &Value) -> Option<Schedule> {
-    let sched = val.get("schedule")?;
-    if sched.is_null() {
-        return None;
-    }
-    Some(Schedule {
-        start_date: sched
-            .get("start_date")
-            .and_then(|v| v.as_str())
-            .map(String::from),
-        due_date: sched
-            .get("due_date")
-            .and_then(|v| v.as_str())
-            .map(String::from),
-        estimate_hours: sched.get("estimate_hours").and_then(|v| v.as_f64()),
-        actual_hours: sched.get("actual_hours").and_then(|v| v.as_f64()),
-        remaining_hours: sched.get("remaining_hours").and_then(|v| v.as_f64()),
-        milestone: sched
-            .get("milestone")
-            .and_then(|v| v.as_str())
-            .map(String::from),
-        pinned: sched.get("pinned").and_then(|v| v.as_bool()),
-        baseline_start: sched
-            .get("baseline_start")
-            .and_then(|v| v.as_str())
-            .map(String::from),
-        baseline_due: sched
-            .get("baseline_due")
-            .and_then(|v| v.as_str())
-            .map(String::from),
-    })
 }
