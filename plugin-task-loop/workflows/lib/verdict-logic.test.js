@@ -964,3 +964,100 @@ test('canCreateFollowup: duplicate task is rejected', () => {
   assert.equal(r.allowed, false);
   assert.match(r.reason, /duplicate/);
 });
+
+// ------------------------------------------------------------
+// Nothing a round reported may be lost on the way to the developer
+// ------------------------------------------------------------
+
+const LONG_REPORT = `${'x'.repeat(5000)} LAST-WORDS`;
+
+test('a report over 2000 characters reaches the developer to its last word', () => {
+  const review = { verdict: 'REQUEST_CHANGES', findings: [], report: LONG_REPORT };
+  const suite = { verdict: 'FAIL', findings: [], report: LONG_REPORT };
+  const tester = { verdict: 'FAIL', tasks: [], report: LONG_REPORT };
+  const text = `**verdict**: REQUEST_CHANGES\n\n${LONG_REPORT}`;
+
+  assert.match(extractReviewReworkNotes(review, ['t1'], 1).get('t1'), /LAST-WORDS/);
+  assert.match(extractReviewReworkNotes(text, ['t1'], 1).get('t1'), /LAST-WORDS/);
+  assert.match(extractIntegrationReworkNotes(suite, ['t1'], 1).get('t1'), /LAST-WORDS/);
+  assert.match(extractTestReworkNotes([tester], ['t1']).get('t1'), /LAST-WORDS/);
+  assert.match(extractUnresolvedFindings(review, 'reviewer')[0].problem, /LAST-WORDS/);
+});
+
+test('structured review: a finding of a task outside the session reaches every task', () => {
+  const review = {
+    verdict: 'REQUEST_CHANGES',
+    findings: [
+      { task_id: 't1', severity: 'MAJOR', location: 'a.rs:1', problem: 'mine' },
+      { task_id: 't99', severity: 'BLOCKER', location: 'b.rs:2', problem: 'stray' },
+      { severity: 'MINOR', location: 'c.rs:3', problem: 'ownerless' },
+    ],
+  };
+  const notes = extractReviewReworkNotes(review, ['t1', 't2'], 1);
+  assert.match(notes.get('t1'), /mine/);
+  assert.doesNotMatch(notes.get('t2'), /mine/);
+  for (const id of ['t1', 't2']) {
+    assert.match(notes.get(id), /stray/);
+    assert.match(notes.get(id), /ownerless/);
+  }
+});
+
+test('string review: every line of a finding is kept, and one naming no task goes to all', () => {
+  const review = [
+    '**verdict**: REQUEST_CHANGES',
+    '',
+    '### Findings',
+    '1. [BLOCKER] t1 src/a.rs:12 — loses data',
+    '   Evidence: the write is skipped, unlike in t2',
+    '   1. first step of the proposal',
+    '',
+    '   Proposal: write first',
+    '2. [MAJOR] src/shared.rs:3 — nobody calls it',
+    '   Proposal: call it',
+    '3. [MAJOR] src/c.rs:9 — wrong unit',
+    '   Seen in t2 only',
+    '### Notes',
+    'unrelated',
+  ].join('\n');
+  const notes = extractReviewReworkNotes(review, ['t1', 't2'], 1);
+
+  assert.match(notes.get('t1'), /loses data[\s\S]*Evidence[\s\S]*first step[\s\S]*write first/);
+  assert.doesNotMatch(notes.get('t2'), /loses data/, 'the first line decides whose finding it is');
+  for (const id of ['t1', 't2']) assert.match(notes.get(id), /nobody calls it[\s\S]*call it/);
+  assert.match(notes.get('t2'), /wrong unit[\s\S]*Seen in t2/);
+  assert.doesNotMatch(notes.get('t1'), /wrong unit/);
+  assert.doesNotMatch(notes.get('t1'), /unrelated/);
+});
+
+test('string review: findings without numbers are not lost beside numbered ones', () => {
+  const review =
+    '**verdict**: REQUEST_CHANGES\n\n### Findings\n- [MAJOR] src/x.rs — bullet\n1. [MAJOR] t1 a.rs — numbered\n';
+  const notes = extractReviewReworkNotes(review, ['t1', 't2'], 1);
+  assert.match(notes.get('t1'), /numbered/);
+  assert.match(notes.get('t1'), /bullet/);
+  assert.match(notes.get('t2'), /bullet/);
+});
+
+test('an approving string review carries no rework', () => {
+  const review = '**verdict**: APPROVE\n\n### Findings\n1. [MINOR] src/x.rs — nit\n';
+  assert.equal(extractReviewReworkNotes(review, ['t1'], 1).size, 0);
+});
+
+test('a test failure nobody owns is also given to the tasks with findings of their own', () => {
+  const testers = [
+    { verdict: 'FAIL', tasks: [{ id: 't1', verdict: 'FAIL', findings: 'own' }, { id: 't99', verdict: 'FAIL', findings: 'stray' }] },
+    { verdict: 'FAIL', tasks: [], report: 'suite is red' },
+  ];
+  const notes = extractTestReworkNotes(testers, ['t1']);
+  assert.match(notes.get('t1'), /own/);
+  assert.match(notes.get('t1'), /stray/);
+  assert.match(notes.get('t1'), /suite is red/);
+});
+
+test('a string report still failing in the last round becomes a follow-up', () => {
+  const [followup] = extractUnresolvedFindings(`**verdict**: REQUEST_CHANGES\n${LONG_REPORT}`, 'reviewer');
+  assert.equal(followup.crashed, false);
+  assert.match(followup.problem, /LAST-WORDS/);
+  assert.deepEqual(extractUnresolvedFindings('**verdict**: APPROVE\n', 'reviewer'), []);
+  assert.deepEqual(extractUnresolvedFindings('**verdict**: PASS\n', 'integration-tester'), []);
+});

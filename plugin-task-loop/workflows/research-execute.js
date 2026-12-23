@@ -487,7 +487,7 @@ function buildReviewPrompt(revisionRound, isLastRound) {
     investigationResults
       .map(
         (r, i) =>
-          `### Investigator ${investigator_assignments[i].label}\n${r ? r.substring(0, 3000) : 'ERROR'}`,
+          `### Investigator ${investigator_assignments[i].label}\n${r || 'ERROR'}`,
       )
       .join('\n\n'),
     ``,
@@ -495,7 +495,7 @@ function buildReviewPrompt(revisionRound, isLastRound) {
     verificationResults
       .map(
         (r, i) =>
-          `### Verifier ${verifier_assignments[i].label}\n${r ? r.substring(0, 2000) : 'ERROR'}`,
+          `### Verifier ${verifier_assignments[i].label}\n${r || 'ERROR'}`,
       )
       .join('\n\n'),
   ];
@@ -633,8 +633,8 @@ while (!SINGLE_AGENT_MODE && invRound < MAX_INV_ROUNDS && !gatePassed) {
     log(`Investigation PASSED at round ${invRound}. Proceeding to drafting.`);
   } else if (!isLastInvRound) {
     log(`Director requests re-investigation. Extracting gap instructions...`);
-    const gapsMatch = gateResult.match(/### Gaps requiring re-investigation[\s\S]*?(?=###|$)/);
-    prevGaps = gapsMatch ? gapsMatch[0] : gateResult.substring(0, 2000);
+    const gapsMatch = gateResult.match(/### Gaps requiring re-investigation[\s\S]*?(?=\n#{1,3} |$)/);
+    prevGaps = gapsMatch ? gapsMatch[0] : gateResult;
   } else {
     log(`Final investigation round. Director issued qualified PASS with caveats.`);
     gatePassed = true;
@@ -712,14 +712,14 @@ if (!SINGLE_AGENT_MODE && gatePassed) {
     } else if (!isLastRevRound) {
       revRound++;
       log(`Director requests revision (round ${revRound}). Extracting instructions...`);
-      const issuesMatch = reviewResult.match(/### Specific issues[\s\S]*?(?=###|$)/);
-      revisionInstructions = issuesMatch ? issuesMatch[0] : reviewResult.substring(0, 2000);
+      const issuesMatch = reviewResult.match(/### Specific issues[\s\S]*?(?=\n#{1,3} |$)/);
+      revisionInstructions = issuesMatch ? issuesMatch[0] : reviewResult;
     } else {
       log(`Final revision round. Director issued qualified APPROVE with caveats.`);
       documentApproved = true;
       reviewEscalation = {
         rounds_attempted: revRound,
-        final_review: reviewResult ? reviewResult.substring(0, 3000) : null,
+        final_review: reviewResult || null,
         reason: 'Document approved with caveats after max revision rounds.',
       };
     }
@@ -1001,7 +1001,7 @@ if (SINGLE_AGENT_MODE) {
     if (documentApproved && unresolvedIssues.length > 0) {
       reviewEscalation = {
         rounds_attempted: revRound,
-        final_review: reviewResult.substring(0, 3000),
+        final_review: reviewResult,
         reason: `Document approved with caveats: the ${ELITE_AGENT_LABEL} left issues unresolved.`,
         unresolved_issues: unresolvedIssues,
       };

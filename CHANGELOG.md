@@ -45,6 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`handoff_doc_verify` no longer acts on a whole section when the item address is malformed.** A `sub_item_id`, `sub_item_index` or `fragment_seq` of the wrong type is an error. `check_all` refuses an item address instead of ignoring it, and `uncheck` can now undo a `skip` on an item of a layer document.
 - **A link refused while applying a delta is no longer lost.** It stays pending in the remaining delta instead of counting as applied.
 - **Claim, reclaim and an expired lease are followed up like other status changes**: a `task.status_changed` event, the review board and, for an expired lease, `dev_stage`.
+- **`session-execute` hands every rework finding to the developers.** A report without structured findings was cut after 2000 characters, a review finding naming a task outside the session was dropped, and of a plain-text review only the first line of each numbered finding was passed on. Findings are now passed on whole, and one that names no task of the session goes to every task. The follow-ups filed after the last round are no longer cut either.
+- `research-execute` no longer cuts the reports, gaps and revision instructions it hands to the next agent.
 - `plan_update_needed` answers for the other plan items when one of them cannot be judged.
 - `handoff_doc_req_status` answers with a `DIAG-R003` warning when it cannot write its summary file, for example in a read-only `.handoff/`.
 - `trace tree --format text` keeps its exit code when standard error is closed.

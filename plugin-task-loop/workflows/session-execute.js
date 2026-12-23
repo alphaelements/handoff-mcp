@@ -3013,12 +3013,13 @@ function extractTestReworkNotes(testResults, taskIds) {
   // the sibling tasks it deliberately passed. (Otherwise the prefix-collision
   // fix is undone: a t12 failure would drag t1 into rework.)
   const unattributed = [];
+  let crashed = false;
   for (const tr of testResults) {
     const v = normalizeTestVerdict(tr);
     if (v !== 'FAIL' && v !== 'ERROR') continue;
 
     if (tr === null || tr === undefined) {
-      unattributed.push('- A tester agent crashed and returned no report. Treating as FAIL.');
+      crashed = true;
       continue;
     }
 
@@ -3032,22 +3033,60 @@ function extractTestReworkNotes(testResults, taskIds) {
       const m = tr.match(taskHeadingPattern(taskId));
       return !!m && normalizeTestVerdict(m[0]) === 'FAIL';
     });
-    if (attributed) continue;
+    if (attributed) {
+      // An entry of a task this session does not have is nobody's otherwise.
+      const strays = typeof tr === 'object' && Array.isArray(tr.tasks) ? tr.tasks : [];
+      for (const e of strays) {
+        if (e && e.verdict === 'FAIL' && !taskIds.includes(e.id)) {
+          unattributed.push(`- ${e.id || '(no task)'}: ${e.findings || e.summary || ''}`);
+        }
+      }
+      continue;
+    }
 
-    const text = reportText(tr);
-    unattributed.push(`- ${(text || '(no report)').substring(0, 2000)}`);
+    unattributed.push(`- ${reportText(tr) || '(no report)'}`);
   }
 
-  if (unattributed.length > 0) {
-    const digest = `[Test failure not attributed to a specific task]\n${unattributed.join('\n---\n')}`;
-    // Only tasks with no note of their own get the digest; a task with concrete,
-    // attributed findings keeps them.
-    for (const taskId of taskIds) {
-      if (!notes.has(taskId)) notes.set(taskId, digest);
+  const digestOf = (entries) =>
+    `[Test failure not attributed to a specific task]\n${entries.join('\n---\n')}`;
+  for (const taskId of taskIds) {
+    const own = notes.get(taskId);
+    if (own) {
+      // A failure somebody reported is passed on here too: when every task has
+      // findings of its own, nobody would hear of it otherwise. A crash holds
+      // nothing to fix and only matters to a task that has no other feedback.
+      if (unattributed.length > 0) notes.set(taskId, `${own}\n---\n${digestOf(unattributed)}`);
+    } else if (crashed || unattributed.length > 0) {
+      const crash = '- A tester agent crashed and returned no report. Treating as FAIL.';
+      notes.set(taskId, digestOf(crashed ? [crash, ...unattributed] : unattributed));
     }
   }
 
   return notes;
+}
+
+/**
+ * The findings of a string report's `### Findings` section, each with all its
+ * lines (evidence, proposal, nested lists). A finding starts at a number that
+ * is indented no deeper than the first one. Text before the first number is an
+ * entry of its own.
+ */
+function splitStringFindings(report) {
+  // `$` under `m` is end-of-line; use `(?![\s\S])` for end-of-input so the
+  // section is not truncated at its own header line.
+  const section = report.match(/^###[ \t]+Findings[^\n]*\n([\s\S]*?)(?=^#{1,3}[ \t]|(?![\s\S]))/m);
+  if (!section) return [];
+  const entries = [[]];
+  let depth = null;
+  for (const line of section[1].split('\n')) {
+    const number = line.match(/^(\s*)\d+\.\s/);
+    if (number && (depth === null || number[1].length <= depth)) {
+      if (depth === null) depth = number[1].length;
+      entries.push([]);
+    }
+    entries[entries.length - 1].push(line);
+  }
+  return entries.map((lines) => lines.join('\n').trim()).filter((text) => text !== '');
 }
 
 /**
@@ -3056,7 +3095,9 @@ function extractTestReworkNotes(testResults, taskIds) {
  * The old code gave every task the same `reviewResult.substring(0, 2000)` blob,
  * because the reviewer's summary table names every task id. Instead, pull the
  * findings that actually target each task, and only fall back to a shared
- * digest for tasks with no task-specific finding.
+ * digest for tasks with no task-specific finding. A finding that names no task
+ * of this session goes to every task, and nothing is cut: a finding the
+ * developer never sees comes back in the next round, or is not fixed at all.
  *
  * Returns Map taskId -> note (only tasks with something to fix).
  */
@@ -3074,8 +3115,10 @@ function extractReviewReworkNotes(reviewResult, taskIds, reviewRound) {
         .map((f) => `- [${f.severity || 'MAJOR'}] ${f.location || ''} — ${f.problem || ''}`.trim())
         .join('\n');
 
-    // "*" means the finding applies to the whole session.
-    const sessionWide = findings.filter((f) => f && f.task_id === '*');
+    // "*" means the finding applies to the whole session. One naming a task the
+    // session does not own, or none, cannot be routed and is treated the same.
+    const known = new Set(taskIds);
+    const sessionWide = findings.filter((f) => f && !known.has(f.task_id));
 
     for (const taskId of taskIds) {
       const mine = findings.filter((f) => f && f.task_id === taskId);
@@ -3089,7 +3132,7 @@ function extractReviewReworkNotes(reviewResult, taskIds, reviewRound) {
 
     // REQUEST_CHANGES with no attributable finding must still trigger rework.
     if (notes.size === 0) {
-      const digest = findings.length > 0 ? render(findings) : reportText(reviewResult).substring(0, 2000);
+      const digest = findings.length > 0 ? render(findings) : reportText(reviewResult);
       for (const taskId of taskIds) {
         notes.set(
           taskId,
@@ -3101,36 +3144,33 @@ function extractReviewReworkNotes(reviewResult, taskIds, reviewRound) {
   }
 
   if (typeof reviewResult !== 'string') return notes;
+  if (normalizeReviewVerdict(reviewResult) === 'APPROVE') return notes;
 
-  // Findings lines look like:
+  // Findings look like:
   //   1. [BLOCKER] t3 src/a.rs:12 — problem / proposal
-  // Attribute each numbered finding to the task whose ID it names.
-  // `$` under `m` is end-of-line; use `(?![\s\S])` for end-of-input so the
-  // section is not truncated at its own header line.
-  const findingsSection = reviewResult.match(
-    /^###[ \t]+Findings[^\n]*\n([\s\S]*?)(?=^###[ \t]|(?![\s\S]))/m,
-  );
-  const findingLines = findingsSection
-    ? findingsSection[1].split('\n').filter((l) => /^\s*\d+\.\s/.test(l))
-    : [];
+  // The first line says whose finding it is; the lines below may mention other
+  // tasks in passing and decide only when the first names none.
+  const findings = splitStringFindings(reviewResult);
+  // Word-boundary match so t1 does not steal t12's finding.
+  const named = (text) =>
+    taskIds.filter((id) => new RegExp(`(?<![\\w.+-])${escapeRegExp(id)}(?![\\w.+-])`).test(text));
+  const owners = findings.map((text) => {
+    const first = named(text.split('\n')[0]);
+    return first.length > 0 ? first : named(text);
+  });
+  const anyOwned = owners.some((ids) => ids.length > 0);
 
-  for (const taskId of taskIds) {
-    // Word-boundary match so t1 does not steal t12's finding.
-    const idRe = new RegExp(`(?<![\\w.+-])${escapeRegExp(taskId)}(?![\\w.+-])`);
-    const mine = findingLines.filter((l) => idRe.test(l));
+  for (const taskId of anyOwned ? taskIds : []) {
+    const mine = findings.filter((_, i) => owners[i].length === 0 || owners[i].includes(taskId));
     if (mine.length === 0) continue;
-    notes.set(
-      taskId,
-      `[Reviewer feedback, review-rework round ${reviewRound}]\n${mine.join('\n').trim()}`,
-    );
+    notes.set(taskId, `[Reviewer feedback, review-rework round ${reviewRound}]\n${mine.join('\n')}`);
   }
 
   // If the reviewer requested changes but named no task explicitly, every task
   // shares the digest — otherwise the rework round would be a no-op.
   if (notes.size === 0 && normalizeReviewVerdict(reviewResult) === 'REQUEST_CHANGES') {
-    const digest = reviewResult.substring(0, 2000);
     for (const taskId of taskIds) {
-      notes.set(taskId, `[Reviewer feedback (session-wide), review-rework round ${reviewRound}]\n${digest}`);
+      notes.set(taskId, `[Reviewer feedback (session-wide), review-rework round ${reviewRound}]\n${reviewResult}`);
     }
   }
 
@@ -3168,8 +3208,8 @@ function isIntegrationPassed(result) {
  * Consequently the fallbacks are load-bearing rather than defensive:
  *
  *   - a FAIL whose findings name no task in this session still reworks every task,
- *   - a finding naming a task OUTSIDE this session is not dropped (the reviewer's
- *     version silently loses it) but folded into the session-wide digest,
+ *   - a finding naming a task OUTSIDE this session is not dropped but folded
+ *     into the session-wide digest,
  *   - a crashed integrator (`null`) produces rework rather than silence.
  *
  * Returns Map taskId -> note (only tasks with something to fix).
@@ -3221,7 +3261,7 @@ function extractIntegrationReworkNotes(integrationResult, taskIds, round) {
     const digest =
       findings.length > 0
         ? render(findings)
-        : (reportText(integrationResult) || '(no report)').substring(0, 2000);
+        : reportText(integrationResult) || '(no report)';
     for (const taskId of taskIds) notes.set(taskId, `${sessionWideLabel}\n${digest}`);
   }
 
@@ -3282,8 +3322,8 @@ function applyReworkNotes(taskList, notesByTaskId) {
  * how much confidence to give the resulting follow-up task.
  *
  * Returns [] for a passing verdict (APPROVE / PASS / PASS_WITH_NITS) or when
- * there is nothing structured to read (plain-string report with no parseable
- * findings array — this function only handles structured output).
+ * nothing says the report failed (prose without a verdict line). A plain-string
+ * report that did fail becomes one entry holding the whole report.
  */
 function extractUnresolvedFindings(result, source) {
   if (result === null || result === undefined) {
@@ -3299,6 +3339,13 @@ function extractUnresolvedFindings(result, source) {
     ];
   }
 
+  if (typeof result === 'string') {
+    const failed =
+      normalizeReviewVerdict(result) === 'REQUEST_CHANGES' || normalizeTestVerdict(result) === 'FAIL';
+    return failed
+      ? [{ source, crashed: false, task_id: '*', severity: 'MAJOR', location: null, problem: result }]
+      : [];
+  }
   if (typeof result !== 'object') return [];
 
   const verdict = result.verdict;
@@ -3317,10 +3364,7 @@ function extractUnresolvedFindings(result, source) {
         task_id: '*',
         severity: 'MAJOR',
         location: null,
-        problem: (reportText(result) || `${source} did not pass, with no attributable findings.`).substring(
-          0,
-          2000,
-        ),
+        problem: reportText(result) || `${source} did not pass, with no attributable findings.`,
       },
     ];
   }
