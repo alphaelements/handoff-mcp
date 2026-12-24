@@ -21,7 +21,23 @@ fn request_timeout() -> Duration {
     Duration::from_secs(secs)
 }
 
+/// Stack of the thread that runs the program: what Linux and macOS give the
+/// main thread. Windows gives it 1 MB, which unoptimized builds exceed.
+const MAIN_STACK_BYTES: usize = 8 * 1024 * 1024;
+
 fn main() {
+    let program = thread::Builder::new()
+        .name("main".to_string())
+        .stack_size(MAIN_STACK_BYTES)
+        .spawn(run)
+        .expect("failed to start the main thread");
+    if let Err(panic) = program.join() {
+        // Already reported by the panic hook; keep the usual exit code.
+        std::panic::resume_unwind(panic);
+    }
+}
+
+fn run() {
     let args: Vec<String> = std::env::args().collect();
 
     if args.len() >= 2 {

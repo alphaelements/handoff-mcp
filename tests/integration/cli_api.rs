@@ -943,3 +943,37 @@ fn doc_repair_task_ids_takes_task_ids() {
         );
     }
 }
+
+/// Windows gives the main thread 1 MB of stack, Linux and macOS 8 MB, so a
+/// command that needs more crashes on Windows only. `ulimit` gives the main
+/// thread half of that here, so the commands fail unless they run elsewhere.
+#[cfg(unix)]
+#[test]
+fn commands_do_not_depend_on_the_main_thread_stack() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_str().unwrap();
+    for args in [
+        &[
+            "init",
+            "--project-name",
+            "small-stack",
+            "--project-dir",
+            dir,
+        ][..],
+        &["trace", "lint", "--project-dir", dir],
+        &["metrics", "--project-dir", dir],
+    ] {
+        let output = Command::new("sh")
+            .args(["-c", r#"ulimit -s 512 && exec "$@""#, "sh"])
+            .arg(binary())
+            .args(args)
+            .output()
+            .expect("run through sh");
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}

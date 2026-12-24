@@ -47,7 +47,8 @@ impl Sandbox {
     pub fn empty() -> Self {
         let root = tempfile::tempdir().expect("tempdir");
         // Canonical, so paths the server reports compare equal to these.
-        let base = std::fs::canonicalize(root.path()).expect("canonical tempdir");
+        let base =
+            handoff_mcp::storage::paths::canonicalize(root.path()).expect("canonical tempdir");
         let home = base.join("home");
         let project = base.join("project");
         std::fs::create_dir_all(&home).unwrap();

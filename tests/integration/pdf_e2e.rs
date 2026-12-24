@@ -118,7 +118,11 @@ fn page_count(pdf: &Path) -> Option<usize> {
 /// Extracted text with all whitespace removed (CJK lines wrap anywhere, and
 /// pdftotext may or may not put spaces at the breaks), `None` without poppler.
 fn pdf_text(pdf: &Path) -> Option<String> {
-    let text = poppler("pdftotext", &[pdf, Path::new("-")])?;
+    let text = poppler(
+        "pdftotext",
+        // The build shipped with Git for Windows writes Latin-1 by default.
+        &[Path::new("-enc"), Path::new("UTF-8"), pdf, Path::new("-")],
+    )?;
     Some(text.split_whitespace().collect())
 }
 
