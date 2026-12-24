@@ -32,6 +32,8 @@ Session N:
   |   |     → PASS → Stage 3
   |   |     → FAIL, round < max     → rework notes → back to Stage 1
   |   |     → FAIL, round == max    → done, findings become follow-up tasks (no escalation)
+  |   |     → FAIL without content  → asked once more (not a round); empty again → crashed
+  |   |     → Crashed               → session failed (break)
   |   |
   |   |   Stage 3 — REVIEW (full only):
   |   |     Single reviewer (Opus x1)
@@ -39,6 +41,7 @@ Session N:
   |   |     → APPROVE → done
   |   |     → REQUEST_CHANGES, round < max  → rework notes → back to Stage 1
   |   |     → REQUEST_CHANGES, round == max → done, findings become follow-up tasks (no escalation)
+  |   |     → without content / crashed     → as in Stage 2
   |   |
   |-- Process results -> check off done_criteria -> mark tasks done -> file
   |   discovered issues + pending_followups as tasks -> record durable
@@ -716,7 +719,7 @@ The workflow returns:
 
 | Field | Shape | Notes |
 |---|---|---|
-| `passed` | boolean | `true` = converged or `max_rounds` reached (remainder → `pending_followups`). `false` = developer crashed with no report (under `elite`: the elite-developer crashed, or its report has no `## dev result` block for some task) |
+| `passed` | boolean | `true` = converged or `max_rounds` reached (remainder → `pending_followups`). `false` = developer crashed with no report (under `elite`: the elite-developer crashed, or its report has no `## dev result` block for some task), or the tester or the reviewer crashed or twice returned a rejection without content |
 | `profile` | string | resolved profile |
 | `stages_run` | object | `{ specPrep, implement, test, integrate, review, reconcile }` |
 | `dev_reports` | (string\|null)[] | One per `dev_assignments` entry; `null` = developer crashed. Under `elite`: one per **task**, in `tasks` order — that task's `## dev result` block cut from the elite-developer's report; `null` = the report has no block for it |
@@ -726,7 +729,7 @@ The workflow returns:
 | `spec_reconcile_report` | object\|null | Stage 3.5 (Spec-Reconcile, `standard`/`full`/`elite`) result: `{ mode: audit\|apply, reconciled[], contract_ambiguities[], trace_updates[], verification_impacts[], error? }`. Each `contract_ambiguity` is also appended to `pending_followups` (source `spec-reconciler`) and each `verification_impact` to `warnings`. `null` under `express` or when `passed: false` |
 | `closer_report` | object\|null | Close stage result: `{ tasks_processed[{ task_id, status_set, criteria_checked, hours_logged, trace_updated, requirement_ids_linked, requirement_link_missing, plan_updates[{ doc_id, stable_id, dev_stage, applied }], schedule_stale, ops_failed[{ op, error }], unexecuted_ops[{ op, reason }], notes }], warnings[], error? }`. `requirement_link_missing: true` = the closer left the task in `review` because it has no requirement link (see below). `null` under `express` or when `passed: false` |
 | `closer_failed_tasks` | string[] | Task ids whose close-out the closer reported as failed or incomplete (`ops_failed` / `unexecuted_ops` non-empty), session tasks missing from `closer_report.tasks_processed` (the closer reported no error but skipped them), or every session task when the closer itself failed (`closer_report.error`). A reported-failed/incomplete task has a `closer_failed:` entry in `warnings`; a skipped task has a `Closer did not report on task …` entry. A task whose `status_set` is `unchanged` (the closer could not process it) is always included. Also included: a task whose claimed `status_set` or `criteria_checked` the workflow could not confirm on disk — after the closer, a read-only `session-closer-verifier` reads every claimed task back (`handoff_get_task`) and the workflow compares status and checked criteria deterministically; a mismatch (`status expected done got todo`, `criterion index N claimed checked but unchecked on disk`) or a task/verifier that could not be read back (fail closed) gets a `closer_failed:` warning naming what differs. Criteria checked on disk but not claimed are not a mismatch. `time_log` is not verified here. Close these by hand; never trust their `status_set`. Not included: a task the closer left in `review` because it has no requirement link (`requirement_link_missing: true`), once the verifier has read `orphan: true` for it back from disk — that is a finished close-out, reported under `warnings`. Included: a missing-link claim the disk does not bear out (the task is not an orphan, or its `orphan` value could not be read back), and a task closed as `done` although it is an orphan on disk. Empty when the closer ran clean or did not run |
-| `warnings` | string[] | Close-stage problems (closer crashed, a task not processed, per-task errors). Non-empty means Step 6 was NOT fully automated. One kind of entry is not a failure: a `requirement_link_missing:` line names a task the closer closed as `review` on purpose because it has no requirement link (see "Tasks left in review for a missing requirement link") |
+| `warnings` | string[] | Close-stage problems (closer crashed, a task not processed, per-task errors). A non-empty list means Step 6 was NOT fully automated, except for two kinds of entry. A `requirement_link_missing:` line names a task the closer closed as `review` on purpose because it has no requirement link (see "Tasks left in review for a missing requirement link"). An `empty_rejection:` line says that the tester or the reviewer rejected without a finding or a usable report and was asked once more (not counted in `rounds`), and how that ended: its second verdict was used, or it counts as crashed and the session did not pass. The line quotes the discarded report and names files the reviewer had edited. In `stage_telemetry` the second request has the label `tester:retry` / `reviewer:retry` |
 | `pending_followups` | object[] | `{ source, task_id, severity, location, problem, crashed }`. Empty when converged. Under `elite` the `source` is `elite-developer` |
 | `elite_report` | string\|null | `elite` only (absent otherwise): the last elite-developer report as returned, before it was cut into `dev_reports`. Read it when a `dev_reports` entry is `null` |
 | `model` | string | `elite` only (absent otherwise): the model the elite-developer ran on (`elite_model`, default `fable`). Name it when you report what the session cost |
@@ -748,7 +751,8 @@ The workflow returns:
 > workflow's Close stage runs `session-closer`, which checks off `met: true` done_criteria,
 > runs `trace_update` / `requirement_ids` linking, sets each task to `done` (fully verified
 > and linked to a requirement) or `review`, and logs the developer-reported actual hours with `log_time` (`hours_logged`; do not log them again by hand). Read `closer_report` and **verify rather than repeat** it: the workflow already read every claimed task's status and checked criteria back from disk (a mismatch lands in `closer_failed_tasks`), so spot-check rather than re-verify everything. Do the
-> manual procedure below only for what it did not cover: when `warnings` is non-empty or
+> manual procedure below only for what it did not cover: when `warnings` holds anything but
+> `requirement_link_missing:` / `empty_rejection:` lines or
 > `closer_report.error` is set, for any task listed in `closer_failed_tasks` (this includes a
 > task missing from `closer_report.tasks_processed`),
 > and under `express` / `passed: false` where no closer runs. Surface every closer warning to
@@ -963,7 +967,7 @@ Same as above, plus **before commit**:
 4. Tell the user explicitly — this is not a silent pass. If any `crashed: true`, call it out.
 5. Mark original tasks `done` — followups are separate backlog items
 
-#### On failure (passed: false, no developer reported)
+#### On failure (passed: false: a developer, the tester or the reviewer crashed or returned nothing usable)
 
 - Leave tasks in `review` status
 - Record failure reason in `notes_append`

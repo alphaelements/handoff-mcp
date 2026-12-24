@@ -106,6 +106,79 @@ function reportText(result) {
 }
 
 /**
+ * Headings and field names of the report templates in
+ * agents/session-integration-tester.md and agents/session-reviewer.md. On their
+ * own they say nothing. verdict-logic.test.js compares the list with the files.
+ */
+const REPORT_TEMPLATE_LABELS = new Set([
+  'verdict', 'summary', 'findings', 'discovered issues',
+  'integration verdict', 'whole-project quality gates', 'build', 'type check', 'lint', 'test suite',
+  'e2e', 'wiring status', 'dead or unreachable code introduced by this session',
+  'wiring expectation for this session', 'fallback / error-suppression audit', 'boundary suppression found',
+  'for each intentional fallback', 'requirements coverage', 'total', 'p0 untested in session scope',
+  'findings (most severe first)',
+  'session review result', 'test report sufficiency', 'test code correctness', 'spec and design review',
+  'architecture review', 'cross-cutting (full session)', 'requirements consistency',
+  'findings (request-changes items, most severe first)', 'improvement suggestions (even on approval)',
+]);
+
+/** How much `text` says beyond placeholder words, in letters and digits. */
+function contentLength(text) {
+  const words = String(text ?? '')
+    .replace(/\b(?:placeholder|todo|tbd|none|no issues|null|undefined|n\/a|report|failed)\b/gi, ' ')
+    .replace(/\b(?:PASS_WITH_NITS|PASS|FAIL|APPROVE|REQUEST_CHANGES)\b/g, ' ')
+    .replace(/[^\p{L}\p{N}]/gu, '');
+  // A CJK character says about as much as two letters.
+  return [...words].reduce((n, c) => n + (c.codePointAt(0) >= 0x2e80 ? 2 : 1), 0);
+}
+
+/** A report without the template's own table heads, headings and field names. */
+function withoutTemplate(report) {
+  const lines = String(report ?? '').split('\n');
+  return lines
+    .filter((_, i) => !/^\s*\|[\s|:-]*-[\s|:-]*$/.test(lines[i + 1] ?? ''))
+    .map((line) => {
+      const text = line.replace(/\*\*/g, '').replace(/^\s*(?:#+|[-*]|\d+\.)?\s*/, '').trimEnd();
+      const label = text.split(':', 1)[0].trim().toLowerCase();
+      if (!REPORT_TEMPLATE_LABELS.has(label)) return text;
+      return text.includes(':') ? text.slice(text.indexOf(':') + 1) : '';
+    })
+    .join('\n');
+}
+
+/** A finding has to name a problem or at least a place. */
+function saysSomething(finding) {
+  return !!finding && (contentLength(finding.problem) > 0 || contentLength(finding.location) > 0);
+}
+
+/** Is this a FAIL or a REQUEST_CHANGES? */
+function isRejection(result) {
+  return normalizeTestVerdict(result) === 'FAIL' || normalizeReviewVerdict(result) === 'REQUEST_CHANGES';
+}
+
+/**
+ * Does this rejection say nothing about what is wrong: no finding with content,
+ * and a report that is blank, a placeholder, or an unfilled template? Reworking
+ * on it would launch developers with nothing to fix.
+ */
+function isEmptyRejection(result) {
+  if (!isRejection(result)) return false;
+  if (Array.isArray(result.findings) && result.findings.some(saysSomething)) return false;
+  // Shorter than five letters ("x", "test") names no defect.
+  return contentLength(withoutTemplate(typeof result === 'string' ? result : result.report)) < 5;
+}
+
+/**
+ * A rejection without its placeholder findings. They would otherwise be sent to
+ * the developers in place of the report, which is where the content is.
+ */
+function dropEmptyFindings(result) {
+  if (!isRejection(result) || !Array.isArray(result.findings)) return result;
+  const findings = result.findings.filter(saysSomething);
+  return findings.length === result.findings.length ? result : { ...result, findings };
+}
+
+/**
  * All tests passed only if every tester returned an affirmative verdict.
  * A crashed tester (null) or an unparseable report is NOT a pass (fail-closed).
  */
@@ -685,4 +758,7 @@ export {
   FINDING_CLOSURE_STATES,
   classifyFindingClosure,
   canCreateFollowup,
+  isEmptyRejection,
+  dropEmptyFindings,
+  REPORT_TEMPLATE_LABELS,
 };

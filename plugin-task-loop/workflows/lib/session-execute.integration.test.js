@@ -84,6 +84,9 @@ async function runWorkflow(
     // clean, well-formed report with one block per task.
     eliteReport = undefined,
     onAgentCall,
+    // `(label, launch) => result` for the tester and the reviewer, `launch`
+    // counting that role's launches from 1. `undefined` keeps the default.
+    verdictReply = () => undefined,
   } = {},
 ) {
   const src = readFileSync(WORKFLOW, 'utf8').replace(/^export const meta/m, 'const meta');
@@ -107,6 +110,12 @@ async function runWorkflow(
       prompts.push({ label: opts.label, prompt });
       agentOpts.push(opts);
 
+      const role = opts.label.replace(/:retry$/, '');
+      if (role === 'tester' || role === 'reviewer') {
+        const launch = calls.filter((c) => c.replace(/:retry$/, '') === role).length;
+        const reply = verdictReply(role, launch);
+        if (reply !== undefined) return reply;
+      }
       if (opts.label === 'tester') {
         if (crashTester) throw new Error('simulated tester crash');
         return {
@@ -3526,4 +3535,127 @@ test('a missing-link entry for a task that is not part of the session is not rep
   );
   assert.deepEqual(r.closer_failed_tasks, []);
   assert.deepEqual(linkWarnings(r), [], 'tX was never verified, so nothing is claimed about it');
+});
+
+// ============================================================
+// A rejection that says nothing: ask again, never rework on it
+// ============================================================
+
+const EMPTY = {
+  tester: { verdict: 'FAIL', findings: [], report: 'placeholder' },
+  reviewer: { verdict: 'REQUEST_CHANGES', findings: [], report: 'placeholder' },
+};
+const PASSING = {
+  tester: { verdict: 'PASS', findings: [], report: 'all green' },
+  reviewer: { verdict: 'APPROVE', findings: [], report: 'looks good' },
+};
+const count = (r, label) => r.calls.filter((c) => c === label).length;
+
+for (const role of ['tester', 'reviewer']) {
+  const reportKey = role === 'tester' ? 'integration_report' : 'review_report';
+
+  test(`full: an empty rejection from the ${role} is asked again without a rework round`, async () => {
+    const r = await runWorkflow(
+      { ...baseArgs(), profile: 'full', max_rounds: 1 },
+      { verdictReply: (who, launch) => (who !== role ? undefined : launch === 1 ? EMPTY[role] : PASSING[role]) },
+    );
+    assert.equal(r.passed, true);
+    assert.equal(r.rounds, 1, 'the second request is not a round');
+    assert.equal(count(r, 'dev:A'), 1, 'the developer has nothing to fix');
+    assert.equal(count(r, role), 1);
+    assert.equal(count(r, `${role}:retry`), 1);
+    assert.deepEqual(r[reportKey], PASSING[role]);
+    assert.deepEqual(r.pending_followups, []);
+    assert.match(r.warnings.join('\n'), new RegExp(`empty_rejection: .*${role}`));
+    const [first, second] = r.prompts.filter((p) => p.label.startsWith(role)).map((p) => p.prompt);
+    assert.ok(second.startsWith(first), 'the second request carries the whole task');
+    assert.match(second, /at least one finding/);
+  });
+
+  test(`full: findings the ${role} gives when asked again reach the developer`, async () => {
+    const found = {
+      ...EMPTY[role],
+      findings: [{ task_id: 't1', severity: 'MAJOR', location: 'src/a.rs:1', problem: 'REAL-PROBLEM' }],
+    };
+    const replies = [EMPTY[role], found, PASSING[role]];
+    const r = await runWorkflow(
+      { ...baseArgs(), profile: 'full', max_rounds: 2 },
+      { verdictReply: (who, launch) => (who === role ? replies[launch - 1] : undefined) },
+    );
+    assert.equal(r.passed, true);
+    assert.equal(r.rounds, 2);
+    const rework = r.prompts.filter((p) => p.label === 'dev:A').at(-1).prompt;
+    assert.match(rework, /REAL-PROBLEM/);
+    assert.doesNotMatch(rework, /placeholder/);
+  });
+
+  test(`full: a ${role} that stays empty counts as crashed, on any round`, async () => {
+    for (const max_rounds of [1, 3]) {
+      const r = await runWorkflow(
+        { ...baseArgs(), profile: 'full', max_rounds },
+        { verdictReply: (who) => (who === role ? EMPTY[role] : undefined) },
+      );
+      assert.equal(r.passed, false);
+      assert.equal(r.rounds, 1);
+      assert.equal(count(r, 'dev:A'), 1);
+      assert.equal(count(r, `${role}:retry`), 1, 'asked again once only');
+      assert.equal(r[reportKey], null);
+      assert.match(r.warnings.join('\n'), new RegExp(`empty_rejection: .*${role}.*crashed`));
+      const launches = r.stage_telemetry.filter((e) => e.role === (role === 'tester' ? 'integration-tester' : role));
+      assert.deepEqual(launches.map((e) => e.crashed), [false, true]);
+      assert.equal(launches[1].verdict, null);
+    }
+  });
+
+  test(`full: a ${role} that crashes when asked again fails the session`, async () => {
+    const r = await runWorkflow(
+      { ...baseArgs(), profile: 'full', max_rounds: 3 },
+      { verdictReply: (who, launch) => (who !== role ? undefined : launch === 1 ? EMPTY[role] : null) },
+    );
+    assert.equal(r.passed, false);
+    assert.equal(r[reportKey], null);
+    assert.match(r.warnings.join('\n'), /crashed/);
+  });
+
+  test(`full: a ${role} report without findings but with words reaches the developer whole`, async () => {
+    const wordy = { ...EMPTY[role], report: 'The login test fails on an empty password.' };
+    const r = await runWorkflow(
+      { ...baseArgs(), profile: 'full', max_rounds: 2 },
+      { verdictReply: (who, launch) => (who !== role ? undefined : launch === 1 ? wordy : PASSING[role]) },
+    );
+    assert.equal(count(r, `${role}:retry`), 0);
+    assert.match(r.prompts.filter((p) => p.label === 'dev:A').at(-1).prompt, /fails on an empty password\./);
+  });
+
+  test(`the ${role} is told that a rejection needs a finding`, async () => {
+    const r = await runWorkflow({ ...baseArgs(), profile: 'full' });
+    const { prompt } = r.prompts.find((p) => p.label === role);
+    assert.match(prompt, /at least one finding/);
+    assert.match(prompt, /placeholder/);
+  });
+}
+
+test('files the reviewer edited before an empty rejection stay on record', async () => {
+  const repair = (path) => ({ changed_paths: [path], verification_result: 'ok' });
+  const empty = { ...EMPTY.reviewer, repairs: [repair('src/a.rs')] };
+  const run = (second) =>
+    runWorkflow(
+      { ...baseArgs(), profile: 'full', max_rounds: 1 },
+      { verdictReply: (who, launch) => (who === 'reviewer' ? [empty, second][launch - 1] : undefined) },
+    );
+  const passed = await run({ ...PASSING.reviewer, repairs: [repair('src/b.rs')] });
+  assert.deepEqual(passed.review_report.repairs, [repair('src/a.rs'), repair('src/b.rs')]);
+  assert.match(passed.prompts.find((p) => p.label === 'reviewer:retry').prompt, /src\/a\.rs/);
+
+  const failed = await run({ ...EMPTY.reviewer, repairs: [repair('src/b.rs')] });
+  assert.equal(failed.passed, false);
+  assert.match(failed.warnings.join('\n'), /src\/a\.rs, src\/b\.rs/);
+});
+
+test('a discarded report is quoted in the warning', async () => {
+  const r = await runWorkflow(
+    { ...baseArgs(), profile: 'standard', max_rounds: 1 },
+    { verdictReply: (who) => (who === 'tester' ? { ...EMPTY.tester, report: 'todo abc' } : undefined) },
+  );
+  assert.match(r.warnings.join('\n'), /todo abc/);
 });
