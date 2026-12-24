@@ -13,6 +13,8 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
@@ -21,6 +23,7 @@ use serde_json::{json, Value};
 use super::docs::check_task_link_writes;
 use super::{HandlerContext, StructuredWarning, Warning};
 use crate::context::doc_corpus_cache;
+use crate::context::doc_index::{indexed_docs, query_limits, IndexedSection};
 use crate::context::injection::{filter_already_injected, rank_with_cached_semantic, RankConfig};
 use crate::semantic::semantic_model;
 use crate::storage::config::read_config_lenient;
@@ -28,8 +31,8 @@ use crate::storage::docs::model::{UNSET_DEV_STAGE, VALID_PRIORITIES};
 use crate::storage::docs::reassemble::extract_section_trusted;
 use crate::storage::docs::split::{compose_doc_hash, compute_sections, split, DEFAULT_SPLIT_LEVEL};
 use crate::storage::docs::{
-    docs_dir, ensure_docs_dir, read_all_docs, read_all_docs_with_bodies_hashed, read_doc,
-    read_doc_body, validate_slug, write_doc, write_doc_body, CodeRef, DocMetadata,
+    docs_dir, ensure_docs_dir, read_all_docs, read_doc, read_doc_body, read_doc_hashed,
+    validate_slug, write_doc, write_doc_body, CodeRef, DocMetadata,
 };
 use crate::storage::tasks::sync_doc_task_links;
 use crate::storage::test_results::legacy_prefix_match;
@@ -161,40 +164,6 @@ pub(crate) const DOC_SEMANTIC_MIN_SCORE: f64 = 0.885;
 /// fragments per hook call, rather than the unbounded "every fragment in
 /// the corpus" failure mode the round-1 review found.
 pub(crate) const DOC_SEMANTIC_ONLY_RESCUE_LIMIT: usize = 2;
-
-/// Round-3 rework (MAJOR, whole-branch review of t230.5 round 2): minimum
-/// "prose" token count ([`body_prose_token_count`] — a fragment's body with
-/// its own ATX heading line(s) stripped out) a fragment must reach to be
-/// **eligible** for the semantic-only rescue path at all.
-///
-/// A single absolute floor on the semantic bonus ([`DOC_SEMANTIC_MIN_SCORE`])
-/// cannot separate signal from noise on a realistic corpus: reviewing this
-/// branch against a `/tmp` copy of this repository's own `.handoff/docs` (34
-/// documents, via the built binary over real stdio JSON-RPC) found that two
-/// wholly unrelated queries ("レシピ: カレーの作り方", "今日の夕飯は何にし
-/// よう") each returned 2 semantic-only fragments scoring 0.85-0.87 — *above*
-/// the fixture-calibrated `DOC_SEMANTIC_MIN_SCORE` (0.848). Every one of
-/// those false positives was either a `seq`-0 preamble with an empty body
-/// (tokens=0) or a section whose body is just its own heading line with no
-/// following prose (tokens 12-18, but all of that count is the heading text
-/// itself, `doc_texts` embeds `title + heading + body`, and cosine similarity
-/// against a short, near-title-only vector is inherently noisier than against
-/// a body with real sentence structure). Neither case carries any real
-/// semantic signal about the fragment's *content* — the embedding is
-/// dominated by title/heading tokens common across unrelated documents.
-///
-/// [`handle_doc_query`] zeroes out the semantic embedding for every fragment
-/// that fails this eligibility check *before* ranking (rather than passing an
-/// eligibility flag through to `rank_with_cached_semantic`), so an ineligible
-/// fragment's cosine similarity is always exactly 0 (`0.0 > 0.0` is false),
-/// regardless of the query — removing it from the semantic-only rescue path
-/// entirely rather than just tightening a shared score floor and risking
-/// genuine-but-short cross-lingual matches with it. `5` comfortably excludes
-/// both measured noise shapes (0 and, after subtracting heading text,
-/// effectively 0 real prose tokens) while sitting well below the genuine
-/// cross-lingual fixture's content-only prose (~19 tokens for "Please restart
-/// the development server after changing the configuration file.").
-const DOC_SEMANTIC_PROSE_MIN_TOKENS: usize = 5;
 
 /// Default number of fragments `doc_query` returns per call when the caller
 /// does not pass `limit`.
@@ -359,14 +328,95 @@ struct SectionCandidate<'a> {
     heading: String,
     body: String,
     content_hash: String,
+    index: IndexedSection,
 }
 
 /// `handoff_doc_query` — inject document fragments relevant to the current
 /// prompt/file/task, staged `full` (body) or `outline` (heading only)
 /// depending on fragment size (spec §5.7, §7.1).
+///
+/// The server's time limit covers everything the answer depends on, so the
+/// query runs on a thread of its own. When it takes too long, the answer is
+/// empty (`timed_out`) and the thread completes the index for the next one.
 pub fn handle_doc_query(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let handoff = &ctx.handoff_dir;
+    let Some(limits) = query_limits() else {
+        let answer = answer_doc_query(handoff, arguments, None)?;
+        answer.mark_injected(handoff)?;
+        return Ok(answer.response);
+    };
 
+    let deadline = Instant::now() + limits.total;
+    // No buffer: a send succeeds only if the answer is really taken, and only
+    // then may its sections be recorded as injected.
+    let (answers, answer) = mpsc::sync_channel(0);
+    let (marks, marked) = mpsc::channel();
+    let (handoff, arguments) = (handoff.clone(), arguments.clone());
+    std::thread::Builder::new()
+        .name("doc-query".to_string())
+        .spawn(
+            move || match answer_doc_query(&handoff, &arguments, Some(limits.index)) {
+                Ok(mut answer) => {
+                    let response = std::mem::take(&mut answer.response);
+                    if answers.send(Ok(response)).is_ok() {
+                        let _ = marks.send(answer.mark_injected(&handoff));
+                    }
+                }
+                Err(error) => {
+                    let _ = answers.send(Err(error));
+                }
+            },
+        )?;
+    match answer.recv_timeout(limits.total) {
+        Ok(response) => {
+            let response = response?;
+            // The next query of the session should see the marks.
+            let left = deadline.saturating_duration_since(Instant::now());
+            if let Ok(result) = marked.recv_timeout(left) {
+                result?;
+            }
+            Ok(response)
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => Ok(to_json(&json!({
+            "documents": [],
+            "injected_count": 0,
+            "timed_out": true,
+        }))),
+        Err(mpsc::RecvTimeoutError::Disconnected) => bail!("the document query failed"),
+    }
+}
+
+/// The response of a query, and what to record once it is delivered.
+struct DocQueryAnswer {
+    response: String,
+    session_id: Option<String>,
+    /// `(doc_id, seq, content_hash)` of the returned sections.
+    injected: Vec<(String, usize, String)>,
+    now: String,
+}
+
+impl DocQueryAnswer {
+    fn mark_injected(&self, handoff: &Path) -> Result<()> {
+        let Some(sid) = self.session_id.as_deref() else {
+            return Ok(());
+        };
+        if self.injected.is_empty() {
+            return Ok(());
+        }
+        let mut set = read_docs_injected_set(handoff, sid, &self.now);
+        set.updated_at = self.now.clone();
+        for (doc_id, seq, content_hash) in &self.injected {
+            set.mark(doc_id, *seq, content_hash);
+        }
+        write_docs_injected_set(handoff, &set)
+    }
+}
+
+fn answer_doc_query(
+    handoff: &Path,
+    arguments: &Value,
+    index_budget: Option<Duration>,
+) -> Result<DocQueryAnswer> {
     let text = arguments
         .get("text")
         .and_then(|v| v.as_str())
@@ -399,61 +449,66 @@ pub fn handle_doc_query(ctx: &HandlerContext, arguments: &Value) -> Result<Strin
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    // Hashed, paired with each document's body from the same consistent read
-    // (t370.9, wiki/240-performance-design.md §6 PR-5): this call tracks
-    // injection-suppression by content_hash below (`is_doc_suppressed`/
-    // `already_injected`/`mark`/`suppress`), which needs a trustworthy value
-    // for every document in the corpus scanned here — the laziness P-M1
-    // introduced (wiki/240-performance-design.md §4, t370.8) targets callers
-    // (e.g. `DocSet`-based task-link/dev_stage propagation) that never look
-    // at content_hash at all, not this one. Reading the body alongside the
-    // metadata (rather than a separate `read_doc_body` call per document, as
-    // before) also lets the section-extraction loop below use
-    // `extract_section_trusted` instead of `extract_section`: the pairing is
-    // mutually consistent by construction, so the tokenize-based
-    // `content_hash` drift re-verification `extract_section` pays on every
-    // section of every call (the dominant cost once `doc_corpus_cache`,
-    // t370.2, already made the BM25 corpus-build a cache hit) is provably
-    // redundant here.
-    let docs = read_all_docs_with_bodies_hashed(handoff)?;
+    // Every document with its content hashes, tokens and embeddings. Only what
+    // changed since the last query of any process is computed, and the server
+    // does not wait for that beyond its budget (`context::doc_index`).
+    let indexed = indexed_docs(handoff, index_budget)?;
+    let docs = &indexed.docs;
+    // Subsequent steps use one timestamp for everything they record.
+    let now = chrono::Utc::now().to_rfc3339();
+    let respond = |documents: Vec<Value>, injected| {
+        let injected_count = documents.len();
+        let mut response = json!({
+            "documents": documents,
+            "injected_count": injected_count,
+        });
+        if indexed.pending > 0 {
+            response["index_pending"] = json!(indexed.pending);
+        }
+        Ok(DocQueryAnswer {
+            response: to_json(&response),
+            session_id: session_id.map(str::to_string),
+            injected,
+            now: now.clone(),
+        })
+    };
     if docs.is_empty() {
-        return Ok(to_json(&json!({ "documents": [], "injected_count": 0 })));
+        return respond(Vec::new(), Vec::new());
     }
 
     // Documents suppressed for this call: explicit `suppress_doc_ids`, plus
     // (with a session_id) anything the sidecar remembers as suppressed at
     // its still-current content_hash (spec §7.2.2 "session-scoped temporary
     // suppression, until content_hash changes").
-    let now = chrono::Utc::now().to_rfc3339();
     let injected_set = session_id.map(|sid| read_docs_injected_set(handoff, sid, &now));
     let is_doc_suppressed = |doc: &DocMetadata| -> bool {
         if suppress_doc_ids.iter().any(|id| id == &doc.id) {
             return true;
         }
         match &injected_set {
-            Some(set) => set.is_suppressed(
-                &doc.id,
-                doc.content_hash
-                    .as_deref()
-                    .expect("read_all_docs_with_bodies_hashed always populates content_hash"),
-            ),
+            // No hash: the document changed since it was indexed, so a
+            // suppression "until changed" is over.
+            Some(set) => doc
+                .content_hash
+                .as_deref()
+                .is_some_and(|hash| set.is_suppressed(&doc.id, hash)),
             None => false,
         }
     };
 
     let mut candidates: Vec<SectionCandidate> = Vec::new();
-    for (doc, body) in &docs {
+    for indexed_doc in docs {
+        let doc = &indexed_doc.doc;
         if is_doc_suppressed(doc) {
             continue;
         }
-        for section in &doc.sections {
-            // Best-effort ranking pass over every document: if this one
-            // section's recorded byte range is out of bounds for the body
-            // (a bug, since `doc`/`body` come from the same read — see
-            // `read_all_docs_with_bodies_hashed`'s doc comment), skip just
-            // that section rather than failing the whole `doc_query` call
-            // for every other unaffected document.
-            let Ok(section_body) = extract_section_trusted(body, section) else {
+        for (section, index) in doc.sections.iter().zip(&indexed_doc.sections) {
+            // Not indexed yet, or a recorded byte range that is out of bounds
+            // for the body (a bug: both come from the same read). Neither may
+            // fail the call for the other sections.
+            let (Some(index), Ok(section_body)) =
+                (index, extract_section_trusted(&indexed_doc.body, section))
+            else {
                 continue;
             };
             candidates.push(SectionCandidate {
@@ -461,9 +516,8 @@ pub fn handle_doc_query(ctx: &HandlerContext, arguments: &Value) -> Result<Strin
                 seq: section.seq,
                 heading: section.heading.clone(),
                 body: section_body.to_string(),
-                content_hash: section.content_hash.clone().expect(
-                    "read_all_docs_with_bodies_hashed always populates section content_hash",
-                ),
+                content_hash: index.content_hash().to_string(),
+                index: index.clone(),
             });
         }
     }
@@ -471,38 +525,13 @@ pub fn handle_doc_query(ctx: &HandlerContext, arguments: &Value) -> Result<Strin
         persist_suppressed_doc_ids(
             handoff,
             session_id,
-            &docs,
+            docs.iter().map(|d| &d.doc),
             &suppress_doc_ids,
             suppress_until_changed,
             &now,
         )?;
-        return Ok(to_json(&json!({ "documents": [], "injected_count": 0 })));
+        return respond(Vec::new(), Vec::new());
     }
-
-    // Index text per section: heading + body (title/tags folded in so a
-    // query for the doc's title still surfaces its sections).
-    let doc_texts: Vec<String> = candidates
-        .iter()
-        .map(|c| {
-            let mut t = c.doc.title.clone();
-            t.push(' ');
-            t.push_str(&c.doc.tags.join(" "));
-            t.push(' ');
-            if !c.heading.is_empty() {
-                t.push_str(&c.heading);
-                t.push(' ');
-            }
-            t.push_str(&c.body);
-            t
-        })
-        .collect();
-
-    // t230.6: embed the fragment's prose only, not the title/tags/heading-
-    // prefixed lexical index text — see `body_prose_text`.
-    let semantic_texts: Vec<String> = candidates
-        .iter()
-        .map(|c| body_prose_text(&c.body))
-        .collect();
 
     // `lexsim::Corpus` is not `Clone`, so ranking happens while the cache's
     // mutex guard (and thus a live `&Corpus` borrow) is held. The MCP server
@@ -512,32 +541,8 @@ pub fn handle_doc_query(ctx: &HandlerContext, arguments: &Value) -> Result<Strin
     let mut cache = doc_corpus_cache()
         .lock()
         .map_err(|_| anyhow::anyhow!("doc corpus cache mutex poisoned"))?;
-    let (corpus, doc_embeddings) =
-        cache.get_or_build_corpus_and_embeddings(&doc_texts, &semantic_texts, model);
-
-    // Round-3 rework (MAJOR): zero out the semantic embedding for every
-    // fragment that fails the `DOC_SEMANTIC_PROSE_MIN_TOKENS` eligibility
-    // check (see that constant's doc comment) before ranking. A zeroed
-    // embedding always yields `cos <= 0.0`, which `rank_with_cached_semantic`
-    // treats as "no semantic bonus" — this removes empty/heading-only
-    // fragments from the semantic-only rescue path entirely, rather than
-    // relying on `DOC_SEMANTIC_MIN_SCORE` alone to separate them from genuine
-    // cross-lingual matches. A plain clone-and-overwrite (not a mutation of
-    // the cached `doc_embeddings` itself) so the cache keeps holding each
-    // fragment's real embedding for reuse by any future eligible-set change
-    // (e.g. the fragment's body growing past the threshold on a later edit).
-    let dim = model.dimension();
-    let semantic_embeddings: Vec<Vec<f32>> = doc_embeddings
-        .iter()
-        .zip(candidates.iter())
-        .map(|(emb, c)| {
-            if body_prose_token_count(&c.body) >= DOC_SEMANTIC_PROSE_MIN_TOKENS {
-                emb.clone()
-            } else {
-                vec![0.0; dim]
-            }
-        })
-        .collect();
+    let sections: Vec<IndexedSection> = candidates.iter().map(|c| c.index.clone()).collect();
+    let (corpus, semantic_embeddings) = cache.get_or_build_from_sections(&sections);
 
     let mut query_tokens = lexsim::tokenize_weighted(&text);
     for p in &file_paths {
@@ -559,7 +564,7 @@ pub fn handle_doc_query(ctx: &HandlerContext, arguments: &Value) -> Result<Strin
         &query_tokens,
         &scope_paths,
         &file_paths,
-        &semantic_embeddings,
+        semantic_embeddings,
         &text,
         model,
         &rank_config,
@@ -630,30 +635,27 @@ pub fn handle_doc_query(ctx: &HandlerContext, arguments: &Value) -> Result<Strin
         })
         .collect();
 
-    if mark_injected && !fresh.is_empty() {
-        if let Some(sid) = session_id {
-            let mut set = read_docs_injected_set(handoff, sid, &now);
-            set.updated_at = now.clone();
-            for item in &fresh {
+    let injected = if mark_injected {
+        fresh
+            .iter()
+            .map(|item| {
                 let c = &candidates[item.index];
-                set.mark(&c.doc.id, c.seq, &c.content_hash);
-            }
-            write_docs_injected_set(handoff, &set)?;
-        }
-    }
+                (c.doc.id.clone(), c.seq, c.content_hash.clone())
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     persist_suppressed_doc_ids(
         handoff,
         session_id,
-        &docs,
+        docs.iter().map(|d| &d.doc),
         &suppress_doc_ids,
         suppress_until_changed,
         &now,
     )?;
 
-    Ok(to_json(&json!({
-        "documents": out,
-        "injected_count": out.len(),
-    })))
+    respond(out, injected)
 }
 
 /// Record `suppress_doc_ids` in the session's `injected/` sidecar as
@@ -663,10 +665,10 @@ pub fn handle_doc_query(ctx: &HandlerContext, arguments: &Value) -> Result<Strin
 /// false — called from both `handle_doc_query`'s early-out (candidates
 /// empty, e.g. every candidate got suppressed) and its normal return path,
 /// so the suppression sticks either way.
-fn persist_suppressed_doc_ids(
+fn persist_suppressed_doc_ids<'a>(
     handoff: &Path,
     session_id: Option<&str>,
-    docs: &[(DocMetadata, String)],
+    docs: impl Iterator<Item = &'a DocMetadata>,
     suppress_doc_ids: &[String],
     suppress_until_changed: bool,
     now: &str,
@@ -679,14 +681,20 @@ fn persist_suppressed_doc_ids(
     };
     let mut set = read_docs_injected_set(handoff, sid, now);
     set.updated_at = now.to_string();
-    for (doc, _body) in docs {
-        if suppress_doc_ids.iter().any(|id| id == &doc.id) {
-            set.suppress(
-                &doc.id,
-                doc.content_hash
-                    .as_deref()
-                    .expect("caller resolves docs via read_all_docs_with_bodies_hashed"),
-            );
+    for doc in docs {
+        if !suppress_doc_ids.iter().any(|id| id == &doc.id) {
+            continue;
+        }
+        // Not set on a document whose index was not ready in time.
+        let content_hash = match &doc.content_hash {
+            Some(hash) => Some(hash.clone()),
+            None => read_doc_hashed(handoff, &doc.slug)
+                .ok()
+                .flatten()
+                .and_then(|d| d.content_hash),
+        };
+        if let Some(content_hash) = content_hash {
+            set.suppress(&doc.id, &content_hash);
         }
     }
     write_docs_injected_set(handoff, &set)?;
@@ -699,47 +707,6 @@ fn basename(p: &str) -> String {
 
 fn round2(x: f64) -> f64 {
     (x * 100.0).round() / 100.0
-}
-
-/// Count of "prose" tokens in a fragment `body` — i.e. `body` with every ATX
-/// heading line (`^#{1,6}\s`, any level, anywhere in the fragment: a fragment
-/// can contain nested sub-headings with no prose between them) stripped out,
-/// tokenized line-by-line via [`lexsim::estimate_tokens`].
-///
-/// This is [`DOC_SEMANTIC_PROSE_MIN_TOKENS`]'s eligibility measure: a
-/// fragment whose only content is its own heading text (a `seq`-0 preamble
-/// that is just the document's `"# Title\n"` line, or a section immediately
-/// followed by the next heading with no paragraph in between) has zero real
-/// content to be semantically *about* — see that constant's doc comment for
-/// the real-corpus evidence this guards against.
-fn body_prose_token_count(body: &str) -> usize {
-    prose_lines(body).map(lexsim::estimate_tokens).sum()
-}
-
-/// Non-empty, non-heading lines of a fragment `body`, trimmed.
-fn prose_lines(body: &str) -> impl Iterator<Item = &str> {
-    body.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-}
-
-/// The text a fragment is **semantically embedded** from (t230.6): its prose
-/// lines only ([`prose_lines`]), without the document title, tags or heading.
-///
-/// The lexical index text (`doc_texts`) deliberately folds in title/tags/
-/// heading so a query for a title still hits via BM25, but for the embedding
-/// those prefixes are noise: they repeat across a document's fragments and
-/// share filler wording across documents, pulling every fragment's vector
-/// toward the same cluster. Measured on the 20-filler-document corpus in
-/// `tests/integration/tool_docs_query.rs` (query "設定ファイルを変更したら開発サーバーを
-/// 再起動してください"), the genuine "Dev Server Restart" fragment scored
-/// bonus 0.857 embedded with its title/heading prefix versus 0.909 embedded
-/// from prose alone, while the best unrelated fragment ("Vintage Typewriter
-/// Repair") went 0.886 -> 0.867 — flipping rank 1 from the unrelated fragment
-/// to the genuine one. This fixes the cause in `doc_query`'s input text, not
-/// in the ranker's thresholds.
-fn body_prose_text(body: &str) -> String {
-    prose_lines(body).collect::<Vec<_>>().join("\n")
 }
 
 // ---------------------------------------------------------------------
@@ -3854,38 +3821,6 @@ mod tests {
     /// `doc_query`'s semantic-only rescue path entirely, rather than relying
     /// on a single absolute-score floor to separate them from genuine
     /// cross-lingual matches.
-    #[test]
-    fn body_prose_token_count_is_zero_for_empty_body() {
-        assert_eq!(body_prose_token_count(""), 0);
-    }
-
-    #[test]
-    fn body_prose_token_count_is_zero_for_heading_only_body() {
-        // Mirrors the real preamble ("# Title\n") and heading-only-section
-        // ("## Some Heading\n") shapes the reviewer found scoring as noise.
-        assert_eq!(body_prose_token_count("# Some Document Title\n"), 0);
-        assert_eq!(body_prose_token_count("## Some Heading\n\n"), 0);
-    }
-
-    #[test]
-    fn body_prose_token_count_counts_content_beyond_the_heading_line() {
-        let body = "# Restart\n\nPlease restart the development server after changing the configuration file.\n";
-        assert!(
-            body_prose_token_count(body) >= DOC_SEMANTIC_PROSE_MIN_TOKENS,
-            "a real content section must clear the eligibility threshold"
-        );
-    }
-
-    #[test]
-    fn body_prose_text_drops_headings_and_blank_lines_but_keeps_prose() {
-        let body = "# Restart\n\nPlease restart the server.\n\n## Sub\n  Then check the logs.  \n";
-        assert_eq!(
-            body_prose_text(body),
-            "Please restart the server.\nThen check the logs."
-        );
-        assert_eq!(body_prose_text("# Only A Heading\n"), "");
-    }
-
     #[test]
     fn extract_markdown_links_finds_pairs() {
         let body = "See [the guide](./guide.md) and [ext](https://example.com).";

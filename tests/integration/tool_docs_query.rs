@@ -282,7 +282,7 @@ fn doc_query_boosts_task_linked_document() {
 /// scoring): a Japanese query must surface a lexically-disjoint English
 /// section ahead of an unrelated distractor — the same cross-lingual recall
 /// `memory_query` gained in t230.2, now extended to `doc_query` via
-/// `rank_with_cached_semantic` + `CorpusCache::get_or_build_corpus_and_embeddings`.
+/// `rank_with_cached_semantic` + `CorpusCache::get_or_build_from_sections`.
 /// (The reverse direction — English query, Japanese section — is
 /// `doc_query_cross_lingual_recall_english_query_finds_japanese_section`
 /// below; the two are separate tests/projects so neither doc's own-language

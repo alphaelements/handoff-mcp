@@ -141,6 +141,10 @@ ms = 150
 # HANDOFF_PERF_SLACK=1): M 30.2ms (was ~190ms), L 30.3ms (was ~188ms), JA
 # 23.6ms (was ~720ms) — all comfortably under the 150ms budget. Promoted
 # (expected_fail removed) — PR-5 is met at every scale (S/M/L/JA).
+#
+# t499: that read function is gone. `context::doc_index` now keeps hashes,
+# tokens and embeddings per section, in memory and in docs/index_cache/, which
+# also covers the first query of a process and the first one after an edit.
 
 [[budget]]
 op = "update_task_status_no_links"
