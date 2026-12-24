@@ -96,7 +96,12 @@ fn export_with(template_spec: Option<&str>) {
 
     // When poppler is around, check the Japanese text really made it into the
     // PDF (a CJK font missing at compile time yields no extractable text).
-    if let Ok(o) = Command::new("pdftotext").arg(&pdf).arg("-").output() {
+    if let Ok(o) = Command::new("pdftotext")
+        .args(["-enc", "UTF-8"])
+        .arg(&pdf)
+        .arg("-")
+        .output()
+    {
         if o.status.success() {
             let text = String::from_utf8_lossy(&o.stdout);
             assert!(text.contains("日本語の本文"), "text missing:\n{text}");
@@ -159,7 +164,12 @@ fn custom_template_path_is_applied() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    if let Ok(o) = Command::new("pdftotext").arg(&pdf).arg("-").output() {
+    if let Ok(o) = Command::new("pdftotext")
+        .args(["-enc", "UTF-8"])
+        .arg(&pdf)
+        .arg("-")
+        .output()
+    {
         if o.status.success() {
             assert!(String::from_utf8_lossy(&o.stdout).contains("CUSTOM-MARKER"));
         }

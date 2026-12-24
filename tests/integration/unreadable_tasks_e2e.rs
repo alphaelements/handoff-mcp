@@ -471,10 +471,12 @@ fn a_corrupt_task_file_is_named_when_something_is_recomputed() {
     p.set_status("t3", "done");
 
     let repair = p.server.call(REPAIR, json!({}));
-    let warnings = repair["warnings"].to_string();
+    let warnings = repair["warnings"].as_array().expect("warnings");
     assert!(
-        warnings.contains("t2-t2/_task.todo.json"),
-        "{warnings} / {repair}"
+        warnings.iter().filter_map(Value::as_str).any(|warning| {
+            crate::support::paths::with_slashes(warning).contains("t2-t2/_task.todo.json")
+        }),
+        "{repair}"
     );
 }
 

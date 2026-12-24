@@ -560,7 +560,10 @@ fn save_context_new_closed_session_emits_created_and_records_ownership_body() {
 
     let session = session_json(&project_dir, &sid);
     assert_eq!(session["agent_id"], "agent-created-closed");
-    assert_eq!(session["worktree"], project_dir);
+    assert_eq!(
+        session["worktree"],
+        crate::support::paths::reported_dir(dir.path())
+    );
     assert!(
         session["scope"].is_string(),
         "scope must be auto-detected and stored: {session}"
