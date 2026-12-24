@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.51.3] - 2026-12-24
+
 ### Fixed
 
 - **Memories, sessions, referrals and reports created at the same moment no longer replace each other**: `memory save` run by several agents at once could report `saved` for each and keep only some of them; sessions saved or closed with the same summary within one second, and reports generated within one second, kept only the last. Each one now gets a name of its own, and reports made at once get different versions.
