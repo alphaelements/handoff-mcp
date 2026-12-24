@@ -119,9 +119,79 @@ pub fn check_dir_writable(dir: &Path) -> Result<()> {
 /// briefly because a concurrent reader can make it fail transiently. See
 /// [`replace_file`].
 pub fn atomic_write(path: impl AsRef<Path>, content: &[u8]) -> Result<()> {
+    let path = path.as_ref();
+    let tmp_path = write_temp_sibling(path, content)?;
+    replace_file(&tmp_path, path).map_err(|e| {
+        // Best-effort cleanup so a failed rename doesn't leave a stray temp file.
+        let _ = std::fs::remove_file(&tmp_path);
+        anyhow::Error::new(e).context(format!(
+            "Failed to rename {} -> {}",
+            tmp_path.display(),
+            path.display()
+        ))
+    })?;
+    Ok(())
+}
+
+/// Create `path` with `content` unless something is there already. Returns
+/// `false`, with nothing changed, when the name is taken: the caller picks
+/// another one. Of several processes creating one name, exactly one gets
+/// `true`, and a reader never sees a partial file.
+pub fn atomic_create(path: &Path, content: &[u8]) -> Result<bool> {
+    let tmp_path = write_temp_sibling(path, content)?;
+    // Unlike a rename, a hard link never replaces an existing file.
+    let linked = std::fs::hard_link(&tmp_path, path);
+    let _ = std::fs::remove_file(&tmp_path);
+    match linked {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        // A filesystem without hard links (FAT, some network mounts).
+        Err(_) => create_new_file(path, content),
+    }
+}
+
+/// [`atomic_create`] without hard links: still exclusive, but a reader can see
+/// the file while it is being written.
+fn create_new_file(path: &Path, content: &[u8]) -> Result<bool> {
     use std::io::Write;
 
-    let path = path.as_ref();
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(e) => {
+            return Err(e).with_context(|| format!("Failed to create {}", path.display()));
+        }
+    };
+    if let Err(e) = file.write_all(content).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(e).with_context(|| format!("Failed to write {}", path.display()));
+    }
+    Ok(true)
+}
+
+/// Open the lock file at `path`, creating it when it is missing.
+///
+/// Creating and opening are two steps on purpose. On the shared folders of
+/// Docker Desktop, processes that create one file at the same time get handles
+/// that do not exclude each other; handles opened on an existing file do.
+pub fn open_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    if !path.exists() {
+        drop(options.clone().create(true).truncate(false).open(path)?);
+    }
+    options.open(path)
+}
+
+/// Write `content` to a new hidden file next to `path` and sync it.
+fn write_temp_sibling(path: &Path, content: &[u8]) -> Result<PathBuf> {
+    use std::io::Write;
+
     let dir = path.parent().ok_or_else(|| {
         anyhow::anyhow!("Cannot determine parent directory for {}", path.display())
     })?;
@@ -142,18 +212,7 @@ pub fn atomic_write(path: impl AsRef<Path>, content: &[u8]) -> Result<()> {
         .with_context(|| format!("Failed to write temp file {}", tmp_path.display()))?;
     f.sync_all()
         .with_context(|| format!("Failed to sync temp file {}", tmp_path.display()))?;
-    drop(f);
-
-    replace_file(&tmp_path, path).map_err(|e| {
-        // Best-effort cleanup so a failed rename doesn't leave a stray temp file.
-        let _ = std::fs::remove_file(&tmp_path);
-        anyhow::Error::new(e).context(format!(
-            "Failed to rename {} -> {}",
-            tmp_path.display(),
-            path.display()
-        ))
-    })?;
-    Ok(())
+    Ok(tmp_path)
 }
 
 /// Resolve the user's home directory.
@@ -594,4 +653,31 @@ pub fn init_handoff_with_preset(
     gitignore::ensure_recommended_gitignore(&dir)?;
 
     Ok(plan)
+}
+
+#[cfg(test)]
+mod atomic_create_tests {
+    use super::*;
+
+    /// With hard links and on a filesystem without them.
+    #[test]
+    fn a_taken_name_is_reported_and_left_alone() {
+        for create in [atomic_create, create_new_file] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("record.json");
+            assert!(create(&path, b"first").unwrap());
+            assert!(!create(&path, b"second").unwrap());
+            assert_eq!(std::fs::read(&path).unwrap(), b"first");
+            // No temporary file stays behind.
+            assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_missing_directory_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        for create in [atomic_create, create_new_file] {
+            assert!(create(&tmp.path().join("none/record.json"), b"x").is_err());
+        }
+    }
 }

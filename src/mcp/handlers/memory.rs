@@ -16,7 +16,7 @@ use crate::semantic::semantic_model;
 use crate::storage::config::{read_config, SettingsConfig};
 use crate::storage::events::{append_event, EventRecord, EVENT_MEMORY_MERGED};
 use crate::storage::memory::{
-    delete_memory, gc_injected_sets, is_valid_memory_kind, new_memory_id, now_rfc3339,
+    create_memory, delete_memory, gc_injected_sets, is_valid_memory_kind, now_rfc3339,
     read_all_memories, read_injected_set, read_memory_by_id, strip_usage_stats, write_injected_set,
     write_memory, MemoryEntry, VALID_MEMORY_KINDS,
 };
@@ -221,9 +221,8 @@ pub fn handle_save(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     }
 
     // (4) New memory.
-    let id = new_memory_id();
     let entry = MemoryEntry::new(
-        id.clone(),
+        String::new(), // chosen by `create_memory`
         text,
         kind,
         tags,
@@ -231,7 +230,7 @@ pub fn handle_save(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         scope_paths,
         now_rfc3339(),
     );
-    write_memory(handoff, &entry)?;
+    let id = create_memory(handoff, entry)?;
     Ok(to_json(&json!({ "status": "saved", "id": id })))
 }
 

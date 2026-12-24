@@ -249,12 +249,7 @@ fn lock_directory(
 /// `None` when the file neither exists nor can be created on a read-only
 /// `.handoff/`.
 fn open_lock_file(path: &Path) -> std::io::Result<Option<File>> {
-    let error = match std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)
-    {
+    let error = match crate::storage::open_lock_file(path) {
         Ok(file) => return Ok(Some(file)),
         Err(error) => error,
     };

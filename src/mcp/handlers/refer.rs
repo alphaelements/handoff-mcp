@@ -7,7 +7,7 @@ use serde_json::Value;
 use super::HandlerContext;
 use crate::storage::config::read_config;
 use crate::storage::expand_tilde;
-use crate::storage::referrals::{is_valid_referral_type, write_referral, ReferralData};
+use crate::storage::referrals::{create_referral, is_valid_referral_type, ReferralData};
 use crate::storage::tasks::validate_priority;
 
 pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
@@ -67,10 +67,9 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
 
     let now_dt = Utc::now();
     let now = now_dt.to_rfc3339();
-    let id = format!("ref-{}", now_dt.format("%Y%m%d-%H%M%S-%f"));
 
     let data = ReferralData {
-        id: id.clone(),
+        id: String::new(), // chosen by `create_referral`
         source_project: source_config.project.name.clone(),
         source_project_dir: source_project_dir.to_string_lossy().to_string(),
         created_at: now,
@@ -83,7 +82,8 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     };
 
     let referrals_dir = target_handoff.join("referrals");
-    write_referral(&referrals_dir, &data)?;
+    let data = create_referral(&referrals_dir, data, now_dt)?;
+    let id = &data.id;
 
     let target_name = if target_handoff.join("config.toml").exists() {
         read_config(&target_handoff.join("config.toml"))

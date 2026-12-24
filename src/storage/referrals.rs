@@ -45,7 +45,19 @@ pub struct ReferralSummary {
     pub created_at: String,
 }
 
-pub fn write_referral(referrals_dir: &Path, data: &ReferralData) -> Result<PathBuf> {
+/// The referral id (`ref-YYYYMMDD-HHMMSS-NNNNNNNNN`) for a point in time.
+fn referral_id_at(time: chrono::DateTime<chrono::Utc>) -> String {
+    format!("ref-{}", time.format("%Y%m%d-%H%M%S-%f"))
+}
+
+/// Store a new referral and return its id, which replaces `data.id`. The id
+/// comes from `time`; when a referral of the same source already has it, the
+/// next free nanosecond is used, so none ever replaces another.
+pub fn create_referral(
+    referrals_dir: &Path,
+    mut data: ReferralData,
+    mut time: chrono::DateTime<chrono::Utc>,
+) -> Result<ReferralData> {
     std::fs::create_dir_all(referrals_dir).with_context(|| {
         format!(
             "Failed to create referrals dir: {}",
@@ -54,15 +66,19 @@ pub fn write_referral(referrals_dir: &Path, data: &ReferralData) -> Result<PathB
     })?;
 
     let slug = source_to_slug(&data.source_project);
-    let id_suffix = data.id.replace("ref-", "");
-    let filename = format!("{id_suffix}-{slug}.open.json");
-    let file_path = referrals_dir.join(&filename);
-
-    let content = serde_json::to_string_pretty(data).context("Failed to serialize referral")?;
-    crate::storage::atomic_write(&file_path, content.as_bytes())
-        .with_context(|| format!("Failed to write referral: {}", file_path.display()))?;
-
-    Ok(file_path)
+    loop {
+        data.id = referral_id_at(time);
+        let id_suffix = data.id.trim_start_matches("ref-");
+        let file_path = referrals_dir.join(format!("{id_suffix}-{slug}.open.json"));
+        let content =
+            serde_json::to_string_pretty(&data).context("Failed to serialize referral")?;
+        if crate::storage::atomic_create(&file_path, content.as_bytes())
+            .with_context(|| format!("Failed to write referral: {}", file_path.display()))?
+        {
+            return Ok(data);
+        }
+        time += chrono::Duration::nanoseconds(1);
+    }
 }
 
 pub fn read_referrals(
@@ -245,4 +261,43 @@ fn source_to_slug(source: &str) -> String {
         })
         .collect();
     slug.trim_matches('-').to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn referrals_created_at_the_same_moment_are_both_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = chrono::Utc::now();
+        let create = |summary: &str| {
+            let data = ReferralData {
+                id: String::new(),
+                source_project: "source".to_string(),
+                source_project_dir: "/source".to_string(),
+                created_at: now.to_rfc3339(),
+                referral_type: "info".to_string(),
+                summary: summary.to_string(),
+                details: None,
+                priority: None,
+                tasks: Vec::new(),
+                context: None,
+            };
+            create_referral(tmp.path(), data, now).unwrap().id
+        };
+
+        let (first, second) = (create("first"), create("second"));
+
+        assert_ne!(first, second);
+        let stored: Vec<(String, String)> = read_referrals(tmp.path(), None)
+            .unwrap()
+            .into_iter()
+            .map(|(data, _)| (data.id, data.summary))
+            .collect();
+        assert_eq!(
+            stored,
+            [(first, "first".to_string()), (second, "second".to_string())]
+        );
+    }
 }

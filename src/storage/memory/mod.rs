@@ -31,10 +31,9 @@ pub fn memory_dir(handoff_dir: &Path) -> PathBuf {
     handoff_dir.join("memory")
 }
 
-/// Generate a fresh memory id (`m-YYYYMMDD-HHMMSS-NNNNNN`) from the current time.
-pub fn new_memory_id() -> String {
-    let now = chrono::Utc::now();
-    format!("m-{}", now.format("%Y%m%d-%H%M%S-%6f"))
+/// The memory id (`m-YYYYMMDD-HHMMSS-NNNNNN`) for a point in time.
+fn memory_id_at(time: chrono::DateTime<chrono::Utc>) -> String {
+    format!("m-{}", time.format("%Y%m%d-%H%M%S-%6f"))
 }
 
 /// Current time as an RFC3339 string (helper so handlers don't import chrono).
@@ -52,7 +51,33 @@ pub fn ensure_memory_dir(handoff_dir: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Write a memory to `memory/<id>.json` atomically.
+/// Save a new memory and return its id, which replaces `entry.id`. The id comes
+/// from the current time; when another process has just taken it, the next free
+/// microsecond is used, so no memory ever replaces another.
+pub fn create_memory(handoff_dir: &Path, entry: MemoryEntry) -> Result<String> {
+    create_memory_at(handoff_dir, entry, chrono::Utc::now())
+}
+
+fn create_memory_at(
+    handoff_dir: &Path,
+    mut entry: MemoryEntry,
+    mut time: chrono::DateTime<chrono::Utc>,
+) -> Result<String> {
+    let dir = ensure_memory_dir(handoff_dir)?;
+    loop {
+        entry.id = memory_id_at(time);
+        let file_path = dir.join(format!("{}.json", entry.id));
+        let content = serde_json::to_string_pretty(&entry).context("Failed to serialize memory")?;
+        if crate::storage::atomic_create(&file_path, content.as_bytes())
+            .with_context(|| format!("Failed to write memory: {}", file_path.display()))?
+        {
+            return Ok(entry.id);
+        }
+        time += chrono::Duration::microseconds(1);
+    }
+}
+
+/// Write a memory to `memory/<id>.json` atomically, replacing the stored one.
 pub fn write_memory(handoff_dir: &Path, entry: &MemoryEntry) -> Result<PathBuf> {
     let dir = ensure_memory_dir(handoff_dir)?;
     let file_path = dir.join(format!("{}.json", entry.id));
@@ -308,5 +333,26 @@ mod tests {
         assert!(!memory_dir(&h).exists());
         write_memory(&h, &sample("m-1", "a")).unwrap();
         assert!(memory_dir(&h).exists());
+    }
+
+    #[test]
+    fn memories_created_at_the_same_moment_are_both_kept() {
+        let tmp = TempDir::new().unwrap();
+        let h = tmp.path().join(".handoff");
+        let now = chrono::Utc::now();
+        let first = create_memory_at(&h, sample("", "first"), now).unwrap();
+        let second = create_memory_at(&h, sample("", "second"), now).unwrap();
+
+        assert_eq!(first, memory_id_at(now));
+        assert_ne!(first, second);
+        let stored: Vec<(String, String)> = read_all_memories(&h)
+            .unwrap()
+            .into_iter()
+            .map(|m| (m.id, m.text))
+            .collect();
+        assert_eq!(
+            stored,
+            [(first, "first".to_string()), (second, "second".to_string())]
+        );
     }
 }
