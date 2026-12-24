@@ -197,21 +197,35 @@ pub(crate) fn ids_match(candidate: &str, query: &str) -> bool {
 }
 
 pub fn write_open_session(sessions_dir: &Path, data: &SessionData) -> Result<PathBuf> {
-    let mut data = data.clone();
-    if data.id.is_none() {
-        data.id = Some(generate_session_id());
+    write_session_with_status(sessions_dir, data, "open")
+}
+
+/// The file name, without status, for a session with this content. It holds the
+/// time in seconds and the summary, so several sessions can ask for the same.
+fn session_base_name(data: &SessionData) -> String {
+    generate_session_filename(&data.summary, &compact_timestamp(data))
+}
+
+/// `{base}.{status}.json`, with a number added while another session has that
+/// base in any status. `current` is the session's own file when it is being
+/// renamed.
+fn free_session_path(
+    sessions_dir: &Path,
+    base: &str,
+    status: &str,
+    current: Option<&Path>,
+) -> PathBuf {
+    let mut name = base.to_string();
+    let mut number = 1;
+    while SESSION_STATUSES.iter().any(|s| {
+        let path = sessions_dir.join(format!("{name}.{s}.json"));
+        Some(path.as_path()) != current && path.exists()
+    }) {
+        number += 1;
+        // `_` sorts after the `.` of the unnumbered name: later means newer.
+        name = format!("{base}_{number}");
     }
-
-    let ts_part = compact_timestamp(&data);
-    let base = generate_session_filename(&data.summary, &ts_part);
-    let filename = format!("{base}.open.json");
-    let path = sessions_dir.join(&filename);
-
-    let content = serde_json::to_string_pretty(&data).context("Failed to serialize session")?;
-    crate::storage::atomic_write(&path, content.as_bytes())
-        .with_context(|| format!("Failed to write session: {}", path.display()))?;
-
-    Ok(path)
+    sessions_dir.join(format!("{name}.{status}.json"))
 }
 
 /// Read and parse one session file, synthesizing an id for old files that
@@ -399,7 +413,6 @@ pub fn append_decision_to_active_sessions(
 fn transition_sessions(sessions_dir: &Path, from: &str, to: &str) -> Result<Vec<PathBuf>> {
     let mut transitioned = Vec::new();
     let from_suffix = format!(".{from}.json");
-    let to_suffix = format!(".{to}.json");
 
     if !sessions_dir.exists() {
         return Ok(transitioned);
@@ -409,15 +422,7 @@ fn transition_sessions(sessions_dir: &Path, from: &str, to: &str) -> Result<Vec<
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_string();
         if name.ends_with(&from_suffix) {
-            let new_name = name.replace(&from_suffix, &to_suffix);
-            let new_path = sessions_dir.join(&new_name);
-            std::fs::rename(entry.path(), &new_path).with_context(|| {
-                format!(
-                    "Failed to transition session {from}->{to}: {}",
-                    entry.path().display()
-                )
-            })?;
-            transitioned.push(new_path);
+            transitioned.push(transition_session_file(&entry.path(), to)?);
         }
     }
 
@@ -431,7 +436,6 @@ fn transition_session_by_id(
     to: &str,
 ) -> Result<Option<PathBuf>> {
     let from_suffix = format!(".{from}.json");
-    let to_suffix = format!(".{to}.json");
 
     if !sessions_dir.exists() {
         return Ok(None);
@@ -473,16 +477,8 @@ fn transition_session_by_id(
         );
     }
 
-    if let Some((path, name, _)) = matches.into_iter().next() {
-        let new_name = name.replace(&from_suffix, &to_suffix);
-        let new_path = sessions_dir.join(&new_name);
-        std::fs::rename(&path, &new_path).with_context(|| {
-            format!(
-                "Failed to transition session {from}->{to}: {}",
-                path.display()
-            )
-        })?;
-        return Ok(Some(new_path));
+    if let Some((path, _, _)) = matches.into_iter().next() {
+        return transition_session_file(&path, to).map(Some);
     }
 
     Ok(None)
@@ -737,6 +733,9 @@ pub struct SessionEntry {
 
 const UNFINISHED_STATUSES: [&str; 3] = ["active", "open", "paused"];
 
+/// Every status a session file name can end with.
+const SESSION_STATUSES: [&str; 4] = ["active", "open", "paused", "closed"];
+
 /// Every active, open and paused session, oldest file name first.
 pub fn read_session_entries(sessions_dir: &Path) -> Result<Vec<SessionEntry>> {
     let mut entries = Vec::new();
@@ -784,7 +783,8 @@ pub fn transition_session_file(path: &Path, to: &str) -> Result<PathBuf> {
         .and_then(|rest| rest.rsplit_once('.'))
         .map(|(base, _)| base)
         .ok_or_else(|| anyhow::anyhow!("Not a session file name: {name}"))?;
-    let new_path = path.with_file_name(format!("{base}.{to}.json"));
+    let dir = path.parent().unwrap_or(Path::new(""));
+    let new_path = free_session_path(dir, base, to, Some(path));
     std::fs::rename(path, &new_path).with_context(|| {
         format!(
             "Failed to transition session file {} -> {}",
@@ -858,11 +858,7 @@ fn lock_sessions(sessions_dir: &Path) -> Result<SessionsLock> {
         ],
     )?;
     let lock_path = lock_dir.join("_sessions.lock");
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&lock_path)
+    let file = crate::storage::open_lock_file(&lock_path)
         .with_context(|| format!("Failed to open lock file: {}", lock_path.display()))?;
     file.lock_exclusive()
         .context("Failed to lock the sessions directory")?;
@@ -929,9 +925,8 @@ pub fn update_session_at(
             .with_context(|| format!("Failed to write session: {}", path.display()))?;
         match transition_to {
             Some(status) => {
-                let ts_part = compact_timestamp(&data);
-                let base = generate_session_filename(&data.summary, &ts_part);
-                let new_path = path.with_file_name(format!("{base}.{status}.json"));
+                let new_path =
+                    free_session_path(sessions_dir, &session_base_name(&data), status, Some(path));
                 std::fs::rename(path, &new_path).with_context(|| {
                     format!(
                         "Failed to transition session to {status}: {}",
@@ -1112,10 +1107,12 @@ fn find_and_update_active_session(
             .with_context(|| format!("Failed to write session: {}", path.display()))?;
 
         if let Some(target_status) = transition_to {
-            let ts_part = compact_timestamp(&data);
-            let base = generate_session_filename(&data.summary, &ts_part);
-            let new_name = format!("{base}.{target_status}.json");
-            let new_path = sessions_dir.join(&new_name);
+            let new_path = free_session_path(
+                sessions_dir,
+                &session_base_name(&data),
+                target_status,
+                Some(&path),
+            );
             std::fs::rename(&path, &new_path).with_context(|| {
                 format!(
                     "Failed to transition session active->{target_status}: {}",
@@ -1647,6 +1644,7 @@ pub fn enforce_history_limit(sessions_dir: &Path, limit: u32) -> Result<u32> {
         .len() as u32)
 }
 
+/// Write a new session. Never replaces another one, see [`free_session_path`].
 pub fn write_session_with_status(
     sessions_dir: &Path,
     data: &SessionData,
@@ -1657,14 +1655,103 @@ pub fn write_session_with_status(
         data.id = Some(generate_session_id());
     }
 
-    let ts_part = compact_timestamp(&data);
-    let base = generate_session_filename(&data.summary, &ts_part);
-    let filename = format!("{base}.{status}.json");
-    let path = sessions_dir.join(&filename);
-
+    let _lock = lock_sessions(sessions_dir)?;
     let content = serde_json::to_string_pretty(&data).context("Failed to serialize session")?;
-    crate::storage::atomic_write(&path, content.as_bytes())
-        .with_context(|| format!("Failed to write session: {}", path.display()))?;
+    loop {
+        let path = free_session_path(sessions_dir, &session_base_name(&data), status, None);
+        if crate::storage::atomic_create(&path, content.as_bytes())
+            .with_context(|| format!("Failed to write session: {}", path.display()))?
+        {
+            return Ok(path);
+        }
+    }
+}
 
-    Ok(path)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(id: &str) -> SessionData {
+        SessionData {
+            id: Some(id.to_string()),
+            summary: "same work".to_string(),
+            ended_at: Some("2026-12-24T01:02:03Z".to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_session_name_in_use_in_any_status_is_not_reused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        let names: Vec<String> = [("s-1", "closed"), ("s-2", "active"), ("s-3", "closed")]
+            .iter()
+            .map(|(id, status)| {
+                let path = write_session_with_status(&dir, &session(id), status).unwrap();
+                path.file_name().unwrap().to_string_lossy().to_string()
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "20261224-010203-same-work.closed.json",
+                "20261224-010203-same-work_2.active.json",
+                "20261224-010203-same-work_3.closed.json",
+            ]
+        );
+    }
+
+    /// Versions before v0.51.3 could leave two sessions with one base name.
+    #[test]
+    fn a_status_change_does_not_replace_a_session_of_the_same_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let write = |id: &str, status: &str| {
+            let path = tmp.path().join(format!("20261224-010203-x.{status}.json"));
+            std::fs::write(&path, serde_json::to_string(&session(id)).unwrap()).unwrap();
+            path
+        };
+        let active = write("s-1", "active");
+        let paused = write("s-2", "paused");
+
+        let moved = transition_session_file(&active, "paused").unwrap();
+
+        assert!(std::fs::read_to_string(&paused).unwrap().contains("s-2"));
+        assert!(std::fs::read_to_string(&moved).unwrap().contains("s-1"));
+        assert!(!active.exists());
+    }
+
+    #[test]
+    fn closing_a_session_does_not_replace_a_closed_one_of_the_same_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        let closed = write_session_with_status(&dir, &session("s-1"), "closed").unwrap();
+        // Another name until the closing call gives it the same summary.
+        let other = SessionData {
+            summary: "started".to_string(),
+            ..session("s-2")
+        };
+        write_session_with_status(&dir, &other, "active").unwrap();
+        let seen = SeenSession {
+            id: "s-2".to_string(),
+            owner: None,
+        };
+
+        let path = update_session_at(
+            &dir,
+            &seen,
+            &session("s-2"),
+            None,
+            Some("closed"),
+            WriteMode::Replace,
+        )
+        .unwrap();
+
+        assert_ne!(path, closed);
+        for (path, id) in [(&closed, "s-1"), (&path, "s-2")] {
+            let text = std::fs::read_to_string(path).unwrap();
+            assert!(text.contains(&format!("\"{id}\"")), "{text}");
+        }
+    }
 }

@@ -1162,11 +1162,7 @@ fn with_session_lock<T>(handoff: &Path, id: &str, f: impl FnOnce() -> Result<T>)
         crate::storage::gitignore::LOCK_FILES,
     )?;
     let lock_path = dir.join(format!("{id}.lock"));
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&lock_path)
+    let lock = crate::storage::open_lock_file(&lock_path)
         .with_context(|| format!("Failed to open lock file: {}", lock_path.display()))?;
     fs2::FileExt::lock_exclusive(&lock)
         .with_context(|| format!("Failed to lock {}", lock_path.display()))?;

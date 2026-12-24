@@ -277,13 +277,7 @@ fn open_agent_lock_file(handoff_dir: &Path, agent_id: &str) -> Result<std::fs::F
         .with_context(|| format!("Failed to create agents dir: {}", dir.display()))?;
     ensure_agents_dir_ignored(handoff_dir)?;
     let lock_path = dir.join(format!("{}.lock", safe_file_stem(agent_id)));
-    std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        // Never truncate: only the flock state matters, not the file's
-        // content (see storage::tasks::open_lock_file for the same choice).
-        .truncate(false)
-        .open(&lock_path)
+    crate::storage::open_lock_file(&lock_path)
         .with_context(|| format!("Failed to open lock file: {}", lock_path.display()))
 }
 

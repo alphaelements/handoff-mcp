@@ -291,6 +291,8 @@ Rules for the structured fields:
   defects. "A and B were built and nobody connected them" belongs to the seam, not to A or B.
   A `"*"` finding is delivered to every task's developer.
 - A `FAIL` with no attributable finding sends every task to rework, so attribute where you can.
+- A `FAIL` needs at least one entry in `findings[]`, saying what is wrong and where. Never return
+  a placeholder as the `report`: a rejection without content is discarded and asked for again.
 
 The markdown report below goes in `report` (and is the whole return value when no schema is
 supplied).

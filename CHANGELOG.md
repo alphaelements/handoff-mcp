@@ -7,8 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.51.3] - 2026-12-24
+
 ### Fixed
 
+- **Memories, sessions, referrals and reports created at the same moment no longer replace each other**: `memory save` run by several agents at once could report `saved` for each and keep only some of them; sessions saved or closed with the same summary within one second, and reports generated within one second, kept only the last. Each one now gets a name of its own, and reports made at once get different versions.
+- **Locks now hold on Docker Desktop shared folders**: processes that created a lock file at the same moment could all get the lock, so the first parallel writes in a project could overwrite each other.
+- **`session-loop` no longer sends developers a rejection that says nothing**: when the tester or the reviewer rejects without a finding or a usable report, the same role is asked once more, which does not count as a round. If that is empty too, the session does not pass. Both cases are listed in `warnings` with the discarded report.
 - **`output_file` of `handoff_trace_matrix` could leave the project on Windows**: a path that starts with a slash (`/tmp/x.csv`) or names a drive without a root (`C:x.csv`) was accepted. Both are now refused, like any other absolute path.
 - **Files written from the built-in templates on Windows no longer contain CRLF**: reports, the generated `CLAUDE.md` sections and the PDF templates were embedded with CRLF in the Windows binaries. PDF templates already generated in a project are left as they are.
 - **Local drive paths on Windows no longer start with `\\?\`**: session worktrees, `pdf_path` and other returned paths now use the usual `C:\...` form, and `handoff_doctor` finds a server registered for one project in `~/.claude.json`. Sessions saved with the old form are still recognised.

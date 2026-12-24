@@ -750,7 +750,7 @@ const REVIEW_VERDICT_SCHEMA = {
     },
     findings: {
       type: 'array',
-      description: 'Unresolved request-changes items. Empty array when APPROVE.',
+      description: 'Unresolved request-changes items. Empty array when APPROVE; at least one when REQUEST_CHANGES.',
       items: {
         type: 'object',
         required: ['task_id', 'severity', 'problem'],
@@ -786,7 +786,7 @@ const INTEGRATION_VERDICT_SCHEMA = {
     },
     findings: {
       type: 'array',
-      description: 'Defects requiring rework. Empty array when PASS.',
+      description: 'Defects requiring rework. Empty array when PASS; at least one when FAIL.',
       items: {
         type: 'object',
         required: ['task_id', 'severity', 'problem'],
@@ -2273,6 +2273,7 @@ function buildTestStagePrompt(currentRound, maxRound, reworkSource, reworkedDevI
     `## Attributing findings`,
     `Attribute findings to the specific task ID when possible. Use \`task_id: "*"\` for`,
     `cross-cutting defects that belong to no single task (wiring seams, shared infrastructure).`,
+    REJECTION_RULE,
   ];
 
   return parts.filter(Boolean).join('\n');
@@ -2319,6 +2320,8 @@ function buildReviewPrompt(opts) {
     ``,
     `Do not re-run quality gates or E2E — the tester already did. Focus on design and`,
     `correctness that automated checks cannot catch.`,
+    ``,
+    REJECTION_RULE,
     ``,
     reviewRound === 1
       ? `## No basis creep\nThis is round 1: work through every perspective and report everything you find now — see "No basis creep across rounds" in your instructions. Do not hold anything back for a hypothetical later round.`
@@ -2804,6 +2807,84 @@ async function trackedAgent(prompt, opts, extra) {
 }
 
 // ============================================================
+// Helper: launch the tester or the reviewer
+// ============================================================
+// Verdicts that had to be asked for twice, for the manager (`warnings`).
+const verdictWarnings = [];
+
+const REJECTION_RULE =
+  'A rejection needs at least one finding that says what is wrong and where. Never return a '
+  + 'placeholder report: a rejection without content cannot be reworked and is discarded.';
+
+/** The verdict of a result that may be structured or a plain report. */
+function verdictOf(result) {
+  if (isRejection(result)) return normalizeTestVerdict(result) === 'FAIL' ? 'FAIL' : 'REQUEST_CHANGES';
+  return (result && result.verdict) || 'no readable verdict';
+}
+
+/**
+ * Launch a verdict agent. A rejection that says nothing (isEmptyRejection) is
+ * not passed on: the same role is asked once more, outside the round count.
+ * When that says nothing either, the agent counts as crashed and the caller
+ * gets `null`, which is never a pass. What was discarded is quoted in the
+ * warning, and files the first launch edited (`repairs`) stay on record.
+ */
+async function launchVerdictAgent(prompt, opts, extra) {
+  const first = await trackedAgent(prompt, opts, extra);
+  if (!isEmptyRejection(first)) return dropEmptyFindings(first);
+
+  const verdict = verdictOf(first);
+  const repairs = Array.isArray(first.repairs) ? first.repairs : [];
+  const pathsOf = (list) => [...new Set(list.flatMap((r) => (r && r.changed_paths) || []))].join(', ');
+  log(`${opts.label} returned ${verdict} without findings or a report — asking once more.`);
+  const again = await trackedAgent(
+    [
+      prompt,
+      ``,
+      `## Your previous report was empty`,
+      `An earlier launch in your role returned ${verdict} for this round with no findings and no usable`,
+      `report, so its results are lost. Do the verification again and report what you find.`,
+      ...(repairs.length > 0
+        ? [`It also edited these files, which are still changed. Check those edits too: ${pathsOf(repairs)}`]
+        : []),
+      REJECTION_RULE,
+    ].join('\n'),
+    { ...opts, label: `${opts.label}:retry` },
+    extra,
+  );
+  const discarded = JSON.stringify(reportText(first)).slice(0, 500);
+  const crashed = again === null || again === undefined;
+  if (!crashed && !isEmptyRejection(again)) {
+    verdictWarnings.push(
+      `empty_rejection: the ${opts.label} returned ${verdict} without content in round ${extra.round}; `
+        + `asked again, it returned ${verdictOf(again)}. Discarded report: ${discarded}`,
+    );
+    const kept = dropEmptyFindings(again);
+    if (repairs.length === 0 || typeof kept !== 'object') return kept;
+    return { ...kept, repairs: [...repairs, ...(Array.isArray(kept.repairs) ? kept.repairs : [])] };
+  }
+
+  const entry = stageTelemetry[stageTelemetry.length - 1];
+  entry.crashed = true;
+  entry.verdict = null;
+  const edited = pathsOf([...repairs, ...(!crashed && Array.isArray(again.repairs) ? again.repairs : [])]);
+  verdictWarnings.push(
+    `empty_rejection: the ${opts.label} returned ${verdict} without content in round ${extra.round} and `
+      + `${crashed ? 'crashed' : 'did so again'} when asked again. It counts as crashed: treat the work as not verified. `
+      + `Discarded report: ${discarded}`
+      + (crashed ? '' : `, then ${JSON.stringify(reportText(again)).slice(0, 500)}`)
+      + (edited ? `. It edited these files, which nobody has checked: ${edited}` : ''),
+  );
+  return null;
+}
+
+/** Time a stage took in a round, a second request included. */
+function stageElapsed(round, stage) {
+  const times = stageTelemetry.filter((e) => e.round === round && e.stage === stage).map((e) => e.elapsed_ms);
+  return times.length === 0 || times.includes(null) ? null : times.reduce((a, b) => a + b, 0);
+}
+
+// ============================================================
 // Helper: launch one developer
 // ============================================================
 function launchDeveloper(devIndex, currentRound, maxRound, reworkSource, phaseLabel) {
@@ -2911,6 +2992,79 @@ function reportText(result) {
     return JSON.stringify(result);
   }
   return String(result);
+}
+
+/**
+ * Headings and field names of the report templates in
+ * agents/session-integration-tester.md and agents/session-reviewer.md. On their
+ * own they say nothing. verdict-logic.test.js compares the list with the files.
+ */
+const REPORT_TEMPLATE_LABELS = new Set([
+  'verdict', 'summary', 'findings', 'discovered issues',
+  'integration verdict', 'whole-project quality gates', 'build', 'type check', 'lint', 'test suite',
+  'e2e', 'wiring status', 'dead or unreachable code introduced by this session',
+  'wiring expectation for this session', 'fallback / error-suppression audit', 'boundary suppression found',
+  'for each intentional fallback', 'requirements coverage', 'total', 'p0 untested in session scope',
+  'findings (most severe first)',
+  'session review result', 'test report sufficiency', 'test code correctness', 'spec and design review',
+  'architecture review', 'cross-cutting (full session)', 'requirements consistency',
+  'findings (request-changes items, most severe first)', 'improvement suggestions (even on approval)',
+]);
+
+/** How much `text` says beyond placeholder words, in letters and digits. */
+function contentLength(text) {
+  const words = String(text ?? '')
+    .replace(/\b(?:placeholder|todo|tbd|none|no issues|null|undefined|n\/a|report|failed)\b/gi, ' ')
+    .replace(/\b(?:PASS_WITH_NITS|PASS|FAIL|APPROVE|REQUEST_CHANGES)\b/g, ' ')
+    .replace(/[^\p{L}\p{N}]/gu, '');
+  // A CJK character says about as much as two letters.
+  return [...words].reduce((n, c) => n + (c.codePointAt(0) >= 0x2e80 ? 2 : 1), 0);
+}
+
+/** A report without the template's own table heads, headings and field names. */
+function withoutTemplate(report) {
+  const lines = String(report ?? '').split('\n');
+  return lines
+    .filter((_, i) => !/^\s*\|[\s|:-]*-[\s|:-]*$/.test(lines[i + 1] ?? ''))
+    .map((line) => {
+      const text = line.replace(/\*\*/g, '').replace(/^\s*(?:#+|[-*]|\d+\.)?\s*/, '').trimEnd();
+      const label = text.split(':', 1)[0].trim().toLowerCase();
+      if (!REPORT_TEMPLATE_LABELS.has(label)) return text;
+      return text.includes(':') ? text.slice(text.indexOf(':') + 1) : '';
+    })
+    .join('\n');
+}
+
+/** A finding has to name a problem or at least a place. */
+function saysSomething(finding) {
+  return !!finding && (contentLength(finding.problem) > 0 || contentLength(finding.location) > 0);
+}
+
+/** Is this a FAIL or a REQUEST_CHANGES? */
+function isRejection(result) {
+  return normalizeTestVerdict(result) === 'FAIL' || normalizeReviewVerdict(result) === 'REQUEST_CHANGES';
+}
+
+/**
+ * Does this rejection say nothing about what is wrong: no finding with content,
+ * and a report that is blank, a placeholder, or an unfilled template? Reworking
+ * on it would launch developers with nothing to fix.
+ */
+function isEmptyRejection(result) {
+  if (!isRejection(result)) return false;
+  if (Array.isArray(result.findings) && result.findings.some(saysSomething)) return false;
+  // Shorter than five letters ("x", "test") names no defect.
+  return contentLength(withoutTemplate(typeof result === 'string' ? result : result.report)) < 5;
+}
+
+/**
+ * A rejection without its placeholder findings. They would otherwise be sent to
+ * the developers in place of the report, which is where the content is.
+ */
+function dropEmptyFindings(result) {
+  if (!isRejection(result) || !Array.isArray(result.findings)) return result;
+  const findings = result.findings.filter(saysSomething);
+  return findings.length === result.findings.length ? result : { ...result, findings };
 }
 
 /**
@@ -4355,7 +4509,7 @@ while (!SINGLE_AGENT_MODE && mainRound < EFFECTIVE_MAX_ROUNDS && !sessionPassed)
     phase('Test');
     log(`--- Round ${mainRound}/${EFFECTIVE_MAX_ROUNDS} | Test ---`);
 
-    integrationResult = await trackedAgent(
+    integrationResult = await launchVerdictAgent(
       buildTestStagePrompt(mainRound, EFFECTIVE_MAX_ROUNDS, reworkSource, devsToLaunch),
       {
         label: 'tester',
@@ -4384,7 +4538,7 @@ while (!SINGLE_AGENT_MODE && mainRound < EFFECTIVE_MAX_ROUNDS && !sessionPassed)
       verdict: normalizeIntegrationVerdict(integrationResult),
       devsToLaunch,
       agentSeq: stageTelemetry.length - 1,
-      elapsed_ms: stageTelemetry[stageTelemetry.length - 1]?.elapsed_ms,
+      elapsed_ms: stageElapsed(mainRound, 'test'),
     });
 
     if (!isIntegrationPassed(integrationResult)) {
@@ -4427,7 +4581,7 @@ while (!SINGLE_AGENT_MODE && mainRound < EFFECTIVE_MAX_ROUNDS && !sessionPassed)
 
     const isLastRound = mainRound >= EFFECTIVE_MAX_ROUNDS;
 
-    reviewResult = await trackedAgent(
+    reviewResult = await launchVerdictAgent(
       buildReviewPrompt({ isLastRound, reviewRound: mainRound }),
       {
         label: 'reviewer',
@@ -4456,7 +4610,7 @@ while (!SINGLE_AGENT_MODE && mainRound < EFFECTIVE_MAX_ROUNDS && !sessionPassed)
       verdict: normalizeReviewVerdict(reviewResult),
       devsToLaunch,
       agentSeq: stageTelemetry.length - 1,
-      elapsed_ms: stageTelemetry[stageTelemetry.length - 1]?.elapsed_ms,
+      elapsed_ms: stageElapsed(mainRound, 'review'),
     });
 
     if (!isReviewApproved(reviewResult)) {
@@ -4545,7 +4699,7 @@ if (sessionPassed && HAS_RECONCILE_STAGE) {
 // verification stages. It is surfaced as `warnings` so the manager can finish
 // the close-out by hand instead of silently skipping it.
 let closerResult = null;
-const closerWarnings = [...specPrepWarnings, ...eliteWarnings, ...reconcileWarnings];
+const closerWarnings = [...specPrepWarnings, ...verdictWarnings, ...eliteWarnings, ...reconcileWarnings];
 // Tasks whose close-out the closer reported as failed or incomplete
 // (ops_failed / unexecuted_ops), tasks missing from its tasks_processed, or
 // every task when the closer itself failed (`error`). Empty when the closer

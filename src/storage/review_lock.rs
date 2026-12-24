@@ -10,7 +10,7 @@
 //! is dropped, on success, on an early `?` return and on panic unwinding. The
 //! OS also releases it if the process dies.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -41,11 +41,7 @@ impl BoardLock {
     /// two different inodes).
     pub fn acquire(handoff_dir: &Path) -> Result<Self> {
         let path = lock_path(handoff_dir);
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
+        let file = crate::storage::open_lock_file(&path)
             .with_context(|| format!("Failed to open lock file {}", path.display()))?;
         let start = Instant::now();
         while let Err(e) = file.try_lock_exclusive() {
@@ -120,7 +116,7 @@ mod tests {
         let d = dir();
         assert!(failing_write(d.path()).is_err());
         // Would hang here if the guard leaked; probe without blocking.
-        let probe = OpenOptions::new()
+        let probe = std::fs::OpenOptions::new()
             .write(true)
             .open(lock_path(d.path()))
             .unwrap();
@@ -137,7 +133,7 @@ mod tests {
         })
         .join();
         assert!(result.is_err());
-        let probe = OpenOptions::new()
+        let probe = std::fs::OpenOptions::new()
             .write(true)
             .open(lock_path(d.path()))
             .unwrap();

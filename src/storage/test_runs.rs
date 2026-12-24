@@ -601,11 +601,7 @@ where
         crate::storage::gitignore::LOCK_FILES,
     )?;
     let lock_path = dir.join(format!("{test_run_id}.lock"));
-    let lock_file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&lock_path)
+    let lock_file = crate::storage::open_lock_file(&lock_path)
         .with_context(|| format!("Failed to open {}", lock_path.display()))?;
     lock_file
         .lock_exclusive()
@@ -660,11 +656,7 @@ pub fn delete_test_run(handoff: &Path, test_run_id: &str) -> Result<()> {
         crate::storage::gitignore::LOCK_FILES,
     )?;
     let lock_path = dir.join(format!("{test_run_id}.lock"));
-    let lock_file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&lock_path)
+    let lock_file = crate::storage::open_lock_file(&lock_path)
         .with_context(|| format!("Failed to open {}", lock_path.display()))?;
     lock_file
         .lock_exclusive()

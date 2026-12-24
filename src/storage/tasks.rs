@@ -406,11 +406,7 @@ pub fn lock_task_creation(tasks_dir: &Path) -> Result<TaskCreationLock> {
         let entry = crate::storage::gitignore::LOCK_FILES;
         crate::storage::gitignore::ensure_gitignore_entry(handoff, entry)?;
     }
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
+    let file = crate::storage::open_lock_file(&path)
         .with_context(|| format!("Failed to open lock file: {}", path.display()))?;
     let start = std::time::Instant::now();
     while let Err(e) = file.try_lock_exclusive() {
@@ -1172,16 +1168,7 @@ where
 pub fn open_lock_file(task_dir: &Path) -> Result<std::fs::File> {
     crate::storage::gitignore::ensure_task_lock_ignored(task_dir)?;
     let lock_path = task_dir.join(".lock");
-    std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        // Never truncate: the lock file's content is unused (only its flock
-        // state matters), so truncating would just be needless I/O — and
-        // silences clippy::suspicious_open_options, which otherwise reads
-        // `create(true)` without an explicit truncate policy as a possible
-        // "did you mean to overwrite?" bug.
-        .truncate(false)
-        .open(&lock_path)
+    crate::storage::open_lock_file(&lock_path)
         .with_context(|| format!("Failed to open lock file: {}", lock_path.display()))
 }
 

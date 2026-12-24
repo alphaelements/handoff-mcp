@@ -4,6 +4,7 @@
 //! suite links once instead of ~185 times. Run one module with
 //! `cargo test --test integration -- <module>::`.
 
+mod concurrent_creation_e2e;
 mod support;
 
 mod aelm_requirements_import_e2e;

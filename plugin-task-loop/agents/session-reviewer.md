@@ -312,6 +312,9 @@ Rules for the structured fields:
   (e.g. a cross-cutting architectural problem). It is delivered to all of them.
 - A `REQUEST_CHANGES` with no attributable finding causes **every** task to rework,
   so attribute findings whenever you can.
+- A `REQUEST_CHANGES` needs at least one entry in `findings`, saying what is wrong
+  and where. Never return a placeholder as the `report`: a rejection without content
+  is discarded and asked for again.
 
 The markdown report below goes in `report` (and is the whole return value when no
 schema is supplied).

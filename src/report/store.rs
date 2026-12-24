@@ -125,6 +125,19 @@ fn write_meta(handoff_dir: &Path, meta: &ReportMeta) -> Result<()> {
     atomic_write(meta_path(handoff_dir, &meta.report_id), json.as_bytes())
 }
 
+/// Makes report creation in one project exclusive until the file is dropped.
+fn lock_report_creation(handoff_dir: &Path) -> Result<std::fs::File> {
+    use crate::storage::gitignore;
+
+    gitignore::ensure_gitignore_entry(handoff_dir, gitignore::LOCK_FILES)?;
+    let path = handoff_dir.join("reports.lock");
+    let file = crate::storage::open_lock_file(&path)
+        .with_context(|| format!("Failed to open lock file: {}", path.display()))?;
+    fs2::FileExt::lock_exclusive(&file)
+        .with_context(|| format!("Failed to lock {}", path.display()))?;
+    Ok(file)
+}
+
 /// Picks an unused id `<type>-<YYYYMMDD>-<HHMMSS>[-N]`.
 fn allocate_report_id(
     handoff_dir: &Path,
@@ -196,6 +209,8 @@ pub fn create_report_with(
     if let Some(template) = options.template {
         engine.require_template(template)?;
     }
+    // The version and the id both depend on the reports there are.
+    let _lock = lock_report_creation(handoff_dir)?;
     let existing = list_reports(handoff_dir)?;
     let same = existing
         .reports

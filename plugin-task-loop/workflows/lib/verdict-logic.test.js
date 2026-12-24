@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import {
   escapeRegExp,
@@ -21,6 +22,9 @@ import {
   FINDING_CLOSURE_STATES,
   classifyFindingClosure,
   canCreateFollowup,
+  isEmptyRejection,
+  dropEmptyFindings,
+  REPORT_TEMPLATE_LABELS,
 } from './verdict-logic.js';
 
 // Realistic tester report matching plugin-task-loop/agents/session-tester.md
@@ -1060,4 +1064,91 @@ test('a string report still failing in the last round becomes a follow-up', () =
   assert.match(followup.problem, /LAST-WORDS/);
   assert.deepEqual(extractUnresolvedFindings('**verdict**: APPROVE\n', 'reviewer'), []);
   assert.deepEqual(extractUnresolvedFindings('**verdict**: PASS\n', 'integration-tester'), []);
+});
+
+// ============================================================
+// A rejection that says nothing cannot be reworked
+// ============================================================
+
+test('a rejection without findings and without a real report is empty', () => {
+  for (const verdict of ['FAIL', 'REQUEST_CHANGES']) {
+    for (const report of [
+      '', '  \n', 'placeholder', 'Placeholder.', '(placeholder)', 'TODO', 'TBD', 'N/A', '...', 'none', 'report',
+      `**verdict**: ${verdict}`, `## Integration verdict\n\n**verdict**: ${verdict}\n**summary**:\n`, undefined,
+    ]) {
+      assert.equal(isEmptyRejection({ verdict, findings: [], report }), true, `${verdict}: ${report}`);
+    }
+    assert.equal(isEmptyRejection({ verdict }), true);
+    assert.equal(isEmptyRejection({ verdict, findings: [{ task_id: '*', severity: 'MAJOR', problem: 'placeholder' }], report: '' }), true);
+    assert.equal(isEmptyRejection(`**verdict**: ${verdict}\nplaceholder`), true);
+  }
+});
+
+test('a rejection that names a problem anywhere is not empty', () => {
+  const said = [
+    { verdict: 'FAIL', findings: [{ task_id: 't1', severity: 'MAJOR', problem: 'x' }], report: 'placeholder' },
+    { verdict: 'FAIL', findings: [], report: 'cargo test: foo::bar fails' },
+    { verdict: 'FAIL', findings: [], report: '\u30ed\u30b0\u30a4\u30f3\u306e\u30c6\u30b9\u30c8\u304c\u5931\u6557\u3059\u308b' },
+    { verdict: 'REQUEST_CHANGES', findings: [], report: 'The placeholder text in src/a.rs is never replaced.' },
+    '**verdict**: FAIL\nThe login test fails.',
+    { verdict: 'FAIL', findings: [], report: '### BLOCKER t1 src/auth.rs:12 — login panics on an empty password' },
+    { verdict: 'FAIL', findings: [], report: '**verdict**: FAIL — the login test panics in src/auth.rs:12' },
+    { verdict: 'FAIL', findings: [], report: '# Login test fails on empty password' },
+    { verdict: 'FAIL', findings: [], report: '#42 regression: login test panics again' },
+    { verdict: 'FAIL', findings: [], report: '- Build: error[E0425] in src/a.rs' },
+    { verdict: 'FAIL', findings: [], report: 'no tests' },
+    { verdict: 'FAIL', findings: [], report: '未実装' },
+    { verdict: 'FAIL', findings: [{ task_id: 't1', severity: 'MAJOR', location: 'src/a.rs:12', problem: '' }], report: '' },
+  ];
+  for (const result of said) assert.equal(isEmptyRejection(result), false, JSON.stringify(result));
+});
+
+test('only a rejection can be an empty one', () => {
+  for (const result of [
+    null, undefined, 'placeholder', { verdict: 'PASS', findings: [], report: '' },
+    { verdict: 'APPROVE', findings: [], report: 'placeholder' }, { findings: [], report: '' },
+  ]) {
+    assert.equal(isEmptyRejection(result), false, JSON.stringify(result));
+  }
+});
+
+/** The report template of an agent, reduced to what is there before it is filled in. */
+function blankTemplate(agent) {
+  const text = readFileSync(new URL(`../../agents/${agent}.md`, import.meta.url), 'utf8');
+  const [, template] = text.slice(text.indexOf('## Report format')).match(/```\n([\s\S]*?)\n```/);
+  const lines = template.split('\n');
+  return lines
+    .map((line, i) => {
+      if (/^#/.test(line) || /^\|[-|]+$/.test(line) || /^\|[-|]+$/.test(lines[i + 1] ?? '')) return line;
+      const label = line.match(/^(?:- )?(?:\*\*)?[A-Z][^<>|:*]*(?:\*\*)?:|^\*\*\w+\*\*:/);
+      return label ? label[0] : '';
+    })
+    .join('\n');
+}
+
+test('an unfilled report template is an empty rejection', () => {
+  for (const [agent, verdict] of [['session-integration-tester', 'FAIL'], ['session-reviewer', 'REQUEST_CHANGES']]) {
+    const blank = blankTemplate(agent);
+    for (const heading of blank.match(/^#+ .*$/gm)) {
+      assert.ok(REPORT_TEMPLATE_LABELS.has(heading.replace(/^#+ /, '').toLowerCase()), `${agent}: ${heading}`);
+    }
+    for (const report of [blank, `${blank}\n1. placeholder`, `${blank}\n- No issues\n- None`]) {
+      assert.equal(isEmptyRejection({ verdict, findings: [], report }), true, report);
+    }
+    assert.equal(isEmptyRejection({ verdict, findings: [], report: `${blank}\n1. [MAJOR] t1 src/a.rs:3 — panics` }), false);
+  }
+});
+
+test('placeholder findings do not hide the report or real findings', () => {
+  const blank = { task_id: 't1', severity: 'MAJOR', problem: 'placeholder' };
+  const real = { task_id: 't2', severity: 'MAJOR', problem: 'panics' };
+  const report = 'The login test fails on an empty password.';
+  const cleaned = dropEmptyFindings({ verdict: 'FAIL', findings: [blank], report });
+  for (const id of ['t1', 't2']) {
+    assert.match(extractIntegrationReworkNotes(cleaned, ['t1', 't2'], 1).get(id), /empty password/);
+  }
+  assert.deepEqual(dropEmptyFindings({ verdict: 'FAIL', findings: [blank, real], report }).findings, [real]);
+  const passing = { verdict: 'PASS', findings: [blank], report };
+  assert.equal(dropEmptyFindings(passing), passing);
+  assert.equal(dropEmptyFindings(null), null);
 });
