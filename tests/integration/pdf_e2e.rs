@@ -569,7 +569,11 @@ fn custom_template_path_is_used_by_the_pipeline() {
     std::fs::create_dir_all(project.root().join("design")).unwrap();
     std::fs::write(
         project.root().join("design/mine.typ"),
-        "#let conf(title: none, doc, ..args) = { [CUSTOM-MARKER #title]; doc }\n",
+        // Uses the detected fonts like the built-in templates: text in the font
+        // Typst falls back to cannot be extracted again on every OS.
+        "#let conf(title: none, font-sans: (), doc, ..args) = {\n  \
+           set text(font: font-sans) if font-sans.len() > 0\n  \
+           [CUSTOM-MARKER #title]\n  doc\n}\n",
     )
     .unwrap();
 
@@ -585,7 +589,7 @@ fn custom_template_path_is_used_by_the_pipeline() {
             text.contains("CUSTOM-MARKER"),
             "custom template not applied:\n{text}"
         );
-        assert!(text.contains("吾輩は猫である"));
+        assert!(text.contains("吾輩は猫である"), "body missing:\n{text}");
     }
 }
 
