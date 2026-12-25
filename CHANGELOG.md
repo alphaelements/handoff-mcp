@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.51.4] - 2026-12-26
+
+0.51.3 was not published to npm, crates.io or GitHub Releases; this version also contains its changes.
+
+### Fixed
+
+- **Prompts no longer wait up to 30 seconds for the document hook in projects with many documents** (`UserPromptSubmit hook [handoff/handoff_doc_query] timed out after 30s`): `handoff_doc_query` computed its search index from every document in the first query of each session and again after any edit. The index is now kept in `.handoff/docs/index_cache/` (added to `.handoff/.gitignore`, safe to delete) and only changed sections are analysed again. The first query after the update builds it once, on several threads.
+- **`handoff_doc_query` answers the MCP server's callers within about 4 seconds**: it waits at most 2 seconds for sections that are not indexed yet, answers from the others and finishes in the background. Such an answer carries `index_pending`, the number of incomplete documents. If the query as a whole takes more than 4 seconds, the answer is empty and carries `timed_out: true`. The CLI waits until everything is indexed.
+
 ## [0.51.3] - 2026-12-24
 
 ### Fixed

@@ -98,7 +98,7 @@ pub fn extract_section<'a>(body: &'a str, section: &SectionIndex) -> Result<&'a 
 /// Use this only when `body` and `section` are already guaranteed mutually
 /// consistent *by construction*, not merely "probably still fresh" — e.g.
 /// both came from the same
-/// [`super::read_doc_with_body_hashed`]/[`super::read_all_docs_with_bodies_hashed`]
+/// [`super::read_doc_with_body`]/[`super::read_doc_with_body_hashed`]
 /// call, whose single-read implementation only ever pairs a `DocMetadata`
 /// with the exact body bytes its `sections` were computed from (see that
 /// function's doc comment for how it detects and recovers from a torn
@@ -229,7 +229,7 @@ mod tests {
 
     // -- extract_section_trusted (t370.9, wiki/240-performance-design.md §6
     // PR-5): the bounds-only fast path for callers with a by-construction
-    // metadata/body consistency guarantee (`read_all_docs_with_bodies_hashed`
+    // metadata/body consistency guarantee (`read_doc_with_body`
     // et al). --
 
     #[test]

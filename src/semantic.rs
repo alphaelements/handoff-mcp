@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 
 use lexsim::semantic::SemanticModelView;
 
-static MODEL_BYTES: &[u8] = include_bytes!("model_data/semantic_ja_en_v1.bin");
+pub(crate) static MODEL_BYTES: &[u8] = include_bytes!("model_data/semantic_ja_en_v1.bin");
 static MODEL: OnceLock<SemanticModelView<'static>> = OnceLock::new();
 
 /// The process-wide semantic model view, parsed from the embedded binary on

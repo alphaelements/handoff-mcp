@@ -3,6 +3,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use handoff_mcp::context::doc_index::{set_query_limits, QueryLimits};
 use handoff_mcp::mcp::protocol::process_line;
 
 /// Maximum time a single JSON-RPC request may take before the server gives
@@ -12,6 +13,21 @@ use handoff_mcp::mcp::protocol::process_line;
 /// `HANDOFF_MCP_REQUEST_TIMEOUT_SECS` (parsed once at startup; falls back to
 /// the 30s default on missing/invalid values).
 const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 30;
+
+/// Time limits of `handoff_doc_query`. Hooks run it on every prompt, so it has
+/// to stay well below both the request timeout above and what a user is willing
+/// to wait. Override for tests via `HANDOFF_MCP_INDEX_BUDGET_MS` and
+/// `HANDOFF_MCP_QUERY_BUDGET_MS`.
+fn query_limits() -> QueryLimits {
+    let millis = |name: &str, default: u64| {
+        let ms = std::env::var(name).ok().and_then(|v| v.parse().ok());
+        Duration::from_millis(ms.unwrap_or(default))
+    };
+    QueryLimits {
+        index: millis("HANDOFF_MCP_INDEX_BUDGET_MS", 2_000),
+        total: millis("HANDOFF_MCP_QUERY_BUDGET_MS", 4_000),
+    }
+}
 
 fn request_timeout() -> Duration {
     let secs = std::env::var("HANDOFF_MCP_REQUEST_TIMEOUT_SECS")
@@ -91,6 +107,8 @@ fn run() {
     // tool call (including a `save_context` that precedes any
     // `load_context`) sees the same `agent_id` for the whole lifetime.
     handoff_mcp::mcp::router::set_agent_id(handoff_mcp::storage::agents::generate_agent_id());
+
+    set_query_limits(query_limits());
 
     let stdin = io::stdin();
     let mut stdout = io::stdout();

@@ -220,7 +220,7 @@ pub fn rank_with_semantic(
 
 /// Rank fragments for `doc_query` via hybrid BM25 + semantic scoring, using
 /// **precomputed** per-fragment embeddings (`CorpusCache::
-/// get_or_build_corpus_and_embeddings`, t230.5) instead of recomputing an
+/// get_or_build_from_sections`, t230.5) instead of recomputing an
 /// embedding per fragment on every call the way [`rank_with_semantic`] does
 /// for `memory_query`'s much smaller candidate count — `doc_query` runs on
 /// every prompt/edit hook (wiki/240-performance-design.md §6 PR-5) over a

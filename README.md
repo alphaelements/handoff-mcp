@@ -577,6 +577,8 @@ A program that cannot lock files itself can hold this lock through
 /memory/injected/
 # Per-session "already injected" records of handoff_doc_query.
 /docs/injected/
+# Search index of handoff_doc_query, rebuilt from the documents.
+/docs/index_cache/
 # Derived cache, rebuilt from the documents and tasks.
 /docs/_task_ids_rebuild.json
 # Derived cache, rebuilt from the documents.
@@ -601,7 +603,7 @@ A program that cannot lock files itself can hold this lock through
 |---|---|
 | `config.toml` | `*.lock` files |
 | `tasks/` (task records) | `agents/`, `timer/` |
-| `docs/` (your documents) | `docs/injected/`, `memory/injected/` |
+| `docs/` (your documents) | `docs/injected/`, `docs/index_cache/`, `memory/injected/` |
 | `memory/` (saved memories) | The derived files listed above |
 | `sessions/`, `events.jsonl`, `time_log.jsonl` | `exports/` (generated PDFs; handoff-mcp warns until it is ignored) |
 | `runs/`, `test_runs/`, `trace/baselines/` (records) | |
@@ -612,7 +614,7 @@ A program that cannot lock files itself can hold this lock through
 Untrack them once (the files stay on disk), then commit:
 
 ```bash
-git -C .handoff rm -r --cached --ignore-unmatch -q -- '*.lock' agents timer memory/injected docs/injected
+git -C .handoff rm -r --cached --ignore-unmatch -q -- '*.lock' agents timer memory/injected docs/injected docs/index_cache
 git -C .handoff commit -m "Stop tracking machine-local handoff files"
 ```
 
@@ -1592,6 +1594,15 @@ then full text as relevance/budget allows.
 |-------|-------|--------|
 | `UserPromptSubmit` | `handoff_memory_query` (prompt text), `handoff_doc_query` (prompt text) | Inject memories and documents relevant to the prompt |
 | `PreToolUse` (`Edit\|Write\|MultiEdit`) | `handoff_memory_query` (file path), `handoff_doc_query` (file path) | Inject memories and documents scoped to the file being edited |
+
+The document search index is kept in `.handoff/docs/index_cache/`, so the
+expensive analysis is done only for sections that changed. It is a cache: ignore
+it in Git and delete it whenever you like. While it is being built (the first
+query in a project with many documents) the server waits at most 2 seconds,
+answers from the sections that are ready and reports the number of incomplete
+documents as `index_pending`. A query that takes more than 4 seconds for any
+reason is answered with no documents and `timed_out: true`, and completes the
+index in the background.
 
 `handoff_memory_cleanup` (review candidates, gc old sidecars) is not wired
 to a hook by default — call it manually or from a CLI/cron job when you want

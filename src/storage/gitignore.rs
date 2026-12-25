@@ -31,6 +31,8 @@ pub(crate) const TIMER_DIR: &str = "/timer/";
 pub(crate) const MEMORY_INJECTED_DIR: &str = "/memory/injected/";
 /// Per-session "already injected" sidecars of `handoff_doc_query`.
 pub(crate) const DOCS_INJECTED_DIR: &str = "/docs/injected/";
+/// Derived: per-document search index of `handoff_doc_query`.
+pub(crate) const DOCS_INDEX_CACHE: &str = "/docs/index_cache/";
 /// Derived: task-id index rebuild cache.
 pub(crate) const DOCS_TASK_IDS_REBUILD: &str = "/docs/_task_ids_rebuild.json";
 /// Derived: requirements summary cache.
@@ -57,6 +59,7 @@ pub const RECOMMENDED_GITIGNORE_ENTRIES: &[&str] = &[
     TIMER_DIR,
     MEMORY_INJECTED_DIR,
     DOCS_INJECTED_DIR,
+    DOCS_INDEX_CACHE,
     DOCS_TASK_IDS_REBUILD,
     DOCS_REQUIREMENTS_SUMMARY,
     DOCS_TRACE_REPORT,

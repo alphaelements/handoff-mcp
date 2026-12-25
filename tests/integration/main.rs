@@ -29,6 +29,7 @@ mod dev_stage_concurrency_e2e;
 mod dev_stage_derivation_e2e;
 mod dev_stage_drift_e2e;
 mod doc_edit_addressing_e2e;
+mod doc_index_cache_e2e;
 mod doc_lock_hold_e2e;
 mod doc_migration_e2e;
 mod doc_roundtrip;
