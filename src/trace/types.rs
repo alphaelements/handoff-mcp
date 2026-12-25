@@ -413,7 +413,7 @@ pub struct CoverageCounts {
 /// is left to cover.
 pub fn coverage_rate(covered: usize, partial: usize, uncovered: usize) -> Option<f64> {
     let denominator = covered + partial + uncovered;
-    (denominator > 0).then(|| covered as f64 / denominator as f64)
+    (denominator > 0).then_some(covered as f64 / denominator as f64)
 }
 
 impl CoverageCounts {
