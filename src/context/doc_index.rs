@@ -16,7 +16,7 @@
 //!
 //! Documents are computed on a few background threads, each saved as soon as it
 //! is done. The MCP server waits for them no longer than its response budget
-//! ([`set_response_budget`]) and answers from the documents that are ready;
+//! ([`set_query_limits`]) and answers from the documents that are ready;
 //! the threads carry on, so the next query finds more.
 
 use std::collections::{HashMap, HashSet, VecDeque};

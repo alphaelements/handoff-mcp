@@ -234,10 +234,10 @@ struct Server {
 }
 
 impl Server {
-    fn start(dir: &Path, limits: [(&str, &str); 1]) -> Self {
+    fn start(dir: &Path, limits: &[(&str, &str)]) -> Self {
         let mut process = Command::new(env!("CARGO_BIN_EXE_handoff-mcp"))
             .current_dir(dir)
-            .envs(limits)
+            .envs(limits.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -275,12 +275,43 @@ impl Server {
 #[test]
 fn the_server_does_not_wait_for_the_index_and_catches_up() {
     let (_tmp, dir) = project();
-    let mut server = Server::start(&dir, [("HANDOFF_MCP_INDEX_BUDGET_MS", "0")]);
+    // Large enough that it cannot be indexed before the first answer.
+    let large: String = (0..400)
+        .map(|i| {
+            format!(
+                "## Part {i}\n\nMeasurement {i} of the turbine was archived in cabinet {i}.\n\n"
+            )
+        })
+        .collect();
+    let body = dir.join("large.md");
+    std::fs::write(&body, large).unwrap();
+    run(
+        &dir,
+        &[
+            "doc",
+            "save",
+            "--slug",
+            "large",
+            "--title",
+            "Turbine Measurements",
+            "--body-file",
+            body.to_str().unwrap(),
+        ],
+    );
+    // Only the wait for the index is cut short: a slow machine must not turn
+    // the answer into `timed_out`.
+    let mut server = Server::start(
+        &dir,
+        &[
+            ("HANDOFF_MCP_INDEX_BUDGET_MS", "0"),
+            ("HANDOFF_MCP_QUERY_BUDGET_MS", "60000"),
+        ],
+    );
     let mut answer = server.query();
     let pending = answer["index_pending"]
         .as_u64()
         .expect("nothing is indexed");
-    assert!((1..=DOCS.len() as u64).contains(&pending), "{answer}");
+    assert!((1..=DOCS.len() as u64 + 1).contains(&pending), "{answer}");
 
     let mut titles = Vec::new();
     let started = Instant::now();
@@ -300,7 +331,15 @@ fn the_server_does_not_wait_for_the_index_and_catches_up() {
         "{titles:?}"
     );
     // Delivered sections are recorded: the session does not get them again.
-    assert_eq!(server.query()["injected_count"], 0);
+    // (The large document has more sections than one answer holds, so later
+    // answers may still bring others of its sections.)
+    let answer = server.query();
+    let repeated = answer["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|document| document["title"] == "Dev Server Restart");
+    assert!(!repeated, "{answer}");
     server.stop();
 }
 
@@ -309,7 +348,7 @@ fn the_server_does_not_wait_for_the_index_and_catches_up() {
 #[test]
 fn a_query_that_takes_too_long_is_answered_empty_and_records_nothing() {
     let (_tmp, dir) = project();
-    let mut server = Server::start(&dir, [("HANDOFF_MCP_QUERY_BUDGET_MS", "0")]);
+    let mut server = Server::start(&dir, &[("HANDOFF_MCP_QUERY_BUDGET_MS", "0")]);
     let answer = server.query();
     assert_eq!(answer["timed_out"], true, "{answer}");
     assert_eq!(answer["injected_count"], 0);
