@@ -235,9 +235,10 @@ coverage % = covered / (total - na - waived)
 
 ## 3. Linking tasks to items
 
-Link through `handoff_update_task`. `requirement_ids` **replaces** the set
-on an existing task: ids that are newly present are added, and ids that are
-now absent are removed.
+Link through `handoff_update_task`. `requirement_ids` **replaces** the
+requirements of an existing task: ids that are newly present are added, and ids
+that are now absent are removed. Links to plan items are set with `plan_items`
+and stay.
 
 A fresh project has `[settings] require_estimate_hours = true`: a leaf task
 moving to `in_progress` / `review` / `done` (or created there) needs

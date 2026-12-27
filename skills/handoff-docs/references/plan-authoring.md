@@ -124,7 +124,7 @@ Nothing is applied automatically; each is a suggestion:
 
 | field | meaning | do |
 |---|---|---|
-| `scaffold_suggestions` | `PL-` items no task links to yet | link an existing task, or create one with `requirement_ids` |
+| `scaffold_suggestions` | `PL-` items no task links to yet | link an existing task, or create one with `plan_items` |
 | `schedule_stale` | task links changed; dates should be recomputed | `handoff_auto_schedule(dry_run: true)`, then apply |
 | `DIAG-D004` (warning, with `affected_items`) | a plan item has no `order`, or no milestone (own or document-level) | add the missing line (or the `milestone` argument); the save is never blocked |
 
@@ -133,6 +133,7 @@ linked to. See "Plan lifecycle notifications" in the `handoff-docs` skill.
 
 ## After saving
 
-Link tasks with `handoff_update_task(task={id, requirement_ids: ["PL-001"]})`,
+Link tasks with `handoff_update_task(task={id, plan_items: ["PL-001"]})`, which
+leaves the links to requirements (`requirement_ids`) alone,
 run `handoff_auto_schedule`, and check `handoff_dashboard` (`roadmap.source`
 should be `plan_subitems`). Full steps: [milestones.md](../../handoff/references/milestones.md#plan-document-procedure).

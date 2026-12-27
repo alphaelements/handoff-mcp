@@ -44,6 +44,7 @@ pub mod refer;
 pub mod referrals;
 pub mod release_check;
 pub mod report;
+mod requested_links;
 pub mod review_board;
 pub mod review_list;
 pub mod review_resolve;

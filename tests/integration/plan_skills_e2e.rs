@@ -109,7 +109,7 @@ fn spec_pla_013_milestones_has_a_five_step_procedure() {
         "handoff_doc_save",
         "order",
         "milestone",
-        "requirement_ids",
+        "plan_items",
         "handoff_auto_schedule",
         "handoff_dashboard",
         "plan_subitems",

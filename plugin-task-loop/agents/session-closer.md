@@ -47,7 +47,7 @@ shown; a flat flag for a nested field can be silently dropped by some actions.
 | `handoff_get_task` | `handoff-mcp task get --task-id <id> --include-orphan true --project-dir .` | read-only; adds `orphan` (`true` or `false`) to the output, for the requirement-link check (Step 4) |
 | `handoff_check_criterion` | `handoff-mcp task check --task-id <id> --criterion-index <n> --checked true --project-dir .` | `<n>` is the 0-based index |
 | `handoff_update_task` | `handoff-mcp task update --task '{"id":"<id>","status":"done"}' --project-dir .` | status; the `schedule_stale` / `plan_update_needed` lines are printed after the `Updated task …` line (the output is not a JSON echo) |
-| `handoff_update_task` | `handoff-mcp task update --task '{"id":"<id>","requirement_ids":["<stable_id>"]}' --project-dir .` | `requirement_ids` REPLACES the whole link set: pass the already-linked ids plus the new ones |
+| `handoff_update_task` | `handoff-mcp task update --task '{"id":"<id>","requirement_ids":["<stable_id>"]}' --project-dir .` | `requirement_ids` REPLACES the links to requirements: pass the already-linked ids plus the new ones. Links to plan items (`PL-`) stay when you name none; do not pass them |
 | `handoff_log_time` | `handoff-mcp task log-time --task-id <id> --hours <h> --project-dir .` | `<h>` is a decimal number of hours (e.g. `0.2`); appends to `.handoff/time_log.jsonl` and adds to the task's `actual_hours` |
 | `handoff_trace_update` | `handoff-mcp trace update --task-id <id> --ops '[{"op":"link","item":"<stable_id>","role":"implements"},{"op":"set","item":"<stable_id>","dev_stage":"implemented"}]' --project-dir .` | exits with exit code 1 when any op `failed` (see below) |
 | `handoff_doc_verify` | `handoff-mcp doc verify --doc-id <doc_id> --action set_dev_stage --sub-item-id <stable_id> --dev-stage <stage> --project-dir .` | plan SubItem stage (Step 5) |
@@ -121,7 +121,8 @@ call — leave `trace_updated: false`.
 ### 3. Requirement links
 
 Call `handoff_update_task(task={id, requirement_ids: [...]})` with the extracted stable_ids
-plus any already linked (do not drop existing links). Record the resulting list in
+plus the requirements already linked (do not drop existing links). Leave out plan items (`PL-` ids):
+they stay linked, and naming one would replace them all. Record the resulting list in
 `requirement_ids_linked`. Skip this step when there is nothing to link.
 
 ### 4. Set the task status

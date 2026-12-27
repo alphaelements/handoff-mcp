@@ -78,7 +78,8 @@ is Step 3b, right after the implementation and its tests:
 1. `handoff_trace_propose(task_id: "<id>")` — candidates among the existing
    requirements, and a draft for a new one.
 2. Link: `handoff_update_task(task: {id: "<id>", requirement_ids: ["REQ-012"]})`.
-   `requirement_ids` replaces the whole set, so pass the ids the task already
+   `requirement_ids` replaces the requirements (plan items stay, see
+   `plan_items`), so pass the ids the task already
    has together with the new ones.
 3. Or exclude it on purpose: add `no-trace` to the task's `labels` (pass the
    labels it already has too).

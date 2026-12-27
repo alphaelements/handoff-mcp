@@ -61,7 +61,7 @@ Every rule can be re-leveled or switched off in `[trace.lint.rules]`.
 | rule | default | fires when | how to fix |
 |---|---|---|---|
 | `unsynced_body` | warning | a layer document was edited directly, or a parse-affecting config key changed, since its last sync (`doc` = slug) | run `trace_report` (or re-save the document) to persist the resync |
-| `task_link_dangling` | warning | a task links an item ID that does not exist | fix or remove the task's `requirement_ids` entry |
+| `task_link_dangling` | warning | a task links an item ID that does not exist | fix or remove the ID in the task's `requirement_ids`, or `plan_items` for a plan item |
 | `attribute_after_body` | warning | an attribute line (`- priority:` etc.) comes after body text and was ignored | move it into the first bullet block right after the heading |
 | `task_ids_drift` | info | an item's or document's stored task ids disagree with the task side | item-level: run `trace_report`/`trace_slice`, which repair it from the task side. Document-level: set the list explicitly with `doc_save(task_ids=...)` |
 | `dev_stage_drift` | warning | a requirement's recorded `dev_stage` differs from the value derived from its non-`skipped` `implements` tasks (every item with a stable ID except verification items, layer or no layer). Not reported for `tested`/`verified`, or when no such task exists. Typical causes: task files edited by another tool, a requirement moved to another document, a failed document write. With an unreadable task, only `rules: ["dev_stage_drift"]` still answers: requirements that may depend on it are reported in `warnings` as not checked and `exit_code` is `2` (other rules fail) | preview with `handoff_doc_repair_task_ids(dry_run=true)`, then run it without `dry_run` |

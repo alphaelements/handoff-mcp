@@ -65,7 +65,7 @@ Once a document has a `layer`, `doc_req_import` is refused on it, and so are
                     layer: "requirement", body: "# Auth Requirements\n\n### FR-001 ...")
    ```
 4. **Re-link tasks.** For every task that linked an old ID, pass the new IDs.
-   `requirement_ids` replaces the task's whole set, so the old link is removed
+   `requirement_ids` replaces the task's requirements, so the old link is removed
    in the same call:
    ```
    handoff_update_task(task: {id: "t12", requirement_ids: ["FR-002"]})

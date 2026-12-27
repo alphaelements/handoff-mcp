@@ -3826,7 +3826,7 @@ fn plan_migration_procedure_names_the_tools_in_order_and_is_mirrored() {
         "handoff_list_milestones",
         "handoff_list_tasks",
         "handoff_doc_save",
-        "requirement_ids",
+        "plan_items",
         "handoff_auto_schedule",
     ] {
         let at = text[from..]

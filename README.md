@@ -671,7 +671,7 @@ For a subtask, rename the directory inside its parent's directory the same way.
 |------|---------|
 | `handoff_list_tasks` | List tasks with filters (status, assignee, milestone, priority, label) |
 | `handoff_get_task` | Get full task details (notes, done_criteria, schedule, etc.); `include_orphan: true` adds `orphan` (whether the task has no requirement link, by the `task_orphan` rule) |
-| `handoff_update_task` | Create, update, or move tasks; supports `notes_append` for safe incremental notes and `requirement_ids` for linking to requirement SubItems |
+| `handoff_update_task` | Create, update, or move tasks; supports `notes_append` for safe incremental notes, `requirement_ids` for linking to requirement SubItems, and `plan_items` for the plan items it belongs to |
 | `handoff_check_criterion` | Toggle a single done_criteria item by index |
 | `handoff_log_time` | Log hours worked — adds to `actual_hours`, deducts from `remaining_hours` |
 | `handoff_bulk_update_tasks` | Update multiple tasks in one call (status, schedule, assignee, priority) |
@@ -1008,7 +1008,7 @@ So does any run narrowed with `--rules` that leaves out `frontmatter_invalid`,
 the rule that reports such a document: what is in it was not checked. This
 includes `--changed-only`, which runs two other rules by default.
 Removing such a link is refused too: saving a document without the requirement,
-`requirement_ids` of `handoff_update_task` and `unlink` of `handoff_trace_update`
+`requirement_ids` and `plan_items` of `handoff_update_task` and `unlink` of `handoff_trace_update`
 keep it and say so (the rest of the call applies). A new link to such an ID,
 from the same task or another, is refused the same way (`requirement_ids` and
 `link` of `handoff_trace_update`), and neither satisfies `orphan_guard` nor

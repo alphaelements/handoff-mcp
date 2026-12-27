@@ -949,7 +949,7 @@ mod tests {
 
     #[test]
     fn empty_requirement_ids_value_is_rejected_instead_of_wiping_links() {
-        // `requirement_ids` REPLACES the whole link set, so an empty value
+        // `requirement_ids` REPLACES the requirement links, so an empty value
         // (shell variable that expanded to nothing, stray comma) must not
         // silently unlink every requirement.
         for raw in ["", "  ", ",", " , "] {

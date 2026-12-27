@@ -23,10 +23,10 @@ Follow the `handoff` skill for session start, during-work, and session-end proce
   requirement link alone does not put a task on the roadmap.
 - If no item fits, do not change the plan on your own: report the task as not on
   the roadmap and propose the item to add.
-- `requirement_ids` replaces all links of a task, even when an id cannot be
-  resolved. Read the current links first, pass the full list, e.g.
-  `requirement_ids: ["PL-001", "FR-003"]`, and check the reply for
-  "Could not resolve" and "ambiguous".
+- `plan_items` sets the plan items of a task and `requirement_ids` its
+  requirements, e.g. `plan_items: ["PL-001"], requirement_ids: ["FR-003"]`. Each
+  replaces the ids of its own kind, so read the current links first, pass the
+  full list, and check the reply for "Could not resolve" and "ambiguous".
 - Before closing a session, report the tasks you created and the `PL-` item of
   each, or "none".
 

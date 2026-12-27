@@ -553,7 +553,8 @@ fn requirement_change_warnings(
                 "New requirement {stable_id} detected. Consider creating a task to implement it."
             ),
             fix_hint: Some(format!(
-                "Create a task and link it with handoff_update_task(requirement_ids=[\"{stable_id}\"])."
+                "Create a task and link it with handoff_update_task(requirement_ids=[\"{stable_id}\"]), \
+                 or plan_items for an item of a plan."
             )),
             affected_doc_ids: vec![doc_id.to_string()],
             affected_items: Vec::new(),
@@ -571,13 +572,15 @@ fn requirement_change_warnings(
             code: CODE_REQUIREMENT_REMOVED.to_string(),
             message: format!(
                 "{} Affected tasks: [{task_list}]. \
-                 Use handoff_update_task(requirement_ids=[...]) to clean up links.",
+                 Use handoff_update_task(requirement_ids=[...]) to clean up links \
+                 (plan_items=[...] for an item of a plan).",
                 requirement_removed_prefix(stable_id)
             ),
             fix_hint: Some(
                 "Task links are never deleted automatically (the requirement may only have moved \
                  to another document); it shows as a dangling gap in trace_report until you \
-                 remove it via handoff_update_task(requirement_ids)."
+                 remove it via handoff_update_task (requirement_ids, or plan_items for an item of \
+                 a plan)."
                     .to_string(),
             ),
             affected_doc_ids: vec![doc_id.to_string()],

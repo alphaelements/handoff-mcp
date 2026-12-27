@@ -145,6 +145,7 @@ missing `estimate_hours` is refused, costing a round trip.
 - [ ] `priority` — `low` / `medium` / `high`
 - [ ] `labels` — at least one, so the task is findable by filter
 - [ ] `assignee` — matches a key in `config.toml [assignees.<key>]`
+- [ ] `plan_items` — the `PL-` item(s) of the plan the task belongs to, when the project has a plan; without it the task is not on the roadmap. It is set separately from `requirement_ids`
 - [ ] `requirement_ids` — the requirement(s) the task implements, or the label `no-trace`; without either, a project with layer documents answers with `Info [REQUIREMENT_LINK_MISSING]` and a `handoff_trace_propose` hint ([references/requirement-links.md](references/requirement-links.md))
 
 A minimal accepted payload:
@@ -417,9 +418,8 @@ whole set; use `add_task_ids` / `remove_task_ids` to change single links without
 dropping one that another process added. Look it up from either side with
 `handoff_doc_list(task_id: ...)` (docs linked to a task) or
 `handoff_get_task(id: ...)` (inspect `task_links` on the task record).
-Note: this is a **document-level** link. To link tasks to individual
-requirements (SubItems), use `requirement_ids` on `handoff_update_task` —
-see the `handoff-docs` skill for the distinction. For V-model layer documents
+Note: this is a **document-level** link. To link tasks to individual requirements or plan items, use `requirement_ids` / `plan_items` on
+`handoff_update_task` (each replaces only its own kind of link; see the `handoff-docs` skill). For V-model layer documents
 (requirements → specs → tests) see the `handoff-trace` skill; to move
 `doc_req_import` requirements into one, see its `references/migration.md`.
 

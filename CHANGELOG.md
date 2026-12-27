@@ -7,7 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`plan_items` sets a task's place on the roadmap separately from its requirements** (`handoff_update_task`, CLI `task update --plan-items PL-001,PL-002`). It replaces only the links to plan items.
+
 ### Changed
+
+- **`requirement_ids` no longer takes a task off the roadmap.** Its links to plan items stay when the ids name only requirements, and the reply says so (`Info [PLAN_LINKS_KEPT]`). An id of a plan item in `requirement_ids` still replaces both kinds of link. A call that took a task off a plan item by leaving its id out of `requirement_ids` now has to pass `plan_items`; this includes removing a plan item in the task view of handoff-vscode up to 0.18. When none of the ids given can be linked (a typo), the task now keeps the links it has instead of losing them (`Warning [LINKS_KEPT]`).
 
 - **The `Session Handoff` section that `handoff-mcp setup` writes to `CLAUDE.md` now covers plans, the roadmap and design decisions**: how to save a plan so that tasks can be linked to it, putting every new task on the roadmap, and continuing with the recommended option while recording the decision on the User Review Board. To be asked before each decision instead, change the rules as described in the section. Existing `CLAUDE.md` files are not changed; `handoff-mcp setup --force` replaces the section, including your own edits to it.
 

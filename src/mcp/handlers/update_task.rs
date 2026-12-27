@@ -8,6 +8,7 @@ use serde_json::Value;
 use super::milestones::{
     frozen_assignment_warning, requested_task_milestone, unknown_milestone_warnings,
 };
+use super::requested_links::{changes_links, requested_links};
 use super::HandlerContext;
 use crate::mcp::handlers::docs::{
     apply_requirement_diff_and_propagate, plan_link_change, LinkDiff, LinkPlan, TaskScan,
@@ -73,14 +74,12 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         check_move_only(&tasks_dir, task_val, arguments)?;
     }
 
-    // A link change (`requirement_ids`; roles alone change nothing) writes the
+    // A link change (`requirement_ids`, `plan_items`; roles alone change nothing) writes the
     // task and documents, so the document lock is taken before anything is
     // written (a lock timeout then changes nothing) and before the task lock
     // (`storage::docs::lock`). A status-only update takes it after the task is
     // saved, and reports a timeout as a warning.
-    let _docs_lock = task_val
-        .get("requirement_ids")
-        .is_some()
+    let _docs_lock = changes_links(task_val)
         .then(|| crate::storage::docs::lock_documents(handoff))
         .transpose()?;
 
@@ -153,6 +152,7 @@ fn check_list_arguments(task_val: &Value) -> Result<()> {
         "scope_paths",
         "dependencies",
         "requirement_ids",
+        "plan_items",
     ] {
         let Some(value) = task_val.get(key) else {
             continue;
@@ -314,7 +314,7 @@ const DEFAULT_NEW_TASK_STATUS: &str = "todo";
 struct NewTaskLinks {
     plan: LinkPlan,
     roles: HashMap<String, String>,
-    /// Warnings about `requirement_roles`, for the response.
+    /// Warnings about the ids and roles asked for, for the response.
     role_warnings: String,
 }
 
@@ -325,11 +325,11 @@ fn plan_new_task_links(
     task_val: &Value,
     scan: &mut Option<TaskScan>,
 ) -> Result<NewTaskLinks> {
-    let stable_ids = extract_string_array(task_val, "requirement_ids");
-    if stable_ids.is_empty() {
+    let Some(requested) = requested_links(handoff_dir, task_val, &[])? else {
         return Ok(NewTaskLinks::default());
-    }
-    let mut role_warnings = String::new();
+    };
+    let stable_ids = requested.ids();
+    let mut role_warnings = requested.notes;
     let roles = extract_requirement_roles(task_val, &mut role_warnings);
     let plan = plan_link_change(handoff_dir, &[], &stable_ids, &[], &roles, scan)?;
     Ok(NewTaskLinks {
@@ -417,22 +417,17 @@ struct RequirementDiff {
     unchanged_role_none: Vec<String>,
 }
 
-/// Computes [`RequirementDiff`] for an existing task, or `None` when
-/// `task_val` carries no `requirement_ids` at all (this update doesn't touch
-/// requirement links, matching the pre-t370.10 early-return behavior of
-/// `apply_requirement_ids_diff`). `task.requirement_roles` is only consulted
-/// (and only warned about, via `msg`, on an invalid value) when
-/// `requirement_ids` is also present — mirrors the previous behavior exactly.
+/// Computes [`RequirementDiff`] for an existing task that is to link to
+/// `requested` ([`requested_links`]). `task.requirement_roles` is only
+/// consulted (and only warned about, via `msg`, on an invalid value) in a call
+/// that sets links.
 fn compute_requirement_diff(
     task_val: &Value,
+    requested: Vec<String>,
     existing_task_links: &[TaskLink],
     msg: &mut String,
-) -> Option<RequirementDiff> {
-    task_val.get("requirement_ids")?;
-    let new_ids: std::collections::HashSet<String> =
-        extract_string_array(task_val, "requirement_ids")
-            .into_iter()
-            .collect();
+) -> RequirementDiff {
+    let new_ids: std::collections::HashSet<String> = requested.into_iter().collect();
 
     let old_ids: std::collections::HashSet<String> = existing_task_links
         .iter()
@@ -481,13 +476,13 @@ fn compute_requirement_diff(
         .cloned()
         .collect();
 
-    Some(RequirementDiff {
+    RequirementDiff {
         to_add,
         to_remove,
         roles,
         role_changes,
         unchanged_role_none,
-    })
+    }
 }
 
 /// What one update of an existing task does to its requirement links: what the
@@ -496,7 +491,7 @@ fn compute_requirement_diff(
 pub(super) struct RequirementChange {
     diff: RequirementDiff,
     plan: LinkPlan,
-    /// Warnings about `requirement_roles`, for the response.
+    /// Warnings about the ids and roles asked for, for the response.
     role_warnings: String,
 }
 
@@ -519,26 +514,41 @@ impl RequirementChange {
     }
 }
 
-/// `None` when `task_val` carries no `requirement_ids`. Call it under the
+/// `None` when `task_val` sets no links. Call it under the
 /// document lock, and keep the lock until the change is written.
 fn plan_requirement_change(
     handoff_dir: &std::path::Path,
     task_val: &Value,
     existing_task_links: &[TaskLink],
 ) -> Result<Option<RequirementChange>> {
-    let mut role_warnings = String::new();
-    let Some(diff) = compute_requirement_diff(task_val, existing_task_links, &mut role_warnings)
-    else {
+    let Some(mut requested) = requested_links(handoff_dir, task_val, existing_task_links)? else {
         return Ok(None);
     };
-    let plan = plan_link_change(
-        handoff_dir,
-        existing_task_links,
-        &diff.to_add,
-        &diff.to_remove,
-        &diff.roles,
-        &mut None,
-    )?;
+    let decide = |ids: Vec<String>, role_warnings: &mut String| -> Result<_> {
+        let diff = compute_requirement_diff(task_val, ids, existing_task_links, role_warnings);
+        let plan = plan_link_change(
+            handoff_dir,
+            existing_task_links,
+            &diff.to_add,
+            &diff.to_remove,
+            &diff.roles,
+            &mut None,
+        )?;
+        Ok((diff, plan))
+    };
+    let mut role_warnings = String::new();
+    let (mut diff, mut plan) = decide(requested.ids(), &mut role_warnings)?;
+    // Only now is it known which ids get a link.
+    let added: Vec<&str> = plan
+        .added
+        .iter()
+        .filter_map(|link| link.label.as_deref())
+        .collect();
+    if requested.keep_what_is_not_replaced(&added) {
+        role_warnings.clear();
+        (diff, plan) = decide(requested.ids(), &mut role_warnings)?;
+    }
+    role_warnings.insert_str(0, &requested.notes);
     Ok(Some(RequirementChange {
         diff,
         plan,
@@ -1262,7 +1272,7 @@ fn handle_update(
     // only a `status`-only update still defers to after unlock, since that
     // path never touches this task's own `task_links`
     // (`propagate_dev_stage_runs_after_task_flock_is_released`).
-    if task_val.get("requirement_ids").is_some() {
+    if changes_links(task_val) {
         let outcome = (|| -> Result<String> {
             let UpdateLockedResult {
                 mut msg,
@@ -2306,7 +2316,7 @@ fn append_milestone_warnings(
     }
 }
 
-fn extract_string_array(val: &Value, key: &str) -> Vec<String> {
+pub(super) fn extract_string_array(val: &Value, key: &str) -> Vec<String> {
     val.get(key)
         .and_then(|v| v.as_array())
         .map(|arr| {

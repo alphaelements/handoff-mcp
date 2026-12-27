@@ -1093,7 +1093,7 @@ fn relink_candidate_candidates(ctx: &Ctx, ids: &HashSet<String>) -> Vec<Candidat
     }
 
     // Tasks directly `implements`-linked to a relinkable basic_spec-like
-    // target. `requirement_ids` REPLACES a task's whole link set, so the
+    // target. `requirement_ids` REPLACES a task's requirement links, so the
     // suggestion carries the task's other links (and their roles) over.
     for link in &ctx.input.task_requirement_links {
         if link.role != TaskLinkRole::Implements {

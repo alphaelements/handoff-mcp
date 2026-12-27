@@ -83,6 +83,7 @@ mod pdf_wide_table_e2e;
 mod perf_budget;
 mod plan_baseline_e2e;
 mod plan_cascade_e2e;
+mod plan_items_e2e;
 mod plan_link_lifecycle_e2e;
 mod plan_skills_e2e;
 mod plan_task_links_e2e;
