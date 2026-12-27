@@ -231,6 +231,7 @@ fn unassign_all(tasks_dir: &Path, key: &str) -> Result<usize> {
     let mut count = 0;
     let dirs = collect_task_dirs(tasks_dir)?;
     for dir in dirs {
+        let _lock = crate::storage::tasks::lock_task(&dir)?;
         if let Some((mut data, status)) = read_task(&dir)? {
             if data.assignee.as_deref() == Some(key) {
                 data.assignee = None;

@@ -6,7 +6,7 @@ use super::HandlerContext;
 use crate::storage::session_target::{
     resolve_session_target, Caller, Resolution, Target, TargetOp,
 };
-use crate::storage::sessions::{merge_sessions, read_session_entries};
+use crate::storage::sessions::{is_closed_session, merge_sessions, read_session_entries};
 
 pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let handoff = &ctx.handoff_dir;
@@ -104,6 +104,33 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         ctx.agent_id.as_deref(),
     )?;
 
+    // The work goes on in the merged session, unless that one is closed too: a
+    // claim ends with its session.
+    let heir = (!is_closed_session(&sessions_dir, &result.merged_session_id))
+        .then_some(result.merged_session_id.as_str());
+    let mut claim_lines = Vec::new();
+    for source in &result.closed_sessions {
+        match crate::storage::tasks::settle_session_leases(handoff, source, heir) {
+            Ok((moved, problems)) => {
+                if !moved.is_empty() {
+                    let ids = moved.join(", ");
+                    claim_lines.push(match heir {
+                        Some(_) => format!("Moved the claim on {ids} along."),
+                        None => format!("Ended the claim on {ids}: the merged session is closed."),
+                    });
+                }
+                claim_lines.extend(
+                    problems
+                        .iter()
+                        .map(|p| format!("Warning: could not move the claim on {p}")),
+                );
+            }
+            Err(e) => claim_lines.push(format!(
+                "Warning: could not look for the claims of {source}: {e:#}"
+            )),
+        }
+    }
+
     let conflicts_json: Vec<Value> = result
         .conflicts
         .iter()
@@ -143,6 +170,10 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         for c in &result.conflicts {
             output.push_str(&format!("\n  - {}: {}", c.conflict_type, c.description));
         }
+    }
+
+    for line in &claim_lines {
+        output.push_str(&format!("\n{line}"));
     }
 
     if !result.closed_sessions.is_empty() {

@@ -88,6 +88,10 @@ fn close_own_active_sessions(
             ctx.agent_id.as_deref(),
         );
         if let Some(id) = entry.data.id.as_deref() {
+            notes.extend(super::save_context::end_session_claims(
+                &ctx.handoff_dir,
+                id,
+            ));
             let key = (entry.data.ended_at.as_deref(), id);
             if latest.is_none_or(|l| key > l) {
                 latest = Some(key);

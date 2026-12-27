@@ -1699,7 +1699,7 @@ fn sort_findings(findings: &mut [LintFinding]) {
 mod tests;
 
 /// See [`sort_findings`]'s doc comment.
-pub(super) fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+pub(crate) fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering;
 
     let mut ai = a.chars().peekable();

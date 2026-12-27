@@ -156,17 +156,18 @@ after `EnterWorktree`):
    this WT's tasks and call `handoff_load_context(continue_from="<id>")` (ask the
    user if you cannot decide). A WT's own session continues its parent session
    and is not a lineage head.
-2. For every task assigned to this WT's group in the approved plan, call
-   `handoff_claim_task(task_id, session_id)`.
+2. `handoff_save_context(session_status="active")` — opens this WT's own
+   session. Its `scope` is auto-detected as `"worktree"` (Phase 2 / t250.1),
+   and `parent_session_id` is auto-set to the primary worktree's active
+   session — no extra argument needed for either. Note the returned
+   `Session ID`: the claims below belong to this session and end with it.
+3. For every task assigned to this WT's group in the approved plan, call
+   `handoff_claim_task(task_id, session_id)` with that id.
    - **Claim failure** (task already held by another agent with a
      non-expired lease) — do not silently skip the task or reassign it
      yourself. Report it to the user: which task, which group, and that the
      WT assignment plan may need to be revisited (another session may already
      be working it, or a stale claim needs `handoff_reclaim_task`).
-3. `handoff_save_context(session_status="active")` — opens this WT's own
-   session. Its `scope` is auto-detected as `"worktree"` (Phase 2 / t250.1),
-   and `parent_session_id` is auto-set to the primary worktree's active
-   session — no extra argument needed for either.
 
 Once 1d-3 completes for a WT, that WT is ready to run Steps 2-7 as its own
 independent session-loop pass.
@@ -178,13 +179,12 @@ i.e. after its session-loop pass reaches its own Step 7 (session close) and
 before the manager's overall Step 8 (next session) for the *primary* session.
 Do not run 1d-4 before a WT's tasks are actually done.
 
-1. `handoff_release_task(task_id, revert_status="done")` for every task that
-   WT claimed in 1d-3 — releases the claim while keeping the task in its
-   current status. **Always pass `revert_status` explicitly** (the default
-   is `"todo"`, which would silently revert a completed task back to the
-   backlog).
+1. Nothing to release for a task that left `in_progress`: its claim ended
+   with the status change (`handoff_release_task` would answer "not locked").
+   A task that is still `in_progress` keeps its status; step 2 ends its claim.
 2. `handoff_save_context(session_status="closed")` — closes that WT's own
-   session, same as the primary session's Step 7.
+   session, same as the primary session's Step 7, and ends the claims it
+   still holds.
 3. **WT cleanup** — read `[worktree.session_loop].auto_cleanup` from
    `config.toml`:
    - `true`: remove the worktree automatically:
@@ -290,9 +290,12 @@ One WT's failure must not block or corrupt the others:
   them beyond `.handoff/` itself, which already serializes concurrent writes.
 - If one subagent crashes or its session fails, the others keep running to
   completion; do not cancel sibling subagents because one failed.
-- A failed WT's tasks simply keep their `claim` — the lease TTL (Phase 1
-  claim/release mechanism) releases it automatically, so a crashed subagent
-  does not permanently lock those tasks out for a future session.
+- A crashed subagent never closes its session: its tasks keep their claim until
+  the lease expires, and then go back to `todo`.
+- A WT that failed but closed its session gave up its claims, and the tasks it
+  had not finished stay `in_progress`. No later session picks those up on its
+  own, so name them in the report and ask the user whether to continue them or
+  set them back to `todo`.
 - The manager aggregates every WT's outcome (including failures) into a
   single report to the user in Step 6 — a failure in one group is reported
   alongside the successes of the others, not hidden by them.

@@ -1039,6 +1039,12 @@ only when they are not).
 - Tasks with non-`todo` status are skipped (reported to user). A named parent that is
   not `todo` (for example `in_progress`) is not skipped as a whole: its `todo` subtasks
   are the work to run, and the parent itself is only reported.
+- A session that stopped leaves its unfinished tasks `in_progress`, where no `todo` list shows
+  them. Without task ids, fetch `handoff_list_tasks(status_filter="in_progress")` as well, once
+  at the start and once before the completion procedure. Of the tasks without children, name
+  those without a live claim (`lock` is absent or its lease has expired) and not started by
+  this run. Another session may still be working on them, since not every session claims its
+  tasks: ask the user whether to continue them in this run or leave them.
 - Open-ended ranges (`t5-`) include all todo tasks with IDs >= t5.
 - Mixed formats (`t1,t3-t5`) are supported.
 - `profile: <name>` is not a task selector: it selects no tasks and can follow any of the

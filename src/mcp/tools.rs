@@ -74,7 +74,7 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "handoff_save_context".to_string(),
-            description: "Save current session state for the next session. Call at session end.".to_string(),
+            description: "Save current session state for the next session. Call at session end. Closing a session ends the claims made for it (handoff_claim_task) and leaves the tasks in their status.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -2481,7 +2481,7 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "handoff_claim_task".to_string(),
-            description: "Claim a task for exclusive work, guarded by a cross-process file lock (flock). Fails if the task is already claimed by another agent with a non-expired lease; an expired lease is silently taken over. A todo/blocked task moves to in_progress, and the dev_stage of the requirements it implements is recomputed (problems are listed in 'dev_stage_warnings'; lease_warnings names problems with other tasks whose expired lease this call cleared); a status change also records task.status_changed and adds schedule_stale: true. Returns the updated task JSON, including the new lock. CLI: task claim --agent-id <id> (required there; the server's own identity is used over MCP). If the claimed task's scope_paths overlap another active (in_progress, locked) task's scope_paths, an advisory 'warnings' array is included ({level:\"info\"|\"warn\", message}) — same-directory overlap is 'info', same-file overlap is 'warn'. Warnings never block the claim.".to_string(),
+            description: "Claim a task for exclusive work, guarded by a cross-process file lock (flock). Fails if the task is already claimed by another agent with a non-expired lease; an expired lease, or one whose session has been closed, is silently taken over. The claim ends when the task leaves in_progress (any tool), when its session is closed with handoff_save_context, or when the lease expires; only an in_progress task goes back to todo then. A todo/blocked task moves to in_progress, and the dev_stage of the requirements it implements is recomputed (problems are listed in 'dev_stage_warnings'; lease_warnings names problems with other tasks whose expired lease this call cleared); a status change also records task.status_changed and adds schedule_stale: true. Returns the updated task JSON, including the new lock. CLI: task claim --agent-id <id> (required there; the server's own identity is used over MCP). If the claimed task's scope_paths overlap another active (in_progress, locked) task's scope_paths, an advisory 'warnings' array is included ({level:\"info\"|\"warn\", message}) — same-directory overlap is 'info', same-file overlap is 'warn'. Warnings never block the claim.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -2495,7 +2495,7 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "session_id": {
                         "type": "string",
-                        "description": "Session ID claiming the task, recorded on the lock for diagnostics."
+                        "description": "Session the claim belongs to; the claim ends when it is closed. Default: your own active session in this worktree (none is recorded when there is no such session or more than one, with an info warning for the latter). A closed session is not recorded and returns a warning."
                     },
                     "lease_ttl": {
                         "type": "integer",
@@ -2507,7 +2507,7 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "handoff_release_task".to_string(),
-            description: "Release a task previously claimed by this agent, clearing its lock and reverting its status; the dev_stage of the requirements it implements is recomputed. Fails, changing nothing, if nobody holds the task (never claimed, finished, or the lease lapsed) or its lock is held by a different agent. A revert_status other than the current status passes the same checks as handoff_update_task (estimate, orphan guard, done guard, checked done_criteria and finished children for done; there is no force), and done records completed_at. A changed status is followed up like an update (task.status_changed event, review board, plan_update_needed, schedule_stale). CLI: task release --agent-id <id> (required there; the server's own identity is used over MCP).".to_string(),
+            description: "Release a task previously claimed by this agent, clearing its lock and reverting its status; the dev_stage of the requirements it implements is recomputed. Fails, changing nothing, if nobody holds the task (never claimed, moved out of in_progress by another tool, its session closed, or the lease lapsed; there is then nothing to release) or its lock is held by a different agent. A revert_status other than the current status passes the same checks as handoff_update_task (estimate, orphan guard, done guard, checked done_criteria and finished children for done; there is no force), and done records completed_at. A changed status is followed up like an update (task.status_changed event, review board, plan_update_needed, schedule_stale). CLI: task release --agent-id <id> (required there; the server's own identity is used over MCP).".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {

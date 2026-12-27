@@ -1172,6 +1172,17 @@ pub fn open_lock_file(task_dir: &Path) -> Result<std::fs::File> {
         .with_context(|| format!("Failed to open lock file: {}", lock_path.display()))
 }
 
+/// Takes the task's `flock`, which is held until the returned file is dropped.
+/// Whoever reads a task and writes it back holds it from before the read, or a
+/// status or a claim another process wrote in between comes undone.
+pub fn lock_task(task_dir: &Path) -> Result<std::fs::File> {
+    let lock_file = open_lock_file(task_dir)?;
+    lock_file
+        .lock_exclusive()
+        .with_context(|| format!("Failed to acquire flock on {}", task_dir.display()))?;
+    Ok(lock_file)
+}
+
 /// Same as [`read_modify_write_task`], but additionally holds an exclusive
 /// `flock` on the task directory's `.lock` file for the duration of the
 /// read-modify-write cycle. `read_modify_write_task`'s OCC retry loop only
@@ -1207,6 +1218,13 @@ fn lease_expiry(now: chrono::DateTime<Utc>, lease_ttl: u64) -> Result<chrono::Da
         .ok_or_else(|| anyhow::anyhow!("lease_ttl {lease_ttl} is out of range"))
 }
 
+/// The claim a new one takes the place of.
+struct Superseded {
+    lock: TaskLock,
+    /// Its lease ran out; otherwise its session was closed.
+    lease_expired: bool,
+}
+
 /// Claim a task for exclusive work by `agent_id`/`session_id`, guarded by a
 /// cross-process `flock` (spec 6.2). Fails if the task already carries a
 /// non-expired lock held by a different agent. An expired lock is silently
@@ -1230,15 +1248,16 @@ pub fn claim_task(
         .lock_exclusive()
         .with_context(|| format!("Failed to acquire flock on {}", task_dir.display()))?;
 
-    let result = (|| -> Result<(TaskData, String, String)> {
+    let result = (|| -> Result<(TaskData, String, String, Option<Superseded>)> {
         let (mut data, status) = read_task(task_dir)?
             .ok_or_else(|| anyhow::anyhow!("Task not found in {}", task_dir.display()))?;
 
+        let mut taken_from = None;
         if let Some(ref existing_lock) = data.lock {
             let expires_at = chrono::DateTime::parse_from_rfc3339(&existing_lock.lease_expires_at)
                 .map(|dt| dt.with_timezone(&Utc));
             if let Ok(expires_at) = expires_at {
-                if Utc::now() < expires_at {
+                if Utc::now() < expires_at && !session_is_closed(handoff_dir, existing_lock) {
                     anyhow::bail!(
                         "Task {} is currently claimed by agent {} (session {}). Lease expires at {}.",
                         data.id,
@@ -1247,7 +1266,12 @@ pub fn claim_task(
                         existing_lock.lease_expires_at
                     );
                 }
-                // Lease expired: fall through and overwrite with the new claim.
+                // Lease expired, or its session has ended: fall through and
+                // overwrite with the new claim.
+                taken_from = Some(Superseded {
+                    lock: existing_lock.clone(),
+                    lease_expired: Utc::now() >= expires_at,
+                });
             }
         }
 
@@ -1274,12 +1298,24 @@ pub fn claim_task(
         }
         write_task(task_dir, &new_status, &data)?;
 
-        Ok((data, status, new_status))
+        Ok((data, status, new_status, taken_from))
     })();
 
     let _ = fs2::FileExt::unlock(&lock_file);
 
-    if let Ok((ref data, ref from, ref to)) = result {
+    if let Ok((ref data, ref from, ref to, ref taken_from)) = result {
+        if let Some(old) = taken_from {
+            if old.lease_expired {
+                // The scan before a claim records the end of an expired lease.
+                let _ = crate::storage::agents::remove_claimed_task(
+                    handoff_dir,
+                    &old.lock.agent_id,
+                    &data.id,
+                );
+            } else {
+                record_lease_given_up(handoff_dir, &data.id, &old.lock, SESSION_CLOSED.to_string());
+            }
+        }
         // Best-effort: a failure to log the event must not undo (or even
         // fail) an already-committed claim.
         let _ = crate::storage::events::append_event(
@@ -1312,7 +1348,7 @@ pub fn claim_task(
         let _ = crate::storage::agents::add_claimed_task(handoff_dir, agent_id, &data.id);
     }
 
-    result.map(|(data, from, to)| (data, from != to))
+    result.map(|(data, from, to, _)| (data, from != to))
 }
 
 /// Release a previously-claimed task, clearing its lock and reverting its
@@ -1346,8 +1382,9 @@ pub fn release_task_checked(
 
         let Some(ref lock) = data.lock else {
             anyhow::bail!(
-                "Task {} is not locked (no active claim to release). Its lease may have \
-                 expired; to change the task's status, use handoff_update_task (CLI: \
+                "Task {} is not locked (no active claim to release). A claim ends when \
+                 the task leaves in_progress, when its session closes or once its lease \
+                 has expired; to change the task's status, use handoff_update_task (CLI: \
                  `handoff-mcp task update`).",
                 data.id
             );
@@ -1424,12 +1461,138 @@ pub fn release_task_checked(
     result
 }
 
-/// A task whose expired lease was cleared, as it was written back in `todo`.
+/// Whether the session a claim was made for is known to have ended, which ends
+/// the claim too. A session that cannot be found or read is not known to have
+/// ended.
+fn session_is_closed(handoff_dir: &Path, lock: &TaskLock) -> bool {
+    lock.session_id != UNKNOWN_IDENTITY
+        && crate::storage::sessions::is_closed_session(
+            &handoff_dir.join("sessions"),
+            &lock.session_id,
+        )
+}
+
+/// Ends the claim of a task whose status changes from `from` to `to`, unless
+/// the task goes to `in_progress`: a lease only protects work in progress. The
+/// caller writes `data`, then records the returned claim with
+/// [`record_lease_given_up`].
+pub fn give_up_lease(data: &mut TaskData, from: &str, to: &str) -> Option<TaskLock> {
+    if from == to || to == "in_progress" {
+        return None;
+    }
+    data.lock.take()
+}
+
+/// Records that a claim ended without `handoff_release_task`: the
+/// `task.released` event and the owner's list of claimed tasks. Best-effort,
+/// as the task is already written.
+pub fn record_lease_given_up(handoff_dir: &Path, task_id: &str, lock: &TaskLock, detail: String) {
+    let _ = crate::storage::events::append_event(
+        handoff_dir,
+        crate::storage::events::EventRecord {
+            ts: Utc::now().to_rfc3339(),
+            event: "task.released".to_string(),
+            task_id: Some(task_id.to_string()),
+            agent_id: Some(lock.agent_id.clone()),
+            session_id: Some(lock.session_id.clone()),
+            detail: Some(detail),
+        },
+    );
+    let _ = crate::storage::agents::remove_claimed_task(handoff_dir, &lock.agent_id, task_id);
+}
+
+/// Ends every claim made for the session `session_id`, or hands it over to the
+/// session `heir`, leaving the tasks in their status. Returns the ids of the
+/// tasks, in natural order, and one message per task that failed.
+pub fn settle_session_leases(
+    handoff_dir: &Path,
+    session_id: &str,
+    heir: Option<&str>,
+) -> Result<(Vec<String>, Vec<String>)> {
+    fn held(tree: &[TaskIndex], session_id: &str, out: &mut Vec<String>) {
+        for task in tree {
+            if task
+                .lock
+                .as_ref()
+                .is_some_and(|l| l.session_id == session_id)
+            {
+                out.push(task.id.clone());
+            }
+            held(&task.children, session_id, out);
+        }
+    }
+
+    let tasks_dir = handoff_dir.join("tasks");
+    let (tree, _) = build_task_index(&tasks_dir, u32::MAX)?;
+    let mut ids = Vec::new();
+    held(&tree, session_id, &mut ids);
+    ids.sort_by(|a, b| crate::trace::lint::natural_cmp(a, b));
+
+    let mut released = Vec::new();
+    let mut problems = Vec::new();
+    for id in ids {
+        match settle_session_lease(&tasks_dir, &id, session_id, heir) {
+            Ok(Some(lock)) => {
+                if heir.is_none() {
+                    record_lease_given_up(handoff_dir, &id, &lock, SESSION_CLOSED.to_string());
+                }
+                released.push(id);
+            }
+            Ok(None) => {}
+            Err(e) => problems.push(format!("{id}: {e:#}")),
+        }
+    }
+    Ok((released, problems))
+}
+
+/// Detail of the `task.released` event of a claim that ended with its session.
+const SESSION_CLOSED: &str = "session closed";
+
+/// Clears or hands over the lock of `task_id` when it is still held for
+/// `session_id`, and returns it as it was.
+fn settle_session_lease(
+    tasks_dir: &Path,
+    task_id: &str,
+    session_id: &str,
+    heir: Option<&str>,
+) -> Result<Option<TaskLock>> {
+    let task_dir = find_task_dir(tasks_dir, task_id)?;
+    let lock_file = open_lock_file(&task_dir)?;
+    lock_file
+        .lock_exclusive()
+        .with_context(|| format!("Failed to acquire flock on {}", task_dir.display()))?;
+    let result = (|| -> Result<Option<TaskLock>> {
+        let Some((mut data, status)) = read_task(&task_dir)? else {
+            return Ok(None);
+        };
+        if data
+            .lock
+            .as_ref()
+            .is_none_or(|l| l.session_id != session_id)
+        {
+            return Ok(None);
+        }
+        let lock = data.lock.take();
+        data.lock = lock.clone().zip(heir).map(|(lock, heir)| TaskLock {
+            session_id: heir.to_string(),
+            ..lock
+        });
+        data.updated_at = Some(Utc::now().to_rfc3339());
+        write_task(&task_dir, &status, &data)?;
+        Ok(lock)
+    })();
+    let _ = fs2::FileExt::unlock(&lock_file);
+    result
+}
+
+/// A task whose expired lease was cleared, as it was written back.
 #[derive(Debug)]
 pub struct ExpiredLease {
     pub task_id: String,
     /// The status it had until then.
     pub from: String,
+    /// The status it has now: `todo` when it was `in_progress`, else `from`.
+    pub to: String,
     pub data: TaskData,
 }
 
@@ -1444,7 +1607,7 @@ pub struct ExpiredLease {
 /// be silently clobbered: whichever wins the flock acquisition observes a
 /// consistent lock state.
 ///
-/// Adds every task whose lease was found expired and reverted to `expired`,
+/// Adds every task whose lease was found expired and cleared to `expired`,
 /// and appends one `task.expired` event per task to `events.jsonl`. The caller
 /// owes the follow-ups of the status changes (`handlers::claim_release`), also
 /// when this fails: a task that cannot be read does not stop the scan, and the
@@ -1491,10 +1654,11 @@ fn scan_expired_leases_recursive(
 }
 
 /// Check a single task directory's lock and, if its lease has expired, clear
-/// the lock and revert to `todo` under the same `flock` protocol as
-/// `claim_task`/`release_task`. Returns the task if it was expired (and
-/// thus reverted), `None` otherwise (no task file, no lock, or lock not yet
-/// expired).
+/// the lock under the same `flock` protocol as `claim_task`/`release_task`.
+/// Work in progress goes back to `todo`; any other status stays, because a
+/// task that waits for a review or an answer must not become ready again.
+/// Returns the task if its lease was cleared, `None` otherwise (no task file,
+/// no lock, or lock not yet expired).
 fn expire_lease_if_due(task_dir: &Path, handoff_dir: &Path) -> Result<Option<ExpiredLease>> {
     // Cheap pre-check without the flock: most tasks have no lock at all, and
     // opening/locking a `.lock` file for every task on every lazy-scan-
@@ -1543,15 +1707,18 @@ fn expire_lease_if_due(task_dir: &Path, handoff_dir: &Path) -> Result<Option<Exp
         let expired_owner = data.lock.take().map(|l| l.agent_id);
         data.updated_at = Some(Utc::now().to_rfc3339());
 
-        if status != "todo" {
-            clear_completion_on_reopen(&mut data, "todo");
+        let to = if status == "in_progress" {
             change_status(task_dir, "todo")?;
-        }
-        write_task(task_dir, "todo", &data)?;
+            "todo".to_string()
+        } else {
+            status.clone()
+        };
+        write_task(task_dir, &to, &data)?;
 
         let expired = ExpiredLease {
             task_id,
             from: status,
+            to,
             data,
         };
         Ok(Some((expired, expired_owner)))
@@ -1570,7 +1737,11 @@ fn expire_lease_if_due(task_dir: &Path, handoff_dir: &Path) -> Result<Option<Exp
                 task_id: Some(task_id.clone()),
                 agent_id: None,
                 session_id: None,
-                detail: Some("lease expired; reverted to todo".to_string()),
+                detail: Some(if expired.from == expired.to {
+                    format!("lease expired; status {} kept", expired.to)
+                } else {
+                    "lease expired; reverted to todo".to_string()
+                }),
             },
         );
 
@@ -2073,7 +2244,7 @@ fn fuzzy_score(query: &str, candidate: &str) -> usize {
 /// trouble would silently drop whole projects from `handoff_dashboard` and
 /// fail `handoff_list_tasks`/`handoff_load_context`/`handoff_get_metrics`.
 ///
-/// Adds every task whose lease was found expired and reverted to `expired`,
+/// Adds every task whose lease was found expired and cleared to `expired`,
 /// like `scan_expired_leases`; the caller owes the same follow-ups, also when
 /// this fails.
 pub fn build_task_index_with_expiry(
@@ -2251,8 +2422,8 @@ fn build_index_recursive(
                 if past_expiry {
                     match expire_lease_if_due(&task_dir, handoff_dir) {
                         Ok(Some(lease)) => {
+                            status = lease.to.clone();
                             expired.push(lease);
-                            status = "todo".to_string();
                             lock = None;
                         }
                         // `None` here means another writer already resolved

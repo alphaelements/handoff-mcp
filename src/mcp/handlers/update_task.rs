@@ -277,6 +277,33 @@ fn with_creation_guidance(
     msg
 }
 
+/// What to tell a caller whose update lands on a task claimed by someone else:
+/// that it may be in the way, or that it ended the claim (a status other than
+/// `in_progress` does). A caller without an identity only hears of the latter.
+pub(super) fn foreign_claim_notice(
+    task_id: &str,
+    lock: Option<&TaskLock>,
+    caller: Option<&str>,
+    from: &str,
+    to: Option<&str>,
+) -> Option<String> {
+    let owner = &lock
+        .filter(|l| Some(l.agent_id.as_str()) != caller)?
+        .agent_id;
+    let to = to.unwrap_or(from);
+    if to != from && to != "in_progress" {
+        return Some(format!(
+            "Advisory: Task {task_id} was claimed by agent {owner}. Your update set it to {to}, \
+             which ended that claim."
+        ));
+    }
+    caller?;
+    Some(format!(
+        "Advisory: Task {task_id} is claimed by agent {owner}. Your update was applied but \
+         may conflict with the claiming agent's work."
+    ))
+}
+
 /// Status of a task created without one.
 const DEFAULT_NEW_TASK_STATUS: &str = "todo";
 
@@ -1711,16 +1738,14 @@ fn handle_update_locked(
     // Advisory warning (spec 3.3.5, 7.2): the caller's write is never
     // rejected over a claim held by another agent — only flagged, so the
     // claiming agent can be told a concurrent edit landed on their task.
-    // Captured from the lock as read, before any mutation below (including
-    // the done-transition's own `data.lock = None`) can change it.
-    let advisory_warning = match (agent_id, data.lock.as_ref()) {
-        (Some(caller), Some(lock)) if lock.agent_id != caller => Some(format!(
-            "Advisory: Task {task_id} is claimed by agent {}. Your update was applied but \
-             may conflict with the claiming agent's work.",
-            lock.agent_id
-        )),
-        _ => None,
-    };
+    // Captured from the lock as read, before any mutation below can change it.
+    let advisory_warning = foreign_claim_notice(
+        task_id,
+        data.lock.as_ref(),
+        agent_id,
+        &current_status,
+        task_val.get("status").and_then(|v| v.as_str()),
+    );
 
     // REQ-PLA-005: the schedule-relevant inputs as they stood before this
     // update, compared against the result below to decide `schedule_stale`.
@@ -1851,31 +1876,9 @@ fn handle_update_locked(
     let now = Utc::now().to_rfc3339();
     crate::storage::tasks::record_completion(&mut data, &current_status, new_status, &now);
 
-    if new_status == "done" && current_status != "done" {
-        // Moving to done always releases any outstanding claim lease: a
-        // finished task has nothing left to protect from concurrent work.
-        // Record a task.released event, mirroring handoff_release_task, so
-        // the event log reflects the lease being given up here too.
-        if let Some(lock) = data.lock.take() {
-            let _ = crate::storage::events::append_event(
-                handoff_dir,
-                crate::storage::events::EventRecord {
-                    ts: Utc::now().to_rfc3339(),
-                    event: "task.released".to_string(),
-                    task_id: Some(task_id.to_string()),
-                    agent_id: Some(lock.agent_id.clone()),
-                    session_id: Some(lock.session_id),
-                    detail: Some("revert_status=done".to_string()),
-                },
-            );
-            // Same bookkeeping as handoff_release_task (t250.6, FR-2.6): the
-            // lock owner's AgentRecord.claimed_tasks must drop this task too,
-            // since a done task can no longer be "claimed". Best-effort, same
-            // rationale as the event log above.
-            let _ =
-                crate::storage::agents::remove_claimed_task(handoff_dir, &lock.agent_id, task_id);
-        }
-    }
+    // A lease protects work in progress; a task that waits, is done or goes
+    // back to the backlog has nothing left to protect.
+    let given_up = crate::storage::tasks::give_up_lease(&mut data, &current_status, new_status);
 
     // Lease auto-extension (spec: update_task keeps a claim alive while its
     // owning agent keeps working the task). Only extends when the caller's
@@ -1899,6 +1902,14 @@ fn handle_update_locked(
     // t374/t375: write-then-remove, never remove-then-write — see
     // `write_task_transition`'s doc comment (src/storage/tasks.rs) for why.
     write_task_transition(task_dir, &current_status, new_status, &data)?;
+    if let Some(lock) = given_up {
+        crate::storage::tasks::record_lease_given_up(
+            handoff_dir,
+            task_id,
+            &lock,
+            format!("revert_status={new_status}"),
+        );
+    }
 
     // FR-502: record the committed transition. Best-effort (same rationale as
     // the lease events above): the write already landed, so a log failure

@@ -351,6 +351,32 @@ fn pick_unowned(unowned: &[&SessionEntry], caller: &Caller<'_>, op: TargetOp) ->
     }
 }
 
+/// The session a call belongs to when it does not say so (SPEC-RMAP-003).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallerSession {
+    One(String),
+    /// No active session of the caller in this worktree, or no identity.
+    None,
+    /// Several of them, so nobody can tell which one is meant.
+    Ambiguous(Vec<String>),
+}
+
+/// The caller's own active session in its worktree. An ownerless session is
+/// not taken for the caller's.
+pub fn caller_session(entries: &[SessionEntry], caller: &Caller<'_>) -> CallerSession {
+    let mut ids: Vec<String> = entries
+        .iter()
+        .filter(|e| e.status == "active" && caller.in_worktree(&e.data))
+        .filter(|e| caller.relation(&e.data) == Relation::Mine)
+        .map(entry_id)
+        .collect();
+    match ids.len() {
+        0 => CallerSession::None,
+        1 => CallerSession::One(ids.remove(0)),
+        _ => CallerSession::Ambiguous(ids),
+    }
+}
+
 /// Every active session in the caller's worktree that the caller may act on
 /// as "its own" at once: its own plus the ownerless ones (a caller with no
 /// identity gets the ownerless ones only, and nothing at all when an owned

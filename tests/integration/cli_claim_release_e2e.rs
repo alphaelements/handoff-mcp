@@ -738,6 +738,8 @@ fn a_release_out_of_review_takes_the_item_off_the_review_board() {
     let p = guarded_project("[trace]\norphan_guard = \"off\"\ndone_guard = \"off\"\n");
     p.ok(&update_to("linked", "review"));
     assert!(review_board(&p).contains("linked"), "{}", review_board(&p));
+    // Entering review ended the claim; this one is made to take it out again.
+    p.ok(&["task", "claim", "--task-id", "linked", "--agent-id", "A"]);
 
     p.ok(&release_to("linked", "todo"));
 

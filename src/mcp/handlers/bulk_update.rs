@@ -195,7 +195,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     });
     // Present only when a `warn`-mode guard, an actual_hours log failure, a
     // frozen-milestone assignment, an undefined milestone name, a notes
-    // overwrite of a finished task or a dev_stage recompute produced one, so the response shape for
+    // overwrite of a finished task, a claim of another agent or a dev_stage recompute produced one, so the response shape for
     // every other call is unchanged.
     if !warnings.is_empty() {
         result["warnings"] = Value::Array(warnings);
@@ -221,8 +221,16 @@ fn apply_single_update(
     let task_dir = find_task_dir_by_id(tasks_dir, task_id)?
         .ok_or_else(|| anyhow::anyhow!("{}", suggest_task_id(tasks_dir, task_id)))?;
 
+    let _lock = crate::storage::tasks::lock_task(&task_dir)?;
     let (mut data, current_status) = read_task(&task_dir)?
         .ok_or_else(|| anyhow::anyhow!("Task file not found for {task_id}"))?;
+    let claim_notice = super::update_task::foreign_claim_notice(
+        task_id,
+        data.lock.as_ref(),
+        agent_id,
+        &current_status,
+        update.get("status").and_then(|v| v.as_str()),
+    );
 
     if let Some(priority) = update.get("priority").and_then(|v| v.as_str()) {
         validate_priority(Some(priority))?;
@@ -385,10 +393,19 @@ fn apply_single_update(
     )?;
 
     data.updated_at = Some(Utc::now().to_rfc3339());
+    let given_up = crate::storage::tasks::give_up_lease(&mut data, &current_status, new_status);
 
     // t374/t375: write-then-remove, never remove-then-write — see
     // `write_task_transition`'s doc comment (src/storage/tasks.rs).
     write_task_transition(&task_dir, &current_status, new_status, &data)?;
+    if let Some(lock) = given_up {
+        crate::storage::tasks::record_lease_given_up(
+            handoff_dir,
+            task_id,
+            &lock,
+            format!("revert_status={new_status}"),
+        );
+    }
     if new_status != current_status {
         call.affected
             .extend(status_dependent_requirement_links(&data.task_links));
@@ -424,12 +441,18 @@ fn apply_single_update(
     let unknown_milestone =
         unknown_milestone_warnings(handoff_dir, requested_task_milestone(update));
 
-    let warnings: Vec<String> = [guard_warning, orphan_warning, log_warning, frozen_warning]
-        .into_iter()
-        .flatten()
-        .chain(unknown_milestone)
-        .chain(overwrite_warnings)
-        .collect();
+    let warnings: Vec<String> = [
+        claim_notice,
+        guard_warning,
+        orphan_warning,
+        log_warning,
+        frozen_warning,
+    ]
+    .into_iter()
+    .flatten()
+    .chain(unknown_milestone)
+    .chain(overwrite_warnings)
+    .collect();
     Ok((!warnings.is_empty()).then(|| warnings.join("\n")))
 }
 

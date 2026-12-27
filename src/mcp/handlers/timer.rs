@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use super::HandlerContext;
 use crate::storage::config::read_config;
-use crate::storage::tasks::{find_task_dir_by_id, read_modify_write_task, suggest_task_id};
+use crate::storage::tasks::{find_task_dir_by_id, read_modify_write_task_locked, suggest_task_id};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Authority {
@@ -426,7 +426,7 @@ pub fn handle_stop(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             let new_actual = std::cell::Cell::new(0.0_f64);
             let new_remaining: std::cell::Cell<Option<f64>> = std::cell::Cell::new(None);
 
-            read_modify_write_task(&task_dir, |data, status| {
+            read_modify_write_task_locked(&task_dir, |data, status| {
                 let schedule = data.schedule.get_or_insert_with(Default::default);
                 let actual = schedule.actual_hours.unwrap_or(0.0) + hours_to_add;
                 schedule.actual_hours = Some(actual);

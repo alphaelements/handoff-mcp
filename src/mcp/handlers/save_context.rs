@@ -308,6 +308,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
                         ctx.agent_id.as_deref(),
                         closed_detail,
                     );
+                    notes.extend(end_session_claims(handoff, &t.id));
                     (1, Some(closed_path), Some(t.id))
                 } else {
                     // Rewriting another agent's active session must not erase
@@ -596,6 +597,33 @@ pub(super) fn write_refusal(ctx: &HandlerContext, err: anyhow::Error, op: &str) 
              running; it was not {past} and nothing was saved."
         ),
         None => err,
+    }
+}
+
+/// Ends the claims made for a session that was just closed, so the next one
+/// can go on with the tasks. Returns lines for the response; the session is
+/// already closed, so a problem is only reported.
+pub(super) fn end_session_claims(handoff: &Path, session_id: &str) -> Vec<String> {
+    match crate::storage::tasks::settle_session_leases(handoff, session_id, None) {
+        Ok((released, problems)) => {
+            let mut lines = Vec::new();
+            if !released.is_empty() {
+                lines.push(format!(
+                    "Ended this session's claim on {}. The status is unchanged: the next session \
+                     can claim a task that is still in_progress and go on, or set it to todo.",
+                    released.join(", ")
+                ));
+            }
+            lines.extend(
+                problems
+                    .iter()
+                    .map(|p| format!("Warning: could not end this session's claim on {p}")),
+            );
+            lines
+        }
+        Err(e) => vec![format!(
+            "Warning: could not look for this session's claims: {e:#}"
+        )],
     }
 }
 

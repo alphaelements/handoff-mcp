@@ -1103,11 +1103,13 @@ fn reopening_a_task_clears_completed_at() {
         .ok("handoff_release_task", json!({ "task_id": "release" }));
     p.server
         .ok("handoff_reclaim_task", json!({ "task_id": "reclaim" }));
-    p.server.call("handoff_list_tasks", json!({})); // reclaims expired leases
-    assert_eq!(status_file(&p, "expire"), "_task.todo.json");
+    // Clears expired leases, which say nothing about finished work.
+    p.server.call("handoff_list_tasks", json!({}));
+    assert_eq!(status_file(&p, "expire"), "_task.done.json");
+    assert!(completed(&p, "expire").is_string());
     p.task("skip", "skipped", None);
 
-    for id in ["update", "bulk", "release", "reclaim", "expire"] {
+    for id in ["update", "bulk", "release", "reclaim"] {
         assert!(completed(&p, id).is_null(), "{id}: {}", completed(&p, id));
     }
     assert!(completed(&p, "skip").is_string(), "skipped is an end state");

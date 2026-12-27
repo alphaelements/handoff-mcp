@@ -363,7 +363,7 @@ working on it so two agents don't pick the same one:
 
 | tool | use |
 |---|---|
-| `handoff_claim_task(task_id, session_id?, lease_ttl?)` | exclusive claim with a lease (a todo/blocked task moves to in_progress); fails if another agent holds a live lease, takes over an expired one; warns (never blocks) when `scope_paths` overlap another active task |
+| `handoff_claim_task(task_id, session_id?, lease_ttl?)` | exclusive claim with a lease (a todo/blocked task moves to in_progress); fails if another agent holds a live lease, takes over an expired one or one whose session is closed. The claim ends when the task leaves in_progress or its session closes; warns (never blocks) when `scope_paths` overlap another active task |
 | `handoff_release_task(task_id, reason?, revert_status?)` | release your own live claim (refused if nobody holds the task); `review` / `done` pass the same guards as `update_task` |
 | `handoff_reclaim_task(task_id, reason?)` | management override: force-release anyone's claim, task back to todo, event recorded |
 | `handoff_list_agents(status?, include_tasks?)` | registered agents across worktrees with active/stale/disconnected status |

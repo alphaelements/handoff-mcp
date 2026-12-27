@@ -1840,15 +1840,25 @@ reserved word `unknown` are refused. `claim` also takes `--session-id` and
 and an update of a task someone else holds says so. The flag exists on the CLI
 only: over MCP the identity is always the server's own.
 
-A release needs a live claim: releasing a task that was never claimed, was
-finished (finishing drops the claim) or whose lease has lapsed is refused and
-changes nothing. A `--revert-status` other than the current status passes the
-same checks as a status update (the estimate requirement, the orphan guard, the
-done guard, and for `done` checked criteria and finished children), with no
-`--force`; `done` records `completed_at`. A claim, release or reclaim that
-changes the status, and a lease that expires, is followed up like a status update
-(`task.status_changed` event, `dev_stage`, review board; a release also answers
-`plan_update_needed`). The answers of the three commands carry `schedule_stale`.
+A claim protects work in progress. It ends when the task leaves `in_progress`,
+when the session it was made for is closed, and when its lease expires. Only
+an expired lease changes the status, and only of an `in_progress` task, which
+goes back to `todo`: a task that waits in `review` or `blocked` stays there. Over
+MCP a claim belongs to the caller's active session in this worktree, if there is
+exactly one. A session saved from the CLI has no owner, so there a claim ends
+with a session only when `--session-id` names it. A claim made for a closed
+session is not tied to a session and says so. Merging sessions moves the claims
+of the closed ones to the merged session.
+
+A release needs a live claim: releasing a task that was never claimed or whose
+claim has ended is refused and changes nothing. A `--revert-status` other than
+the current status passes the same checks as a status update (the estimate
+requirement, the orphan guard, the done guard, and for `done` checked criteria
+and finished children), with no `--force`; `done` records `completed_at`. A
+claim, release or reclaim that changes the status, and a lease that expires, is
+followed up like a status update (`task.status_changed` event, `dev_stage`,
+review board; a release also answers `plan_update_needed`). The answers of the
+three commands carry `schedule_stale`.
 
 Run `handoff-mcp --help` to see all groups, or `handoff-mcp <group> --help`
 for actions within a group. See the

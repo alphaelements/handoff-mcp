@@ -11,8 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **The `Session Handoff` section that `handoff-mcp setup` writes to `CLAUDE.md` now covers plans, the roadmap and design decisions**: how to save a plan so that tasks can be linked to it, putting every new task on the roadmap, and continuing with the recommended option while recording the decision on the User Review Board. To be asked before each decision instead, change the rules as described in the section. Existing `CLAUDE.md` files are not changed; `handoff-mcp setup --force` replaces the section, including your own edits to it.
 
+- **A claim now ends with the work it protects**: when the task leaves `in_progress` in any way (also through `handoff_bulk_update_tasks`), and when `handoff_save_context` or an import closes the session it was made for. The task keeps its status, and the next session can claim it at once instead of waiting for the lease; it no longer returns to `todo` by itself, so `/session-loop` now lists unfinished `in_progress` tasks. `handoff_merge_sessions` moves the claims to the merged session, and an update that ends the claim of another agent says so. `handoff_claim_task` without `session_id` records your active session in this worktree; the id of a closed session is not recorded and returns a warning. Releasing a task after it left `in_progress` therefore answers "not locked".
+
 ### Fixed
 
+- **A task waiting for a review or an answer no longer goes back to `todo` when its claim expires.** A claimed task that was moved to `review`, `blocked` or `skipped` kept its lease, and when that ran out (30 minutes by default) the task returned to the backlog and could be started again without the answer. Now only an `in_progress` task goes back.
+- **`handoff_bulk_update_tasks`, `handoff_check_criterion`, `handoff_log_time` and `handoff_auto_schedule` no longer undo what another process writes to the same task at the same moment.** They could bring back an old status or claim and leave two status files for one task.
 - **`handoff-mcp setup --force` no longer deletes what follows the `Session Handoff` section under a level 1 heading**: it removed everything up to the next `## ` heading. It now stops at the next level 1 or level 2 heading, and headings inside code blocks no longer end the section early.
 
 ## [0.51.4] - 2026-12-26

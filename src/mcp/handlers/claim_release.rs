@@ -17,6 +17,8 @@ use chrono::Utc;
 use serde_json::Value;
 
 use super::{update_task, HandlerContext};
+use crate::storage::session_target::{caller_session, Caller, CallerSession};
+use crate::storage::sessions::{is_closed_session, read_session_entries};
 use crate::storage::tasks::{ExpiredLease, TaskData, TaskLink, UNKNOWN_IDENTITY};
 
 /// Default lease TTL (seconds) applied when `lease_ttl` is omitted: 30 minutes.
@@ -49,17 +51,15 @@ pub fn handle_claim(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         .unwrap_or(DEFAULT_LEASE_TTL_SECONDS);
 
     let agent_id = ctx.agent_id.as_deref().unwrap_or(UNKNOWN_IDENTITY);
-    let session_id = arguments
-        .get("session_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or(UNKNOWN_IDENTITY);
+    let (session_id, session_warning) =
+        claiming_session(ctx, arguments.get("session_id").and_then(|v| v.as_str()));
 
     let task_dir = crate::storage::tasks::find_task_dir(&tasks_dir, task_id)?;
 
     let (data, status_changed) = crate::storage::tasks::claim_task(
         &task_dir,
         agent_id,
-        session_id,
+        &session_id,
         lease_ttl,
         &ctx.handoff_dir,
     )?;
@@ -70,13 +70,17 @@ pub fn handle_claim(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     // a transient I/O error while walking `tasks_dir`) must not undo an
     // already-committed claim, so it degrades to "no warnings" rather than
     // failing the whole call.
-    let warnings =
+    let mut warnings: Vec<Value> =
         crate::storage::tasks::detect_scope_conflicts(&tasks_dir, task_id, &data.scope_paths)
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<std::result::Result<_, _>>()?;
+    warnings.extend(session_warning);
 
     let mut response = serde_json::to_value(&data)?;
     if !warnings.is_empty() {
-        response["warnings"] = serde_json::to_value(&warnings)?;
+        response["warnings"] = Value::Array(warnings);
     }
     if !lease_warnings.is_empty() {
         response["lease_warnings"] = serde_json::to_value(&lease_warnings)?;
@@ -92,6 +96,85 @@ pub fn handle_claim(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     }
 
     serde_json::to_string_pretty(&response).map_err(Into::into)
+}
+
+/// The session to record on a claim, and a warning (`{level, message}`) when it
+/// is not the one the caller may expect. A closed session is not recorded,
+/// because a claim ends with its session.
+fn claiming_session(ctx: &HandlerContext, given: Option<&str>) -> (String, Option<Value>) {
+    let unknown = || UNKNOWN_IDENTITY.to_string();
+    let warning = |level: &str, message: String| {
+        Some(serde_json::json!({ "level": level, "message": message }))
+    };
+    let sessions_dir = ctx.handoff_dir.join("sessions");
+    let entries = match read_session_entries(&sessions_dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            // Whether a given session is closed cannot be told either.
+            return (
+                unknown(),
+                warning(
+                    "warn",
+                    format!(
+                        "[CLAIM_SESSION_UNKNOWN] The claim names no session, because the \
+                         sessions could not be read ({e:#}). It holds until its lease expires."
+                    ),
+                ),
+            );
+        }
+    };
+
+    let Some(given) = given.filter(|id| !id.is_empty() && *id != UNKNOWN_IDENTITY) else {
+        let worktree = ctx.project_dir.to_string_lossy();
+        let caller = Caller {
+            agent_id: ctx.agent_id.as_deref(),
+            worktree: &worktree,
+        };
+        return match caller_session(&entries, &caller) {
+            CallerSession::One(id) => (id, None),
+            CallerSession::Ambiguous(ids) => (
+                unknown(),
+                warning(
+                    "info",
+                    format!(
+                        "[ROADMAP_SESSION_AMBIGUOUS] {} of your sessions are active in this \
+                         worktree ({}), so the claim names none of them. Pass session_id to \
+                         choose one.",
+                        ids.len(),
+                        ids.join(", ")
+                    ),
+                ),
+            ),
+            CallerSession::None => (unknown(), None),
+        };
+    };
+
+    // The other session tools take the first part of an id too.
+    let open: Vec<&str> = entries
+        .iter()
+        .filter_map(|e| e.data.id.as_deref())
+        .filter(|id| id.starts_with(given))
+        .collect();
+    if let Some(id) = open.iter().find(|id| **id == given) {
+        return (id.to_string(), None);
+    }
+    if let [only] = open.as_slice() {
+        return (only.to_string(), None);
+    }
+    if open.is_empty() && is_closed_session(&sessions_dir, given) {
+        return (
+            unknown(),
+            warning(
+                "warn",
+                format!(
+                    "[CLAIM_SESSION_CLOSED] Session {given} is closed, so the claim does not name \
+                     it. It holds until its lease expires; open a session with \
+                     handoff_save_context(session_status: \"active\") before claiming."
+                ),
+            ),
+        );
+    }
+    (given.to_string(), None)
 }
 
 pub fn handle_release(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
@@ -342,7 +425,7 @@ pub(crate) fn follow_up_expired_leases(
     expired: &[ExpiredLease],
     deadline: Instant,
 ) -> Vec<String> {
-    let changed: Vec<&ExpiredLease> = expired.iter().filter(|e| e.from != "todo").collect();
+    let changed: Vec<&ExpiredLease> = expired.iter().filter(|e| e.from != e.to).collect();
     if changed.is_empty() {
         return Vec::new();
     }

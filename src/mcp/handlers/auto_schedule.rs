@@ -189,6 +189,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         // Apply if not dry_run
         if !dry_run {
             if let Some(task_dir) = find_task_dir_by_id(&tasks_dir, &task.id)? {
+                let _lock = crate::storage::tasks::lock_task(&task_dir)?;
                 if let Some((mut data, status)) = read_task(&task_dir)? {
                     let schedule = data.schedule.get_or_insert_with(Default::default);
                     // DS-P4-008: record the first computed plan as the baseline,

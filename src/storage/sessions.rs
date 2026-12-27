@@ -1152,6 +1152,26 @@ pub fn update_active_session(
     find_and_update_active_session(sessions_dir, session_id, updates, None, provided_keys)
 }
 
+/// Whether the session with exactly this id has ended. False when it is in any
+/// other status, cannot be found, or cannot be read.
+pub fn is_closed_session(sessions_dir: &Path, session_id: &str) -> bool {
+    let Ok(files) = std::fs::read_dir(sessions_dir) else {
+        return false;
+    };
+    files.filter_map(|e| e.ok()).any(|file| {
+        let name = file.file_name().to_string_lossy().to_string();
+        if !name.ends_with(".closed.json") {
+            return false;
+        }
+        std::fs::read_to_string(file.path())
+            .ok()
+            // Parsing every closed session is slow, and only one can match.
+            .filter(|text| text.contains(session_id))
+            .and_then(|text| serde_json::from_str::<SessionData>(&text).ok())
+            .is_some_and(|data| data.id.as_deref() == Some(session_id))
+    })
+}
+
 pub fn read_session_by_id(sessions_dir: &Path, session_id: &str) -> Result<Option<SessionData>> {
     if !sessions_dir.exists() {
         return Ok(None);

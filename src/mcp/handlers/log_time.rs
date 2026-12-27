@@ -5,7 +5,7 @@ use chrono::Utc;
 use serde_json::Value;
 
 use super::HandlerContext;
-use crate::storage::tasks::{find_task_dir_by_id, read_modify_write_task, suggest_task_id};
+use crate::storage::tasks::{find_task_dir_by_id, read_modify_write_task_locked, suggest_task_id};
 use crate::storage::time_log::{append_time_log, TimeLogEntry};
 
 pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
@@ -40,7 +40,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let new_actual = Cell::new(0.0_f64);
     let new_remaining: Cell<Option<f64>> = Cell::new(None);
 
-    read_modify_write_task(&task_dir, |data, status| {
+    read_modify_write_task_locked(&task_dir, |data, status| {
         let schedule = data.schedule.get_or_insert_with(Default::default);
         let actual = schedule.actual_hours.unwrap_or(0.0) + hours;
         schedule.actual_hours = Some(actual);
