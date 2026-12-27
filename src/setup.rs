@@ -78,11 +78,11 @@ fn replace_claude_md_section(text: &str) -> String {
     let Some(start) = text.find(CLAUDE_MD_MARKER) else {
         return text.to_string();
     };
-    let after_marker = start + CLAUDE_MD_MARKER.len();
-    let end = text[after_marker..]
-        .find("\n## ")
-        .map(|pos| after_marker + pos)
-        .unwrap_or(text.len());
+    // The section ends at the next heading of its own level or above.
+    let end = scaffold::headings(&text[start..])
+        .into_iter()
+        .find(|h| h.offset > 0 && h.level <= 2)
+        .map_or(text.len(), |h| start + h.offset);
     let mut result = text[..start].trim_end_matches('\n').to_string();
     let trailing = text[end..].trim_start_matches('\n');
     if !trailing.is_empty() {
@@ -1669,6 +1669,85 @@ mod tests {
         assert!(content.contains("Keep this."));
         assert!(content.contains("handoff-mcp"));
         assert!(!content.contains("Old content."));
+    }
+
+    /// `--force` cuts from the marker to the next `## ` heading, so a second
+    /// level-2 heading in the template would be left behind and duplicated.
+    #[test]
+    fn force_replaces_the_whole_template_and_leaves_no_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("CLAUDE.md");
+        ensure_claude_md_section(&path, false).unwrap();
+        let first = std::fs::read_to_string(&path).unwrap();
+
+        ensure_claude_md_section(&path, true).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
+        assert_eq!(CLAUDE_MD_TEMPLATE.matches("\n## ").count(), 0);
+        assert!(CLAUDE_MD_TEMPLATE.starts_with(CLAUDE_MD_MARKER));
+    }
+
+    #[test]
+    fn replace_claude_md_section_keeps_a_following_level_one_heading() {
+        let text = "# Top\n\n## Session Handoff\n\nOld.\n\n### Old sub\n\nx\n\n# Operations\n\nKeep this.\n";
+        assert_eq!(
+            replace_claude_md_section(text),
+            "# Top\n\n# Operations\n\nKeep this.\n"
+        );
+    }
+
+    #[test]
+    fn replace_claude_md_section_ignores_headings_in_code_blocks() {
+        let text =
+            "## Session Handoff\n\n```sh\n# comment\n## another\n```\n\nOld.\n\n## Build\n\nmake\n";
+        assert_eq!(
+            replace_claude_md_section(text).trim_start(),
+            "## Build\n\nmake\n"
+        );
+    }
+
+    /// The template tells agents which tools and arguments to use: each of
+    /// them has to exist.
+    #[test]
+    fn claude_md_template_names_only_existing_tools_and_arguments() {
+        let tools = crate::mcp::tools::all_tool_definitions();
+        let schema = |name: &str| {
+            let tool = tools.iter().find(|t| t.name == name);
+            tool.unwrap_or_else(|| panic!("no tool {name}"))
+                .input_schema
+                .to_string()
+        };
+        for word in CLAUDE_MD_TEMPLATE.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+            if word.starts_with("handoff_") {
+                schema(word);
+            }
+        }
+        for (tool, args) in [
+            ("handoff_doc_save", &["doc_type", "layer"][..]),
+            ("handoff_update_task", &["requirement_ids", "milestone"][..]),
+            (
+                "handoff_review_add",
+                &["title", "category", "item_type", "task_id", "body"][..],
+            ),
+        ] {
+            let schema = schema(tool);
+            for arg in args {
+                assert!(CLAUDE_MD_TEMPLATE.contains(arg), "template: {arg}");
+                assert!(schema.contains(&format!("\"{arg}\"")), "{tool}: {arg}");
+            }
+        }
+    }
+
+    #[test]
+    fn claude_md_template_covers_plans_roadmap_and_design_decisions() {
+        for rule in [
+            "layer=\"requirement\"",
+            "requirement_ids",
+            "handoff_review_add",
+            "To be asked first instead",
+        ] {
+            assert!(CLAUDE_MD_TEMPLATE.contains(rule), "missing: {rule}");
+        }
     }
 
     #[test]

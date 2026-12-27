@@ -1911,6 +1911,19 @@ supported. There is no MCP tool for holding the lock.
 
 Run `handoff-mcp setup` in the project (see [Project sections and commands](#project-sections-and-commands)), or copy the templates by hand: [`templates/claude-md-section.md`](templates/claude-md-section.md) declares that the project uses handoff-mcp and points to the `handoff` skill for the full procedure, and the `templates/claude-md-*.md` files hold the Build & Test, Coding Rules, Project Structure and Documentation Contract sections. Plugin users get the skill automatically; non-plugin users should copy `skills/` to `~/.claude/skills/`.
 
+The `Session Handoff` section also sets these project rules. Edit them to fit your project:
+
+| Rule | Default in the template |
+|------|-------------------------|
+| Where requirements and plans live | `.handoff/` documents, unless the Documentation Contract section names another source of truth; one copy only and no hand-written progress file |
+| How a plan is saved | `doc_type="plan"` with `layer="requirement"` and `PL-` headings numbered across the whole project; without the layer no plan item is created. The first document with a layer turns on requirement-link checks for every task |
+| New tasks | When the project has a plan: linked to the `PL-` item they belong to, with the milestone of that item. A task that fits no item is reported, and the plan is not changed without you |
+| Design decisions the spec does not settle | The agent continues with the option it recommends and records the decision on the User Review Board for you to confirm later. Pushing, publishing, deleting data, irreversible migrations, costs and contracts always wait for your answer |
+
+To be asked before every design decision instead, replace the rules under **Design decisions** as described there.
+
+`handoff-mcp setup` leaves an existing `Session Handoff` section as it is. To get the new text, copy it from the template, or run `handoff-mcp setup --force`. That runs the full setup and, without asking, removes everything from the `Session Handoff` heading to the next level 1 or level 2 heading, including your own edits, and adds the new section at the end of the file. Commit or back up `CLAUDE.md` first.
+
 ## Skills
 
 This repository includes skill files that make handoff behavior automatic in Claude Code:

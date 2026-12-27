@@ -90,12 +90,32 @@ pub(crate) fn normalize_title(title: &str) -> String {
 /// Normalized titles of the ATX headings (`#` to `######`) in `text`.
 /// Headings inside fenced code blocks are not headings.
 pub(crate) fn heading_titles(text: &str) -> Vec<String> {
-    let mut titles = Vec::new();
+    headings(text).into_iter().map(|h| h.title).collect()
+}
+
+/// An ATX heading of a Markdown text.
+pub(crate) struct Heading {
+    /// Byte offset of the start of its line.
+    pub offset: usize,
+    /// 1 to 6.
+    pub level: usize,
+    /// Normalized title.
+    pub title: String,
+}
+
+/// The ATX headings of `text` in order, without those inside fenced code
+/// blocks.
+pub(crate) fn headings(text: &str) -> Vec<Heading> {
+    let mut found = Vec::new();
+    let mut next_offset = 0;
     // The fence that opened the code block we are in: its character and length.
     let mut open_fence: Option<(char, usize)> = None;
-    for line in text.lines() {
+    for line in text.split_inclusive('\n') {
+        let offset = next_offset;
+        next_offset += line.len();
+        let line = line.trim_end();
         let indent = line.len() - line.trim_start_matches(' ').len();
-        let content = line[indent.min(line.len())..].trim_end();
+        let content = &line[indent..];
         if indent > 3 {
             // Indented code, or a continuation line: never a fence or heading.
             continue;
@@ -115,10 +135,14 @@ pub(crate) fn heading_titles(text: &str) -> Vec<String> {
             }
         }
         if let Some(title) = atx_heading_title(content) {
-            titles.push(normalize_title(title));
+            found.push(Heading {
+                offset,
+                level: content.chars().take_while(|c| *c == '#').count(),
+                title: normalize_title(title),
+            });
         }
     }
-    titles
+    found
 }
 
 /// The title of an ATX heading line (already stripped of indentation and

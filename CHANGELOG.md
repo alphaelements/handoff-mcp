@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The `Session Handoff` section that `handoff-mcp setup` writes to `CLAUDE.md` now covers plans, the roadmap and design decisions**: how to save a plan so that tasks can be linked to it, putting every new task on the roadmap, and continuing with the recommended option while recording the decision on the User Review Board. To be asked before each decision instead, change the rules as described in the section. Existing `CLAUDE.md` files are not changed; `handoff-mcp setup --force` replaces the section, including your own edits to it.
+
+### Fixed
+
+- **`handoff-mcp setup --force` no longer deletes what follows the `Session Handoff` section under a level 1 heading**: it removed everything up to the next `## ` heading. It now stops at the next level 1 or level 2 heading, and headings inside code blocks no longer end the section early.
+
 ## [0.51.4] - 2026-12-26
 
 0.51.3 was not published to npm, crates.io or GitHub Releases; this version also contains its changes.
