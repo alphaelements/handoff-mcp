@@ -23,8 +23,7 @@ use crate::trace::dev_stage::{derive_dev_stage, RequirementOwners, IMPLEMENTED};
 
 use super::docs::{resolve_stable_ids_from, ReadDocs, TaskScan};
 
-/// `doc_type` of an implementation-plan document.
-pub(crate) const PLAN_DOC_TYPE: &str = "plan";
+pub(crate) use crate::roadmap::PLAN_DOC_TYPE;
 
 /// The `dev_stage` a `SubItem` is treated as having when none is recorded
 /// (matches dev_stage propagation's own default).
