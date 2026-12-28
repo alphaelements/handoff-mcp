@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use serde_json::Value;
 
+use super::auto_place::{self, check_origin, stamp_origin, Created};
 use super::milestones::{requested_task_milestone, unknown_milestone_warnings};
 use super::save_context::{
     append_session_event, prune_sessions_per_config, transition_group_member,
@@ -15,7 +16,8 @@ use crate::storage::config::read_config;
 use crate::storage::git::capture_git_state;
 use crate::storage::session_target::{own_active_group, Caller, OWNER_V};
 use crate::storage::sessions::{
-    generate_session_id, read_session_entries, write_open_session, SessionData, SessionEntry,
+    find_active_primary_session_id, generate_session_id, read_session_entries, write_open_session,
+    SessionData, SessionEntry,
 };
 use crate::storage::tasks::*;
 
@@ -54,14 +56,22 @@ fn write_imported_session(
         }
         None => {
             let entries = read_session_entries(sessions_dir)?;
+            let scope = crate::storage::detect_session_scope(&ctx.project_dir);
+            // As a session `save_context` creates: with none of the caller's to
+            // go on from, one of a linked worktree hangs off the primary's, whose
+            // plan `load_context` shows there.
+            if beside.is_none() && scope == "worktree" {
+                data.parent_session_id =
+                    find_active_primary_session_id(sessions_dir, ctx.agent_id.as_deref())?;
+            }
             let found = lineage::continues_for_new(&lineage::NewSessionLineage {
                 ctx,
                 sessions_dir,
                 entries: &entries,
                 explicit: None,
                 token: None,
-                parent: None,
-                scope: crate::storage::detect_session_scope(&ctx.project_dir),
+                parent: data.parent_session_id.as_deref(),
+                scope,
             })?;
             (found.continues, found.uncertain, found.warnings)
         }
@@ -209,6 +219,9 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let mut top_level_count: u32 = 0;
     let mut nested_count: u32 = 0;
     let mut created_top_level_ids: Vec<String> = Vec::new();
+    // Every task written, parents before their children, as the payload gave it.
+    let mut imported: Vec<(String, &Value)> = Vec::new();
+    let mut origin_warnings: Vec<String> = Vec::new();
 
     super::arg_check::reject_undeclared("handoff_import_context", "tasks", arguments)?;
     if let Some(tasks) = arguments.get("tasks").and_then(|v| v.as_array()) {
@@ -230,6 +243,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         for (i, task_val) in tasks.iter().enumerate() {
             let projected_id = format!("t{}", first_n + i as u32);
             validate_task_recursive(
+                &tasks_dir,
                 &projected_id,
                 task_val,
                 require_estimate_hours,
@@ -247,20 +261,32 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             let title = task_title(task_val)?;
 
             let task_id = next_top_level_id(&tasks_dir)?;
-            let count = create_task_recursive(
-                &tasks_dir,
-                &task_id,
-                None,
-                title,
-                task_val,
-                created_by_session.as_deref(),
-            )?;
+            let mut written = Written {
+                tasks: &mut imported,
+                warnings: &mut origin_warnings,
+                created_by_session: created_by_session.as_deref(),
+            };
+            let count =
+                create_task_recursive(&tasks_dir, &task_id, None, title, task_val, &mut written)?;
             tasks_created += count;
             top_level_count += 1;
             nested_count += count - 1;
             created_top_level_ids.push(task_id);
         }
     }
+
+    // Before the session is settled: the scope of the caller's session, which
+    // the import may close, says where the new tasks go.
+    let mut docs = None;
+    let created: Vec<Created> = imported
+        .iter()
+        .map(|(id, task_val)| Created {
+            id,
+            payload: Some(task_val),
+        })
+        .collect();
+    let (roadmap, roadmap_warnings) =
+        auto_place::place_created(ctx, &created, &mut docs).into_bulk();
 
     let skip_session_close = arguments
         .get("skip_session_close")
@@ -446,7 +472,9 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     // tasks, so it names the ones that ended up as orphans, in one line for
     // the whole import. The tasks are already written, so a failure to work
     // the list out is reported instead of failing the import.
-    match super::creation_guidance::summary_for_import(handoff, &created_top_level_ids) {
+    let guidance =
+        super::creation_guidance::summary_for_import(handoff, &created_top_level_ids, &mut docs);
+    match guidance {
         Ok(Some(line)) => {
             msg.push_str("\n  ");
             msg.push_str(&line);
@@ -455,6 +483,15 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         Err(e) => msg.push_str(&format!(
             "\n  Warning: requirement-link guidance check failed: {e:#}"
         )),
+    }
+
+    for warning in origin_warnings.iter().chain(&roadmap_warnings) {
+        msg.push_str("\n  ");
+        msg.push_str(warning);
+    }
+    if let Some(roadmap) = roadmap {
+        msg.push_str("\n  roadmap: ");
+        msg.push_str(&serde_json::to_string(&roadmap)?);
     }
 
     Ok(msg)
@@ -499,6 +536,7 @@ fn task_children(task_val: &Value) -> Option<&Vec<Value>> {
 /// child directories do not exist, so a filesystem probe would call every parent
 /// a leaf and demand an estimate it is exempt from.
 fn validate_task_recursive(
+    tasks_dir: &Path,
     task_id: &str,
     task_val: &Value,
     require_estimate_hours: bool,
@@ -512,6 +550,7 @@ fn validate_task_recursive(
     }
 
     validate_priority(task_val.get("priority").and_then(|v| v.as_str()))?;
+    check_origin(tasks_dir, task_val)?;
 
     let children = task_children(task_val);
     // An empty `children` array creates no child tasks, so such a task is a leaf
@@ -540,20 +579,33 @@ fn validate_task_recursive(
     if let Some(children) = children {
         for (i, child_val) in children.iter().enumerate() {
             let child_id = format!("{task_id}.{}", i + 1);
-            validate_task_recursive(&child_id, child_val, require_estimate_hours, pending_deps)?;
+            validate_task_recursive(
+                tasks_dir,
+                &child_id,
+                child_val,
+                require_estimate_hours,
+                pending_deps,
+            )?;
         }
     }
 
     Ok(())
 }
 
-fn create_task_recursive(
+/// What the writing pass records about the tasks it writes.
+struct Written<'w, 'p> {
+    tasks: &'w mut Vec<(String, &'p Value)>,
+    warnings: &'w mut Vec<String>,
+    created_by_session: Option<&'w str>,
+}
+
+fn create_task_recursive<'p>(
     tasks_dir: &std::path::Path,
     task_id: &str,
     parent_dir: Option<&std::path::Path>,
     title: &str,
-    task_val: &Value,
-    created_by_session: Option<&str>,
+    task_val: &'p Value,
+    written: &mut Written<'_, 'p>,
 ) -> Result<u32> {
     let slug = title_to_slug(title);
     let dir_name = format!("{task_id}-{slug}");
@@ -611,9 +663,12 @@ fn create_task_recursive(
         scope_paths: extract_string_array_from(task_val, "scope_paths"),
         extra: std::collections::HashMap::new(),
     };
-    stamp_created_by(&mut data.extra, created_by_session);
+    stamp_created_by(&mut data.extra, written.created_by_session);
+    let origin_warning = stamp_origin(tasks_dir, task_val, &mut data.extra)?;
 
     write_task(&task_dir, status, &data)?;
+    written.tasks.push((task_id.to_string(), task_val));
+    written.warnings.extend(origin_warning);
 
     let mut count: u32 = 1;
 
@@ -628,7 +683,7 @@ fn create_task_recursive(
                 Some(&task_dir),
                 child_title,
                 child_val,
-                created_by_session,
+                written,
             )?;
         }
     }

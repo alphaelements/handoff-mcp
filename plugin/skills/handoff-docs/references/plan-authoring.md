@@ -100,6 +100,55 @@ Plan authoring guide, milestones procedure, doctor check (FR-PLA-010..021).
 `scripts/sync-plugin-skills.sh --check` exits 0.
 ```
 
+## Sections of guidance
+
+What is true for the whole plan, and is not work to do, goes under a heading of
+its own with a `- section:` line in the first bullet list below it.
+`handoff_roadmap(action="next")` returns these texts as `guidance`, one entry
+per plan of the scope.
+
+| line | write there |
+|---|---|
+| `- section: rules` | how the work is done: conventions, checks to run at the start |
+| `- section: decisions` | what has been decided and is not to be asked again |
+| `- section: stop` | when to stop and ask the user |
+| `- section: done` | what must be true for the whole plan to be finished |
+
+```markdown
+## How we work
+
+- section: rules
+
+Write the failing test first.
+
+### Parallel work
+
+At most two lanes.
+
+## When to stop
+
+- section: stop
+
+Stop before changing a public interface.
+```
+
+- A section runs to the next heading of the same or a higher level, or to the
+  next plan item, so its subsections belong to it. Sections of one kind are
+  joined in document order.
+- A `PL-` heading is never a section, a line inside a code block or after prose
+  is not read, and documents of another `doc_type` are not interpreted.
+- Another value is warned about on save (`UNKNOWN_PLAN_SECTION`) and the text
+  is left out.
+- All plans of an answer together hold 8 KB. Beyond that `rules`, then `done`,
+  then `decisions` are cut; `stop` never is. An entry that was cut lists
+  `truncated_sections: [{section, doc_id, seq}]`: read each with
+  `handoff_doc_get(doc_id, format="section", seq)` before starting the work.
+- Changing `rules` or `stop` ends a recorded plan approval; `decisions` and
+  `done` do not.
+- Choices with a fixed set of answers (approval, how found bugs are handled and
+  so on) are settings of the plan, not text:
+  `handoff_roadmap(action="configure")`.
+
 ## Saving it
 
 ```
@@ -127,6 +176,7 @@ Nothing is applied automatically; each is a suggestion:
 | `scaffold_suggestions` | `PL-` items no task links to yet | link an existing task, or create one with `plan_items` |
 | `schedule_stale` | task links changed; dates should be recomputed | `handoff_auto_schedule(dry_run: true)`, then apply |
 | `DIAG-D004` (warning, with `affected_items`) | a plan item has no `order`, or no milestone (own or document-level) | add the missing line (or the `milestone` argument); the save is never blocked |
+| `UNKNOWN_PLAN_SECTION` (warning) | a `- section:` value is not `rules`, `decisions`, `stop` or `done` | fix the value; until then the text is not part of the guidance |
 
 `orphaned_tasks` is also returned when a save removed items that tasks were
 linked to. See "Plan lifecycle notifications" in the `handoff-docs` skill.

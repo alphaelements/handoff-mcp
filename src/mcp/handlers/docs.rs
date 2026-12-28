@@ -20,8 +20,9 @@ use super::tree_guard::{
     heading_writes_dotted_id, node_from_parsed, nodes_from_stored_doc, orphaned_children,
     previous_from_stored, TreeValidationFailed,
 };
-use super::{HandlerContext, StructuredWarning, Warning};
+use super::{roadmap_health, HandlerContext, StructuredWarning, Warning};
 use crate::context::injection::{rank_by_bm25_and_scope, RankConfig};
+use crate::roadmap::guidance::unknown_section_warnings;
 use crate::roadmap::PLAN_DOC_TYPE;
 use crate::storage::check_dir_writable;
 use crate::storage::config::{
@@ -2134,6 +2135,9 @@ pub fn handle_doc_save(ctx: &HandlerContext, arguments: &Value) -> Result<String
 
     let stored_tree = existing.as_ref().map(StoredTreeState::from_doc);
 
+    // What the roadmap is compared against once the change is written.
+    let previous_doc = existing.clone();
+
     let mut doc = match existing {
         Some(mut d) => {
             d.title = title.clone();
@@ -2519,6 +2523,11 @@ pub fn handle_doc_save(ctx: &HandlerContext, arguments: &Value) -> Result<String
     // a removed stable_id that no document owns anymore can be unlinked from
     // its tasks. Runs before `refresh_after_layer_sync` so the derived
     // `_requirements_summary.json` stays the last write of this call.
+    // SPEC-RMAP-006: judged before the unlinking below, which would hide that
+    // the task held a plan item until now.
+    let (roadmap_detached, detach_warning) =
+        roadmap_health::report_detached(handoff, previous_doc.as_ref(), Some(&doc));
+    warnings.extend(detach_warning);
     let unlink_report = unlink_removed_requirements(handoff, &requirement_diag.removed)?;
     unlink_report.annotate_removed_warnings(&mut requirement_diag.warnings);
     warnings.extend(unlink_report.warnings.iter().cloned());
@@ -2533,6 +2542,8 @@ pub fn handle_doc_save(ctx: &HandlerContext, arguments: &Value) -> Result<String
             &mut warnings,
         )?;
     }
+
+    warnings.extend(unknown_section_warnings(&doc, &body_after_strip));
 
     // Plain-string warnings stay strings; the structured `DIAG-D001` joins
     // them in the same array (`Warning` is untagged, see handlers/mod.rs).
@@ -2575,6 +2586,9 @@ pub fn handle_doc_save(ctx: &HandlerContext, arguments: &Value) -> Result<String
     }
     if !orphaned.is_empty() {
         out["orphaned_children"] = json!(orphaned);
+    }
+    if let Some((key, ids)) = roadmap_detached {
+        out[key] = ids;
     }
     Ok(to_json(&out))
 }
@@ -2706,6 +2720,8 @@ pub fn handle_doc_update_section(ctx: &HandlerContext, arguments: &Value) -> Res
     // t370.2's read-path cache) without risking a metadata/body desync.
     let (mut doc, body) = resolve_doc_with_body(handoff, doc_id)?
         .ok_or_else(|| anyhow::anyhow!("Document not found: {doc_id}"))?;
+    // What the roadmap is compared against once the change is written.
+    let previous_doc = doc.clone();
 
     let section = doc
         .sections
@@ -2804,6 +2820,9 @@ pub fn handle_doc_update_section(ctx: &HandlerContext, arguments: &Value) -> Res
     // `write_doc_body` + `write_doc` pair wrote the same file twice and had
     // `write_doc` read the just-written body back off disk first.
     write_doc_with_body(handoff, &doc, &new_body)?;
+    let (roadmap_detached, detach_warning) =
+        roadmap_health::report_detached(handoff, Some(&previous_doc), Some(&doc));
+    warnings.extend(detach_warning);
     let orphaned = orphaned_children_after_removal(handoff, &requirement_diag.removed)?;
 
     let mut suspect_introduced: Option<Value> = None;
@@ -2841,6 +2860,7 @@ pub fn handle_doc_update_section(ctx: &HandlerContext, arguments: &Value) -> Res
             "Verification item at fragment_seq={seq} is now stale (content changed since it was verified)"
         ));
     }
+    warnings.extend(unknown_section_warnings(&doc, &new_body));
     // Plain strings stay strings; the structured requirement diagnostics join
     // them in the same array (`Warning` is untagged, see handlers/mod.rs).
     let response_warnings: Vec<Warning> = warnings
@@ -2863,6 +2883,9 @@ pub fn handle_doc_update_section(ctx: &HandlerContext, arguments: &Value) -> Res
     }
     if !orphaned.is_empty() {
         out["orphaned_children"] = json!(orphaned);
+    }
+    if let Some((key, ids)) = roadmap_detached {
+        out[key] = ids;
     }
 
     Ok(to_json(&out))
@@ -3207,12 +3230,19 @@ pub fn handle_doc_delete(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
         write_requirements_summary(handoff, &all_docs)?;
     }
 
-    Ok(to_json(&json!({
+    let (roadmap_detached, detach_warning) =
+        roadmap_health::report_detached(handoff, Some(&doc), None);
+    warnings.extend(detach_warning);
+    let mut out = json!({
         "deleted": true,
         "doc_id": doc.id,
         "section_count": doc.sections.len(),
         "warnings": warnings,
-    })))
+    });
+    if let Some((key, ids)) = roadmap_detached {
+        out[key] = ids;
+    }
+    Ok(to_json(&out))
 }
 
 /// `handoff_doc_reassemble` — read a document's (by `doc_id` or `slug`)
@@ -6091,6 +6121,7 @@ pub(crate) fn apply_requirement_diff_and_propagate(
             warnings: plan_warnings.iter().map(|w| w.for_task(task_id)).collect(),
             kept,
             not_added,
+            doc_set: planned_doc_set,
         });
     }
     // Held across the task write below too: between the document flush and that
@@ -6154,14 +6185,10 @@ pub(crate) fn apply_requirement_diff_and_propagate(
     let changes = link_changes_for_outcome(&outcome, &to_add_roles, role_changes);
     let written =
         apply_requirement_reverse_links(handoff, task_id, held, &changes).map_err(|e| {
-            // One message with the whole cause: the tool response shows only the
-            // outermost error text.
-            anyhow::anyhow!(
-                "the documents were updated, but task {task_id} could not be written: {e:#}. Once \
-             it can be, retry the same call to finish the change \
-             (handoff_doc_repair_task_ids instead brings the documents back in line with the \
-             task files)"
-            )
+            TaskWriteFailed {
+                task_id: task_id.to_string(),
+                cause: format!("{e:#}"),
+            }
         })?;
     if !written {
         // `task_id` is the caller's own task (already resolved by
@@ -6182,8 +6209,32 @@ pub(crate) fn apply_requirement_diff_and_propagate(
         warnings,
         kept,
         not_added,
+        doc_set: Some(doc_set),
     })
 }
+
+/// The documents took a link change that the task file could not.
+#[derive(Debug)]
+pub(crate) struct TaskWriteFailed {
+    pub(crate) task_id: String,
+    pub(crate) cause: String,
+}
+
+impl std::fmt::Display for TaskWriteFailed {
+    // One message with the whole cause: the tool response shows only the
+    // outermost error text.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the documents were updated, but task {} could not be written: {}. Once it can be, \
+             retry the same call to finish the change (handoff_doc_repair_task_ids instead brings \
+             the documents back in line with the task files)",
+            self.task_id, self.cause
+        )
+    }
+}
+
+impl std::error::Error for TaskWriteFailed {}
 
 /// What [`apply_requirement_diff_and_propagate`] did beyond the requested
 /// change.
@@ -6196,6 +6247,9 @@ pub(crate) struct AppliedLinkDiff {
     /// stable_ids of `to_add` that were not linked, for that reason or because
     /// several documents define them.
     pub(crate) not_added: Vec<String>,
+    /// The documents as they are after the write, for a caller that goes on
+    /// with them; `None` when the call had none to read.
+    pub(crate) doc_set: Option<DocSet>,
 }
 
 /// Why `stable_id` must not be linked to the only copy that was read, if so: a
@@ -6330,11 +6384,29 @@ pub(crate) fn plan_link_change(
     roles: &HashMap<String, String>,
     scan: &mut Option<TaskScan>,
 ) -> Result<LinkPlan> {
+    plan_link_change_from(handoff, None, task_links, to_add, to_remove, roles, scan)
+}
+
+/// [`plan_link_change`] decided from `loaded`, the documents the call has
+/// already read, when it has them.
+pub(crate) fn plan_link_change_from(
+    handoff: &Path,
+    loaded: Option<DocSet>,
+    task_links: &[TaskLink],
+    to_add: &[String],
+    to_remove: &[String],
+    roles: &HashMap<String, String>,
+    scan: &mut Option<TaskScan>,
+) -> Result<LinkPlan> {
     let mut plan = LinkPlan::default();
     if to_add.is_empty() && to_remove.is_empty() {
+        plan.doc_set = loaded;
         return Ok(plan);
     }
-    let doc_set = DocSet::load(handoff)?;
+    let doc_set = match loaded {
+        Some(doc_set) => doc_set,
+        None => DocSet::load(handoff)?,
+    };
     let read = ReadDocs::of(&doc_set);
 
     let (_, _, ambiguous) = resolve_stable_ids_in(doc_set.docs(), to_remove);

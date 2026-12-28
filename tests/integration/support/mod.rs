@@ -2,6 +2,7 @@
 //! exactly once here and imported with `use crate::support::<name>`.
 
 pub mod binary;
+pub mod chart_timeout;
 pub mod isolated;
 pub mod onboarding_e2e;
 pub mod paths;

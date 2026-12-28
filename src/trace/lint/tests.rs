@@ -52,6 +52,7 @@ fn empty_ctx() -> LintContext<'static> {
         resynced_doc_slugs: RESYNCED.get_or_init(HashSet::new),
         tree_text: TREE_TEXT.get_or_init(HashMap::new),
         orphan_tasks: &[],
+        off_roadmap: &[],
     }
 }
 
@@ -411,6 +412,7 @@ fn frontmatter_invalid_reports_every_unreadable_document() {
         resynced_doc_slugs: &resynced,
         tree_text: &HashMap::new(),
         orphan_tasks: &[],
+        off_roadmap: &[],
     };
     let config = crate::storage::config::TraceLintConfig::default();
 
@@ -450,6 +452,7 @@ fn task_ids_drift_finding_comes_from_the_supplied_drift_list() {
         resynced_doc_slugs: &resynced,
         tree_text: &HashMap::new(),
         orphan_tasks: &[],
+        off_roadmap: &[],
     };
     let config = crate::storage::config::TraceLintConfig::default();
 
@@ -491,6 +494,7 @@ fn task_ids_drift_finding_reports_document_level_drift() {
         resynced_doc_slugs: &resynced,
         tree_text: &HashMap::new(),
         orphan_tasks: &[],
+        off_roadmap: &[],
     };
     let config = crate::storage::config::TraceLintConfig::default();
 
@@ -554,6 +558,7 @@ fn unsynced_body_reports_every_resynced_doc_slug() {
         resynced_doc_slugs: &resynced,
         tree_text: &HashMap::new(),
         orphan_tasks: &[],
+        off_roadmap: &[],
     };
     let config = crate::storage::config::TraceLintConfig::default();
 
@@ -601,6 +606,7 @@ fn id_like_heading_and_unlabeled_acceptance_and_invalid_waiver_come_from_per_doc
         resynced_doc_slugs: &resynced,
         tree_text: &HashMap::new(),
         orphan_tasks: &[],
+        off_roadmap: &[],
     };
     let config = crate::storage::config::TraceLintConfig::default();
 
@@ -657,6 +663,7 @@ fn attribute_after_body_comes_from_per_doc_sync_warnings() {
         resynced_doc_slugs: &resynced,
         tree_text: &HashMap::new(),
         orphan_tasks: &[],
+        off_roadmap: &[],
     };
     let config = crate::storage::config::TraceLintConfig::default();
 
@@ -697,6 +704,7 @@ fn attribute_after_body_can_be_turned_off() {
         resynced_doc_slugs: &resynced,
         tree_text: &HashMap::new(),
         orphan_tasks: &[],
+        off_roadmap: &[],
     };
     let mut config = crate::storage::config::TraceLintConfig::default();
     config
@@ -769,6 +777,7 @@ fn require_rule_flags_an_item_matching_when_but_not_satisfying_need() {
         resynced_doc_slugs: &resynced,
         tree_text: &HashMap::new(),
         orphan_tasks: &[],
+        off_roadmap: &[],
     };
     let mut config = crate::storage::config::TraceLintConfig::default();
     config.require.push(TraceLintRequireRule {
@@ -834,6 +843,7 @@ fn require_rule_is_satisfied_once_the_item_has_a_verifier() {
         resynced_doc_slugs: &resynced,
         tree_text: &HashMap::new(),
         orphan_tasks: &[],
+        off_roadmap: &[],
     };
     let mut config = crate::storage::config::TraceLintConfig::default();
     config.require.push(TraceLintRequireRule {
@@ -893,6 +903,7 @@ fn evaluate_with_approval_when(approval: &str, when_values: &[&str]) -> Vec<Lint
         resynced_doc_slugs: &resynced,
         tree_text: &HashMap::new(),
         orphan_tasks: &[],
+        off_roadmap: &[],
     };
     let mut config = crate::storage::config::TraceLintConfig::default();
     config.require.push(TraceLintRequireRule {
@@ -1083,6 +1094,7 @@ fn ctx_with_titles(titles: &[(&str, &str)]) -> LintContext<'static> {
         resynced_doc_slugs: RESYNCED.get_or_init(HashSet::new),
         tree_text: TREE_TEXT.get_or_init(HashMap::new),
         orphan_tasks: &[],
+        off_roadmap: &[],
     }
 }
 
@@ -1359,6 +1371,7 @@ fn tree_ctx(text: Vec<(&str, ItemTreeText)>) -> LintContext<'static> {
     LintContext {
         tree_text: leaked,
         orphan_tasks: &[],
+        off_roadmap: &[],
         ..empty_ctx()
     }
 }
@@ -2186,6 +2199,7 @@ fn lint_low_confidence(
         item_meta: &item_meta,
         tree_text: &tree_text,
         orphan_tasks: &[],
+        off_roadmap: &[],
         ..empty_ctx()
     };
     let config = crate::storage::config::TraceLintConfig::default();
@@ -2292,6 +2306,7 @@ fn low_confidence_spec_severity_is_overridable_and_can_be_switched_off() {
     let ctx = LintContext {
         tree_text: &tree_text,
         orphan_tasks: &[],
+        off_roadmap: &[],
         ..empty_ctx()
     };
     let mut config = crate::storage::config::TraceLintConfig::default();
@@ -2472,6 +2487,7 @@ fn lint_orphans(
     let graph = TraceGraph::build(&input);
     let ctx = LintContext {
         orphan_tasks: orphans,
+        off_roadmap: &[],
         ..empty_ctx()
     };
     let filter: Option<HashSet<String>> =
@@ -2501,6 +2517,7 @@ fn task_orphan_reports_each_orphan_task_as_a_warning_with_its_title_and_suggeste
         Some(TaskFindingDetail {
             title: "Write the parser".to_string(),
             suggested_action: crate::trace::orphan::suggested_action("t7"),
+            reason: None,
         })
     );
 }
@@ -2541,6 +2558,7 @@ fn task_orphan_is_silent_without_orphan_tasks_and_leaves_other_rules_alone() {
     let orphans = [orphan("t1", "A", "todo")];
     let ctx = LintContext {
         orphan_tasks: &orphans,
+        off_roadmap: &[],
         ..empty_ctx()
     };
     let with: Vec<LintFinding> = evaluate(&graph, &input, &ctx, &config, None)

@@ -181,6 +181,18 @@ impl Project {
             .collect()
     }
 
+    /// Makes the frontmatter of the document `slug` unparsable. Returns its
+    /// file and the text to repair it with.
+    fn break_doc(&self, slug: &str) -> (std::path::PathBuf, String) {
+        let docs = self.sandbox.handoff().join("docs");
+        let file = docs.join(format!("_doc.{slug}.md"));
+        let text = std::fs::read_to_string(&file).expect("document");
+        let broken = text.replacen("---\n", "---\n: : :\n", 1);
+        assert_ne!(broken, text);
+        std::fs::write(&file, broken).expect("break the document");
+        (file, text)
+    }
+
     /// `roadmap_resume` as a session that only asks sees it.
     fn resume(&mut self) -> Value {
         self.server.call(LOAD, json!({}))["roadmap_resume"].clone()
@@ -235,6 +247,45 @@ fn a_finished_scope_is_neither_offered_nor_inherited() {
     assert_eq!(p.resume(), Value::Null);
     close(&mut p.server, &first);
     assert_eq!(p.resume(), Value::Null);
+    let second = start(&mut p.server, json!({}));
+    assert_eq!(p.record(&second), Value::Null);
+}
+
+/// Whether work is left in an unreadable plan is unknown, so a session opened
+/// meanwhile must not lose the scope: it is there again once the document is
+/// repaired.
+#[test]
+fn a_scope_is_taken_over_while_its_plan_cannot_be_read() {
+    let (mut p, first) = Project::approved();
+    let before = p.record(&first);
+    close(&mut p.server, &first);
+    let (file, text) = p.break_doc("alpha");
+
+    let saved = save(&mut p.server, json!({}));
+    assert!(saved.contains("could not be read: alpha"), "{saved}");
+    let second = session_id(&saved);
+
+    std::fs::write(&file, text).expect("repair the plan");
+    let after = p.record(&second);
+    assert_eq!(after["scope"], before["scope"], "{after}");
+    assert_eq!(after["approval"], before["approval"], "{after}");
+    let resume = p.resume();
+    assert_eq!(resume["scope"][0]["slug"], "alpha", "{resume}");
+    assert_eq!(resume["approval_valid"], true, "{resume}");
+}
+
+/// An unreadable document outside the scope leaves nothing unknown about it.
+#[test]
+fn a_finished_scope_is_not_inherited_beside_another_unreadable_plan() {
+    let mut p = Project::new();
+    let first = start(
+        &mut p.server,
+        json!({ "plan_scope": [{ "doc_id": "alpha" }] }),
+    );
+    finish(&mut p.server, "t1");
+    finish(&mut p.server, "t2");
+    close(&mut p.server, &first);
+    p.break_doc("beta");
     let second = start(&mut p.server, json!({}));
     assert_eq!(p.record(&second), Value::Null);
 }
@@ -1127,6 +1178,81 @@ fn a_save_that_closes_at_once_in_a_linked_worktree_hangs_off_the_primary_session
         close(&mut p.server, &primary);
         let next = p.server.call(LOAD, json!({}));
         assert_eq!(next["previous_session"]["id"], primary, "{next}");
+    }
+}
+
+/// What can be imported into a linked worktree with no active session of the
+/// caller: notes or a session, closing or keeping what is open.
+fn session_imports() -> [Value; 4] {
+    [
+        json!({ "raw_notes": "from the old tracker" }),
+        json!({ "session": { "summary": "imported work" } }),
+        json!({ "raw_notes": "n", "skip_session_close": true }),
+        json!({ "session": { "summary": "imported work" }, "skip_session_close": true }),
+    ]
+}
+
+/// The imported session is one of the worktree under the primary's active one,
+/// with the plan `load_context` showed there, as one `save_context` creates.
+#[test]
+fn an_import_in_a_linked_worktree_hangs_off_the_primary_session() {
+    for predecessor in [false, true] {
+        for mut extra in session_imports() {
+            let mut p = Project::new();
+            let worktree = linked_worktree(&p);
+            per_plan(&mut p.server, "alpha");
+            if predecessor {
+                let id = start(&mut p.server, json!({}));
+                close(&mut p.server, &id);
+            }
+            let primary = start(
+                &mut p.server,
+                json!({ "plan_scope": [{ "doc_id": "alpha" }], "plan_approval": "record" }),
+            );
+            let loaded = p.server.call(LOAD, json!({ "project_dir": worktree }));
+            assert_eq!(loaded["roadmap_resume"]["approval_valid"], true, "{loaded}");
+
+            extra["project_dir"] = json!(worktree);
+            import(&mut p.server, extra.clone());
+
+            let child = p.session(&session_with_status(&p, "open"));
+            let what = format!("predecessor={predecessor} {extra}: {child}");
+            assert_eq!(child["scope"], "worktree", "{what}");
+            assert_eq!(child["parent_session_id"], primary, "{what}");
+            assert_eq!(child["continues"], json!([primary]), "{what}");
+            assert_eq!(child["roadmap"], p.record(&primary), "{what}");
+        }
+    }
+}
+
+/// An active session of the caller in the worktree stays what an import goes
+/// on from, whatever the primary is doing.
+#[test]
+fn an_import_in_a_worktree_with_its_own_session_goes_on_from_that() {
+    for keep in [false, true] {
+        let mut p = Project::new();
+        let worktree = linked_worktree(&p);
+        start(
+            &mut p.server,
+            json!({ "plan_scope": [{ "doc_id": "alpha" }] }),
+        );
+        let own = start(
+            &mut p.server,
+            json!({ "project_dir": worktree, "plan_scope": [{ "doc_id": "beta" }] }),
+        );
+        let record = p.record(&own);
+
+        import(
+            &mut p.server,
+            json!({ "raw_notes": "n", "project_dir": worktree, "skip_session_close": keep }),
+        );
+
+        let imported = p.session(&session_with_status(&p, "open"));
+        assert_eq!(imported.get("parent_session_id"), None, "{imported}");
+        assert_eq!(imported["roadmap"], record, "keep={keep}: {imported}");
+        if !keep {
+            assert_eq!(imported["continues"], json!([own]), "{imported}");
+        }
     }
 }
 

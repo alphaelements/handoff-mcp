@@ -42,6 +42,9 @@
 //! trace graph, `GapKind::DuplicateId`) still yields at most one target per
 //! call, so `mode="apply"` can never create two tasks for the same item in a
 //! single invocation.
+//!
+//! The implementing tasks `mode="apply"` creates are put on the roadmap, and
+//! the response sums that up in its `roadmap` key (SPEC-RMAP-005).
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -49,11 +52,15 @@ use std::path::Path;
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
+use super::auto_place::{self, Created};
 use super::session_roadmap::caller_session_id;
+use super::trace_readonly::{load_trace_input_over, HiddenTasks};
+use super::update_task::CallReads;
 use super::HandlerContext;
 use crate::storage::config::{push_config_warning, read_config, read_trace_config_lenient};
 use crate::storage::docs::layer::LayerRegistry;
 use crate::storage::docs::model::{UNSET_DEV_STAGE, VALID_DEV_STAGES};
+use crate::storage::docs::DocSet;
 use crate::storage::events::{append_event, EventRecord};
 use crate::storage::tasks::{build_task_index, TaskIndex};
 use crate::trace::profile::resolve_project_profile;
@@ -413,7 +420,14 @@ pub fn handle_trace_tasks(ctx: &HandlerContext, arguments: &Value) -> Result<Str
     // (never runs::sync), task_ids resolved from the task side without
     // self-repair. This module's only writes are the task creations below
     // (mode="apply"), never anything document-shaped.
-    let read_only = super::trace_readonly::load_trace_input_fully_read_only(handoff, Vec::new())?;
+    // What `mode="apply"` writes from is read here too: the analysis works on a
+    // copy, which it brings up to date in memory only.
+    let mut reads = CallReads::default();
+    let documents = DocSet::load(handoff)?;
+    if mode == "apply" {
+        reads.docs = Some(documents.clone());
+    }
+    let read_only = load_trace_input_over(documents, handoff, Vec::new(), HiddenTasks::Refuse)?;
     let mut warnings = read_only.warnings.clone();
     warnings.extend(read_only.loaded.config_warnings.clone());
     super::trace_readonly::dedup_preserve_order(&mut warnings);
@@ -669,8 +683,11 @@ pub fn handle_trace_tasks(ctx: &HandlerContext, arguments: &Value) -> Result<Str
 
     let tasks_dir = handoff.join("tasks");
     let mut entries: Vec<Value> = Vec::new();
-    // One scan of the task side for every task this call creates.
-    let mut task_scan = None;
+    // `reads` also keeps the task side, read once for every task this call
+    // creates.
+    // The tasks that do the work of an item go on the roadmap; test runs and
+    // VRT tasks do not (FR-RMAP-002).
+    let mut to_place: Vec<String> = Vec::new();
 
     for target in &targets {
         // The title-based fallback criterion is generated unchanged; this only
@@ -741,9 +758,12 @@ pub fn handle_trace_tasks(ctx: &HandlerContext, arguments: &Value) -> Result<Str
             handoff,
             &done_guard,
             false,
-            &mut task_scan,
+            &mut reads,
             created_by_session.as_deref(),
         )?;
+        if !target.vrt && target.role == "implements" {
+            to_place.push(new_id.clone());
+        }
         // `handle_create`'s own message is "Created task <id>: <title>
         // [<status>]" optionally followed by "\nWarning: ..." lines (e.g. a
         // requirement-link resolution warning) — the confirmation line
@@ -802,11 +822,22 @@ pub fn handle_trace_tasks(ctx: &HandlerContext, arguments: &Value) -> Result<Str
         }
     }
 
+    let created: Vec<Created> = to_place
+        .iter()
+        .map(|id| Created { id, payload: None })
+        .collect();
+    let (roadmap, roadmap_warnings) =
+        auto_place::place_created(ctx, &created, &mut reads.docs).into_bulk();
+    warnings.extend(roadmap_warnings);
+
     let mut response = json!({
         "mode": mode,
         "skipped": skipped,
         "warnings": warnings,
     });
+    if let Some(roadmap) = roadmap {
+        response["roadmap"] = serde_json::to_value(roadmap)?;
+    }
     let key = if mode == "apply" {
         "created"
     } else {

@@ -8,6 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::roadmap::{OffRoadmap, RoadmapTask};
 use crate::storage::config::{TraceLintConfig, TraceLintRequireRule};
 use crate::storage::docs::{DocMetadata, UnreadableDoc};
 
@@ -125,7 +126,7 @@ pub struct LintFinding {
     pub doc: Option<String>,
     pub message: String,
     /// Set by the task-scoped rules that describe the task itself
-    /// (`task_orphan`); `None` for every other finding.
+    /// (`task_orphan`, `task_off_roadmap`); `None` for every other finding.
     pub task_detail: Option<TaskFindingDetail>,
 }
 
@@ -135,10 +136,15 @@ pub struct LintFinding {
 pub struct TaskFindingDetail {
     pub title: String,
     pub suggested_action: String,
+    /// Why a task is missing from the roadmap (`task_off_roadmap` only):
+    /// `unlinked`, `closed_item` or `dangling`.
+    pub reason: Option<&'static str>,
 }
 
 /// Rule id of the orphan-task rule (REQ-TRC-001).
 pub const TASK_ORPHAN_RULE: &str = "task_orphan";
+/// Rule id of the rule for tasks no open plan item holds (SPEC-RMAP-006).
+pub const TASK_OFF_ROADMAP_RULE: &str = "task_off_roadmap";
 
 /// Every built-in rule id and its default severity (wiki/260 §4.3's table),
 /// overridable per id via `[trace.lint.rules]`.
@@ -152,6 +158,9 @@ const BUILTIN_RULES: &[(&str, Severity)] = &[
     // through its children). Unrelated to `task_unlinked`, which is about a
     // task that links a layer document but none of its items.
     (TASK_ORPHAN_RULE, Severity::Warning),
+    // SPEC-RMAP-006: an unfinished task no open item of a plan holds, in a
+    // project with an active plan. Unrelated to requirement traceability.
+    (TASK_OFF_ROADMAP_RULE, Severity::Warning),
     ("dangling", Severity::Error),
     ("invalid_link", Severity::Error),
     ("cycle", Severity::Error),
@@ -564,6 +573,11 @@ pub struct LintContext<'a> {
     /// natural task-id order — the `task_orphan` rule's input. Empty when
     /// the caller has no task tree to judge.
     pub orphan_tasks: &'a [OrphanTask],
+    /// The tasks missing from the roadmap
+    /// ([`crate::roadmap::health::off_roadmap_tasks`]), in natural task-id
+    /// order — the `task_off_roadmap` rule's input. Empty without an active
+    /// plan.
+    pub off_roadmap: &'a [(&'a RoadmapTask, OffRoadmap)],
 }
 
 /// Runs every applicable rule (built-in + `[[trace.lint.require]]`) and
@@ -1080,6 +1094,7 @@ pub fn evaluate(
                 task_detail: Some(TaskFindingDetail {
                     title: task.title.clone(),
                     suggested_action: super::orphan::suggested_action(&task.id),
+                    reason: None,
                 }),
                 severity,
                 item: None,
@@ -1094,6 +1109,9 @@ pub fn evaluate(
             });
         }
     }
+
+    // --- Tasks missing from the roadmap (SPEC-RMAP-006) ---
+    evaluate_off_roadmap(ctx, config, &wants, &mut out);
 
     if wants("task_ids_drift") {
         if let Some(severity) = resolve_severity(Severity::Info, "task_ids_drift", &config.rules) {
@@ -1253,6 +1271,58 @@ pub fn evaluate(
 
     sort_findings(&mut out);
     out
+}
+
+fn evaluate_off_roadmap(
+    ctx: &LintContext<'_>,
+    config: &TraceLintConfig,
+    wants: &dyn Fn(&str) -> bool,
+    out: &mut Vec<LintFinding>,
+) {
+    let Some(severity) = effective_severity(TASK_OFF_ROADMAP_RULE, wants, &config.rules) else {
+        return;
+    };
+    for (task, why) in ctx.off_roadmap {
+        let id = &task.id;
+        let (message, suggested_action) = match why {
+            OffRoadmap::Unlinked => (
+                "belongs to no plan item".to_string(),
+                format!(
+                    "Put it on a plan item with handoff_update_task(task: {{id: \"{id}\", \
+                     plan_items: [\"PL-...\"]}}), or label it \"no-roadmap\" if it belongs to no \
+                     plan."
+                ),
+            ),
+            OffRoadmap::ClosedItem => (
+                "belongs only to plan items whose milestone takes no more work".to_string(),
+                format!(
+                    "Move it to an open item with handoff_update_task(task: {{id: \"{id}\", \
+                     plan_items: [\"PL-...\"]}}), reopen the milestone, or finish or skip the task."
+                ),
+            ),
+            OffRoadmap::Dangling => (
+                "links to a plan item that no longer exists".to_string(),
+                format!(
+                    "Name an existing item with handoff_update_task(task: {{id: \"{id}\", \
+                     plan_items: [\"PL-...\"]}}) (plan_items: [] drops the old link), or restore \
+                     the item in its plan document."
+                ),
+            ),
+        };
+        out.push(LintFinding {
+            rule: TASK_OFF_ROADMAP_RULE.to_string(),
+            severity,
+            item: None,
+            task: Some(id.clone()),
+            doc: None,
+            message: format!("task {id} ({}) {message}", task.status),
+            task_detail: Some(TaskFindingDetail {
+                title: task.title.clone(),
+                suggested_action,
+                reason: Some(why.as_str()),
+            }),
+        });
+    }
 }
 
 /// The requirement-tree rules (SPEC-TREE-010): the structure findings

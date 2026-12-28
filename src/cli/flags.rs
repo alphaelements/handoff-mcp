@@ -37,7 +37,7 @@ fn is_cli_only(tool_name: &str, key: &str) -> bool {
         "project_dir" => true,
         "agent_id" => super::claim::takes_identity(tool_name),
         "body_file" => tool_name == "handoff_doc_save",
-        "format" => tool_name == TRACE_TREE,
+        "format" => tool_name == TRACE_TREE || tool_name == ROADMAP,
         _ => false,
     }
 }

@@ -769,6 +769,7 @@ See [Project Memory](#project-memory-1) below for what it is and how to wire aut
 | Tool | Purpose |
 |------|---------|
 | `handoff_roadmap` | `action="configure"`: change how the work of one plan document is done. CLI: `handoff-mcp roadmap configure --doc-id <id or slug> --set name=value [--reset name] [--confirmed] [--questionnaire]` |
+| `handoff_roadmap` | `action="status"`: the [progress of the plans](#progress-of-the-plans), read-only. CLI: `handoff-mcp roadmap status [--all] [--selector <name>] [--format json\|markdown]` |
 | `handoff_roadmap` | `action="next"`: what to do next in a plan, [read-only](#continuing-a-plan). CLI: `handoff-mcp roadmap next [--selector <name>] [--session-id <id>] [--limit N] [--override name=value]` |
 
 The settings are stored in the `roadmap` key of the plan document's frontmatter; the body, the plan items and `content_hash` do not change. Only the settings you name change.
@@ -818,13 +819,36 @@ Every change of an approval is logged as a `roadmap.approved` event. A task reme
 | `unlinked_items` | Unfinished plan items without a task; with `before_batch: true`, make their tasks first |
 | `state` | `ready`, `merge_needed`, `approval_needed`, `waiting`, `blocked`, `discovered`, `complete`, `closed` or `no_plan` |
 
-Also returned: `scope`, `resolved_by`, the `settings` of each plan in force (`--override name=value` changes one for this call), the `rules` and `stop` sections of the plan documents as `guidance`, `remaining` by kind, `approval` and `warnings`. While an approval of the session holds, `resume` and `batch` contain only the tasks it covers, and `approval.unapproved_task_ids` names the others that could be started. An override of `approval=per_session` sets the approval aside for that call.
+Also returned: `scope`, `resolved_by`, the `settings` of each plan in force (`--override name=value` changes one for this call), the [sections of guidance](#sections-of-guidance) of each plan document as `guidance`, `remaining` by kind, `approval` and `warnings`. While an approval of the session holds, `resume` and `batch` contain only the tasks it covers, and `approval.unapproved_task_ids` names the others that could be started. An override of `approval=per_session` sets the approval aside for that call.
 
 Tasks come in this order: rework (label `rework`), issues placed `first`, the plan's own work (by plan item `order`, task `order`, priority), then issues placed `after`, which wait until the plan's own work is finished. An issue the plan's own work depends on always comes first. There is one track, `main`, for now: bugs and improvements set to `parallel` or `ask` are listed behind the rest of it, and `warnings` says how many.
 
+#### Sections of guidance
+
+A plan document can say how its work is to be done: a heading that is not a plan item, with `- section: rules`, `decisions`, `stop` or `done` in the first bullet list below it. The section runs to the next heading of the same or a higher level, or to the next plan item. `guidance` holds one entry per plan of the scope that has any: `{doc_id, rules, decisions, stop, done}`.
+
+The texts of all plans together hold 8,192 bytes. Beyond that `rules`, then `done`, then `decisions` are cut (in the last plan of the scope first), never `stop`, and the entry lists `truncated_sections: [{section, doc_id, seq}]`: read each with `handoff_doc_get(format="section")`. Saving a plan document with another `section` value warns (`UNKNOWN_PLAN_SECTION`).
+
+### Progress of the plans
+
+`handoff_roadmap(action="status")` (CLI `handoff-mcp roadmap status`) counts the tasks of each plan, so that no status table has to be kept by hand. It only reads.
+
+With `all: true` (`--all`) it answers for every plan that has items, with its `state`: `active`, `closed` (unfinished, but only in completed, released or cancelled milestones) or `complete`. Without it, the scope is chosen as for `next` from `selector` or the recorded one, the items of that scope are reported, and a name that could mean several plans returns `candidates` (CLI exit code 3). `all` and `selector` cannot be used together.
+
+| Key | What it holds |
+|-----|---------------|
+| `plans[].item_progress` | Plan items `{total, complete}` |
+| `plans[].task_progress` | `{done, total}` for `mainline` (rework included), `bug` and `improvement`, so issues found on the way do not lower the progress of the plan's own work. A task of several items counts once |
+| `plans[].items[].counts` | `done`, `in_progress`, `review`, `user_action` (label `user-action`, whatever the status, unless done), `todo`, `blocked` |
+| `plans[].hours` | `estimate` and `actual`, summed over the counted tasks |
+| `plans[].sessions` | The 10 newest sessions that had the plan in their scope: `{id, ended_at, summary, track, done_task_ids}` |
+| `off_roadmap` | `{count, task_ids}`: unfinished tasks that no open plan item holds, listed once for the project |
+
+`--format markdown` prints the same numbers as tables.
+
 ### Putting new tasks on the roadmap
 
-A task created with `handoff_update_task` (CLI `task update`) in a project with plan items is put on one of them, decided in this order:
+A task created in a project with plan items is put on one of them. The rules are the same for `handoff_update_task` (CLI `task update`) and the paths that create several tasks (below), and are applied in this order:
 
 | `reason` | Where the task goes |
 |----------|---------------------|
@@ -841,7 +865,15 @@ The response ends with one line:
 roadmap_placement: {"placed":true,"items":["PL-002"],"reason":"origin","milestone":"v1.2.0","candidates":[]}
 ```
 
-When nothing decides, `placed` is `false`, `Info [ROADMAP_UNPLACED]` follows, and `candidates` names up to three items as `{id, title, doc_id, reason}`. A task labelled `no-roadmap` (itself or a parent), one that only runs tests (every requirement link `executes`) and one created as `skipped` are left alone, and a project without plan items sees no such line.
+When nothing decides, `placed` is `false`, `Info [ROADMAP_UNPLACED]` follows, and `candidates` names up to three items the task may join as `{id, title, doc_id, reason}`. A task labelled `no-roadmap` (itself or a parent), one that only runs tests (every requirement link `executes`) and one created as `skipped` are left alone, and a project without plan items sees no such line.
+
+The other creation paths apply the rules too, parents and origins first:
+
+- `handoff_import_context` (CLI `task import`) takes `plan_items` and `origin_task_id` per task, and judges `session` by your session as it was before the import.
+- `handoff_trace_tasks` with `mode="apply"` places the implementing tasks it creates, not the test runs or VRT tasks.
+- `handoff_review_resolve` with `escalate` places the `user-action` task, with the item's `task_id` as its origin, and answers with `roadmap_placement`.
+
+The first two sum up all their tasks in `roadmap: {"placed":[{"task_id","items","reason"}],"unplaced":[...]}` (a line of the import's text, a key of the generator's JSON) and name the unplaced ones in a single `Info [ROADMAP_UNPLACED]`.
 
 `[roadmap] auto_place` in `config.toml` is `auto` (default), `suggest` (`origin` and `session` only name their item first among the candidates) or `off` (only `explicit` and `inherited`, without the notice).
 
@@ -1029,6 +1061,7 @@ the rule off with `[trace.lint.rules] task_orphan = "off"`.
 | Lint rule | Default | Reports |
 |-----------|---------|---------|
 | `task_orphan` | warning | a task with no requirement link (see above) |
+| `task_off_roadmap` | warning | an unfinished task that no open plan item holds, in a project with an active plan (label `no-roadmap` what belongs to no plan) |
 | `task_unlinked` | warning | a task that links a layer document but none of its items |
 | `dev_stage_drift` | warning | a requirement whose recorded `dev_stage` differs from what its tasks derive (see below) |
 | `done_not_run` | info | a basic-spec or verification item whose linked tasks are all `done` but that has no recorded result (see below) |

@@ -56,7 +56,9 @@ pub fn read_docs_for_scope_guard(handoff_dir: &Path) -> Result<Vec<DocMetadata>>
     Ok(docs)
 }
 
-fn check_scope_guard(docs: &[DocMetadata], unreadable: &[UnreadableDoc]) -> Result<()> {
+/// The check [`read_docs_for_scope_guard`] makes, for a caller that has read
+/// the documents itself.
+pub(crate) fn check_scope_guard(docs: &[DocMetadata], unreadable: &[UnreadableDoc]) -> Result<()> {
     if !traceability_in_use(docs) && !unreadable.is_empty() {
         let slugs: Vec<&str> = unreadable.iter().map(|u| u.slug.as_str()).collect();
         anyhow::bail!(

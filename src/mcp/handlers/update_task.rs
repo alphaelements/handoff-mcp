@@ -9,12 +9,15 @@ use super::milestones::{
     frozen_assignment_warning, requested_task_milestone, unknown_milestone_warnings,
 };
 use super::requested_links::{changes_links, requested_links};
+use super::roadmap_health::DetachWatch;
 use super::session_roadmap::{caller_session_id, stamp_created_by};
 use super::HandlerContext;
 use crate::mcp::handlers::docs::{
-    apply_requirement_diff_and_propagate, plan_link_change, LinkDiff, LinkPlan, TaskScan,
+    apply_requirement_diff_and_propagate, plan_link_change, plan_link_change_from, LinkDiff,
+    LinkPlan, TaskScan,
 };
 use crate::storage::config::read_config;
+use crate::storage::docs::DocSet;
 use crate::storage::tasks::*;
 
 /// wiki/260-vmodel-m2-design.md §3.4 (M2-13): `[trace] done_guard`
@@ -36,6 +39,15 @@ pub(super) fn resolve_require_estimate_hours(handoff_dir: &std::path::Path) -> b
     read_config(&handoff_dir.join("config.toml"))
         .map(|c| c.settings.require_estimate_hours)
         .unwrap_or(true)
+}
+
+/// What one call has read of the project, shared by the tasks it creates and
+/// by what follows their creation, so that the documents and the tasks are read
+/// once however many there are (SPEC-RMAP-018).
+#[derive(Default)]
+pub(super) struct CallReads {
+    pub(super) scan: Option<TaskScan>,
+    pub(super) docs: Option<DocSet>,
 }
 
 pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
@@ -87,7 +99,9 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
 
     if let Some(existing_id) = task_id {
         if let Some(new_parent_id) = move_to {
-            return handle_move(&tasks_dir, existing_id, new_parent_id);
+            return warning_when_detached(handoff, || {
+                handle_move(&tasks_dir, existing_id, new_parent_id)
+            });
         }
         // Only a status change records the session.
         let session_id = task_val.get("status").and_then(|_| caller_session_id(ctx));
@@ -106,6 +120,19 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
                 force,
             )
         };
+        // An emptied `plan_items` asks for the task to leave the plan.
+        let watched = changes_links(task_val)
+            && !task_val
+                .get("plan_items")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty);
+        let update = || {
+            if watched {
+                warning_when_detached(handoff, update)
+            } else {
+                update()
+            }
+        };
         if find_task_dir_by_id(&tasks_dir, existing_id)?.is_some() {
             return update();
         }
@@ -115,6 +142,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             drop(creation);
             return update();
         }
+        let mut reads = CallReads::default();
         return handle_upsert_create(
             creation,
             &tasks_dir,
@@ -125,10 +153,11 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             handoff,
             &done_guard,
             force,
+            &mut reads,
             caller_session_id(ctx).as_deref(),
         )
-        .map(|msg| with_creation_guidance(handoff, existing_id, task_val, msg))
-        .map(|msg| with_roadmap_placement(ctx, existing_id, msg));
+        .map(|msg| with_creation_guidance(handoff, existing_id, task_val, &mut reads.docs, msg))
+        .map(|msg| with_roadmap_placement(ctx, existing_id, &mut reads.docs, msg));
     }
 
     let title = task_val
@@ -136,6 +165,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("'task.title' is required for new tasks"))?;
 
+    let mut reads = CallReads::default();
     handle_create(
         &tasks_dir,
         title,
@@ -145,13 +175,36 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         handoff,
         &done_guard,
         force,
-        &mut None,
+        &mut reads,
         caller_session_id(ctx).as_deref(),
     )
     .map(|(new_id, msg)| {
-        let msg = with_creation_guidance(handoff, &new_id, task_val, msg);
-        with_roadmap_placement(ctx, &new_id, msg)
+        let msg = with_creation_guidance(handoff, &new_id, task_val, &mut reads.docs, msg);
+        with_roadmap_placement(ctx, &new_id, &mut reads.docs, msg)
     })
+}
+
+/// Runs a change of an existing task that moves it or changes its links, and
+/// adds `ROADMAP_DETACHED` when it takes unfinished tasks off the plan
+/// (SPEC-RMAP-006). The check never fails the change.
+fn warning_when_detached(
+    handoff: &std::path::Path,
+    change: impl FnOnce() -> Result<String>,
+) -> Result<String> {
+    let watch = DetachWatch::start(handoff);
+    let mut msg = change()?;
+    let warning = watch.and_then(|watch| match watch {
+        Some(watch) => watch.warning(handoff),
+        None => Ok(None),
+    });
+    match warning {
+        Ok(None) => {}
+        Ok(Some(line)) => msg.push_str(&format!("\n{line}")),
+        Err(e) => msg.push_str(&format!(
+            "\nWarning: could not check which tasks left the roadmap: {e:#}"
+        )),
+    }
+    Ok(msg)
 }
 
 /// Rejects a list field of another shape. Each of these replaces the stored
@@ -266,6 +319,7 @@ fn with_creation_guidance(
     handoff_dir: &std::path::Path,
     task_id: &str,
     task_val: &Value,
+    docs: &mut Option<DocSet>,
     mut msg: String,
 ) -> String {
     let labels = extract_string_array(task_val, "labels");
@@ -281,6 +335,7 @@ fn with_creation_guidance(
             labels: &labels,
             requirement_ids: &extract_string_array(task_val, "requirement_ids"),
         },
+        docs,
     );
     for line in lines {
         msg.push('\n');
@@ -293,8 +348,13 @@ fn with_creation_guidance(
 /// what came of it (SPEC-RMAP-005). Like [`with_creation_guidance`], applied at
 /// the tool's own entry point: the other creating tools place their tasks in
 /// bulk.
-fn with_roadmap_placement(ctx: &HandlerContext, task_id: &str, mut msg: String) -> String {
-    for line in auto_place::lines_for_created_task(ctx, task_id) {
+fn with_roadmap_placement(
+    ctx: &HandlerContext,
+    task_id: &str,
+    docs: &mut Option<DocSet>,
+    mut msg: String,
+) -> String {
+    for line in auto_place::lines_for_created_task(ctx, task_id, docs) {
         msg.push('\n');
         msg.push_str(&line);
     }
@@ -347,15 +407,17 @@ struct NewTaskLinks {
 fn plan_new_task_links(
     handoff_dir: &std::path::Path,
     task_val: &Value,
-    scan: &mut Option<TaskScan>,
+    reads: &mut CallReads,
 ) -> Result<NewTaskLinks> {
-    let Some(requested) = requested_links(handoff_dir, task_val, &[])? else {
+    let Some(requested) = requested_links(handoff_dir, task_val, &[], &mut reads.docs)? else {
         return Ok(NewTaskLinks::default());
     };
     let stable_ids = requested.ids();
     let mut role_warnings = requested.notes;
     let roles = extract_requirement_roles(task_val, &mut role_warnings);
-    let plan = plan_link_change(handoff_dir, &[], &stable_ids, &[], &roles, scan)?;
+    let docs = reads.docs.take();
+    let scan = &mut reads.scan;
+    let plan = plan_link_change_from(handoff_dir, docs, &[], &stable_ids, &[], &roles, scan)?;
     Ok(NewTaskLinks {
         plan,
         roles,
@@ -373,7 +435,7 @@ fn append_requirement_link_warnings(
     handoff_dir: &std::path::Path,
     task_id: &str,
     links: NewTaskLinks,
-    scan: &mut Option<TaskScan>,
+    reads: &mut CallReads,
     msg: &mut String,
 ) -> Result<()> {
     let NewTaskLinks {
@@ -388,7 +450,9 @@ fn append_requirement_link_warnings(
         role_changes: &[],
         also_recompute: &[],
     };
-    let applied = apply_requirement_diff_and_propagate(handoff_dir, task_id, None, diff, scan)?;
+    let applied =
+        apply_requirement_diff_and_propagate(handoff_dir, task_id, None, diff, &mut reads.scan)?;
+    reads.docs = applied.doc_set;
     for warning in &applied.warnings {
         msg.push_str(&format!("\n{warning}"));
     }
@@ -545,7 +609,9 @@ fn plan_requirement_change(
     task_val: &Value,
     existing_task_links: &[TaskLink],
 ) -> Result<Option<RequirementChange>> {
-    let Some(mut requested) = requested_links(handoff_dir, task_val, existing_task_links)? else {
+    let Some(mut requested) =
+        requested_links(handoff_dir, task_val, existing_task_links, &mut None)?
+    else {
         return Ok(None);
     };
     let decide = |ids: Vec<String>, role_warnings: &mut String| -> Result<_> {
@@ -922,7 +988,7 @@ pub(super) fn handle_create(
     handoff_dir: &std::path::Path,
     done_guard: &str,
     force: bool,
-    scan: &mut Option<TaskScan>,
+    reads: &mut CallReads,
     created_by_session: Option<&str>,
 ) -> Result<(String, String)> {
     let parent_id = arguments.get("parent_id").and_then(|v| v.as_str());
@@ -1008,7 +1074,7 @@ pub(super) fn handle_create(
         data.schedule.as_ref(),
     )?;
 
-    let links = plan_new_task_links(handoff_dir, task_val, scan)?;
+    let links = plan_new_task_links(handoff_dir, task_val, reads)?;
 
     // M2-13 rework (review round 2 MAJOR): gate a create-straight-into-
     // review/done call the same way `handle_update_locked` gates an
@@ -1047,7 +1113,7 @@ pub(super) fn handle_create(
     let mut msg = format!("Created task {new_id}: {title} [{status}]");
     append_dangling_dependency_warnings(&dangling_dependencies, &mut msg);
     append_origin_warning(origin_warning, &mut msg);
-    append_requirement_link_warnings(handoff_dir, &new_id, links, scan, &mut msg)?;
+    append_requirement_link_warnings(handoff_dir, &new_id, links, reads, &mut msg)?;
     append_milestone_warnings(
         handoff_dir,
         None,
@@ -1085,6 +1151,7 @@ fn handle_upsert_create(
     handoff_dir: &std::path::Path,
     done_guard: &str,
     force: bool,
+    reads: &mut CallReads,
     created_by_session: Option<&str>,
 ) -> Result<String> {
     let title = task_val
@@ -1165,7 +1232,7 @@ fn handle_upsert_create(
         data.schedule.as_ref(),
     )?;
 
-    let links = plan_new_task_links(handoff_dir, task_val, &mut None)?;
+    let links = plan_new_task_links(handoff_dir, task_val, reads)?;
 
     // M2-13 rework (review round 2 MAJOR): same gate as `handle_create` —
     // see its own comment for the rationale.
@@ -1198,7 +1265,7 @@ fn handle_upsert_create(
     let mut msg = format!("Created task {task_id}: {title} [{status}]");
     append_dangling_dependency_warnings(&dangling_dependencies, &mut msg);
     append_origin_warning(origin_warning, &mut msg);
-    append_requirement_link_warnings(handoff_dir, task_id, links, &mut None, &mut msg)?;
+    append_requirement_link_warnings(handoff_dir, task_id, links, reads, &mut msg)?;
     append_milestone_warnings(
         handoff_dir,
         None,
@@ -3022,7 +3089,7 @@ mod lease_tests {
             tmp.path(),
             "warn",
             false,
-            &mut None,
+            &mut CallReads::default(),
             None,
         )
         .unwrap();
@@ -3049,6 +3116,7 @@ mod lease_tests {
             tmp.path(),
             "warn",
             false,
+            &mut CallReads::default(),
             None,
         )
         .unwrap();

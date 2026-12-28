@@ -11,13 +11,11 @@ use serde_json::{json, Value};
 
 use super::selector::{ScopePart, ScopeRef};
 use super::settings::{Resolved, Setting, SETTINGS};
-use super::{Roadmap, TaskKind};
+use super::{Roadmap, TaskKind, TRIAGE_LABEL};
 use crate::storage::tasks::TaskIndex;
 
 /// The values `track` takes: what a session worked on.
 pub const TRACKS: [&str; 3] = ["main", "bugs", "both"];
-/// Label of a task the user has not sorted out: an approval never names it.
-const TRIAGE_LABEL: &str = "triage";
 /// `approval` value under which a recorded approval counts.
 const PER_PLAN: &str = "per_plan";
 /// Values of `found_bugs` / `found_improvements` under which later issues of

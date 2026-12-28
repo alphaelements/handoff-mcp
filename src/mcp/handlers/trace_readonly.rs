@@ -131,11 +131,22 @@ pub(super) fn load_trace_input_tolerating(
     layers_arg: Vec<String>,
     hidden: HiddenTasks,
 ) -> Result<ReadOnlyTraceLoad> {
+    load_trace_input_over(DocSet::load(handoff)?, handoff, layers_arg, hidden)
+}
+
+/// [`load_trace_input_tolerating`] over documents the caller has read, for one
+/// that goes on to write and must not read them twice. The resync happens on
+/// `doc_set` in memory, so pass a copy of the set that is to be written.
+pub(super) fn load_trace_input_over(
+    mut doc_set: DocSet,
+    handoff: &Path,
+    layers_arg: Vec<String>,
+    hidden: HiddenTasks,
+) -> Result<ReadOnlyTraceLoad> {
     let mut warnings: Vec<String> = Vec::new();
     let mut per_doc_sync_warnings: Vec<(String, String)> = Vec::new();
     let mut resynced_doc_slugs: HashSet<String> = HashSet::new();
 
-    let mut doc_set = DocSet::load(handoff)?;
     let unreadable = doc_set.unreadable().to_vec();
     warnings.extend(unreadable_doc_warnings(&unreadable));
 

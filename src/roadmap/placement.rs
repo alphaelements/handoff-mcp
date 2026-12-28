@@ -73,7 +73,7 @@ pub enum CandidateReason {
     Session,
     SameRequirement,
     SameMilestone,
-    /// The first unfinished item of an active plan.
+    /// The first unfinished item of an active plan that the task may join.
     NextInPlan,
 }
 
@@ -252,6 +252,12 @@ impl<'a> Placer<'a> {
         }
     }
 
+    /// The link decided for `id` could not be written: the tasks placed after
+    /// it must not take an item from it.
+    pub fn not_linked(&mut self, id: &str) {
+        self.placed.insert(id.to_string(), Vec::new());
+    }
+
     /// `None` for a task that is neither placed nor reported.
     pub fn place(&mut self, task: &NewTask<'_>) -> Option<Placement> {
         let found = self.task(task.id)?;
@@ -422,7 +428,8 @@ impl<'a> Placer<'a> {
         kind: TaskKind,
         requirements: &[&str],
     ) -> Vec<(usize, CandidateReason)> {
-        let unfinished = |i: &usize| self.item(*i).open && !self.item(*i).complete;
+        // What is left to do and the task may join (R-057).
+        let joinable = |i: &usize| !self.item(*i).complete && self.takes(*i, kind);
 
         if self.active && !requirements.is_empty() {
             let mut same = Vec::new();
@@ -443,7 +450,7 @@ impl<'a> Placer<'a> {
         }
         if let Some(milestone) = task.milestone {
             let mut items: Vec<usize> = (0..self.roadmap.items.len())
-                .filter(unfinished)
+                .filter(joinable)
                 .filter(|&i| self.item(i).milestone.as_deref() == Some(milestone))
                 .collect();
             self.sort_by_place(&mut items);
@@ -457,7 +464,7 @@ impl<'a> Placer<'a> {
             let first = self.roadmap.plans[plan]
                 .items
                 .clone()
-                .filter(unfinished)
+                .filter(joinable)
                 .min_by_key(|&i| (self.item(i).order.unwrap_or(NO_ORDER), i));
             found.extend(first.map(|i| (i, CandidateReason::NextInPlan)));
         }
@@ -931,6 +938,65 @@ mod tests {
                 ],
             );
         }
+    }
+
+    /// SPEC-RMAP-005 candidates (3) and (4) too offer only what the task may
+    /// join (R-057).
+    #[test]
+    fn a_frozen_item_of_the_milestone_is_offered_for_bugs_and_rework_only() {
+        for labels in ["", "#bug #mainline"] {
+            let got = Case::new(&format!("new todo {labels}"))
+                .milestone("ice")
+                .get();
+            assert_unplaced(&got, &["PL-A1 next_in_plan", "PL-B1 next_in_plan"]);
+        }
+        let got = Case::new("new todo #bug").milestone("ice").get();
+        assert_unplaced(
+            &got,
+            &[
+                "PL-AF same_milestone",
+                "PL-A1 next_in_plan",
+                "PL-B1 next_in_plan",
+            ],
+        );
+    }
+
+    #[test]
+    fn the_next_item_of_a_plan_is_the_first_one_the_task_may_join() {
+        let cold_first = || {
+            vec![plan(
+                "c",
+                "C",
+                &["PL-C1 Cold | milestone=ice", "PL-C2 Warm"],
+            )]
+        };
+        let mut improvement = Case::new("new todo");
+        improvement.docs = cold_first();
+        assert_unplaced(&improvement.get(), &["PL-C2 next_in_plan"]);
+
+        let mut bug = Case::new("new todo #bug");
+        bug.docs = cold_first();
+        assert_unplaced(&bug.get(), &["PL-C1 next_in_plan"]);
+    }
+
+    #[test]
+    fn a_task_the_link_write_failed_for_passes_no_item_on() {
+        let tree_text = "p todo\n  c todo\nfound todo";
+        let road = roadmap(&docs(), MILESTONES, tree_text);
+        let tree = tasks(tree_text);
+        let item = road.items.iter().position(|i| i.id == "PL-A2").unwrap();
+        let mut placer = Placer::new(&road, &tree, AutoPlace::Auto, [item].into());
+        let new = |id, origin| NewTask {
+            id,
+            origin,
+            links: &[],
+            milestone: None,
+        };
+        assert_eq!(placer.place(&new("p", None)).unwrap().link, Some(item));
+        placer.not_linked("p");
+        // The child is placed on its own, not as if its parent were there.
+        let child = placer.place(&new("c", None)).unwrap();
+        assert_eq!(child.reason, Some(Reason::Session));
     }
 
     #[test]

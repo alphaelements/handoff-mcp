@@ -263,7 +263,8 @@ handoff_trace_lint(action?: "lint"|"quality_prompt"|"nfr_check"="lint",
 
 ```
 -> {findings:[{rule, severity, item?, task?, doc?, message,
-               task_id?, title?, suggested_action?}],      # the last three: task_orphan only
+               task_id?, title?, suggested_action?,        # task_orphan, task_off_roadmap
+               reason?}],                                  # task_off_roadmap only
     counts:{error, warning, info}, exit_code, warnings, text?}
 ```
 
@@ -433,7 +434,8 @@ Creates one task for each item that is still missing the task role it needs.
 ```
 handoff_trace_tasks(items: [id] | select: {layers?, gap_kinds?, dev_stage?}, parent_id?,
                     estimate_hours?, default_milestone?, mode?: "preview"|"apply"="preview", limit?=20)
--> {mode, created|planned:[{task_id?, item, role, kind?, title}], skipped:[{item, role, existing}], warnings}
+-> {mode, created|planned:[{task_id?, item, role, kind?, title}], skipped:[{item, role, existing}], warnings,
+    roadmap?:{placed:[{task_id, items, reason}], unplaced:[task_id]}}
 ```
 
 **Targets:**
@@ -457,6 +459,7 @@ handoff_trace_tasks(items: [id] | select: {layers?, gap_kinds?, dev_stage?}, par
 - `estimate_hours`: applied to every task the call creates. It is **required** for `apply` when `[settings] require_estimate_hours` is on.
 - Creation goes through the same validation as `handoff_update_task`.
 - Requirement tree: an `implements` task is generated only for leaves, and for composite/decision items with their own acceptance criteria. Other composites are skipped with a warning, even when named in `items`.
+- Roadmap (`apply`, in a project with plan items): the implementing tasks are put on the roadmap (those of `parent_id` are inherited); test runs and VRT tasks are not. `roadmap` sums them up, one `ROADMAP_UNPLACED` warning names the unplaced ones, and the key is absent when there is nothing to tell.
 - `default_milestone`: a milestone id set as `schedule.milestone` on every task the call generates (ordinary and VRT) whose item has no effective milestone of its own. The item's `- milestone:` attribute, else its document's milestone, always wins. Omitted: generated tasks get no milestone. A non-string or empty value is an error.
 
 **VRT tasks (GUI verification):** an item carrying a `- mock:` attribute yields a second, separate task next to its ordinary one:

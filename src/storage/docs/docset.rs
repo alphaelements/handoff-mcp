@@ -98,6 +98,7 @@ impl std::error::Error for DocSetConflict {}
 /// O(1) via an in-memory index built at load time, so callers that resolve a
 /// batch of `id`s up front (e.g. `resolve_stable_ids`) never need to fall
 /// back to a per-lookup full-corpus scan (`find_doc_by_id`).
+#[derive(Clone)]
 pub struct DocSet {
     handoff_dir: PathBuf,
     docs: Vec<DocMetadata>,

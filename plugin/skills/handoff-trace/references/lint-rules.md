@@ -86,6 +86,23 @@ Every rule can be re-leveled or switched off in `[trace.lint.rules]`.
 `task_unlinked`, which is about a task that links a layer document but none
 of its items.
 
+### Tasks missing from the roadmap
+
+These need a project with an active plan: a `doc_type: plan` document with an
+unfinished item whose milestone still takes work. Without one the rule
+reports nothing.
+
+| rule | default | fires when | how to fix |
+|---|---|---|---|
+| `task_off_roadmap` | warning | an unfinished task is on no open plan item. A task is on the items it links to, else on those of its nearest ancestor that links to any. Not reported: a `done` or `skipped` task, a parent (its children are judged), a task labelled `no-roadmap` or below one, and a task whose requirement links are all `executes` and name no plan item | put it on an item with `handoff_update_task(task: {id, plan_items: [...]})`, or label it `no-roadmap` |
+
+`task_off_roadmap` findings carry `task_id`, `title`, `suggested_action` and
+`reason`: `unlinked` (no plan item), `closed_item` (only items of a
+`completed`, `released` or `cancelled` milestone) or `dangling` (the item it
+links to is gone from the plan). `handoff_load_context` counts the same tasks
+in `roadmap_health`, and closing a session warns about those created in it. Both
+also warn about a plan document that could not be read.
+
 Items of `doc_type: plan` documents are planned work, not requirements:
 `unverified`, `unrefined`, `orphan`, `missing_profile_layer`,
 `leaf_without_acceptance`, `missing_acceptance` and `unbaselined` do not report
@@ -183,8 +200,9 @@ accepts these ids too.
   then item in natural order (`FR-2` before `FR-10`).
 - `item`, `task`, and `doc` are `null` when they do not apply. Parse-time
   and `unsynced_body` findings carry only `doc`. `task_unlinked` carries
-  only `task`. `task_orphan` carries `task` plus `task_id`, `title` and
-  `suggested_action`; no other rule has those three keys.
+  only `task`. `task_orphan` and `task_off_roadmap` carry `task` plus
+  `task_id`, `title` and `suggested_action` (`task_off_roadmap` also
+  `reason`); no other rule has those keys.
 - `format: "text"` adds a `text` field with one line per finding:
   `severity[rule] subject: message`. The CLI prints that field on standard
   output and the `warnings` on standard error.

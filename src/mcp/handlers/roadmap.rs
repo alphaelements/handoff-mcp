@@ -8,21 +8,25 @@
 //! `next` (SPEC-RMAP-008) answers what to do next. It only reads: nothing is
 //! written and an expired lease is left as it is. The judgement is
 //! [`crate::roadmap::next`]; this module gathers what it is given.
+//!
+//! `status` (SPEC-RMAP-009) is in [`super::roadmap_status`]; it starts from
+//! the same reading of the project and of the caller as `next`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
-use chrono::{DateTime, FixedOffset, Utc};
+use chrono::{DateTime, Utc};
 use serde_json::{json, Map, Value};
 
 use super::lineage::{self, NewSessionLineage};
 use super::session_roadmap::{self, LazyProject, Project};
+use super::task_reader::Tasks;
 use super::HandlerContext;
 use crate::roadmap::approval::{covered_tasks, is_valid, SessionRoadmap, Terms};
-use crate::roadmap::guidance::{joined, Section, SectionKind};
+use crate::roadmap::guidance::{self, PlanSections, Section};
 use crate::roadmap::next::{
-    ActiveSession, Inputs, IssueSettings, Next, State, DEFAULT_LIMIT, MAX_LIMIT, UNREADABLE_STATUS,
+    ActiveSession, Inputs, IssueSettings, Next, State, DEFAULT_LIMIT, MAX_LIMIT,
 };
 use crate::roadmap::selector::{NoMatch, Recorded, Resolution, ScopePart};
 use crate::roadmap::settings::{
@@ -30,7 +34,7 @@ use crate::roadmap::settings::{
     Setting, ELITE_PROFILE,
 };
 use crate::roadmap::{Roadmap, PLAN_DOC_TYPE};
-use crate::storage::config::read_config_lenient;
+use crate::storage::config::{read_config_lenient, Config};
 use crate::storage::detect_session_scope;
 use crate::storage::docs::{
     find_doc_by_id_fresh, list_doc_slugs, read_all_docs_with_unreadable, read_doc,
@@ -43,17 +47,19 @@ use crate::storage::session_target::{caller_session, updated_at, Caller, CallerS
 use crate::storage::sessions::{
     find_active_primary_session_id, is_closed_session, read_session_entries, SessionEntry,
 };
-use crate::storage::tasks::{read_task, TaskData, TaskIndex, UNKNOWN_IDENTITY};
+use crate::storage::tasks::{TaskIndex, UNKNOWN_IDENTITY};
 
 /// Code of the warning about a `confirmed` that had nothing to date.
 const NOTHING_TO_CONFIRM_WARNING: &str = "ROADMAP_NOTHING_TO_CONFIRM";
 
 type Action = fn(&HandlerContext, &Value) -> Result<String>;
 
-const ACTIONS: &[(&str, Action)] = &[("configure", configure), ("next", next)];
+const ACTIONS: &[(&str, Action)] = &[
+    ("configure", configure),
+    ("next", next),
+    ("status", super::roadmap_status::status),
+];
 
-/// Key of a task that names the task it was found while working on.
-const ORIGIN_TASK_ID: &str = "origin_task_id";
 /// The `per_plan` value of the `approval` setting.
 const PER_PLAN: &str = "per_plan";
 
@@ -105,7 +111,7 @@ fn plan_document(handoff_dir: &Path, name: &str) -> Result<DocMetadata> {
     Ok(doc)
 }
 
-fn flag(arguments: &Value, key: &str) -> Result<bool> {
+pub(super) fn flag(arguments: &Value, key: &str) -> Result<bool> {
     match arguments.get(key) {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(value)) => Ok(*value),
@@ -254,7 +260,7 @@ struct NextArgs<'a> {
     overrides: Assignments,
 }
 
-fn optional_text<'a>(arguments: &'a Value, key: &str) -> Result<Option<&'a str>> {
+pub(super) fn optional_text<'a>(arguments: &'a Value, key: &str) -> Result<Option<&'a str>> {
     match arguments.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.trim())),
@@ -287,207 +293,6 @@ impl<'a> NextArgs<'a> {
             overrides,
         })
     }
-}
-
-/// The task tree as `next` reads it: whole, and with a placeholder for a task
-/// whose file cannot be read instead of failing the call. Automatic placement
-/// falls back to it when a task file is broken.
-#[derive(Default)]
-pub(super) struct Tasks {
-    pub(super) tree: Vec<TaskIndex>,
-    /// Ids of unreadable tasks, with why. Until the whole tree is read, the
-    /// name of the directory stands in for the id.
-    pub(super) unreadable: Vec<(String, String)>,
-    /// When each task was last changed or finished.
-    updated: HashMap<String, DateTime<FixedOffset>>,
-    /// Tasks that were found while working on another.
-    with_origin: HashSet<String>,
-}
-
-impl Tasks {
-    pub(super) fn read(tasks_dir: &Path) -> Result<Self> {
-        let mut tasks = Self::default();
-        tasks.tree = tasks.read_level(tasks_dir)?;
-        tasks.name_unreadable();
-        Ok(tasks)
-    }
-
-    /// Give each unreadable task its id. Only the directory name is left of
-    /// it, `{id}-{slug}`, and both parts may hold hyphens.
-    fn name_unreadable(&mut self) {
-        if self.unreadable.is_empty() {
-            return;
-        }
-        let mut readable = HashSet::new();
-        let mut referred = BTreeSet::new();
-        referred_ids(&self.tree, &mut readable, &mut referred);
-        let ids: HashMap<String, String> = self
-            .unreadable
-            .iter()
-            .map(|(name, _)| (name.clone(), id_of_dir(name, &readable, &referred)))
-            .collect();
-        rename_unreadable(&mut self.tree, &ids);
-        for (name, _) in &mut self.unreadable {
-            if let Some(id) = ids.get(name) {
-                name.clone_from(id);
-            }
-        }
-    }
-
-    fn read_level(&mut self, dir: &Path) -> Result<Vec<TaskIndex>> {
-        if !dir.exists() {
-            return Ok(Vec::new());
-        }
-        let entries = std::fs::read_dir(dir)
-            .with_context(|| format!("Failed to read task dir: {}", dir.display()))?;
-        let mut dirs: Vec<PathBuf> = Vec::new();
-        for entry in entries {
-            let entry = entry?;
-            let hidden = entry.file_name().to_string_lossy().starts_with('.');
-            if !hidden && entry.file_type()?.is_dir() {
-                dirs.push(entry.path());
-            }
-        }
-        dirs.sort();
-        let mut level = Vec::new();
-        for dir in dirs {
-            let task = match read_task(&dir) {
-                Ok(Some((data, status))) => Ok((data, status)),
-                // A directory without a task file is no task; one with a file
-                // of a status nobody knows is a task that cannot be read.
-                Ok(None) if !has_task_file(&dir)? => continue,
-                Ok(None) => Err("its status is not one of the task statuses".to_string()),
-                Err(e) => Err(format!("{e:#}")),
-            };
-            let children = self.read_level(&dir)?;
-            level.push(match task {
-                Ok((data, status)) => self.node(data, status, children),
-                Err(why) => {
-                    let name = dir_name(&dir);
-                    self.unreadable.push((name.clone(), why));
-                    TaskIndex {
-                        id: name,
-                        title: String::new(),
-                        status: UNREADABLE_STATUS.to_string(),
-                        schedule: None,
-                        dependencies: Vec::new(),
-                        order: None,
-                        assignee: None,
-                        priority: None,
-                        lock: None,
-                        task_links: Vec::new(),
-                        labels: Vec::new(),
-                        children,
-                    }
-                }
-            });
-        }
-        Ok(level)
-    }
-
-    fn node(&mut self, data: TaskData, status: String, children: Vec<TaskIndex>) -> TaskIndex {
-        let last = [&data.updated_at, &data.completed_at]
-            .into_iter()
-            .flatten()
-            .filter_map(|date| DateTime::parse_from_rfc3339(date).ok())
-            .max();
-        if let Some(last) = last {
-            self.updated.insert(data.id.clone(), last);
-        }
-        let origin = data.extra.get(ORIGIN_TASK_ID).and_then(Value::as_str);
-        if origin.is_some_and(|id| !id.is_empty()) {
-            self.with_origin.insert(data.id.clone());
-        }
-        TaskIndex {
-            id: data.id,
-            title: data.title,
-            status,
-            schedule: data.schedule,
-            dependencies: data.dependencies,
-            order: data.order,
-            assignee: data.assignee,
-            priority: data.priority,
-            lock: data.lock,
-            task_links: data.task_links,
-            labels: data.labels,
-            children,
-        }
-    }
-}
-
-fn dir_name(path: &Path) -> String {
-    path.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default()
-}
-
-/// The ids of the readable tasks, and the ids they refer to: what they depend
-/// on and the parents of subtasks.
-fn referred_ids<'a>(
-    tree: &'a [TaskIndex],
-    readable: &mut HashSet<&'a str>,
-    referred: &mut BTreeSet<&'a str>,
-) {
-    for task in tree {
-        if task.status != UNREADABLE_STATUS {
-            readable.insert(&task.id);
-            referred.extend(task.dependencies.iter().map(String::as_str));
-            referred.extend(task.id.rsplit_once('.').map(|(parent, _)| parent));
-        }
-        referred_ids(&task.children, readable, referred);
-    }
-}
-
-/// The id of the unreadable task in the directory `name`: the one referred id
-/// that the name starts with; without any, the head of the name if it is a
-/// numbered id; and the whole name when neither settles it.
-fn id_of_dir(name: &str, readable: &HashSet<&str>, referred: &BTreeSet<&str>) -> String {
-    let mut known = referred.iter().copied().filter(|id| {
-        !readable.contains(id)
-            && name
-                .strip_prefix(id)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
-    });
-    let id = match (known.next(), known.next()) {
-        (Some(id), None) => Some(id),
-        (None, _) => name
-            .split_once('-')
-            .map(|(head, _)| head)
-            .filter(|head| is_numbered_id(head) && !readable.contains(head)),
-        (Some(_), Some(_)) => None,
-    };
-    id.unwrap_or(name).to_string()
-}
-
-/// Whether `id` has the numbered form, `t3` or `t3.1`, which holds no hyphen.
-fn is_numbered_id(id: &str) -> bool {
-    id.strip_prefix('t').is_some_and(|numbers| {
-        numbers
-            .split('.')
-            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-    })
-}
-
-fn rename_unreadable(tree: &mut [TaskIndex], ids: &HashMap<String, String>) {
-    for task in tree {
-        if task.status == UNREADABLE_STATUS {
-            if let Some(id) = ids.get(&task.id) {
-                task.id.clone_from(id);
-            }
-        }
-        rename_unreadable(&mut task.children, ids);
-    }
-}
-
-fn has_task_file(dir: &Path) -> Result<bool> {
-    for entry in std::fs::read_dir(dir)? {
-        let name = entry?.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with("_task.") && name.ends_with(".json") {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 /// The session the call comes from (SPEC-RMAP-003): the one named, else the
@@ -578,7 +383,11 @@ fn taken_over<'a>(
 
 /// The record of the session `id`; an unreadable one is warned about and
 /// counts as empty.
-fn record_of(entries: &[SessionEntry], id: &str, warnings: &mut Vec<String>) -> SessionRoadmap {
+pub(super) fn record_of(
+    entries: &[SessionEntry],
+    id: &str,
+    warnings: &mut Vec<String>,
+) -> SessionRoadmap {
     let stored = entries
         .iter()
         .find(|e| e.data.id.as_deref() == Some(id))
@@ -591,7 +400,7 @@ fn record_of(entries: &[SessionEntry], id: &str, warnings: &mut Vec<String>) -> 
     })
 }
 
-fn no_match(roadmap: &Roadmap, selector: &str) -> anyhow::Error {
+pub(super) fn no_match(roadmap: &Roadmap, selector: &str) -> anyhow::Error {
     let plans: Vec<String> = roadmap
         .active_plans()
         .map(|p| format!("{} ({})", roadmap.plans[p].slug, roadmap.plans[p].title))
@@ -627,7 +436,7 @@ fn part_json(roadmap: &Roadmap, part: &ScopePart) -> Value {
 }
 
 /// A candidate of an ambiguous name, with what helps to choose.
-fn candidate_json(roadmap: &Roadmap, tasks: &Tasks, part: &ScopePart) -> Value {
+pub(super) fn candidate_json(roadmap: &Roadmap, tasks: &Tasks, part: &ScopePart) -> Value {
     let items: Vec<usize> = roadmap.part_items(part).into_iter().collect();
     let last = items
         .iter()
@@ -742,7 +551,23 @@ impl Plans {
     }
 }
 
-fn has_plan_item(doc: &DocMetadata) -> bool {
+/// The `guidance` of the plans of `parts`, in their order.
+fn guidance_of(project: &Project<'_>, plans: &Plans, parts: &[ScopePart]) -> Vec<Value> {
+    let mut given = BTreeSet::new();
+    let sections: Vec<PlanSections<'_>> = parts
+        .iter()
+        .filter(|part| given.insert(part.plan))
+        .filter_map(|part| {
+            Some(PlanSections {
+                doc: project.doc(part.plan)?,
+                sections: plans.guidance.get(&part.plan)?,
+            })
+        })
+        .collect();
+    guidance::answer(&sections)
+}
+
+pub(super) fn has_plan_item(doc: &DocMetadata) -> bool {
     doc.doc_type == PLAN_DOC_TYPE
         && doc
             .verification
@@ -752,33 +577,104 @@ fn has_plan_item(doc: &DocMetadata) -> bool {
             .any(|sub| sub.stable_id.is_some())
 }
 
+/// What every read of the roadmap starts from: the documents, the settings and
+/// the task tree.
+pub(super) struct Loaded {
+    pub docs: Vec<DocMetadata>,
+    pub config: Option<Config>,
+    pub config_warning: Option<String>,
+    pub tasks: Tasks,
+}
+
+impl Loaded {
+    /// Reads them once, and warns about what cannot be read.
+    pub(super) fn read(handoff: &Path, warnings: &mut Vec<String>) -> Result<Self> {
+        let (docs, unreadable_docs) =
+            read_all_docs_with_unreadable(handoff).context("Failed to read documents")?;
+        warnings.extend(unreadable_docs.iter().map(|doc| {
+            format!(
+                "Warning: document '{}' cannot be read, so it is left out: {}",
+                doc.slug, doc.error
+            )
+        }));
+        let (config, config_warning) = read_config_lenient(handoff);
+        warnings.extend(config_warning.clone());
+        if let Some(config) = &config {
+            warnings.extend(config.roadmap_problems());
+        }
+        // Without a plan item there is nothing a task could belong to.
+        let tasks = if docs.iter().any(has_plan_item) {
+            Tasks::read(&handoff.join("tasks"))?
+        } else {
+            Tasks::default()
+        };
+        warnings.extend(tasks.unreadable.iter().map(|(id, why)| {
+            format!(
+                "Warning: task {id} cannot be read, so the plan cannot count as complete: {why}"
+            )
+        }));
+        Ok(Self {
+            docs,
+            config,
+            config_warning,
+            tasks,
+        })
+    }
+}
+
+/// The caller and the scope recorded for it (SPEC-RMAP-007).
+pub(super) struct CallerScope {
+    /// The id of its session, when it has one.
+    pub caller: Option<String>,
+    pub recorded: Recorded,
+    /// The record of its session, else what a session opened now would take
+    /// over.
+    pub source: SessionRoadmap,
+}
+
+/// Who calls, and what it recorded. Warns about recorded plans and items that
+/// are gone.
+pub(super) fn caller_scope<'a>(
+    ctx: &HandlerContext,
+    session_id: Option<&str>,
+    entries: &[SessionEntry],
+    project: Project<'a>,
+    warnings: &mut Vec<String>,
+) -> Result<(CallerScope, Project<'a>)> {
+    let caller = caller_of(ctx, entries, session_id, warnings)?;
+    let own = caller.as_deref().map(|id| record_of(entries, id, warnings));
+    // A caller without an identity and without a session has no past.
+    let (inherited, project) = if own.is_none() && ctx.agent_id.is_some() {
+        let sessions_dir = ctx.handoff_dir.join("sessions");
+        taken_over(ctx, &sessions_dir, entries, project, warnings)?
+    } else {
+        (SessionRoadmap::default(), project)
+    };
+    let recorded = Recorded {
+        session: own.as_ref().map(SessionRoadmap::refs).unwrap_or_default(),
+        previous_session: inherited.refs(),
+    };
+    let source = own.unwrap_or(inherited);
+    warnings.extend(session_roadmap::gone(project.roadmap(), &source.scope));
+    let scope = CallerScope {
+        caller,
+        recorded,
+        source,
+    };
+    Ok((scope, project))
+}
+
 fn next(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let args = NextArgs::parse(arguments)?;
     let handoff = ctx.handoff_dir.as_path();
     let mut warnings = Vec::new();
 
-    let (docs, unreadable_docs) =
-        read_all_docs_with_unreadable(handoff).context("Failed to read documents")?;
-    warnings.extend(unreadable_docs.iter().map(|doc| {
-        format!(
-            "Warning: document '{}' cannot be read, so it is left out: {}",
-            doc.slug, doc.error
-        )
-    }));
-    let (config, config_warning) = read_config_lenient(handoff);
-    warnings.extend(config_warning.clone());
-    if let Some(config) = &config {
-        warnings.extend(config.roadmap_problems());
-    }
-    // Without a plan item there is nothing a task could belong to.
-    let tasks = if docs.iter().any(has_plan_item) {
-        Tasks::read(&handoff.join("tasks"))?
-    } else {
-        Tasks::default()
-    };
-    warnings.extend(tasks.unreadable.iter().map(|(id, why)| {
-        format!("Warning: task {id} cannot be read, so the plan cannot count as complete: {why}")
-    }));
+    let Loaded {
+        docs,
+        config,
+        config_warning,
+        tasks,
+    } = Loaded::read(handoff, &mut warnings)?;
     let project = Project::build(
         handoff,
         docs,
@@ -789,23 +685,13 @@ fn next(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
 
     let sessions_dir = handoff.join("sessions");
     let entries = read_session_entries(&sessions_dir)?;
-    let caller = caller_of(ctx, &entries, args.session_id, &mut warnings)?;
-    let own = caller
-        .as_deref()
-        .map(|id| record_of(&entries, id, &mut warnings));
-    // A caller without an identity and without a session has no past.
-    let (inherited, project) = if own.is_none() && ctx.agent_id.is_some() {
-        taken_over(ctx, &sessions_dir, &entries, project, &mut warnings)?
-    } else {
-        (SessionRoadmap::default(), project)
-    };
-    let recorded = Recorded {
-        session: own.as_ref().map(SessionRoadmap::refs).unwrap_or_default(),
-        previous_session: inherited.refs(),
-    };
-    let source = own.unwrap_or(inherited);
+    let (who, project) = caller_scope(ctx, args.session_id, &entries, project, &mut warnings)?;
+    let CallerScope {
+        caller,
+        recorded,
+        source,
+    } = who;
     let roadmap = project.roadmap();
-    warnings.extend(session_roadmap::gone(roadmap, &source.scope));
 
     let resolution = roadmap
         .resolve(args.selector, &recorded)
@@ -905,17 +791,7 @@ fn next(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             Some(resolved.to_json(&doc.id, confirmed_at.as_deref()))
         })
         .collect();
-    let guidance: Vec<Value> = parts
-        .iter()
-        .filter_map(|part| {
-            let sections = plans.guidance.get(&part.plan)?;
-            Some(json!({
-                "doc_id": roadmap.plans[part.plan].doc_id,
-                "rules": joined(sections, SectionKind::Rules),
-                "stop": joined(sections, SectionKind::Stop),
-            }))
-        })
-        .collect();
+    let guidance = guidance_of(&project, &plans, &parts);
     let mut approval_json = json!({
         "valid": approval.is_some(),
         "unapproved_task_ids": judged.unapproved_head(),

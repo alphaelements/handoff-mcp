@@ -90,10 +90,13 @@ impl RequestedLinks {
 }
 
 /// `None` when the call does not set links. Call it under the document lock.
+/// `docs` holds the documents once the call has read them: they are read into
+/// it when it is empty.
 pub(super) fn requested_links(
     handoff_dir: &std::path::Path,
     task_val: &Value,
     existing: &[TaskLink],
+    docs: &mut Option<DocSet>,
 ) -> Result<Option<RequestedLinks>> {
     if !changes_links(task_val) {
         return Ok(None);
@@ -103,7 +106,10 @@ pub(super) fn requested_links(
             .get(key)
             .map(|_| extract_string_array(task_val, key))
     };
-    let doc_set = DocSet::load(handoff_dir)?;
+    let doc_set = match docs {
+        Some(doc_set) => doc_set,
+        empty => empty.insert(DocSet::load(handoff_dir)?),
+    };
     Ok(Some(decide(
         doc_set.docs(),
         existing,

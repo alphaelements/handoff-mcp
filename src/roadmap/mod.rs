@@ -7,10 +7,12 @@
 
 pub mod approval;
 pub mod guidance;
+pub mod health;
 pub mod next;
 pub mod placement;
 pub mod selector;
 pub mod settings;
+pub mod status;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -25,6 +27,8 @@ pub const PLAN_DOC_TYPE: &str = "plan";
 const PLAN_ID_PREFIX: &str = "PL-";
 /// Label that keeps a task and the tasks below it off the roadmap.
 pub const NO_ROADMAP_LABEL: &str = "no-roadmap";
+/// Label of an issue the user has not yet decided to work on.
+pub const TRIAGE_LABEL: &str = "triage";
 /// Milestone statuses whose items take no more work.
 const CLOSED_MILESTONE_STATUSES: [&str; 3] = ["completed", "released", "cancelled"];
 /// `dev_stage` values of an item that is finished without any task.
@@ -128,6 +132,8 @@ pub struct RoadmapTask {
     /// Kept off the roadmap on purpose, or a task that only runs a test.
     pub excluded: bool,
     pub leaf: bool,
+    /// It carries the `triage` label.
+    pub triage: bool,
     /// It, or the ancestor it would inherit from, links to a plan item that no
     /// longer exists.
     dangling: bool,
@@ -344,6 +350,7 @@ impl Roadmap {
             items: here.items.clone(),
             excluded: off || only_runs_tests,
             leaf: task.children.is_empty(),
+            triage: task.labels.iter().any(|l| l == TRIAGE_LABEL),
             dangling: here.dangling,
         });
         if task.children.is_empty() {

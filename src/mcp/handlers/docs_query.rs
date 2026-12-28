@@ -25,6 +25,7 @@ use super::{HandlerContext, StructuredWarning, Warning};
 use crate::context::doc_corpus_cache;
 use crate::context::doc_index::{indexed_docs, query_limits, IndexedSection};
 use crate::context::injection::{filter_already_injected, rank_with_cached_semantic, RankConfig};
+use crate::roadmap::guidance::unknown_section_warnings;
 use crate::semantic::semantic_model;
 use crate::storage::config::read_config_lenient;
 use crate::storage::docs::model::{UNSET_DEV_STAGE, VALID_PRIORITIES};
@@ -1209,6 +1210,7 @@ pub fn handle_doc_import(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
         doc.task_ids = task_ids.clone();
 
         write_doc(handoff, &doc)?;
+        warnings.extend(unknown_section_warnings(&doc, &body_after_strip));
 
         file_to_doc_id.insert(file.clone(), id.clone());
         imported_docs.push(json!({

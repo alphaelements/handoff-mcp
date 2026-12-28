@@ -12,7 +12,7 @@ use serde_json::{json, Map, Value};
 
 use super::selector::ScopePart;
 use super::settings::{Resolved, Setting};
-use super::{PlanState, Roadmap, RoadmapTask, TaskKind};
+use super::{PlanState, Roadmap, RoadmapTask, TaskKind, TRIAGE_LABEL};
 use crate::context::next_step::natural_order;
 use crate::storage::tasks::{is_terminal_status, TaskIndex, TaskLock, UNKNOWN_IDENTITY};
 
@@ -31,8 +31,7 @@ const QUEUED_IDS_MAX: usize = 5;
 const SESSION_LIVE_HOURS: i64 = 24;
 
 const AWAITING_MERGE_LABEL: &str = "awaiting-merge";
-const USER_ACTION_LABEL: &str = "user-action";
-const TRIAGE_LABEL: &str = "triage";
+pub(super) const USER_ACTION_LABEL: &str = "user-action";
 
 /// Where a plan wants the issues of one kind (`found_bugs`,
 /// `found_improvements`).
@@ -84,7 +83,7 @@ impl IssueSettings {
         }
     }
 
-    fn placement(&self, kind: TaskKind) -> Option<Placement> {
+    pub(super) fn placement(&self, kind: TaskKind) -> Option<Placement> {
         match kind {
             TaskKind::Bug => Some(self.bugs),
             TaskKind::Improvement => Some(self.improvements),

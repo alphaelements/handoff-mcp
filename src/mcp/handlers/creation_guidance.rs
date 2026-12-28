@@ -17,7 +17,8 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use crate::storage::orphan_tasks::{load_task_facts, read_docs_for_scope_guard};
+use crate::storage::docs::{DocMetadata, DocSet};
+use crate::storage::orphan_tasks::{check_scope_guard, load_task_facts};
 use crate::trace::adapter::collect_plan_item_ids;
 use crate::trace::orphan::{
     is_orphan, orphan_tasks, traceability_in_use, TaskFacts, NO_TRACE_LABEL,
@@ -45,14 +46,30 @@ pub(super) struct CreatedTask<'a> {
     pub requirement_ids: &'a [String],
 }
 
+/// The documents of the project for the scope guard, read into `docs` unless
+/// the call has read them already.
+fn scoped_docs<'a>(handoff_dir: &Path, docs: &'a mut Option<DocSet>) -> Result<&'a [DocMetadata]> {
+    let doc_set = match docs {
+        Some(doc_set) => doc_set,
+        empty => empty.insert(DocSet::load(handoff_dir)?),
+    };
+    check_scope_guard(doc_set.docs(), doc_set.unreadable())?;
+    Ok(doc_set.docs())
+}
+
 /// The lines to append to the response of the call that created `task`
 /// (each without a leading newline); empty when there is nothing to say.
+/// `docs` holds the documents once the call has read them.
 ///
 /// The task is already on disk when this runs, so a failure to read the
 /// project's documents cannot fail the call: it is reported as one warning
 /// line instead of being dropped.
-pub(super) fn lines_for_created_task(handoff_dir: &Path, task: &CreatedTask<'_>) -> Vec<String> {
-    match deserves_guidance(handoff_dir, task) {
+pub(super) fn lines_for_created_task(
+    handoff_dir: &Path,
+    task: &CreatedTask<'_>,
+    docs: &mut Option<DocSet>,
+) -> Vec<String> {
+    match deserves_guidance(handoff_dir, task, docs) {
         Ok(true) => vec![link_missing_line(task.id), trace_propose_line(task.id)],
         Ok(false) => Vec::new(),
         Err(e) => vec![format!(
@@ -61,7 +78,11 @@ pub(super) fn lines_for_created_task(handoff_dir: &Path, task: &CreatedTask<'_>)
     }
 }
 
-fn deserves_guidance(handoff_dir: &Path, task: &CreatedTask<'_>) -> Result<bool> {
+fn deserves_guidance(
+    handoff_dir: &Path,
+    task: &CreatedTask<'_>,
+    docs: &mut Option<DocSet>,
+) -> Result<bool> {
     // A brand-new task has no children and, naming at most plan items, no
     // requirement link.
     let facts = TaskFacts {
@@ -77,8 +98,8 @@ fn deserves_guidance(handoff_dir: &Path, task: &CreatedTask<'_>) -> Result<bool>
     if !is_orphan(&facts, true) {
         return Ok(false);
     }
-    let docs = read_docs_for_scope_guard(handoff_dir)?;
-    let plan_items = collect_plan_item_ids(&docs);
+    let docs = scoped_docs(handoff_dir, docs)?;
+    let plan_items = collect_plan_item_ids(docs);
     if !task
         .requirement_ids
         .iter()
@@ -86,7 +107,7 @@ fn deserves_guidance(handoff_dir: &Path, task: &CreatedTask<'_>) -> Result<bool>
     {
         return Ok(false);
     }
-    Ok(is_orphan(&facts, traceability_in_use(&docs)))
+    Ok(is_orphan(&facts, traceability_in_use(docs)))
 }
 
 fn link_missing_line(task_id: &str) -> String {
@@ -106,22 +127,33 @@ fn trace_propose_line(task_id: &str) -> String {
     )
 }
 
+/// The ids as a summary line names them: the first ones, then how many more.
+pub(super) fn listed_ids(ids: &[&str]) -> String {
+    let shown = &ids[..ids.len().min(IMPORT_SUMMARY_MAX_IDS)];
+    let mut listed = shown.join(", ");
+    if ids.len() > shown.len() {
+        listed.push_str(&format!(" and {} more", ids.len() - shown.len()));
+    }
+    listed
+}
+
 /// The one summary line for an import that created the top-level tasks
 /// `created_top_level_ids` (and everything nested under them): which of the
 /// imported tasks are orphans. `None` when none is.
 pub(super) fn summary_for_import(
     handoff_dir: &Path,
     created_top_level_ids: &[String],
+    docs: &mut Option<DocSet>,
 ) -> Result<Option<String>> {
     if created_top_level_ids.is_empty() {
         return Ok(None);
     }
-    let docs = read_docs_for_scope_guard(handoff_dir)?;
-    let in_use = traceability_in_use(&docs);
+    let docs = scoped_docs(handoff_dir, docs)?;
+    let in_use = traceability_in_use(docs);
     if !in_use {
         return Ok(None);
     }
-    let imported: Vec<TaskFacts> = load_task_facts(handoff_dir, &docs)?
+    let imported: Vec<TaskFacts> = load_task_facts(handoff_dir, docs)?
         .into_iter()
         .filter(|t| created_top_level_ids.contains(&t.id))
         .collect();
@@ -129,15 +161,8 @@ pub(super) fn summary_for_import(
     if orphans.is_empty() {
         return Ok(None);
     }
-    let shown: Vec<&str> = orphans
-        .iter()
-        .take(IMPORT_SUMMARY_MAX_IDS)
-        .map(|o| o.id.as_str())
-        .collect();
-    let mut listed = shown.join(", ");
-    if orphans.len() > shown.len() {
-        listed.push_str(&format!(" and {} more", orphans.len() - shown.len()));
-    }
+    let ids: Vec<&str> = orphans.iter().map(|o| o.id.as_str()).collect();
+    let listed = listed_ids(&ids);
     Ok(Some(format!(
         "Info [{REQUIREMENT_LINK_MISSING_CODE}]: {} imported task(s) have no requirement link: \
          {listed}. Link each to a requirement with handoff_update_task(task: {{id, \
@@ -191,14 +216,19 @@ mod tests {
     fn a_task_cleared_by_its_own_facts_never_reads_the_documents() {
         let tmp = unreadable_project();
         let no_trace = vec!["no-trace".to_string()];
-        assert!(lines_for_created_task(tmp.path(), &created(&no_trace, "todo", &[])).is_empty());
-        assert!(lines_for_created_task(tmp.path(), &created(&[], "skipped", &[])).is_empty());
+        assert!(
+            lines_for_created_task(tmp.path(), &created(&no_trace, "todo", &[]), &mut None)
+                .is_empty()
+        );
+        assert!(
+            lines_for_created_task(tmp.path(), &created(&[], "skipped", &[]), &mut None).is_empty()
+        );
     }
 
     #[test]
     fn a_failed_check_is_reported_as_one_warning_line_not_dropped() {
         let tmp = unreadable_project();
-        let lines = lines_for_created_task(tmp.path(), &created(&[], "todo", &[]));
+        let lines = lines_for_created_task(tmp.path(), &created(&[], "todo", &[]), &mut None);
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(
             lines[0].starts_with("Warning: requirement-link guidance check failed: "),
@@ -209,9 +239,11 @@ mod tests {
     #[test]
     fn a_project_without_documents_gets_no_guidance() {
         let tmp = tempfile::tempdir().unwrap();
-        assert!(lines_for_created_task(tmp.path(), &created(&[], "todo", &[])).is_empty());
+        assert!(
+            lines_for_created_task(tmp.path(), &created(&[], "todo", &[]), &mut None).is_empty()
+        );
         assert_eq!(
-            summary_for_import(tmp.path(), &["t1".to_string()]).unwrap(),
+            summary_for_import(tmp.path(), &["t1".to_string()], &mut None).unwrap(),
             None
         );
     }
@@ -219,7 +251,10 @@ mod tests {
     #[test]
     fn an_import_that_created_nothing_has_no_summary_and_reads_nothing() {
         let tmp = unreadable_project();
-        assert_eq!(summary_for_import(tmp.path(), &[]).unwrap(), None);
-        assert!(summary_for_import(tmp.path(), &["t1".to_string()]).is_err());
+        assert_eq!(
+            summary_for_import(tmp.path(), &[], &mut None).unwrap(),
+            None
+        );
+        assert!(summary_for_import(tmp.path(), &["t1".to_string()], &mut None).is_err());
     }
 }

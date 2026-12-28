@@ -60,12 +60,11 @@ pub fn run(args: &[String]) -> i32 {
     // `trace update` reports a rejected or half-applied batch as a normal
     // response with a `failed` object; the exit code has to say so too.
     let is_trace_update = is_trace && action == Some("update");
-    let is_roadmap_next =
-        args.first().map(String::as_str) == Some("roadmap") && action == Some("next");
-    let result = dispatch(args);
+    let mut ambiguous = false;
+    let result = dispatch(args, &mut ambiguous);
     match result {
         Ok(output) if is_trace_lint => print_trace_lint_output(&output),
-        Ok(output) if is_roadmap_next && is_ambiguous(&output) => {
+        Ok(output) if ambiguous => {
             println!("{output}");
             ROADMAP_AMBIGUOUS_EXIT
         }
@@ -92,10 +91,11 @@ pub fn run(args: &[String]) -> i32 {
     }
 }
 
-/// Exit code of `roadmap next` when the user has to choose between scopes.
+/// Exit code of `roadmap next` and `roadmap status` when the user has to choose
+/// between scopes.
 const ROADMAP_AMBIGUOUS_EXIT: i32 = 3;
 
-/// Whether a `roadmap next` response lists candidates instead of work.
+/// Whether a `roadmap` response lists candidates instead of an answer.
 fn is_ambiguous(output: &str) -> bool {
     serde_json::from_str::<Value>(output)
         .ok()
@@ -208,7 +208,9 @@ fn print_lint_warnings(response: &Value) {
     }
 }
 
-fn dispatch(args: &[String]) -> anyhow::Result<String> {
+/// Runs the command. `ambiguous` is set when the user has to choose between
+/// scopes of the roadmap, which has an exit code of its own.
+fn dispatch(args: &[String], ambiguous: &mut bool) -> anyhow::Result<String> {
     let group = args.first().map(String::as_str).unwrap_or("");
     let second = args.get(1).map(String::as_str).unwrap_or("");
 
@@ -251,6 +253,7 @@ fn dispatch(args: &[String]) -> anyhow::Result<String> {
     } else {
         None
     };
+    let markdown = tool_name == "handoff_roadmap" && take_roadmap_format(action, &mut arguments)?;
 
     let agent_id = claim::take_identity(&tool_name, &mut arguments)?;
 
@@ -262,9 +265,30 @@ fn dispatch(args: &[String]) -> anyhow::Result<String> {
     };
     let response = handlers::handle_tool_call(&ctx, &tool_name, &arguments);
     let output = extract_tool_result(response)?;
+    *ambiguous = tool_name == "handoff_roadmap" && is_ambiguous(&output);
     match tree_format {
         Some(TreeFormat::Text) => render_tree_text(&output),
+        _ if markdown => {
+            let response: Value = serde_json::from_str(&output)?;
+            Ok(crate::roadmap::status::render_markdown(&response))
+        }
         _ => Ok(output),
+    }
+}
+
+/// Takes `--format` out of the arguments of `roadmap`: a CLI-only flag of
+/// `status` (the MCP tool always answers JSON). True for Markdown.
+fn take_roadmap_format(action: &str, arguments: &mut Value) -> anyhow::Result<bool> {
+    let Some(format) = arguments.as_object_mut().and_then(|m| m.remove("format")) else {
+        return Ok(false);
+    };
+    if action != "status" {
+        anyhow::bail!("--format belongs to `roadmap status` only");
+    }
+    match format.as_str() {
+        Some("json") => Ok(false),
+        Some("markdown") => Ok(true),
+        _ => anyhow::bail!("--format must be 'json' or 'markdown', got {format}"),
     }
 }
 
@@ -498,7 +522,7 @@ fn resolve_tool_name(group: &str, action: &str) -> anyhow::Result<String> {
         }
 
         // roadmap: like `report`, the action word is the tool's `action`.
-        ("roadmap", "configure" | "next") => "handoff_roadmap",
+        ("roadmap", "configure" | "next" | "status") => "handoff_roadmap",
 
         _ => {
             if action.is_empty() {
@@ -527,7 +551,7 @@ pub const GROUPS: &[(&str, &str)] = &[
         "Session management (load, save, list, get, update)",
     ),
     ("config", "Configuration (get, update)"),
-    ("roadmap", "Plan roadmap (next, configure)"),
+    ("roadmap", "Plan roadmap (next, status, configure)"),
     (
         "memory",
         "Project memory (save, query, delete, cleanup, strip-usage-stats)",
@@ -656,6 +680,10 @@ fn group_actions(group: &str) -> Option<&'static [(&'static str, &'static str)]>
             (
                 "next",
                 "What to do next, read-only (--selector <name>, --session-id, --limit 1-20, --override name=value, repeatable); exit 0 decided, 3 ambiguous, 1 error",
+            ),
+            (
+                "status",
+                "Progress of the plans, read-only (--selector <name> or --all, --session-id, --format json|markdown); exit 0 decided, 3 ambiguous, 1 error",
             ),
             (
                 "configure",

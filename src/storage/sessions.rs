@@ -579,6 +579,42 @@ pub fn read_recent_closed_sessions(sessions_dir: &Path, limit: usize) -> Result<
     Ok(read_named_leniently(sessions_dir, &names))
 }
 
+/// The closed sessions that carry a `roadmap` record, newest file first, each
+/// read only when asked for: retention is unlimited, and a caller that needs
+/// the newest few stops early. A file that cannot be read or parsed is given
+/// as a [`SkippedSession`].
+pub fn closed_sessions_with_roadmap(
+    sessions_dir: &Path,
+) -> Result<impl Iterator<Item = std::result::Result<SessionData, SkippedSession>> + '_> {
+    let mut names: Vec<String> = match std::fs::read_dir(sessions_dir) {
+        Ok(entries) => entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".closed.json"))
+            .collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("Failed to read session dir: {}", sessions_dir.display()))
+        }
+    };
+    names.sort_unstable_by(|a, b| b.cmp(a));
+    Ok(names.into_iter().filter_map(move |name| {
+        let path = sessions_dir.join(&name);
+        // Parsing every closed session is slow, and only some have a record.
+        // A file that cannot be read goes on, to be reported.
+        let without_record =
+            std::fs::read_to_string(&path).is_ok_and(|content| !content.contains("\"roadmap\""));
+        if without_record {
+            return None;
+        }
+        Some(read_session_file(&path, &name).map_err(|e| SkippedSession {
+            file: name,
+            reason: format!("{e:#}"),
+        }))
+    }))
+}
+
 /// When a session last ended: the parsed `ended_at`, else the time embedded in
 /// its id (a session closed by id keeps whatever `ended_at` it had, possibly
 /// none). `None` sorts as the oldest. Pruning and head detection share this so

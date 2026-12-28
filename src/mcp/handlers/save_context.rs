@@ -5,7 +5,7 @@ use chrono::Utc;
 use serde_json::Value;
 
 use super::session_roadmap::{self, LazyProject, SaveArgs};
-use super::{lineage, HandlerContext};
+use super::{lineage, roadmap_health, HandlerContext};
 use crate::roadmap::approval::SessionRoadmap;
 use crate::storage::config::read_config;
 use crate::storage::git::capture_git_state;
@@ -290,6 +290,9 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let explicit_id = close_id.or(target_session_id);
 
     let mut created_continues: Option<Vec<String>> = None;
+    // Sessions this call closed that existed before it, so that tasks can
+    // have been created in them.
+    let mut closed_ids: Vec<String> = Vec::new();
     let (total_closed, path, session_id) = if pause_id.is_some() || pause_all {
         (0, None, None)
     } else {
@@ -379,6 +382,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
                         closed_detail,
                     );
                     notes.extend(end_session_claims(handoff, &t.id));
+                    closed_ids.push(t.id.clone());
                     (1, Some(closed_path), Some(t.id))
                 } else {
                     // Rewriting another agent's active session must not erase
@@ -460,6 +464,14 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             &approval_events,
             &now,
         ));
+    }
+
+    // SPEC-RMAP-006. The session is closed, so a failure is only reported.
+    match roadmap_health::unplaced_in_sessions(handoff, &mut project, &closed_ids) {
+        Ok(warnings) => notes.extend(warnings),
+        Err(e) => notes.push(format!(
+            "Warning: could not check for tasks missing from the roadmap: {e:#}"
+        )),
     }
 
     let prune_lines = prune_sessions_per_config(handoff, ctx.agent_id.as_deref())?;

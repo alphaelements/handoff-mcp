@@ -292,10 +292,11 @@ const READ_ONLY_TOOLS: &[&str] = &[
 ];
 
 /// Whether this call is a read although its tool also has writing actions, so
-/// it must not wait behind them: `handoff_roadmap(action="next")`
-/// (SPEC-RMAP-008).
+/// it must not wait behind them: `handoff_roadmap` with `next` or `status`
+/// (SPEC-RMAP-008, SPEC-RMAP-009).
 fn is_read_action(name: &str, arguments: &Value) -> bool {
-    name == "handoff_roadmap" && arguments.get("action").and_then(Value::as_str) == Some("next")
+    let action = arguments.get("action").and_then(Value::as_str);
+    name == "handoff_roadmap" && matches!(action, Some("next" | "status"))
 }
 
 /// `true` for any tool name not in [`READ_ONLY_TOOLS`] — see that constant's
@@ -653,6 +654,10 @@ mod write_mutex_tests {
         let response = answered.expect("next waited for the writer");
         let text = response.result.expect("result")["content"][0]["text"].to_string();
         assert!(text.contains("no_plan"), "{text}");
+        assert!(is_read_action(
+            "handoff_roadmap",
+            &json!({ "action": "status" })
+        ));
         assert!(!is_read_action(
             "handoff_roadmap",
             &json!({ "action": "configure" })

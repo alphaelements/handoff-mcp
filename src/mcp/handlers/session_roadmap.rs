@@ -11,17 +11,19 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
+use super::auto_place::unreadable_plans_warning;
+use super::task_reader::CREATED_BY_SESSION;
 use super::HandlerContext;
 use crate::roadmap::approval::{
     inherit, is_valid, record, union, Approval, PlanTerms, ScopeEntry, SessionRoadmap, Terms,
     TRACKS,
 };
-use crate::roadmap::guidance::{joined, sections, Section, SectionKind};
+use crate::roadmap::guidance::{item_ids, joined, sections, Section, SectionKind};
 use crate::roadmap::selector::ScopePart;
 use crate::roadmap::settings::{resolve, Assignments, ConfigSettings, PlanSettings};
 use crate::roadmap::{PlanState, Roadmap, PLAN_DOC_TYPE};
 use crate::storage::config::{read_config_lenient, Config};
-use crate::storage::docs::{read_all_docs, read_doc_body, DocMetadata};
+use crate::storage::docs::{read_all_docs_with_unreadable, read_doc_body, DocMetadata};
 use crate::storage::events::{append_event, EventRecord, EVENT_ROADMAP_APPROVED};
 use crate::storage::git::current_branch;
 use crate::storage::session_target::{caller_session, Caller, CallerSession};
@@ -30,12 +32,11 @@ use crate::storage::sessions::{
 };
 use crate::storage::tasks::{build_task_index, TaskIndex};
 
-/// Key of a task that names the session it was created in.
-const CREATED_BY_SESSION: &str = "created_by_session";
 /// The call that continues the recorded work.
 const RESUME_HINT: &str = "handoff_roadmap(action: \"next\")";
-/// `roadmap_resume` adds no more than this to a response (NFR-RMAP-001).
-const RESUME_MAX_BYTES: usize = 1024;
+/// What the roadmap adds to a `load_context` response, `roadmap_resume` and
+/// `roadmap_health` together, stays below this (NFR-RMAP-001).
+pub(super) const ROADMAP_MAX_BYTES: usize = 1024;
 /// How much of the scope `roadmap_resume` lists, tried in this order until it
 /// fits: (plans, items per plan, characters of a title, with slug).
 const RESUME_DETAIL: [(usize, usize, usize, bool); 6] = [
@@ -162,11 +163,17 @@ pub(super) struct Project<'a> {
     /// The whole tree; empty when there is no plan item.
     tree: Cow<'a, [TaskIndex]>,
     roadmap: Roadmap,
+    /// Set by [`LazyProject`] when a document that may be a plan could not be
+    /// read; `roadmap` is built without it.
+    unreadable_plans: Option<String>,
 }
 
 /// A [`Project`] read at the first use, and only once.
 pub(super) struct LazyProject<'a> {
     handoff_dir: &'a Path,
+    /// The config, and the whole task tree if there is one, that the caller
+    /// has read itself.
+    known: Option<(&'a Config, Option<&'a [TaskIndex]>)>,
     project: Option<Project<'a>>,
 }
 
@@ -174,7 +181,21 @@ impl<'a> LazyProject<'a> {
     pub(super) fn new(handoff_dir: &'a Path) -> Self {
         Self {
             handoff_dir,
+            known: None,
             project: None,
+        }
+    }
+
+    /// For a caller that has read the config and may have the whole task
+    /// tree, so that neither is read again.
+    pub(super) fn with(
+        handoff_dir: &'a Path,
+        config: &'a Config,
+        tree: Option<&'a [TaskIndex]>,
+    ) -> Self {
+        Self {
+            known: Some((config, tree)),
+            ..Self::new(handoff_dir)
         }
     }
 
@@ -182,6 +203,7 @@ impl<'a> LazyProject<'a> {
     pub(super) fn of(project: Project<'a>) -> Self {
         Self {
             handoff_dir: project.handoff_dir,
+            known: None,
             project: Some(project),
         }
     }
@@ -191,13 +213,23 @@ impl<'a> LazyProject<'a> {
         self.project
     }
 
-    fn get(&mut self) -> Result<&Project<'a>> {
+    pub(super) fn get(&mut self) -> Result<&Project<'a>> {
         let project = match self.project.take() {
             Some(project) => project,
             None => {
-                let docs = read_all_docs(self.handoff_dir).context("Failed to read documents")?;
-                let (config, warning) = read_config_lenient(self.handoff_dir);
-                Project::build(self.handoff_dir, docs, config.as_ref(), warning, None)?
+                let (docs, unreadable) = read_all_docs_with_unreadable(self.handoff_dir)
+                    .context("Failed to read documents")?;
+                let mut project = match self.known {
+                    Some((config, tree)) => {
+                        Project::build(self.handoff_dir, docs, Some(config), None, tree)?
+                    }
+                    None => {
+                        let (config, warning) = read_config_lenient(self.handoff_dir);
+                        Project::build(self.handoff_dir, docs, config.as_ref(), warning, None)?
+                    }
+                };
+                project.unreadable_plans = unreadable_plans_warning(self.handoff_dir, &unreadable);
+                project
             }
         };
         Ok(self.project.insert(project))
@@ -239,6 +271,7 @@ impl<'a> Project<'a> {
             config_warning,
             tree,
             roadmap,
+            unreadable_plans: None,
         })
     }
 
@@ -283,6 +316,18 @@ impl<'a> Project<'a> {
         Ok(union(&out))
     }
 
+    /// Counts an unreadable document that may be one: saying that there is no
+    /// plan would be a guess.
+    pub(super) fn has_plan_document(&self) -> bool {
+        self.unreadable_plans.is_some() || self.docs.iter().any(|d| d.doc_type == PLAN_DOC_TYPE)
+    }
+
+    /// The warning that names the plan documents the roadmap was built
+    /// without.
+    pub(super) fn unreadable_plans(&self) -> Option<&str> {
+        self.unreadable_plans.as_deref()
+    }
+
     pub(super) fn roadmap(&self) -> &Roadmap {
         &self.roadmap
     }
@@ -305,14 +350,7 @@ impl<'a> Project<'a> {
     pub(super) fn guidance(&self, doc: &DocMetadata) -> Result<Vec<Section>> {
         let body =
             read_doc_body(self.handoff_dir, &doc.slug)?.context("its body file is missing")?;
-        let item_ids: HashSet<&str> = doc
-            .verification
-            .iter()
-            .flat_map(|v| &v.items)
-            .flat_map(|item| &item.sub_items)
-            .filter_map(|sub| sub.stable_id.as_deref())
-            .collect();
-        Ok(sections(&body, &item_ids))
+        Ok(sections(&body, &item_ids(doc)))
     }
 
     /// What the settings and `guidance` of one plan say about approvals.
@@ -380,6 +418,14 @@ impl<'a> Project<'a> {
     fn has_open_work(&self, record: &SessionRoadmap) -> bool {
         let parts = self.roadmap.recorded_scope(&record.refs());
         self.roadmap.scope_state(&parts) == PlanState::Active
+    }
+
+    /// The warning about unreadable plan documents when a plan in the scope of
+    /// `record` may be one of them: whether work is left there is unknown.
+    fn unread_scope(&self, record: &SessionRoadmap) -> Option<&str> {
+        let read = |entry: &ScopeEntry| self.docs.iter().any(|d| d.id == entry.doc_id);
+        self.unreadable_plans()
+            .filter(|_| !record.scope.iter().all(read))
     }
 
     fn scope_line(&self, scope: &[ScopeEntry]) -> String {
@@ -618,10 +664,13 @@ pub(super) fn inherited(
         return record;
     }
     match project.get() {
-        Ok(project) if !project.has_open_work(&record) => return SessionRoadmap::default(),
-        Ok(_) => {}
         // Whether work is left cannot be told: keep the scope, which every
-        // later use judges again.
+        // later use judges again. The same goes for the error below.
+        Ok(project) => match project.unread_scope(&record) {
+            Some(warning) => warnings.push(warning.to_string()),
+            None if !project.has_open_work(&record) => return SessionRoadmap::default(),
+            None => {}
+        },
         Err(e) => warnings.push(format!(
             "Warning: could not check the plan scope taken over from the previous session: {e:#}"
         )),
@@ -669,26 +718,24 @@ pub(super) fn record_approval_events(
 pub(super) struct Resume {
     pub value: Option<Value>,
     pub warnings: Vec<String>,
-    /// Whether the project has a plan document, when the documents were read.
-    pub has_plan_document: Option<bool>,
 }
 
 /// What `load_context` needs to build [`Resume`].
-pub(super) struct ResumeRequest<'a> {
-    pub handoff_dir: &'a Path,
-    pub config: &'a Config,
-    /// The task tree, when no finished task was left out of it.
-    pub tree: Option<&'a [TaskIndex]>,
+pub(super) struct ResumeRequest<'r, 'a> {
+    /// Read only when the session has a plan scope.
+    pub project: &'r mut LazyProject<'a>,
     /// The session whose scope the caller goes on with.
-    pub session: &'a SessionData,
+    pub session: &'r SessionData,
     /// The session before it, for the track when it has none yet.
-    pub previous: Option<&'a SessionData>,
+    pub previous: Option<&'r SessionData>,
     /// The server only guessed `session`, so its approval is not taken over
     /// (see [`inherited`]).
     pub guessed: bool,
+    /// What `roadmap_resume` may add to the response.
+    pub max_bytes: usize,
 }
 
-pub(super) fn resume(request: &ResumeRequest<'_>) -> Resume {
+pub(super) fn resume(request: ResumeRequest<'_, '_>) -> Resume {
     let mut out = Resume::default();
     let session = request.session;
     let record = match SessionRoadmap::parse(session.roadmap.as_ref()) {
@@ -702,18 +749,7 @@ pub(super) fn resume(request: &ResumeRequest<'_>) -> Resume {
             return out;
         }
     };
-    let project = read_all_docs(request.handoff_dir)
-        .context("Failed to read documents")
-        .and_then(|docs| {
-            Project::build(
-                request.handoff_dir,
-                docs,
-                Some(request.config),
-                None,
-                request.tree,
-            )
-        });
-    let project = match project {
+    let project = match request.project.get() {
         Ok(project) => project,
         Err(e) => {
             out.warnings.push(format!(
@@ -722,7 +758,6 @@ pub(super) fn resume(request: &ResumeRequest<'_>) -> Resume {
             return out;
         }
     };
-    out.has_plan_document = Some(project.docs.iter().any(|d| d.doc_type == PLAN_DOC_TYPE));
     let roadmap = &project.roadmap;
     let parts = roadmap.recorded_scope(&record.refs());
     out.warnings.extend(gone(roadmap, &record.scope));
@@ -745,7 +780,7 @@ pub(super) fn resume(request: &ResumeRequest<'_>) -> Resume {
     }
     tail.insert("approval_valid".to_string(), json!(approval_valid));
     tail.insert("hint".to_string(), json!(RESUME_HINT));
-    out.value = Some(fitted(roadmap, &parts, &tail));
+    out.value = Some(fitted(roadmap, &parts, &tail, request.max_bytes));
     out
 }
 
@@ -787,9 +822,14 @@ fn cut(text: &str, chars: usize) -> String {
     }
 }
 
-/// `roadmap_resume` with as much of the scope as fits [`RESUME_MAX_BYTES`].
-/// What is left out is counted in `scope_total` and `items_total`.
-fn fitted(roadmap: &Roadmap, parts: &[ScopePart], tail: &Map<String, Value>) -> Value {
+/// `roadmap_resume` with as much of the scope as fits `max_bytes`. What is
+/// left out is counted in `scope_total` and `items_total`.
+fn fitted(
+    roadmap: &Roadmap,
+    parts: &[ScopePart],
+    tail: &Map<String, Value>,
+    max_bytes: usize,
+) -> Value {
     let build = |(plans, items_max, title, with_slug): (usize, usize, usize, bool)| {
         let scope: Vec<Value> = parts
             .iter()
@@ -825,7 +865,7 @@ fn fitted(roadmap: &Roadmap, parts: &[ScopePart], tail: &Map<String, Value>) -> 
     };
     let fits = |value: &Value| {
         // Measured as it stands in the response, indentation included.
-        format!("{:#}", json!({ "roadmap_resume": value })).len() <= RESUME_MAX_BYTES
+        format!("{:#}", json!({ "roadmap_resume": value })).len() <= max_bytes
     };
     let [first @ .., last] = RESUME_DETAIL;
     first

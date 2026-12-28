@@ -11,8 +11,8 @@ use super::plan_links::PLAN_DOC_TYPE;
 use super::save_context::{
     ambiguous_message, append_session_event, append_session_event_with_detail, entry_for,
 };
-use super::session_roadmap;
-use super::{HandlerContext, StructuredWarning, Warning};
+use super::session_roadmap::{self, LazyProject};
+use super::{roadmap_health, HandlerContext, StructuredWarning, Warning};
 use crate::storage::agents::{
     generate_agent_id, read_agent, write_agent, AgentRecord, AgentStatus,
 };
@@ -392,22 +392,44 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         .as_ref()
         .or(parent_session)
         .or(previous_closed_session);
+    // The documents and the roadmap, read once for both roadmap keys. The
+    // tree read above serves when no finished task was left out.
+    let complete = count_tasks(&task_tree) == task_summary.total as usize;
+    let mut plan_project = LazyProject::with(handoff, &config, complete.then_some(&task_tree[..]));
+    // SPEC-RMAP-006. Built first: `roadmap_resume` takes what room is left.
+    let roadmap_health = match plan_project.get() {
+        Ok(project) => {
+            warnings.extend(
+                project
+                    .unreadable_plans()
+                    .map(|w| Warning::from(w.to_string())),
+            );
+            roadmap_health::health(project)
+        }
+        Err(e) => {
+            warnings.push(format!("Warning: roadmap_health could not be determined: {e:#}").into());
+            None
+        }
+    };
+    let health_bytes = roadmap_health.as_ref().map_or(0, |v| {
+        format!("{:#}", serde_json::json!({ "roadmap_health": v })).len()
+    });
     let roadmap_resume = known_session
         .or(guessed_session)
         .map(|session| {
-            // The tree read above serves when no finished task was left out.
-            let complete = count_tasks(&task_tree) == task_summary.total as usize;
-            session_roadmap::resume(&session_roadmap::ResumeRequest {
-                handoff_dir: handoff,
-                config: &config,
-                tree: complete.then_some(&task_tree[..]),
+            session_roadmap::resume(session_roadmap::ResumeRequest {
+                project: &mut plan_project,
                 session,
                 previous: previous_closed_session,
                 guessed: guessed && known_session.is_none(),
+                max_bytes: session_roadmap::ROADMAP_MAX_BYTES.saturating_sub(health_bytes),
             })
         })
         .unwrap_or_default();
     warnings.extend(roadmap_resume.warnings.into_iter().map(Warning::from));
+    let has_plan_document = plan_project
+        .into_project()
+        .map(|project| project.has_plan_document());
 
     let previous_related: &[String] = previous_closed_session
         .map(|prev| prev.related_task_ids.as_slice())
@@ -455,6 +477,9 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     }
     if let Some(resume) = roadmap_resume.value {
         result["roadmap_resume"] = resume;
+    }
+    if let Some(health) = roadmap_health {
+        result["roadmap_health"] = health;
     }
 
     if let Some(ref session) = selected_session {
@@ -732,11 +757,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     result["docs_health"] = docs_health;
 
     // FR-PLA-005: milestones are defined but no plan document backs them.
-    match plan_migration_hint(
-        handoff,
-        config.milestones.len(),
-        roadmap_resume.has_plan_document,
-    ) {
+    match plan_migration_hint(handoff, config.milestones.len(), has_plan_document) {
         Ok(Some(hint)) => result["migration_hint"] = hint,
         Ok(None) => {}
         // Documents that cannot be listed must not cost the caller its
