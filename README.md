@@ -541,9 +541,15 @@ committed. Pick one of three setups:
 
 | Pattern | How | Good | Watch out for |
 |---|---|---|---|
-| **A. Independent repo (recommended)** | Add `/.handoff/` to the project's `.gitignore`, then run `git init` inside `.handoff/` | `.handoff/` has its own history; project diffs and reviews stay clean; you can commit handoff state as often as you like | One more repository to back up and push |
+| **A. Independent repo (recommended)** | Add `/.handoff` to the project's `.gitignore`, then run `git init` inside `.handoff/` | `.handoff/` has its own history; project diffs and reviews stay clean; you can commit handoff state as often as you like | One more repository to back up and push |
 | **B. Part of the project repo** | Commit `.handoff/` with the project, and add the recommended `.handoff/.gitignore` below | One repo, handoff state versioned together with the code | Frequent handoff commits mix into code history; automatically updated files collide when several people or clones work at once |
-| **C. Not tracked** | Add `/.handoff/` to the project's `.gitignore` and do not create a repo for it | Nothing to maintain | Local only: no history, no backup, no sharing |
+| **C. Not tracked** | Add `/.handoff` to the project's `.gitignore` and do not create a repo for it | Nothing to maintain | Local only: no history, no backup, no sharing |
+
+Write the rule without a trailing slash. In a linked git worktree `.handoff` is
+a symbolic link to the primary worktree's directory, and `/.handoff/` matches a
+directory only, so the link would show up as untracked and could be committed.
+A project that already has `/.handoff/` keeps working; change it to `/.handoff`
+if you use linked worktrees.
 
 ### Recommended `.handoff/.gitignore`
 

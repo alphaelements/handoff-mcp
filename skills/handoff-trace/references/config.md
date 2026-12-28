@@ -456,6 +456,13 @@ doc_type '<type>' ...`.
 The value of `plan_default_layer` is not validated. Make sure it names a
 registered layer.
 
+A plan document whose items are `PL-` headings (the roadmap) should not rely
+on inference: pass `layer: "requirement"` when you save it. `PL-` is a prefix
+of the requirement layer, so an inferred `detailed_spec` draws a warning and
+leaves the items outside the `minimal` and `standard` profiles; and with no
+layer at all (`auto_layer` off, no `layer=`) there are no items, so the plan
+is not on the roadmap.
+
 ## 7. Lint configuration
 
 Rule ids, categories, and defaults are listed in `lint-rules.md`.

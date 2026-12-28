@@ -854,8 +854,9 @@ fn apply_requirement_updates_and_propagate(
             task_id,
             &effective_links,
             &role_changed_ids(&diff.role_changes),
-            // The documents the change was decided from, when it read them.
-            plan.doc_set.or(preloaded_doc_set),
+            // The documents the change was decided from. The done guard loads
+            // none of its own when there is a change.
+            plan.doc_set,
             warn_on_blockers,
             msg,
         );

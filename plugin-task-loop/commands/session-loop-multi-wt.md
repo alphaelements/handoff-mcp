@@ -126,9 +126,17 @@ For every group row in the approved plan, in order:
    (a no-op if it's already checked out; makes sure a stale checkout doesn't
    silently run the wrong branch).
 2. **Create if absent**:
-   ```bash
-   git worktree add ../<project>-wt<N> -b <branch-name>
-   ```
+<!-- git-step: add-worktree -->
+```bash
+set -eu
+# WORKTREE: ../<project>-wt<N>. BRANCH: the group's branch. Run in the primary worktree.
+# A branch left from an earlier run is attached as it is: `-b` would fail on it.
+if git show-ref --verify --quiet "refs/heads/$BRANCH"; then
+  git worktree add "$WORKTREE" "$BRANCH"
+else
+  git worktree add "$WORKTREE" -b "$BRANCH"
+fi
+```
    - `<project>` is the current repo's directory name.
    - `<N>` is the next free worktree number: take the highest `wtN` suffix
      seen in the `git worktree list` output (1d-1) and increment it (start at
@@ -191,18 +199,63 @@ Do not run 1d-4 before a WT's tasks are actually done.
    still holds.
 3. **WT cleanup** — read `[worktree.session_loop].auto_cleanup` from
    `config.toml`:
-   - `true`: remove the worktree automatically:
-     ```bash
-     git worktree remove ../<project>-wt<N>
-     ```
+   - `true`: run the removal step below without asking
      (the branch itself is left in place for the later merge step —
      only the worktree checkout is removed).
    - `false` (default): do **not** remove anything automatically. Ask the
-     user for confirmation before running `git worktree remove`, since the
+     user for confirmation before running the removal step, since the
      worktree may still be needed for manual inspection or the pending merge.
 
-   Never remove a worktree that holds uncommitted changes: a WT whose run returned design
-   decisions (5-wt-1) is cleaned up only after the manager has committed it in Step 6.
+   Every removal of a worktree, here and in Step 10 and T6, is this step:
+
+<!-- git-step: remove-worktree -->
+```bash
+set -eu
+# WORKTREE: the worktree to remove. Run in the primary worktree.
+# `git worktree remove` deletes ignored files without a word, so this looks first. Build output
+# may go: a directory with one of the names below that is ignored itself. Anything else keeps the
+# worktree, also a directory that git lists as ignored only because every file in it is.
+listing=$(git -C "$WORKTREE" -c core.quotePath=false status --porcelain --ignored --untracked-files=normal)
+keep=$(printf '%s\n' "$listing" | while IFS= read -r line; do
+  case $line in
+    ('') continue ;;
+    ('?? .handoff' | '!! .handoff') if [ -L "$WORKTREE/.handoff" ]; then continue; fi ;;
+    ('!! '*/)
+      # Not `path`: zsh ties that name to PATH.
+      entry=${line#'!! '}; name=${entry%/}; name=${name##*/}
+      case $name in
+        (node_modules | target | dist | build | .next | .venv | __pycache__ | .pytest_cache | .mypy_cache | .ruff_cache)
+          if git -C "$WORKTREE" check-ignore --quiet -- "$entry"; then continue; fi ;;
+      esac ;;
+  esac
+  printf '%s\n' "$line"
+done)
+if [ -n "$keep" ]; then
+  printf 'KEEP: %s was not removed, these files would be lost:\n%s\n' "$WORKTREE" "$keep"; exit 16
+fi
+# The link only: the shared state it points to stays. It comes back when git refuses to remove.
+link=
+if [ -L "$WORKTREE/.handoff" ]; then link=$(readlink "$WORKTREE/.handoff"); rm -- "$WORKTREE/.handoff"; fi
+code=0
+git worktree remove "$WORKTREE" || code=$?
+if [ "$code" != 0 ]; then
+  if [ -n "$link" ] && [ -d "$WORKTREE" ]; then ln -s "$link" "$WORKTREE/.handoff"; fi
+  exit "$code"
+fi
+```
+
+Build output is a directory named `node_modules`, `target`, `dist`, `build`, `.next`, `.venv`,
+`__pycache__`, `.pytest_cache`, `.mypy_cache` or `.ruff_cache` that the ignore rules, or its own
+`.gitignore`, ignore **as a whole**. Everything else counts as the user's: other ignored files
+(`.env`, logs, local settings), also inside a directory with one of these names that is not ignored
+itself, untracked files and changes.
+On exit 16 the worktree was kept: show the listed files to the user and leave them where they
+are. Remove it only after the user has moved them away or says that they may be deleted,
+`auto_cleanup` included, and never add `--force` on your own.
+
+   Never remove a worktree that holds uncommitted changes (the step keeps it): a WT whose run
+   returned design decisions (5-wt-1) is cleaned up only after the manager has committed it in
+   Step 6.
 
 ## Step 5-wt. Per-WT Workflow dispatch
 
@@ -406,18 +459,109 @@ or drop branches. Rejected → do not merge, report in session close.
 Merge branches **one at a time, in approved order** — never in parallel.
 
 ```bash
-# 1. Bring main up to date
-git checkout main
+# 1. Bring main up to date. git refuses while a rebase or merge is unfinished here, or when an
+#    ignored file is in the way: then show its message to the user and stop.
+git switch --no-overwrite-ignore main
 git pull --ff-only origin main   # only if remote configured
 
-# 2. Merge per approved strategy
-# rebase-merge:
-git checkout <branch> && git rebase main && git checkout main && git merge --ff-only <branch>
+# 2. Merge per approved strategy (rebase-merge: the step below)
 # merge-commit:
 git merge --no-ff <branch>
 # squash-merge:
 git merge --squash <branch> && git commit -m "squash: <group-name> (<task-ids>)"
 ```
+
+**rebase-merge**: git rebases a branch only in the worktree that holds it. This step rebases in a
+temporary worktree of its own, and the worktrees of the user only take the finished result:
+
+<!-- git-step: rebase-merge -->
+```bash
+set -eu
+# TARGET: main. BRANCH: the branch to merge. Run in the primary worktree.
+cd "$(git rev-parse --show-toplevel)"
+holder_of_branch() { # the worktree that holds BRANCH, or nothing
+  git worktree list --porcelain |
+    awk -v ref="refs/heads/$BRANCH" '/^worktree /{dir=substr($0,10)} $1=="branch" && $2==ref {print dir}'
+}
+holder=$(holder_of_branch)
+# A rebase or `git am` that somebody has not finished is theirs: nothing is done beside it.
+for dir in . "${holder:-.}"; do
+  state=$(git -C "$dir" rev-parse --absolute-git-dir)
+  if [ -d "$state/rebase-merge" ] || [ -d "$state/rebase-apply" ]; then
+    echo "STOP: a rebase is unfinished in $dir; nothing was changed"; exit 17
+  fi
+done
+common=$(git rev-parse --git-common-dir)
+# A pattern without a match means no rebase there, hence the silenced `cat`. It runs in `sh`,
+# since zsh runs nothing when one pattern has no match.
+if sh -c 'cat "$1"/rebase-*/head-name "$1"/worktrees/*/rebase-*/head-name 2>/dev/null' sh "$common" |
+   grep -Fxq -e "refs/heads/$BRANCH" -e "refs/heads/$TARGET"; then
+  echo "STOP: a rebase of $BRANCH or $TARGET is unfinished in a worktree; nothing was changed"; exit 17
+fi
+if [ -n "$holder" ]; then
+  left=$(git -C "$holder" status --porcelain --untracked-files=no -- . ':(exclude).handoff')
+  if [ -n "$left" ]; then
+    printf 'STOP: uncommitted changes in %s:\n%s\n' "$holder" "$left"; exit 14
+  fi
+fi
+dirty=$(git status --porcelain --untracked-files=no -- . ':(exclude).handoff')
+if [ -n "$dirty" ]; then
+  printf 'STOP: uncommitted changes in the working tree:\n%s\n' "$dirty"; exit 10
+fi
+# Whatever the rebase writes, stops at or takes back stays in this worktree, which is removed.
+scratch=$(mktemp -d)
+drop_scratch() {
+  { [ ! -e "$scratch/wt" ] || git worktree remove --force "$scratch/wt"; } && rmdir "$scratch" ||
+    echo "the temporary worktree $scratch/wt was left behind" >&2
+}
+trap drop_scratch EXIT
+git worktree add --quiet --detach "$scratch/wt" "refs/heads/$BRANCH"
+if ! git -C "$scratch/wt" -c rebase.updateRefs=false rebase "refs/heads/$TARGET"; then
+  git -C "$scratch/wt" -c core.quotePath=false diff --name-only --diff-filter=U
+  echo "FAILED: the rebase did not go through, $BRANCH and $TARGET are as before"; exit 11
+fi
+rebased=$(git -C "$scratch/wt" rev-parse HEAD)
+# Git overwrites ignored files without a word when the worktrees take the target and the result.
+in_the_way() { # $@: the two sides of the diff that says what is about to be written
+  git diff --name-only "$@" >/dev/null || return 1 # a diff that fails does not mean "nothing"
+  git diff -z --no-renames --name-only --diff-filter=AMT "$@" | xargs -0 sh -c '
+  for file do
+    # A directory that turns into a file takes what git does not track in it along.
+    if [ -d "$file" ] && [ ! -L "$file" ]; then git --literal-pathspecs ls-files --others -- "$file"; fi
+    path=$file
+    while [ "$path" != . ]; do
+      if [ -L "$path" ] || { [ -e "$path" ] && [ ! -d "$path" ]; }; then
+        git --literal-pathspecs ls-files --error-unmatch -- "$path" >/dev/null 2>&1 || printf "%s\n" "$path"
+      fi
+      path=$(dirname -- "$path")
+    done
+  done' sh
+}
+stop_if_hidden() { # $1: a worktree, $2: what it is about to take
+  hidden=$(cd "$1" && in_the_way HEAD "$2")
+  if [ -n "$hidden" ]; then
+    printf 'STOP: rebasing %s would overwrite ignored files in %s:\n%s\n' "$BRANCH" "$1" "$hidden"; exit 13
+  fi
+}
+stop_if_hidden . "refs/heads/$TARGET"
+stop_if_hidden . "$rebased"
+if [ -n "$holder" ]; then stop_if_hidden "$holder" "$rebased"; fi
+git switch --quiet --no-overwrite-ignore "$TARGET"
+# A branch that the primary worktree held is free now.
+holder=$(holder_of_branch)
+if [ -n "$holder" ]; then
+  git -C "$holder" reset --quiet --keep "$rebased"
+else
+  git branch --quiet -f "$BRANCH" "$rebased"
+fi
+git merge --ff-only --no-overwrite-ignore "$BRANCH"
+```
+
+On exit 11 (conflict or refusal) nothing was changed and there is nothing to abort: go on with 9-5.
+On exit 13 show the listed files and ask the user. On exit 17 a rebase of theirs is unfinished:
+tell them, and leave it to them to continue or abort it. On exit 10 or 14 show the uncommitted
+work and ask. Nothing was changed by any of these. On any other exit git refused: show its message
+and leave the files where they are.
 
 ### 9-4. Post-merge gate check
 
@@ -431,7 +575,7 @@ After each successful merge, before moving to the next branch:
 
 If a merge produces a conflict:
 
-1. **Abort immediately** — `git merge --abort` or `git rebase --abort`
+1. **Abort immediately** — `git merge --abort` (the rebase-merge step leaves nothing to abort)
 2. **Notify the user** with specific files and branches
 3. **User replies "continue"** → verify resolution, resume remaining merges
 4. **User replies "cancel"** → stop, report merged vs. unmerged branches
@@ -445,11 +589,11 @@ Report: which branches merged, in what order, with which strategy, resulting
 
 Runs after Step 9 completes or is abandoned. Only reachable in multi-WT mode.
 
-1. **Delete merged branches**: `git branch -d <branch>` (not `-D` — only
-   deletes fully merged branches)
-2. **Remove worktrees** — read `auto_cleanup` from `config.toml`:
-   - `true`: `git worktree remove ../<project>-wt<N>` automatically
+1. **Remove worktrees** with the removal step of 1d-4 — read `auto_cleanup` from `config.toml`:
+   - `true`: without asking
    - `false` (default): ask user to confirm first
+2. **Delete merged branches**: `git branch -d <branch>` (not `-D` — only
+   deletes fully merged branches). The branch of a kept worktree stays.
 3. Agent records are GC'd automatically after 7 days — no action needed here.
 
 ## Multi-WT rules
@@ -556,8 +700,9 @@ Before every dispatch, bring each track branch up to date, so that the track see
 set -eu
 # WORKTREE: the track's worktree. TARGET: the integration target.
 # A clean tree can still hold ignored files, which git overwrites or deletes without a word.
-in_the_way() { # $1: the diff that says what is about to be written
-  git diff -z --no-renames --name-only --diff-filter=AMT "$1" | xargs -0 sh -c '
+in_the_way() { # $@: the two sides of the diff that says what is about to be written
+  git diff --name-only "$@" >/dev/null || return 1 # a diff that fails does not mean "nothing"
+  git diff -z --no-renames --name-only --diff-filter=AMT "$@" | xargs -0 sh -c '
   for file do
     # A directory that turns into a file takes what git does not track in it along.
     if [ -d "$file" ] && [ ! -L "$file" ]; then git --literal-pathspecs ls-files --others -- "$file"; fi
@@ -574,11 +719,19 @@ dirty=$(git -C "$WORKTREE" status --porcelain -- . ':(exclude).handoff')
 if [ -n "$dirty" ]; then
   printf 'STOP: uncommitted changes in %s:\n%s\n' "$WORKTREE" "$dirty"; exit 10
 fi
-hidden=$(cd "$WORKTREE" && in_the_way "HEAD...$TARGET")
+# The paths git will write are those of the merge result, renamed directories included, so it
+# is computed first (git 2.38 or later). A conflict ends with 1 and names a tree as well.
+code=0
+result=$(git -C "$WORKTREE" merge-tree --write-tree HEAD "$TARGET") || code=$?
+tree=$(printf '%s\n' "$result" | sed -n 1p)
+if [ "$code" -gt 1 ] || ! git cat-file -e "$tree^{tree}" 2>/dev/null; then
+  echo "STOP: the result of merging $TARGET cannot be computed beforehand (git 2.38 or later is needed); nothing was changed"; exit 15
+fi
+hidden=$(cd "$WORKTREE" && in_the_way HEAD "$tree")
 if [ -n "$hidden" ]; then
   printf 'STOP: %s would overwrite ignored files in %s:\n%s\n' "$TARGET" "$WORKTREE" "$hidden"; exit 13
 fi
-if ! git -C "$WORKTREE" merge --no-edit "$TARGET"; then
+if ! git -C "$WORKTREE" merge -s ort --no-edit "$TARGET"; then
   git -C "$WORKTREE" -c core.quotePath=false diff --name-only --diff-filter=U
   if git -C "$WORKTREE" rev-parse -q --verify MERGE_HEAD >/dev/null; then
     git -C "$WORKTREE" merge --abort
@@ -591,12 +744,15 @@ fi
   say so.
 - Exit 13: the merge would overwrite an ignored file of that worktree. Nothing was changed: leave
   the file, work on the branch as it is, and show it to the user.
+- Exit 15: git cannot compute the result of the merge beforehand (git older than 2.38). Nothing
+  was changed: work on the branch as it is and tell the user.
 - Exit 11: when a task of this track went back to `todo` after a failed merge (T5), its developer
   merges the target into the branch and resolves the conflict as part of the task. Otherwise report
   it and work on the branch as it is.
 
 In a linked worktree, `.handoff` is a link to the state of the primary worktree, and git can list
-it as untracked. Never add or commit it: stage files by name.
+it as untracked. Never add or commit it: stage files by name. The ignore rule that covers the link
+is `/.handoff`, without a trailing slash (`/.handoff/` matches a directory only).
 
 ### T3. Sessions, claims and subagents
 
@@ -675,8 +831,9 @@ fi
 git switch --quiet --no-overwrite-ignore "$TARGET"
 before=$(git rev-parse HEAD)
 # A clean tree can still hold ignored files, which git overwrites or deletes without a word.
-in_the_way() { # $1: the diff that says what is about to be written
-  git diff -z --no-renames --name-only --diff-filter=AMT "$1" | xargs -0 sh -c '
+in_the_way() { # $@: the two sides of the diff that says what is about to be written
+  git diff --name-only "$@" >/dev/null || return 1 # a diff that fails does not mean "nothing"
+  git diff -z --no-renames --name-only --diff-filter=AMT "$@" | xargs -0 sh -c '
   for file do
     # A directory that turns into a file takes what git does not track in it along.
     if [ -d "$file" ] && [ ! -L "$file" ]; then git --literal-pathspecs ls-files --others -- "$file"; fi
@@ -689,11 +846,19 @@ in_the_way() { # $1: the diff that says what is about to be written
     done
   done' sh
 }
-hidden=$(in_the_way "HEAD...$BRANCH")
+# The paths git will write are those of the merge result, renamed directories included, so it
+# is computed first (git 2.38 or later). A conflict ends with 1 and names a tree as well.
+code=0
+result=$(git merge-tree --write-tree HEAD "$BRANCH") || code=$?
+tree=$(printf '%s\n' "$result" | sed -n 1p)
+if [ "$code" -gt 1 ] || ! git cat-file -e "$tree^{tree}" 2>/dev/null; then
+  echo "STOP: the result of merging $BRANCH cannot be computed beforehand (git 2.38 or later is needed); nothing was changed"; exit 15
+fi
+hidden=$(in_the_way HEAD "$tree")
 if [ -n "$hidden" ]; then
   printf 'STOP: %s would overwrite ignored files:\n%s\n' "$BRANCH" "$hidden"; exit 13
 fi
-if ! git merge --no-ff --no-edit "$BRANCH"; then
+if ! git merge -s ort --no-ff --no-edit "$BRANCH"; then
   git -c core.quotePath=false diff --name-only --diff-filter=U
   if git rev-parse -q --verify MERGE_HEAD >/dev/null; then git merge --abort; fi
   echo "FAILED: the merge did not go through and was undone, $TARGET is still at $before"; exit 11
@@ -704,6 +869,9 @@ echo "MERGED=$(git rev-parse HEAD)"
 
    - Exit 10 or 13: nothing was merged. Show what is in the way and ask the user. Never stash,
      discard, move or commit the user's work to get past it.
+   - Exit 15: nothing was merged, because git could not compute the result beforehand (git older
+     than 2.38, or histories with no common commit). Show the message and ask the user; do not merge
+     by hand. This is not a failed merge.
    - Exit 14: the track has not committed all its work. Commit what belongs to the waiting tasks
      (stage by name), then run the step again. Ask the user about anything else.
    - Exit 11: a conflict (or a hook refused the merge); the target is unchanged. A failed merge,
@@ -740,8 +908,9 @@ if [ -n "$dirty" ]; then
   printf 'STOP: changes since the merge, so it was not undone:\n%s\n' "$dirty"; exit 10
 fi
 # A clean tree can still hold ignored files, which git overwrites or deletes without a word.
-in_the_way() { # $1: the diff that says what is about to be written
-  git diff -z --no-renames --name-only --diff-filter=AMT "$1" | xargs -0 sh -c '
+in_the_way() { # $@: the two sides of the diff that says what is about to be written
+  git diff --name-only "$@" >/dev/null || return 1 # a diff that fails does not mean "nothing"
+  git diff -z --no-renames --name-only --diff-filter=AMT "$@" | xargs -0 sh -c '
   for file do
     # A directory that turns into a file takes what git does not track in it along.
     if [ -d "$file" ] && [ ! -L "$file" ]; then git --literal-pathspecs ls-files --others -- "$file"; fi
@@ -754,7 +923,7 @@ in_the_way() { # $1: the diff that says what is about to be written
     done
   done' sh
 }
-hidden=$(in_the_way "HEAD..$BEFORE")
+hidden=$(in_the_way HEAD "$BEFORE")
 if [ -n "$hidden" ]; then
   printf 'STOP: undoing would overwrite ignored files, so the merge was not undone:\n%s\n' "$hidden"; exit 13
 fi
@@ -774,7 +943,8 @@ track branch.
 ### T6. Cleanup (Step 10 with tracks)
 
 Keep the two branches, and their worktrees, for the next session. With `auto_cleanup = true` the
-worktrees are removed after each run (never one with uncommitted changes) and the branches stay.
-When the loop stops with nothing left to merge, remove the worktrees (ask first unless
-`auto_cleanup`) and delete the merged branches with `git branch -d`. Never push: the merge stays
+worktrees are removed after each run and the branches stay. When the loop stops with nothing left
+to merge, remove the worktrees (ask first unless `auto_cleanup`) and delete the merged branches
+with `git branch -d`. Every removal is the step of 1d-4, which keeps a worktree that holds more
+than build output. Never push: the merge stays
 local until the user approves a push.

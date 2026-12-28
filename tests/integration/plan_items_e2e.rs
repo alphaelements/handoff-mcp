@@ -324,3 +324,62 @@ fn a_blocking_orphan_guard_sees_the_links_after_the_change() {
     p.server.err("handoff_update_task", json!({ "task": task }));
     assert_eq!(p.links(), ["PL-001", "FR-001"]);
 }
+
+/// The plan orders two items, and `handoff_auto_schedule` ranks the tasks by
+/// them without writing an `order` into any task, so nothing of the old item is
+/// left on a task that moves. An `order` given to a task stays.
+#[test]
+fn auto_schedule_follows_the_item_a_task_is_on_and_writes_no_order() {
+    let sandbox = Sandbox::initialized("");
+    let mut server = sandbox.server();
+    server.ok(
+        "handoff_doc_save",
+        json!({ "slug": "plan", "title": "plan", "doc_type": "plan", "layer": "requirement",
+                "body": "# plan\n\n## PL-001 First\n\n- order: 1\n\nBody.\n\n\
+                         ## PL-002 Second\n\n- order: 2\n\nBody.\n" }),
+    );
+    for task in [
+        json!({ "id": "t1", "title": "One", "plan_items": ["PL-002"] }),
+        json!({ "id": "t2", "title": "Two", "plan_items": ["PL-001"] }),
+        json!({ "id": "t3", "title": "By hand", "plan_items": ["PL-001"], "order": 7 }),
+    ] {
+        server.ok("handoff_update_task", json!({ "task": task }));
+    }
+    let schedule = |server: &mut Server| {
+        server.ok(
+            "handoff_auto_schedule",
+            json!({ "dry_run": false, "start_date": "2030-01-07" }),
+        );
+        ["t1", "t2", "t3"].map(|id| {
+            let task = server.call("handoff_get_task", json!({ "task_id": id }));
+            let start = task["schedule"]["start_date"].as_str().unwrap().to_string();
+            (start, task["order"].clone())
+        })
+    };
+
+    let [(one, one_order), (two, two_order), (by_hand, hand_order)] = schedule(&mut server);
+    assert!(
+        two < one && one < by_hand,
+        "PL-001, PL-002, 7: {two} {one} {by_hand}"
+    );
+    assert_eq!(
+        [one_order, two_order, hand_order],
+        [json!(null), json!(null), json!(7)]
+    );
+
+    for (id, item) in [("t1", "PL-001"), ("t2", "PL-002"), ("t3", "PL-002")] {
+        server.ok(
+            "handoff_update_task",
+            json!({ "task": { "id": id, "plan_items": [item] } }),
+        );
+    }
+    let [(one, one_order), (two, two_order), (by_hand, hand_order)] = schedule(&mut server);
+    assert!(
+        one < two && two < by_hand,
+        "PL-001, PL-002, 7: {one} {two} {by_hand}"
+    );
+    assert_eq!(
+        [one_order, two_order, hand_order],
+        [json!(null), json!(null), json!(7)]
+    );
+}

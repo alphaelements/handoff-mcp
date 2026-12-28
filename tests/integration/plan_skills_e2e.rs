@@ -395,3 +395,51 @@ fn fr_rmap_013_the_progress_file_procedure_agrees_with_what_leads_to_it() {
     assert!(recommendation.contains("(plan-migration.md)"));
     assert!(progress_procedure().contains("the status of step 2"));
 }
+
+/// `handoff_auto_schedule` ranks tasks by the plan order and writes dates, never
+/// the `order` of a task: the skills must not say that a task gets one from it.
+#[test]
+fn fr_rmap_013_the_skills_say_auto_schedule_writes_no_task_order() {
+    for (path, about) in [
+        (MIGRATION, "from an earlier `handoff_auto_schedule`"),
+        (GUIDE, "propagates it to the linked tasks"),
+        (
+            "skills/handoff/references/milestones.md",
+            "so task order and dates follow",
+        ),
+    ] {
+        let text = read(path);
+        assert!(!text.contains(about), "{path} still says `{about}`");
+        assert!(
+            lines_with(&text, "handoff_auto_schedule")
+                .iter()
+                .any(|l| l.contains("never writes the `order` of a task")),
+            "{path} does not say that the schedule leaves `order` alone"
+        );
+    }
+}
+
+#[test]
+fn a_later_change_away_from_ask_offers_to_release_triage_tasks() {
+    let text = read("skills/handoff/references/plan-settings.md");
+    let start = text.find("## 7. A later wish").expect("section 7");
+    let section = &text[start..];
+    for phrase in [
+        "anything but `ask`",
+        "label_filter=\"triage\"",
+        "ask whether to remove",
+    ] {
+        assert!(section.contains(phrase), "section 7 lacks `{phrase}`");
+    }
+}
+
+#[test]
+fn the_trace_config_reference_tells_plans_to_name_their_layer() {
+    let text = read("skills/handoff-trace/references/config.md");
+    let start = text.find("## 6. `auto_layer`").expect("section 6");
+    let end = text[start..].find("## 7.").expect("section 7") + start;
+    assert!(
+        text[start..end].contains("`layer: \"requirement\"`"),
+        "section 6 does not say which layer a plan document takes"
+    );
+}

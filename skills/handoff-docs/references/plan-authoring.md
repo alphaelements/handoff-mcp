@@ -51,7 +51,7 @@ Write `- <name>: <value>` lines directly under the `PL-` heading, before any H3:
 
 | line | value | purpose |
 |---|---|---|
-| `- order: 1` | number | display order in the Roadmap; `handoff_auto_schedule` propagates it to the linked tasks as their priority order |
+| `- order: 1` | number | order in the Roadmap and of the work; `handoff_auto_schedule` dates the linked tasks in this order (it never writes the `order` of a task, and a task that has one of its own keeps it) |
 | `- milestone: v0.51.0` | string | a `[milestones.<name>]` key of config.toml. Set it once for the whole document with the `milestone` argument of `doc_save`, or per item |
 | `- priority: P1` | `P0` / `P1` / `P2` | priority of the phase |
 

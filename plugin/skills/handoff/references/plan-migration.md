@@ -39,7 +39,7 @@ For the heading structure, attribute lines and the plan-vs-requirement-vs-spec r
 
 4. **Save it**: `handoff_doc_save(slug="<project>-roadmap", title="<Project> Roadmap", doc_type="plan", layer="requirement", body=...)`. Every `PL-` heading carries `order` and `milestone`, so the response has no `DIAG-D004` warning; fix any it does return and save again.
 5. **Link the tasks to the SubItems**: `handoff_update_task(task={id, plan_items: ["PL-001"]})` for each task of the milestone (its requirement links stay). A bug fix planned from the start, or an improvement that is part of the planned work, gets the label `mainline` too (`labels` replaces the list: pass the others along), so that it is worked in the order of the plan and not as a newly found issue. The `scaffold_suggestions` of the save list the SubItems that still have no task.
-6. **Reflect the order and dates**: `handoff_auto_schedule` (dry run first, then apply).
+6. **Date the tasks in the order of the plan**: `handoff_auto_schedule` (dry run first, then apply).
 7. **Ask how the plan is to be worked**, including what to do with the bugs and improvements it now holds, and record the answer: [plan-settings.md](plan-settings.md).
 
 ## Check the result
@@ -123,7 +123,7 @@ Use this when a hand-written file (progress notes, a work table, a runbook) says
    - on a phase item that still means something (with completion criteria of its own): pass both, `plan_items: ["PL-003", "PL-001"]`. The phase keeps its progress and the lane gives the order. Moving the task away would make the phase look complete, or as if it never had tasks.
 
    A child without a plan item of its own follows its parent; change each child that has one.
-   - **Sequence**: give every task of a lane an `order`, its position in the file's sequence for that lane (work the file does not place gets a higher number, then goes by priority). A task may still carry an `order` from an earlier `handoff_auto_schedule`, which would win over the file's sequence.
+   - **Sequence**: give every task of a lane an `order`, its position in the file's sequence for that lane (work the file does not place gets a higher number, then goes by priority). `handoff_auto_schedule` ranks by the plan order and never writes the `order` of a task, but a task may already carry one that was set by hand or by an import: replace it too, or it ranks the task against the file's sequence.
    - **Prerequisites**: what really cannot start before something else, above all across lanes or against the order of the plan items, becomes `dependencies`. Do not turn every step of a sequence into a dependency: one task waiting for review would then hold the whole lane.
    - **Under way**: a task in progress is resumed before anything else in its lane, whatever its `order`. A step the file puts before it goes into the notes of that task.
    - **Bugs and improvements**: a task labelled `bug`, `found-during-loop` or `review-followup` that the file already plans is planned work: add the label `mainline` (`labels` replaces the list, so pass the others along). Without it, `next` puts it on the track of newly found issues, and the lane does not begin where the file says.

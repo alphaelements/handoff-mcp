@@ -68,6 +68,8 @@ fn only_the_shared_helper_starts_the_binary() {
         "&path)",
         "tool)",
         "mmdc)",
+        // The shell that runs the git steps of the documents (track_merge_e2e).
+        "shell)",
     ];
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/integration");
     let helper = tests.join("support").join("binary.rs");
