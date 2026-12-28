@@ -15,6 +15,10 @@ read the matching role template in `references/` and replace every
 required inputs and report format; the Manager remains accountable for all
 Handoff state changes.
 
+Read `references/decisions.md` too: it says how a choice the spec leaves open
+is handled (`decision_mode: ask|board`, default `board`), what always waits for
+the user, and how answers on the Review Board are reflected at the start.
+
 ## Prerequisites and safety
 
 1. Confirm that the Handoff MCP tools are available. If they are not, explain
@@ -46,7 +50,8 @@ Handoff state changes.
    close it with `handoff_save_context` before `/clear`. If it asks for an
    active session, immediately call `handoff_save_context` with
    `session_status: "active"`, inherited context, a concrete next action, and
-   a checklist item.
+   a checklist item. Then reflect the answered Review Board items and settle
+   the `decision_mode` of the run, as `references/decisions.md` says.
 2. Decide which run this is. With `plan: <selector>`, or with no task ids when
    `handoff_roadmap(action="next")` answers something other than `no_plan`, read
    `references/plan-run.md` and follow it: it selects the tasks and ends the
@@ -97,7 +102,8 @@ gates, so agents do not inspect a moving shared worktree.
 ## Complete task state
 
 Before closing a task, file every issue and open finding found in it, as
-`references/issues.md` says.
+`references/issues.md` says, and every design decision a developer reported, as
+`references/decisions.md` says.
 
 Only the Manager may transition a task to `done`:
 

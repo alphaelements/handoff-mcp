@@ -31,16 +31,25 @@ later calls, and a run without a selector, pass no `selector`.
   `truncated_sections` with `handoff_doc_get(doc_id="<doc_id>", format="section", seq=<seq>)`
   before planning or delegating anything. `stop` holds the conditions that end the loop: check them
   before each session and each task, and when one applies, stop and ask the user. Pass `rules`,
-  `decisions` and `done` to the developers.
+  `decisions`, `done` and the text of `stop` to the developers.
 
 With several plans in the scope, a batch follows the settings and guidance of the plan that holds
 its items (`handoff_roadmap(action="status")` lists the item ids of each plan).
 
 ## 3. Plan settings
 
-Show the `settings` of each plan with their source and what they mean. Change them only when the
-user tells you a value: `handoff_roadmap(action="configure", ..., confirmed=true)` records the
-user's choice.
+A plan whose `settings` have no `confirmed_at` is run for the first time: before anything is
+started, ask the questions of `references/plan-settings.md`, in one message, including what to do
+with the bugs and improvements already on the plan. This loop runs the same stages whatever
+`profile` says: leave question 5 out and record its recommendation. Record the answer as the
+reference says, then call `next` again without `selector`. Without an answer, record nothing and go
+on with the values in force.
+
+A confirmed plan is not asked again: show the `settings` of each plan with their source and what
+they mean, and say that any of them can be changed by saying so. Change them only when the user
+tells you a value: `handoff_roadmap(action="configure", ..., confirmed=true)` records the user's
+choice. A later wish changes that one setting (section 7 of the reference); report the change and
+call `next` again.
 
 ## 4. Make tasks for items that have none
 
@@ -111,5 +120,7 @@ the filed tasks with their plan items, the issues waiting for triage and the ope
 
 A plan with a second track (`bugs`) is worked one track per session. When the plan's `track_mode`
 is `agents` or `worktree`, say in the session plan that this run still takes one track per session;
-it merges no branch. A design decision is asked before implementation, as for any unclear scope,
-and a valid approval (section 6) does not answer it.
+it merges no branch.
+
+Design decisions follow `references/decisions.md`: the mode of a batch is the `decision_mode` of
+the plan that holds its items. A valid approval (section 6) does not answer a design decision.

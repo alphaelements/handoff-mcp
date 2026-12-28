@@ -29,6 +29,7 @@ implementation, adversarial testing, and architectural review.
 - **Workflow** — `session-execute` (parallel implement -> test -> review -> close, with owner-limited rework)
 - **Command** — `/session-loop` (session manager orchestrator)
 - **Plan runs** — `/session-loop plan: <selector>` (a plan's slug or id, a plan item, a milestone, or a word of a title or priority), and `/session-loop` without arguments in a project with an active plan, take their tasks from `handoff_roadmap(action="next")`: the plan scope is recorded, approval follows the plan's `approval` setting, tasks are claimed, and the loop goes on only while `next` says `ready`. The procedure is the `session-loop-plan` skill
+- **Design decisions** — a choice the spec leaves open does not stop `/session-loop` or `/bugfix-loop`: under `decision_mode: board` (default) they go on with the recommendation and file it on the User Review Board; `decision_mode: ask` (argument, plan setting or `[session_loop] decision_mode`) asks first. Push, publishing and other irreversible operations always wait. The rules are the `design-decisions` skill
 - **Protocol** — `_bug-report-protocol` (discovered issue tracking)
 
 ### Research loop
@@ -395,6 +396,7 @@ Model selection and loop behavior are tuned per session through the workflow's
 | -------------------------- | ---------- | ------------------------------------------------------ |
 | `profile`                  | `standard` | Pipeline depth: `express` / `standard` / `full` / `elite` (see Profiles for how `/session-loop` chooses it) |
 | `integration_expected`     | `true`     | Must the session's work be wired into the system?       |
+| `decision_mode`            | `board`    | How the agents handle a choice the spec leaves open: `board` or `ask`; an unknown value is an error |
 | `dev_model`                | `sonnet`   | Model for developers (not used under `elite`)           |
 | `elite_model`              | `fable`    | Model for the elite-developer (`elite` only; omit unless the user names a model) |
 | `tester_model`             | `sonnet`   | Model for testers (unused under `express`)              |

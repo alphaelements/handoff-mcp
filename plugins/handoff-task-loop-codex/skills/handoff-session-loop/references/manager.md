@@ -12,7 +12,8 @@ child agent.
 
 ## Required procedure
 
-1. Load Handoff context and establish an active session when required.
+1. Load Handoff context and establish an active session when required. Reflect
+   answered Review Board items and settle `decision_mode` (`decisions.md`).
 2. For non-interactive `codex exec`, verify Handoff writes are permitted before
    any status transition. If they are cancelled, report `blocked` without
    delegating work; never strand tasks in `in_progress`.

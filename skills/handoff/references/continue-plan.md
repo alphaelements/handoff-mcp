@@ -33,7 +33,9 @@ The loop does the rest: it shows the plan, asks for the approval, and goes on or
    (`handoff_doc_get(doc_id=..., format="section", seq=...)`) before starting. `rules` apply to the
    work; a `stop` condition ends it.
 3. Record the scope: `handoff_save_context(session_status="active", summary="...",
-   plan_scope=[{doc_id, items}])`. Pass the selector only this once.
+   plan_scope=[{doc_id, items}])`. Pass the selector only this once. When a plan of the scope has no
+   `confirmed_at` in `settings`, ask the questions of [plan-settings.md](plan-settings.md), record
+   the answer and call `next` again. A confirmed plan is not asked again.
 4. Show what `tracks.<suggested_track or main>` holds in `resume` and `batch`, what waits or is
    blocked, and the issues in `discovered` (ask: do it, later, or drop it). Items in
    `unlinked_items` marked `before_batch` are split into tasks first, then ask `next` again.

@@ -18,6 +18,7 @@ use std::path::Path;
 use anyhow::Result;
 
 use crate::storage::config::read_config;
+use crate::storage::docs::DocSet;
 use crate::storage::orphan_tasks::task_is_orphan;
 use crate::storage::tasks::TaskLink;
 use crate::trace::orphan::{suggested_action, TaskFacts};
@@ -39,6 +40,9 @@ pub(super) struct EnteringTask<'a> {
     /// The task's directory; `None` for a task that does not exist yet
     /// (which therefore has no children).
     pub task_dir: Option<&'a Path>,
+    /// The documents, when the call has read them; else they are read if the
+    /// judgement needs them.
+    pub docs: Option<&'a DocSet>,
 }
 
 /// What a rejected call was doing, for the `block` message.
@@ -120,6 +124,7 @@ fn judge(handoff_dir: &Path, task: &EnteringTask<'_>, links: &[TaskLink]) -> Res
         },
         links,
         task.task_dir,
+        task.docs,
     )
 }
 
@@ -158,6 +163,7 @@ mod tests {
             status,
             labels: &[],
             task_dir: None,
+            docs: None,
         }
     }
 

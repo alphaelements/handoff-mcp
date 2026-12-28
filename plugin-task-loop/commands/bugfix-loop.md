@@ -1,6 +1,6 @@
 ---
 description: Bug-fix loop — reproduce one bug with a failing test, show what the fix touches, get approval, fix it, and prove the fix with the same test and the full test suite. Triggers - bugfix-loop, fix a bug, バグ修正, 不具合修正.
-argument-hint: '<symptom> | task: <bug task id> [delegate]   e.g. add returns 3 for -1 and -2 | task: t12 | task: t12 delegate'
+argument-hint: '<symptom> | task: <bug task id> [delegate] [decision_mode: ask|board]   e.g. add returns 3 for -1 and -2 | task: t12 | task: t12 delegate'
 ---
 
 # Bug-fix Loop (Bug-fix Coordinator)
@@ -39,9 +39,20 @@ touched until the Gate is passed, or skipped with `delegate`.
 | `<symptom>` | What goes wrong, in the user's words. A new bug task is created for it | `/bugfix-loop add returns 3 for -1 and -2` |
 | `task: <id>` | Work on an existing bug task, for example the `[smoke]` task filed by `/session-loop` | `/bugfix-loop task: t12` |
 | `delegate` | Do not ask at the Gate: go from Impact straight to Fix. Combines with either form | `/bugfix-loop task: t12 delegate` |
+| `decision_mode: ask\|board` | How design decisions are handled in this run. An unknown value is an error that names `board` and `ask`. Combines with either form | `/bugfix-loop task: t12 decision_mode: ask` |
 
 With neither a symptom nor `task:`, ask the user what goes wrong before anything else. Do
 not start from a guess.
+
+## Design decisions
+
+A fix can need a choice that no requirement or spec settles. Call
+`Skill(handoff-task-loop:design-decisions)` in step 0: it gives `decision_mode` and its source
+(for a task on a plan item, the plan's setting), how to reflect the answers that are waiting on
+the Review Board, and how to file new ones. `board` (default): a choice seen in the diagnosis is
+filed before Stage 5 and the fix goes on with the recommendation. `ask`: it is asked at the Gate
+(with `delegate`, ask it on its own). `delegate` skips the Gate only: a stop-list operation of the
+skill always waits for the user. State the mode and its source with the Gate presentation.
 
 ## How commands are run and recorded
 
@@ -280,7 +291,13 @@ brief:
   cause.";
 - "**Do not edit, weaken, skip or delete the reproduction test.** Add further tests where
   the fix needs them.";
-- what to report: every file changed, and why.
+- the `decision_mode` of this run, and: "Never go on with a recommendation for a stop-list
+  operation; report every design decision under `### Design decisions`.";
+- what to report: every file changed, why, and the decisions.
+
+File the reported decisions as the `design-decisions` skill says, and put their `R-nnn` into the
+task notes and the commit message of Stage 7. A fix that needs a stop-list operation waits: set the
+task `blocked` with `waiting for R-nnn` and go to "Close the session".
 
 If the fix changed a product file that was not shown at the Gate, run Stage 3 for that
 file, add its related tests to the run set of Stage 6, and name the file in your final
@@ -405,4 +422,5 @@ A run that fixes the bug leaves these entries in the task notes, in this order:
   not write the test or the fix yourself.
 - **Never swallow discovered issues.** Follow `_bug-report-protocol.md`.
 - `.handoff/` direct editing is forbidden. Use `handoff_*` MCP tools only.
-- **Do not push.** Stop at commit.
+- **Do not push.** Stop at commit. Before asking the user to approve a push or publishing, and in
+  the final report, list the open provisional decisions (count and titles).

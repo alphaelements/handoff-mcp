@@ -15,6 +15,7 @@ A plan document with `PL-` SubItems turns the Roadmap into `plan_subitems` mode 
 3. Link the existing tasks to the SubItems: `handoff_update_task(task={id, plan_items: ["PL-001"]})`. Saving the plan lists the unlinked items in `scaffold_suggestions`.
 4. Run `handoff_auto_schedule` (dry run first, then apply) so task order and dates follow the SubItem `order`; re-run it when a save returns `schedule_stale`.
 5. Check the result in `handoff_dashboard`: `roadmap.source` must be `plan_subitems` and each milestone row carries `item_progress {total, implemented, tested}`.
+6. Ask the user how the plan is to be worked, and record the answer: [plan-settings.md](plan-settings.md).
 
 `plan_subitems` mode needs every SubItem to have a `stable_id`, that is, an ID-prefixed heading such as `## PL-001 ...`. A plan document without such headings leaves the roadmap in `milestone_fallback` mode (and `doc_save` adds `DIAG-D003` when it also has no layer). `dev_stage` and `depends_on` are not body attribute lines; do not write them. See the [plan authoring guide](../../handoff-docs/references/plan-authoring.md) for the heading structure, attribute lines, a full example and the plan-vs-requirement-vs-spec roles.
 
@@ -22,6 +23,7 @@ A plan document with `PL-` SubItems turns the Roadmap into `plan_subitems` mode 
 
 `handoff_roadmap(action="configure", doc_id, settings={<name>: <value>}, reset=[<name>], confirmed?, questionnaire?)` changes how the work of one plan document is done: `found_bugs`, `found_improvements`, `track_mode`, `integration_branch`, `approval`, `decision_mode`, `profile`. Only the named settings change, and the reply lists every value in force with its source (plan, `config.toml`, built-in default). A call without `settings` changes nothing and reports them.
 
+- The questions to put to the user, what each answer records and how a later wish is applied: [plan-settings.md](plan-settings.md).
 - Pass `confirmed=true` only when the user chose or approved the values, and `questionnaire=true` only when they answered the questions about the whole plan.
 - Set `profile="elite"` only when the user asked for elite by that name.
 - Project-wide values: `[roadmap.defaults]`; `decision_mode` and `profile` go in `[session_loop]`.

@@ -34,18 +34,25 @@ Follow the `handoff` skill for session start, during-work, and session-end proce
 
 - When the spec does not settle a choice that users will notice or that is costly
   to change later, take the option you recommend, continue, and record it with
-  `handoff_review_add(title=..., category=..., item_type="decision", task_id=..., body=...)`.
-  Use the design-decision category the board already has (`設計判断` on a default board).
+  `handoff_review_add(title=..., category=..., item_type="decision", task_id=...,
+  recommended="<option>", provisional=true, body=...)`. Use the design-decision
+  category the board already has (`設計判断` on a default board).
 - In the body, give the options with their trade-offs, one checkbox per option,
   all left unticked, with the recommended one first and marked
   "(recommended, in progress)", and what switching later would cost. Do not use
   `##` or `###` headings there.
-- The user answers by ticking one option and then the item's `確認済み` (confirmed)
-  checkbox, or by writing a memo. Until then the item stays pending.
-- This also applies inside `/session-loop`: record such choices instead of asking
-  about them while planning. The session plan itself still needs approval.
-- Never go ahead on a recommendation alone for pushing, publishing, deleting data,
-  irreversible migrations, costs or contracts. Record the question, wait for the
-  answer, and continue with work that does not depend on it.
-- To be asked first instead, replace the rules of this section with: "Ask me
-  before implementing any design decision the spec does not settle."
+- The user answers by ticking an option, by ticking the item's `確認済み`
+  (confirmed) checkbox to accept the recommendation, or by writing a memo. Read
+  the answers at the start of each session.
+- This also applies inside `/session-loop` and `/bugfix-loop`: record such choices
+  instead of asking about them while planning. The session plan itself still needs
+  approval.
+- Never go ahead on a recommendation for pushing, publishing, irreversible
+  deletion, irreversible data migration, costs or contracts, rewriting a baseline
+  the user approved, merging into the default branch, or anything a `stop` section
+  of a plan names. Record the question without `provisional`, set the task to
+  `blocked` with `waiting for R-nnn` in its notes, and continue with work that does
+  not depend on it.
+- To be asked first instead, set `[session_loop] decision_mode = "ask"` in
+  `.handoff/config.toml` (one run: `decision_mode: ask`). Then ask before
+  implementing any design decision the spec does not settle.

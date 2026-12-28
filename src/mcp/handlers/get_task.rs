@@ -161,5 +161,6 @@ fn stored_task_is_orphan(
         },
         &data.task_links,
         Some(task_dir),
+        None,
     )
 }

@@ -1,6 +1,6 @@
 ---
 description: Automated task consumption loop — parallel TDD implementation, testing, and review per session (session manager procedure)
-argument-hint: '[task selector | plan: <selector>] [profile: name] e.g. t1,t2,t3 | t5- | t5-t9 | goal: condition | plan: P0 | t1,t2 profile: elite'
+argument-hint: '[task selector | plan: <selector>] [profile: name] [decision_mode: ask|board] e.g. t1,t2,t3 | t5- | t5-t9 | goal: condition | plan: P0 | t1,t2 profile: elite'
 ---
 
 # Session-based Task Loop (Session Manager)
@@ -150,13 +150,18 @@ notes below land in it.
    compact list holds at most 3 items with cut text; when `answered_count` is larger than the
    list, or any entry has `truncated: true`, fetch all of them with
    `handoff_review_list(status_filter="answered")` and `handoff_review_read(id=...)` per item.
-   Nothing answered: skip this step.
+   `answered_count` is 0: skip this step. The compact list is also empty when nothing is pending,
+   so never skip because the list is.
 2. For each answered item, route by `item_type` and reflect the answer (the `selected` choices
    and the `memo`) into its target:
-   - `decision`: apply the selected choice to the target named by `task_id` / `doc_id` or by the
+   - `decision`: first read "Reflect the answers" of `Skill(handoff-task-loop:design-decisions)`
+     (memo before ticks; a `provisional` item with only the confirmation box ticked is an approval;
+     another choice than the one in use is a rework task; `waiting for R-nnn` tasks go back to
+     `todo`). Then apply the selected choice to the target named by `task_id` / `doc_id` or by the
      item body. A task: `handoff_update_task` (notes, status, criteria). A document:
-     `handoff_doc_update_section`. A setting: `handoff_update_config`. When no choice is
-     selected and the memo does not settle it, that is a failure (see below), not a guess.
+     `handoff_doc_update_section`. A setting: `handoff_update_config`. Outside that provisional
+     approval, when no choice is selected and the memo does not settle it, that is a failure
+     (see below), not a guess.
    - `confirmation`: OK (checkbox ticked, no objection in the memo) means proceed; record it
      and continue. NG (objection or change request in the memo) means create a rework task with
      `handoff_update_task` that quotes the memo and links the item's `task_id`.
@@ -328,7 +333,7 @@ work on top of it would only hide the failure. Instead:
 |---|---|
 | task ids, a range, `t5-`, `goal:` | task run: the rest of this step |
 | `plan: <selector>` | plan run |
-| none, or only `profile:` | call `handoff_roadmap(action="next")` without `selector`: with `no_plan` (no active plan, or a server without the tool) a task run, with any other answer a plan run |
+| none, or only `profile:` / `decision_mode:` | call `handoff_roadmap(action="next")` without `selector`: with `no_plan` (no active plan, or a server without the tool) a task run, with any other answer a plan run |
 
 For a **plan run** call `Skill(handoff-task-loop:session-loop-plan)` now. It takes over this step,
 Step 2e, Step 4b and the goal, and says where the other steps fit. With `plan:` and `no_plan` or an
@@ -377,7 +382,13 @@ For each task in the session:
    - Any ambiguous spec points?
    - Any decisions that need user input?
    - Any cross-session implications?
-6. **Batch all uncertainties and confirm with the user** (goal: zero questions during implementation)
+6. **Settle design decisions** as `decision_mode` says. Call
+   `Skill(handoff-task-loop:design-decisions)` once per session: it gives the mode and its source.
+   - `board` (default): do not ask about a choice the spec leaves open; take the recommended one and
+     file it on the Review Board before the Workflow (Step 5) starts.
+   - `ask`: batch those choices and confirm with the user, with the other uncertainties.
+   In both modes, batch what no recommendation can answer and confirm with the user. The session
+   plan states the mode, its source and how to change it, and the decisions still waiting.
 7. Start execution only after user approval
 
 #### Milestone and GUI (VRT) checks during planning
@@ -598,6 +609,7 @@ Before planning, check if the user has unresolved Review Board items:
 - Surface them in the session plan: "N items await user review on the Review Board"
 - If any are blockers for this session's tasks, note it in the plan
 - Do not resolve them on the user's behalf
+- Name the count and titles of the `provisional` ones (the work goes on with their recommendation)
 
 ### 3. Assign developers
 
@@ -683,6 +695,7 @@ Workflow({
     session_id: '<id>',
     profile: 'standard',        // express | standard | full | elite — as resolved in step 2b
     integration_expected: true,  // see step 2c
+    decision_mode: 'board',      // 'board' | 'ask' — as resolved in step 2 (item 6)
     trace_profile: 'standard',   // see step 2f (omit for minimal/bugfix)
     tasks: [
       {
@@ -741,6 +754,8 @@ The workflow returns:
 | `passed` | boolean | `true` = converged or `max_rounds` reached (remainder → `pending_followups`). `false` = developer crashed with no report (under `elite`: the elite-developer crashed, or its report has no `## dev result` block for some task), or the tester or the reviewer crashed or twice returned a rejection without content |
 | `profile` | string | resolved profile |
 | `stages_run` | object | `{ specPrep, implement, test, integrate, review, reconcile }` |
+| `decision_mode` | string | `board` or `ask`, the mode the agents worked under |
+| `design_decisions` | object[] | Every design decision the developer reports carry: `{ task_id, title, options[{label, pros, cons}], recommended, switch_cost, files[], implemented, stop }`. File them: see "Design decisions of the reports" |
 | `dev_reports` | (string\|null)[] | One per `dev_assignments` entry; `null` = developer crashed. Under `elite`: one per **task**, in `tasks` order — that task's `## dev result` block cut from the elite-developer's report; `null` = the report has no block for it |
 | `integration_report` | object\|null | `{ verdict, findings[], report }`. `null` under `express` or crash. Under `elite` it is derived from each block's `#### full_suite` (PASS only if every task's suite passed) and also carries `derived_from: 'elite-developer'` and `missing_sections[]` |
 | `review_report` | object\|null | `{ verdict, findings[], report }`. `null` unless `full` ran. Under `elite` it is derived from each block's `#### review`, `#### fix_loop` and `### pendingFollowups`: APPROVE only if nothing is left open, with one finding per open item; same two extra fields |
@@ -748,7 +763,7 @@ The workflow returns:
 | `spec_reconcile_report` | object\|null | Stage 3.5 (Spec-Reconcile, `standard`/`full`/`elite`) result: `{ mode: audit\|apply, reconciled[], contract_ambiguities[], trace_updates[], verification_impacts[], error? }`. Each `contract_ambiguity` is also appended to `pending_followups` (source `spec-reconciler`) and each `verification_impact` to `warnings`. `null` under `express` or when `passed: false` |
 | `closer_report` | object\|null | Close stage result: `{ tasks_processed[{ task_id, status_set, criteria_checked, hours_logged, trace_updated, requirement_ids_linked, requirement_link_missing, plan_updates[{ doc_id, stable_id, dev_stage, applied }], schedule_stale, ops_failed[{ op, error }], unexecuted_ops[{ op, reason }], notes }], warnings[], error? }`. `requirement_link_missing: true` = the closer left the task in `review` because it has no requirement link (see below). `null` under `express` or when `passed: false` |
 | `closer_failed_tasks` | string[] | Task ids whose close-out the closer reported as failed or incomplete (`ops_failed` / `unexecuted_ops` non-empty), session tasks missing from `closer_report.tasks_processed` (the closer reported no error but skipped them), or every session task when the closer itself failed (`closer_report.error`). A reported-failed/incomplete task has a `closer_failed:` entry in `warnings`; a skipped task has a `Closer did not report on task …` entry. A task whose `status_set` is `unchanged` (the closer could not process it) is always included. Also included: a task whose claimed `status_set` or `criteria_checked` the workflow could not confirm on disk — after the closer, a read-only `session-closer-verifier` reads every claimed task back (`handoff_get_task`) and the workflow compares status and checked criteria deterministically; a mismatch (`status expected done got todo`, `criterion index N claimed checked but unchecked on disk`) or a task/verifier that could not be read back (fail closed) gets a `closer_failed:` warning naming what differs. Criteria checked on disk but not claimed are not a mismatch. `time_log` is not verified here. Close these by hand; never trust their `status_set`. Not included: a task the closer left in `review` because it has no requirement link (`requirement_link_missing: true`), once the verifier has read `orphan: true` for it back from disk — that is a finished close-out, reported under `warnings`. Included: a missing-link claim the disk does not bear out (the task is not an orphan, or its `orphan` value could not be read back), and a task closed as `done` although it is an orphan on disk. Empty when the closer ran clean or did not run |
-| `warnings` | string[] | Close-stage problems (closer crashed, a task not processed, per-task errors). A non-empty list means Step 6 was NOT fully automated, except for two kinds of entry. A `requirement_link_missing:` line names a task the closer closed as `review` on purpose because it has no requirement link (see "Tasks left in review for a missing requirement link"). An `empty_rejection:` line says that the tester or the reviewer rejected without a finding or a usable report and was asked once more (not counted in `rounds`), and how that ended: its second verdict was used, or it counts as crashed and the session did not pass. The line quotes the discarded report and names files the reviewer had edited. In `stage_telemetry` the second request has the label `tester:retry` / `reviewer:retry` |
+| `warnings` | string[] | Close-stage problems (closer crashed, a task not processed, per-task errors). A non-empty list means Step 6 was NOT fully automated, except for three kinds of entry. A `design_decisions:` line says that a report's decision section could not be read, or that a report contradicts the decision rules (read the report; never commit a stop-list operation before the user answers). A `requirement_link_missing:` line names a task the closer closed as `review` on purpose because it has no requirement link (see "Tasks left in review for a missing requirement link"). An `empty_rejection:` line says that the tester or the reviewer rejected without a finding or a usable report and was asked once more (not counted in `rounds`), and how that ended: its second verdict was used, or it counts as crashed and the session did not pass. The line quotes the discarded report and names files the reviewer had edited. In `stage_telemetry` the second request has the label `tester:retry` / `reviewer:retry` |
 | `pending_followups` | object[] | `{ source, task_id, severity, location, problem, crashed }`. Empty when converged. Under `elite` the `source` is `elite-developer` |
 | `elite_report` | string\|null | `elite` only (absent otherwise): the last elite-developer report as returned, before it was cut into `dev_reports`. Read it when a `dev_reports` entry is `null` |
 | `model` | string | `elite` only (absent otherwise): the model the elite-developer ran on (`elite_model`, default `fable`). Name it when you report what the session cost |
@@ -771,7 +786,7 @@ The workflow returns:
 > runs `trace_update` / `requirement_ids` linking, sets each task to `done` (fully verified
 > and linked to a requirement) or `review`, and logs the developer-reported actual hours with `log_time` (`hours_logged`; do not log them again by hand). Read `closer_report` and **verify rather than repeat** it: the workflow already read every claimed task's status and checked criteria back from disk (a mismatch lands in `closer_failed_tasks`), so spot-check rather than re-verify everything. Do the
 > manual procedure below only for what it did not cover: when `warnings` holds anything but
-> `requirement_link_missing:` / `empty_rejection:` lines or
+> `requirement_link_missing:` / `empty_rejection:` / `design_decisions:` lines or
 > `closer_report.error` is set, for any task listed in `closer_failed_tasks` (this includes a
 > task missing from `closer_report.tasks_processed`),
 > and under `express` / `passed: false` where no closer runs. Surface every closer warning to
@@ -786,6 +801,19 @@ handoff_check_criterion(task_id, criterion_index, checked=true)
 ```
 
 Do this **before** branching on `passed`. Partial progress should not wait for a session-wide pass.
+
+#### Design decisions of the reports
+
+Before marking tasks done or committing, handle `design_decisions` (under `express`, or when the
+workflow returned none, read the `### Design decisions` sections of `dev_reports`) as sections 3 to
+5 of `Skill(handoff-task-loop:design-decisions)` say:
+
+- File each on the Review Board (under `ask` only the stop-list ones: the others are asked, not
+  filed); no second item for a decision already filed.
+- Write its `R-nnn` into the task notes and the commit message, one commit per decision where the
+  files allow it.
+- A task with a decision that waits for the user (`"implemented": false`) is not `done`: set it
+  `blocked` with `waiting for R-nnn` (`board`, or a stop-list operation), or ask now (`ask`).
 
 #### Update requirement state from developer reports
 
@@ -929,7 +957,7 @@ not covered by the automatic sync.
    - Settle its place on the roadmap (`roadmap_placement`), and make a task that cannot be
      finished without a filed bug depend on it
 4. Persist durable findings via `handoff_doc_save` / `handoff_memory_save` if warranted
-5. Run quality gates, then commit
+5. Run quality gates, then commit (with the `R-nnn` of the design decisions, see above)
 
 #### Parent task completion check
 
@@ -1056,6 +1084,7 @@ only when they are not).
 | `goal: <cond>` | Natural language stop condition | `/session-loop goal: ...` |
 | `plan: <selector>` | Run a plan: a plan's slug or id, a plan item, a milestone, or a word of a title or priority (Step 1) | `/session-loop plan: P0` |
 | `profile: <name>` | Pipeline profile for this run (step 2b); combines with any selector | `/session-loop t1,t2 profile: elite` |
+| `decision_mode: ask\|board` | How design decisions are handled in this run (step 2, item 6); combines with any selector. An unknown value is an error that names `board` and `ask` | `/session-loop t1 decision_mode: ask` |
 | (no args) | The plan, when one decides (Step 1); else all todo tasks | `/session-loop` |
 
 - Tasks with non-`todo` status are skipped (reported to user). A named parent that is
@@ -1092,7 +1121,8 @@ If target tasks remain, continue. If zero, run completion procedure.
 ## Completion (when goal is met)
 
 1. `handoff_save_context` with final summary
-2. Report to user and end the loop
+2. Report to user and end the loop, with the count and titles of the unanswered `provisional`
+   decisions
 
 ## Rules
 
@@ -1109,6 +1139,10 @@ If target tasks remain, continue. If zero, run completion procedure.
   session to pass to record that.
 - `.handoff/` direct editing is forbidden. Use `handoff_*` MCP tools only.
 - **Do not push.** Stop at commit.
+- **Before asking the user to approve a push or publishing**, list the open provisional decisions
+  (count and titles) of the Review Board.
+- **A stop-list operation never goes on with a recommendation**, whatever `decision_mode` says
+  (`design-decisions` skill, section 3).
 - **Always use `name: "handoff-task-loop:session-execute"` for the Workflow.** Never write inline scripts.
   Inline scripts bypass agent definitions (agentType routing) and model settings.
   All customization goes through `args`.

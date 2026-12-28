@@ -30,7 +30,9 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use chrono::NaiveDate;
 
-use super::review_board::{board_path, read_optional, DECISIONS_FILE};
+use super::review_board::{
+    board_path, read_optional, DECISIONS_FILE, PROVISIONAL_KEY, RECOMMENDED_KEY,
+};
 use super::review_board_items::section_choices;
 use super::review_lock::BoardLock;
 use super::review_scan::{heading, Fence};
@@ -125,8 +127,14 @@ fn resolve_item_with(
         } else {
             "\n"
         };
+        let recommendation = &section.recommendation;
         let links = [
             ("item_type", section.item_type.as_deref()),
+            (RECOMMENDED_KEY, recommendation.recommended.as_deref()),
+            (
+                PROVISIONAL_KEY,
+                recommendation.provisional.then_some("true"),
+            ),
             ("task_id", section.task_id.as_deref()),
             ("doc_id", section.doc_id.as_deref()),
         ];
@@ -690,5 +698,38 @@ Use files
         });
         assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
         assert_eq!(decisions(&h).matches("original_id: R-001").count(), 1);
+    }
+
+    /// SPEC-RMAP-014: what was recommended, and that the work went on with it,
+    /// stays readable after the item left the board.
+    #[test]
+    fn the_entry_keeps_what_was_recommended_and_that_it_was_provisional() {
+        let (_t, h) = setup();
+        let item = NewReviewItem {
+            title: "Pick one",
+            category: "Design",
+            item_type: Some("decision"),
+            body: Some("- [ ] Option A\n- [ ] Option B"),
+            recommended: Some("Option A"),
+            provisional: true,
+            task_id: Some("t1"),
+            ..Default::default()
+        };
+        let id = add_item(&h, &item, d("2026-11-10")).unwrap().id;
+        resolve_item(&h, &id, "ok", d("2026-11-17")).unwrap();
+        let entry = decisions(&h);
+        assert!(
+            entry.contains(
+                "- item_type: decision\n- recommended: Option A\n- provisional: true\n\
+                 - task_id: t1\n- original_id: R-001\n"
+            ),
+            "{entry}"
+        );
+
+        let plain = add(&h, "Plain", "Design");
+        resolve_item(&h, &plain, "ok", d("2026-11-17")).unwrap();
+        let entry = decisions(&h);
+        assert_eq!(entry.matches("- recommended:").count(), 1, "{entry}");
+        assert_eq!(entry.matches("- provisional:").count(), 1, "{entry}");
     }
 }

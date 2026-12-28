@@ -323,3 +323,25 @@ fn pre_checked_task_criteria_are_never_archived_as_user_choices() {
     assert!(!archive.contains("Selected choices"), "{archive}");
     assert!(!archive.contains("already verified"), "{archive}");
 }
+
+/// The CLI's `task bulk-update` follows the board like `task update`.
+#[test]
+fn a_bulk_update_adds_and_resolves_board_items() {
+    let (sandbox, mut server) = project();
+    create_task(&mut server);
+    let bulk = |status: &str| {
+        let updates = json!([{ "task_id": "t1", "status": status }]).to_string();
+        let out = sandbox.cli(&["task", "bulk-update", "--updates", &updates]);
+        assert_eq!(out.code, 0, "{} {}", out.stdout, out.stderr);
+        out.json()
+    };
+
+    let reply = bulk("review");
+    assert_eq!(reply["applied"], 1, "{reply}");
+    assert!(board(&sandbox).contains("- task_id: t1"), "{reply}");
+
+    let reply = bulk("in_progress");
+    assert_eq!(reply["applied"], 1, "{reply}");
+    assert!(!board(&sandbox).contains("- task_id: t1"));
+    assert!(decisions(&sandbox).contains("resolution: rework"));
+}

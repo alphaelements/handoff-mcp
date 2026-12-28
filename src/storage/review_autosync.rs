@@ -15,8 +15,9 @@
 //!   `superseded`.
 //!
 //! A task that stays in `review` follows the label too
-//! ([`on_merge_wait_change`]): adding it resolves the pending item as
-//! `superseded`, removing it files an item again.
+//! ([`on_merge_wait_change`]): adding it resolves the pending item (`approved`
+//! when the user had ticked its confirmation box, else `superseded`), removing
+//! it files an item again.
 //!
 //! The item is found by its `task_id` attribute inside [`AUTO_CATEGORY`], so a
 //! second move to `review` never duplicates a pending item, and an item the
@@ -117,7 +118,12 @@ impl ReviewTask {
     /// The lookups are best-effort enrichment: when documents or test runs
     /// cannot be read the item is still created, without the titles or
     /// images, and the reason comes back as a warning for the caller to show.
-    pub fn from_task(handoff_dir: &Path, data: &TaskData) -> (Self, Vec<String>) {
+    /// `docs` are the documents when the caller has read them.
+    pub fn from_task(
+        handoff_dir: &Path,
+        data: &TaskData,
+        docs: Option<&DocSet>,
+    ) -> (Self, Vec<String>) {
         // No item is filed for it, so there is nothing to look up.
         if is_awaiting_merge(data) {
             let task = Self {
@@ -130,7 +136,7 @@ impl ReviewTask {
         }
         let mut warnings = Vec::new();
         let ids = requirement_ids(data);
-        let titles = match requirement_titles(handoff_dir, &ids) {
+        let titles = match requirement_titles(handoff_dir, &ids, docs) {
             Ok(titles) => titles,
             Err(e) => {
                 warnings.push(format!("requirement titles unavailable: {e:#}"));
@@ -186,12 +192,23 @@ fn requirement_ids(data: &TaskData) -> Vec<String> {
 }
 
 /// `(stable_id, description)` of every requested id some document defines.
-/// No document is loaded when `ids` is empty.
-fn requirement_titles(handoff_dir: &Path, ids: &[String]) -> Result<Vec<(String, String)>> {
+/// No document is loaded when `ids` is empty or `loaded` holds them already.
+fn requirement_titles(
+    handoff_dir: &Path,
+    ids: &[String],
+    loaded: Option<&DocSet>,
+) -> Result<Vec<(String, String)>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let doc_set = DocSet::load(handoff_dir)?;
+    let own_docs;
+    let doc_set = match loaded {
+        Some(doc_set) => doc_set,
+        None => {
+            own_docs = DocSet::load(handoff_dir)?;
+            &own_docs
+        }
+    };
     let mut found: Vec<(String, String)> = Vec::new();
     for sub in doc_set
         .docs()
@@ -273,7 +290,8 @@ pub fn on_status_change(
     }
     if from == REVIEW_STATUS {
         let cause = format!("{from} -> {to}");
-        return resolve_for_task(handoff_dir, &task.id, resolution_for(to), &cause, date);
+        let resolution = |_confirmed| resolution_for(to);
+        return resolve_for_task(handoff_dir, &task.id, resolution, &cause, date);
     }
     Ok(SyncOutcome::default())
 }
@@ -287,27 +305,29 @@ pub fn on_merge_wait_change(
 ) -> Result<SyncOutcome> {
     if task.awaiting_merge {
         let cause = format!("labelled {AWAITING_MERGE_LABEL}");
-        return resolve_for_task(handoff_dir, &task.id, "superseded", &cause, date);
+        // An item the user confirmed has had its review (SPEC-RMAP-017).
+        let resolution = |confirmed| if confirmed { "approved" } else { "superseded" };
+        return resolve_for_task(handoff_dir, &task.id, resolution, &cause, date);
     }
     add_for_task(handoff_dir, task, date)
 }
 
-/// Ids of the pending auto items of `task_id` on the board (none when the
-/// board does not exist).
-fn pending_item_ids(handoff_dir: &Path, task_id: &str) -> Result<Vec<String>> {
+/// The pending auto items of `task_id` on the board (none when the board does
+/// not exist): each id, and whether its confirmation box is ticked.
+fn pending_items(handoff_dir: &Path, task_id: &str) -> Result<Vec<(String, bool)>> {
     let text = read_optional(&board_path(handoff_dir))?;
     Ok(parse_items(&text)
         .into_iter()
         .filter(|i| i.category.as_deref() == Some(AUTO_CATEGORY))
         .filter(|i| i.task_id.as_deref() == Some(task_id))
-        .filter_map(|i| i.id)
+        .filter_map(|i| i.id.map(|id| (id, i.checkbox_checked)))
         .collect())
 }
 
 fn add_for_task(handoff_dir: &Path, task: &ReviewTask, date: NaiveDate) -> Result<SyncOutcome> {
     let task_id = task.id.as_str();
-    let existing = pending_item_ids(handoff_dir, task_id)?;
-    if let Some(id) = existing.first() {
+    let existing = pending_items(handoff_dir, task_id)?;
+    if let Some((id, _)) = existing.first() {
         return Ok(SyncOutcome {
             notes: vec![format!(
                 "review_board: {id} already tracks {task_id}; no item added"
@@ -345,17 +365,20 @@ fn add_for_task(handoff_dir: &Path, task: &ReviewTask, date: NaiveDate) -> Resul
     })
 }
 
+/// Resolves every pending item of `task_id`; `resolution` is asked per item,
+/// with whether its confirmation box is ticked.
 fn resolve_for_task(
     handoff_dir: &Path,
     task_id: &str,
-    resolution: &str,
+    resolution: impl Fn(bool) -> &'static str,
     cause: &str,
     date: NaiveDate,
 ) -> Result<SyncOutcome> {
-    let decision = format!("resolution: {resolution} (task {task_id}: {cause})");
     let mut notes = Vec::new();
     let mut warnings = Vec::new();
-    for id in pending_item_ids(handoff_dir, task_id)? {
+    for (id, confirmed) in pending_items(handoff_dir, task_id)? {
+        let resolution = resolution(confirmed);
+        let decision = format!("resolution: {resolution} (task {task_id}: {cause})");
         let resolved = resolve_item(handoff_dir, &id, &decision, date)?;
         notes.push(format!(
             "review_board: resolved {} as {resolution}",
@@ -686,6 +709,29 @@ mod tests {
         assert!(!board(&h).contains("task_id: t1"));
     }
 
+    /// SPEC-RMAP-017: an item the user had confirmed counts as approved when
+    /// the task then waits for its merge; any other is superseded.
+    #[test]
+    fn waiting_for_a_merge_approves_a_confirmed_item_and_supersedes_another() {
+        for (confirmed, resolution) in [(true, "approved"), (false, "superseded")] {
+            let (_d, h) = setup();
+            to_review(&h, "t1", &[]);
+            if confirmed {
+                let text = board(&h).replace("- [ ] 確認済み", "- [x] 確認済み");
+                std::fs::write(board_path(&h), text).unwrap();
+            }
+            let mut waiting = task("t1", &[]);
+            waiting.awaiting_merge = true;
+            on_merge_wait_change(&h, &waiting, date()).unwrap();
+            assert!(!board(&h).contains("task_id: t1"), "{confirmed}");
+            let dec = decisions(&h);
+            assert!(
+                dec.contains(&format!("resolution: {resolution}")),
+                "{confirmed}: {dec}"
+            );
+        }
+    }
+
     #[test]
     fn transitions_not_involving_review_do_nothing() {
         let (_d, h) = setup();
@@ -880,7 +926,7 @@ mod tests {
             ],
             ..serde_json::from_str(r#"{"id":"t1","title":"T"}"#).unwrap()
         };
-        let (task, warnings) = ReviewTask::from_task(&h, &data);
+        let (task, warnings) = ReviewTask::from_task(&h, &data, None);
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(task.notes.as_deref(), Some("n"));
         assert_eq!(task.scope_paths, vec!["src/x.rs"]);

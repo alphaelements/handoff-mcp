@@ -160,7 +160,10 @@ verdict on whether the task sits outside requirement traceability, by the rule t
   with op `orphan_check` (`{op: "orphan_check", error}`) and leave `requirement_link_missing`
   unset.
 
-Then call `handoff_update_task(task={id, status})`:
+A task that the prompt lists as waiting for a design decision is left in progress: set no status
+for it and report `status_set: "in_progress"`. The manager files the decision and blocks the task.
+
+For every other task call `handoff_update_task(task={id, status})`:
 
 - `done` — only when **all** of these hold: `orphan` is not `true`; the integration verdict is
   `PASS` or `PASS_WITH_NITS`; the review verdict (when one is shown) is `APPROVE`; no pending
@@ -181,8 +184,9 @@ Record the value you set in `status_set`.
 
 > **Review Board auto-sync**: setting a task to `review` automatically creates a Review Board
 > item. No explicit `handoff_review_add` call is needed for the task itself. If you have
-> additional user-confirmation items (design decisions needing approval, spec ambiguities),
-> register them with `handoff_review_add`.
+> additional user-confirmation items (spec ambiguities), register them with
+> `handoff_review_add`. Design decisions are not yours to file: the manager files them from the
+> developer reports, so that each is filed once.
 
 ### 4b. Log actual time
 

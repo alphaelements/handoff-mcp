@@ -6,7 +6,7 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use super::docs::{read_all_docs_with_unreadable, DocMetadata, UnreadableDoc};
+use super::docs::{read_all_docs_with_unreadable, DocMetadata, DocSet, UnreadableDoc};
 use super::tasks::{build_task_children_index, build_task_index, TaskLink};
 use crate::trace::orphan::{
     has_requirement_link, is_orphan, orphan_tasks, traceability_in_use, OrphanTask, TaskFacts,
@@ -76,7 +76,8 @@ pub(crate) fn check_scope_guard(docs: &[DocMetadata], unreadable: &[UnreadableDo
 /// `own` is the task as it is to be judged (its status and labels), without
 /// children; `links` are its task links once any pending call is written.
 /// `task_dir` is its directory, `None` for a task that does not exist yet
-/// (which has no children).
+/// (which has no children). `loaded` are the documents when the caller has
+/// read them; without them they are read here.
 ///
 /// Asked cheapest first. A task cleared by its label or status needs no I/O.
 /// Whether a link is a requirement link or one to a plan item takes the
@@ -90,6 +91,7 @@ pub fn task_is_orphan(
     mut own: TaskFacts,
     links: &[TaskLink],
     task_dir: Option<&Path>,
+    loaded: Option<&DocSet>,
 ) -> Result<bool> {
     own.children = Vec::new();
     own.has_requirement_link = false;
@@ -97,18 +99,25 @@ pub fn task_is_orphan(
         return Ok(false);
     }
 
-    let (docs, unreadable) = read_all_docs_with_unreadable(handoff_dir)?;
-    own.has_requirement_link = has_requirement_link(&docs, links);
+    let read;
+    let (docs, unreadable) = match loaded {
+        Some(doc_set) => (doc_set.docs(), doc_set.unreadable()),
+        None => {
+            read = read_all_docs_with_unreadable(handoff_dir)?;
+            (read.0.as_slice(), read.1.as_slice())
+        }
+    };
+    own.has_requirement_link = has_requirement_link(docs, links);
     if !is_orphan(&own, true) {
         return Ok(false);
     }
-    check_scope_guard(&docs, &unreadable)?;
-    if !traceability_in_use(&docs) {
+    check_scope_guard(docs, unreadable)?;
+    if !traceability_in_use(docs) {
         // Nothing is an orphan in such a project; skip reading the subtree.
         return Ok(false);
     }
     if let Some(dir) = task_dir {
-        own.children = load_child_task_facts(dir, &docs)?;
+        own.children = load_child_task_facts(dir, docs)?;
     }
     Ok(is_orphan(&own, true))
 }

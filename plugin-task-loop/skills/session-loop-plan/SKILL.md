@@ -72,7 +72,8 @@ before planning or starting anything, with
 `handoff_doc_get(doc_id="<doc_id>", format="section", seq=<seq>)`. Then:
 
 - `stop`: conditions that end the loop. Check them before each session and each task; when one
-  applies, stop and ask the user.
+  applies, stop and ask the user. Also copy its text into each task's `instructions`: the
+  developers are told that what it names never goes on with a recommendation, and see only those.
 - `rules`, `decisions`, `done`: copy what applies into each task's `instructions`.
 
 With several plans in the scope, a batch follows the settings and guidance of the plan that holds
@@ -81,11 +82,22 @@ its items (`handoff_roadmap(action="status")` lists the item ids of each plan).
 ## 3. Plan settings
 
 `settings` gives each plan's values with their source (`plan`, `config`, `default`) and whether
-the user confirmed them. Show them in the session plan (section 5) with what each means, never the
-bare name alone.
+the user confirmed them.
+
+**A plan with no `confirmed_at`** is run for the first time: ask before the session plan is shown
+and before anything is started. Follow the `handoff` skill's `references/plan-settings.md`: one
+message with every question, including what to do with the bugs and improvements already on the
+plan. Record the answer as it says, then call `next` again (without `selector`): the settings
+change which tasks each track holds. Without an answer, record nothing and go on with the values
+in force.
+
+**A confirmed plan** is not asked again. Show its values in the session plan (section 5) with what
+each means, never the bare name alone, and say that any of them can be changed by saying so.
 
 Change nothing on your own. `handoff_roadmap(action="configure", ...)` with `confirmed: true`
-records a choice of the user: call it only after the user told you the value.
+records a choice of the user: call it only after the user told you the value. A later wish ("fix
+the bugs first") changes that one setting: apply it as section 7 of the reference says, report the
+change, and call `next` again.
 
 ## 4. Make tasks for items that have none
 
@@ -214,5 +226,12 @@ session plan that this run still takes one track per session. It merges no branc
 
 ## Design decisions
 
-A decision a task needs is asked as in `session-loop` Step 2: batched, before implementation. A
-valid approval (section 6) does not answer it.
+Handle them as `Skill(handoff-task-loop:design-decisions)` says. In a plan run:
+
+- The mode of a batch is the `decision_mode` entry of `settings` for the plan that holds its items.
+  A `decision_mode:` argument of this run goes on every `next` call as
+  `overrides={decision_mode: "<value>"}`.
+- A valid approval (section 6) does not answer a design decision: under `ask` it is asked, and
+  under `board` it is filed for the user.
+- A task that waits for an answer is listed under `blocked` with its `R-nnn`; the other tasks of
+  the batch go on. The final report names the open decisions.

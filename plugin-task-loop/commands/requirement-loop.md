@@ -23,7 +23,7 @@ Phase 1  Architecture design         (coordinator + user)   -> Gate #1  system c
 Phase 2  Shared contracts (NFR)      (coordinator + user)   -> Gate #2  NFR checklist result
 Phase 3  Basic requirements          (Workflow: DRAFT+CHECK)-> Gate #3  tree + coverage + lint
 Phase 4  Adversarial verification    (Workflow: REVIEW loop)-> Gate #4  final requirements + quality
-Phase 5  Roadmap                     (coordinator)          -> Gate #5  tasks + schedule + plan
+Phase 5  Roadmap                     (coordinator)          -> Gate #5  tasks + schedule + plan + settings
 Phase 6  Baseline and handoff        (coordinator)          -> /session-loop
 ```
 
@@ -673,10 +673,15 @@ After the run returns, read `review_report`, `pending_followups`, `requirement_l
 - **Always** check `pending_followups`, even when `passed: true`: unresolved MAJOR findings are
   demoted to follow-ups, not failures.
 
-File each follow-up (duplicate-check against `handoff_list_tasks` first) with
-`handoff_update_task` (omit `id`): title `[req-followup] <message>`, `labels: ["found-during-loop", "req-followup"]`,
-priority `high` for BLOCKER, `medium` for MAJOR, notes with scope, item, source stage and
-the run id. Follow `agents/_bug-report-protocol.md` for any other issue you discover.
+File each follow-up, and any other issue you discover, by
+`agents/_bug-report-protocol.md` (duplicate-check against `handoff_list_tasks` first) with
+`handoff_update_task` (omit `id`): title `[req-followup] <message>`, `origin_task_id` = the
+`reqflow` `parent_task_id`, `labels: ["found-during-loop", "req-followup", "<kind>"]` with the
+kind `bug` for a defect, else `improvement` or `spec`, `triage` as the protocol says, priority
+`high` for BLOCKER, `medium` for MAJOR, notes with scope, item, source stage and the run id, and
+`requirement_ids` of the item it is about (or the label `no-trace`, or `needs a requirement:` in
+the notes). Settle the `roadmap_placement` answer: set `plan_items`, or label it `no-roadmap`
+with the reason in the notes.
 
 **Gate #4 — preflight "Gate 4 to 5"** (detailed requirements and verification design).
 Apply it according to the project profile: for `minimal`/`bugfix`, acceptance criteria already
@@ -888,13 +893,20 @@ Phase 3 applies unchanged: independently verify the trees and lint counts yourse
    dependency list, and the open follow-ups from Phase 4. Add a SubItem per task and link it
    (task order/priority is propagated from the plan's SubItem order by `auto_schedule`).
 
+6. **Plan settings** - before asking for the approval, ask the user how this plan is to be worked,
+   following the `handoff` skill's `references/plan-settings.md`: one message with every question,
+   the recommendation and what each choice does, then
+   `handoff_roadmap(action="configure", ..., confirmed=true, questionnaire=true)` after the reply.
+   A plan that is already confirmed (a resumed flow) is not asked again. Without a reply, record
+   nothing and leave the question open for the first `/session-loop` run.
+
 **Gate #5 — preflight "Gate 5"** except the baseline row (taken in Phase 6): plan document
 exists, every requirement that needs implementation has a task, schedule computed after the
 last task change.
 
-`AskUserQuestion`: show the task list with priorities, the Gantt chart and the plan document id;
-options "Approve and baseline / Adjust roadmap / Suspend / Stop". Record the approval in the plan document
-or the session decisions.
+`AskUserQuestion`: show the task list with priorities, the Gantt chart, the plan document id and
+the plan settings in force, in plain words; options "Approve and baseline / Adjust roadmap /
+Suspend / Stop". Record the approval in the plan document or the session decisions.
 
 Save `reqflow_state` (`completed_phases: [0..5]`, `current_phase: 6`).
 

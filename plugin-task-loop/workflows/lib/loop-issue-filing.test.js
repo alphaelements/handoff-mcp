@@ -160,3 +160,14 @@ test('the Codex loop files every found issue and open finding', () => {
     assert.match(template, /cannot be finished without/i, `${role}: a blocking problem must be said`);
   }
 });
+
+test('requirement-loop files its follow-ups by the protocol', () => {
+  const s = section(read(PLUGIN, 'commands', 'requirement-loop.md'), '### Phase 4: Adversarial verification');
+  assert.match(s, /`\[req-followup\]/);
+  assert.match(s, /`agents\/_bug-report-protocol\.md`/);
+  assert.match(s, /`origin_task_id`[^.]*`parent_task_id`/);
+  assert.match(s, /`bug` for a defect, else `improvement` or `spec`/);
+  assert.match(s, /`triage`/);
+  assert.match(s, /`requirement_ids`[^.]*`no-trace`/);
+  assert.match(s, /`roadmap_placement`[^.]*`plan_items`[^.]*`no-roadmap`/);
+});

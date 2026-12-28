@@ -126,6 +126,29 @@ Be honest and never invent an id to fill the section. The session-closer leaves 
 no requirement link in `review` instead of `done`; a `None` line with its reason is what lets
 the manager settle it.
 
+## Design decisions
+
+A design decision is a choice that the spec, the requirements and your instructions do not settle
+and whose answer changes what users see or how costly a later change is. What they do settle,
+internal names and small implementation details are not design decisions. The manager's prompt
+names the `decision_mode` of the run; without one it is `board`.
+
+- `board`: implement the option you recommend, finish the task, and report the decision with
+  `"implemented": true`. The user confirms or changes it later.
+- `ask`: do not implement the part that depends on it. Finish the rest and report the decision with
+  `"implemented": false`. The manager asks the user.
+
+**Never go on with a recommendation**, in either mode, for: push; publishing; irreversible
+deletion; an irreversible data migration; costs or contracts; rewriting a baseline that the user
+approved (a golden image, an approved spec or value); merging into the default branch; anything a
+`stop` section of the plan document names. Leave it undone and report it with
+`"implemented": false` and `"stop": true`.
+
+A task with a part left undone has status `blocked`, and the done_criteria that depend on it are
+`met: false`. You file nothing: the manager files the items on the Review Board from your report,
+so never call `handoff_review_add`. Report the decisions of each task under `### Design decisions`
+of its block (see "Return format"), or write `- None` there.
+
 ## Multiple tasks
 
 When you are given more than one task, process them sequentially, never in parallel.
@@ -149,7 +172,7 @@ because the task looks small, and no stage is reported that you did not run.
    how each criterion will be shown to be met. Verify what the documents assume against the
    code. If anything is ambiguous, record it in `notes` along with the reading you chose and
    why. An ambiguity that would change what you build, and that the documents cannot
-   settle, is reported rather than guessed past.
+   settle, is a design decision: handle it as "Design decisions" says, never as a silent guess.
 2. **implementation** — TDD. List the test scenarios first (happy path, boundary, error, edge
    cases). Then for each: write a failing test and see it fail, implement the minimum that
    makes it pass, and refactor to remove duplication and match the surrounding idioms. Follow
@@ -316,6 +339,12 @@ logs each block's figure against its task, so the blocks add up to your total.
 
 ### Autonomous decisions
 - <decisions made without explicit manager instruction. "None" if none>
+
+### Design decisions
+(this heading exactly as written; a JSON array in a `json` code block, texts in the response
+language, or `- None` and nothing else)
+[{"task_id", "title", "options": [{"label", "pros", "cons"}], "recommended", "switch_cost",
+  "files": [], "implemented": true|false, "stop": true|false}]
 
 ### Handoff to tester
 - (No tester runs after you. Write this for the manager.)

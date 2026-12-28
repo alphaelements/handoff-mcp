@@ -155,6 +155,15 @@ project has an active plan) works through a [plan](#continuing-a-plan) instead o
 all `todo` tasks: it shows the next tasks, asks for approval as the plan says,
 and goes on until something needs you.
 
+`/session-loop` and `/bugfix-loop` do not stop to ask about a design decision the
+spec leaves open: they take the option they recommend and file it on the User
+Review Board for you to confirm or change later. Pushing, publishing,
+irreversible deletion or data migration, costs, contracts, rewriting a baseline
+you approved, merging into the default branch and the `stop` conditions of a plan
+always wait for your answer. To be asked before each decision instead, as before,
+set `[session_loop] decision_mode = "ask"` in `.handoff/config.toml`, or pass
+`decision_mode: ask` for one run.
+
 **Optional: memory auto-injection hooks**
 
 ```bash
@@ -791,6 +800,8 @@ The settings are stored in the `roadmap` key of the plan document's frontmatter;
 
 The value in force is the first found in the plan, then `config.toml`, then the built-in default, and every response names its source. `--set profile=null` stores "none", which overrides the config; `--reset profile` removes the setting. Pass `--confirmed` for values the user chose: they are dated, and `approval=per_plan`, `elite`, and `decision_mode=board` over a config that says `ask` apply from a plan only once confirmed. `--questionnaire` records that the user answered the questions about the whole plan. A value that has no effect (`track_mode` without a bugs track, `integration_branch` without `worktree`) is reported as `ROADMAP_SETTING_UNUSED`.
 
+You do not need the setting names: the skills ask about them in plain words when a plan is created (`/requirement-loop`, by hand, or by migration) and before the first run of a plan you have not confirmed, with a recommendation and an "all recommended" answer. Later, say what you want ("fix the bugs first") and only that setting changes. The questions are in [plan-settings.md](skills/handoff/references/plan-settings.md).
+
 ### Plan scope and approval
 
 A session records which plans it works on, so the next one can go on with them. Pass these to `handoff_save_context` (or `handoff-mcp session save`):
@@ -891,7 +902,7 @@ The first two sum up all their tasks in `roadmap: {"placed":[{"task_id","items",
 
 A plain Markdown file, `.handoff/review_board.md`, where the AI puts questions for the user to answer by ticking a checkbox or writing a memo. Open it in any editor or Markdown preview.
 
-A task that enters `review` gets an item of its own, except one labelled `awaiting-merge`: its work is finished on a branch and only waits to be merged. Adding that label to a task already in `review` resolves its pending item as `superseded`; removing it while the task stays in `review` files an item again.
+A task that enters `review` gets an item of its own, except one labelled `awaiting-merge`: its work is finished on a branch and only waits to be merged. Adding that label to a task already in `review` resolves its pending item, as `approved` when you had ticked its confirmation box and as `superseded` otherwise; removing it while the task stays in `review` files an item again. Leaving `review` resolves the item (`done`: `approved`, `in_progress`: `rework`, anything else: `superseded`). This holds for every way the status changes, bulk updates included.
 
 An item counts as answered when its confirmation box (`確認済み`) is ticked or its memo line has text. A design decision (`item_type: decision`) also counts as answered when at least one of its choices (a `- [x] text` line outside code blocks) is ticked. The confirmation box is only the line labelled `確認済み`; any other task-list line belongs to the body.
 
@@ -1685,7 +1696,7 @@ from the **AI-effort hours** used in scheduling and metrics:
 - Replacing the title, the notes, or a non-empty `done_criteria`, `labels`,
   `links`, `scope_paths` or `dependencies` list of a task that is `done` or in
   `review` is accepted with a `DONE_TASK_OVERWRITE` warning naming the task and
-  the field.
+  the field. For `labels` only a removed label counts; adding some is silent.
   `notes_append` adds to the notes without warning, and `force: true`
   suppresses the warning when the overwrite is intended.
 - In a project with at least one V-model layer document other than a plan,
@@ -2003,7 +2014,9 @@ MCP a claim belongs to the caller's active session in this worktree, if there is
 exactly one. A session saved from the CLI has no owner, so there a claim ends
 with a session only when `--session-id` names it. A claim made for a closed
 session is not tied to a session and says so. Merging sessions moves the claims
-of the closed ones to the merged session.
+of the closed ones to the merged session. Claiming a leaf task without the
+`schedule.estimate_hours` the project requires works, with a `CLAIM_NO_ESTIMATE`
+warning: updates of the task are refused until the estimate is set.
 
 A release needs a live claim: releasing a task that was never claimed or whose
 claim has ended is refused and changes nothing. A `--revert-status` other than
@@ -2083,9 +2096,9 @@ The `Session Handoff` section also sets these project rules. Edit them to fit yo
 | Where requirements and plans live | `.handoff/` documents, unless the Documentation Contract section names another source of truth; one copy only and no hand-written progress file |
 | How a plan is saved | `doc_type="plan"` with `layer="requirement"` and `PL-` headings numbered across the whole project; without the layer no plan item is created. The first document with a layer turns on requirement-link checks for every task |
 | New tasks | When the project has a plan: linked to the `PL-` item they belong to, with the milestone of that item. A task that fits no item is reported, and the plan is not changed without you |
-| Design decisions the spec does not settle | The agent continues with the option it recommends and records the decision on the User Review Board for you to confirm later. Pushing, publishing, deleting data, irreversible migrations, costs and contracts always wait for your answer |
+| Design decisions the spec does not settle | The agent continues with the option it recommends and records the decision on the User Review Board for you to confirm later. Pushing, publishing, deleting data, irreversible migrations, costs, contracts, rewriting a baseline you approved, merging into the default branch and the `stop` conditions of a plan always wait for your answer |
 
-To be asked before every design decision instead, replace the rules under **Design decisions** as described there.
+To be asked before every design decision instead, set `[session_loop] decision_mode = "ask"` in `.handoff/config.toml`, as the section says.
 
 `handoff-mcp setup` leaves an existing `Session Handoff` section as it is. To get the new text, copy it from the template, or run `handoff-mcp setup --force`. That runs the full setup and, without asking, removes everything from the `Session Handoff` heading to the next level 1 or level 2 heading, including your own edits, and adds the new section at the end of the file. Commit or back up `CLAUDE.md` first.
 

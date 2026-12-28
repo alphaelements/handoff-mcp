@@ -686,7 +686,7 @@ fn apply_requirement_ids_diff(
     flock: Option<&TaskFlock>,
     change: RequirementChange,
     msg: &mut String,
-) -> Result<()> {
+) -> Result<Option<DocSet>> {
     let RequirementChange {
         diff,
         plan,
@@ -710,14 +710,13 @@ fn apply_requirement_ids_diff(
         role_changes: &diff.role_changes,
         also_recompute: &[],
     };
-    let warnings =
-        apply_requirement_diff_and_propagate(handoff_dir, task_id, flock, link_diff, &mut None)?
-            .warnings;
-    for warning in &warnings {
+    let applied =
+        apply_requirement_diff_and_propagate(handoff_dir, task_id, flock, link_diff, &mut None)?;
+    for warning in &applied.warnings {
         msg.push_str(&format!("\n{warning}"));
     }
 
-    Ok(())
+    Ok(applied.doc_set)
 }
 
 /// The stable_ids named by `role_changes`: their `dev_stage` has to be
@@ -789,7 +788,7 @@ fn apply_requirement_updates_and_propagate(
     transitioning_to_guarded_status: bool,
     preloaded_doc_set: Option<crate::storage::docs::DocSet>,
     msg: &mut String,
-) -> Result<Option<TaskScan>> {
+) -> Result<Propagated> {
     // Status unchanged this call: delegate wholesale to the (single-DocSet,
     // no-propagate) diff-only path — no combined pass is needed since there
     // is nothing to combine it with. `transitioning_to_guarded_status` is
@@ -798,10 +797,11 @@ fn apply_requirement_updates_and_propagate(
     // be `Some` when transitioning, see `handle_update_locked`) is simply
     // dropped unused.
     if !status_changed {
+        let mut propagated = Propagated::default();
         if let Some(change) = change {
-            apply_requirement_ids_diff(handoff_dir, task_id, flock, change, msg)?;
+            propagated.docs = apply_requirement_ids_diff(handoff_dir, task_id, flock, change, msg)?;
         }
-        return Ok(None);
+        return Ok(propagated);
     }
 
     let warn_on_blockers = done_guard == "warn" && transitioning_to_guarded_status;
@@ -820,7 +820,7 @@ fn apply_requirement_updates_and_propagate(
             warn_on_blockers,
             msg,
         );
-        return Ok(scan_or_warn(propagated, msg));
+        return Ok(propagated_or_warn(propagated, msg));
     };
     msg.push_str(&role_warnings);
 
@@ -854,11 +854,12 @@ fn apply_requirement_updates_and_propagate(
             task_id,
             &effective_links,
             &role_changed_ids(&diff.role_changes),
-            preloaded_doc_set,
+            // The documents the change was decided from, when it read them.
+            plan.doc_set.or(preloaded_doc_set),
             warn_on_blockers,
             msg,
         );
-        return Ok(scan_or_warn(propagated, msg));
+        return Ok(propagated_or_warn(propagated, msg));
     }
 
     // Both a link diff and a status change in the same call: single combined
@@ -906,25 +907,37 @@ fn apply_requirement_updates_and_propagate(
         // The task/link write above has already committed: a failure to
         // *compute* the advisory warning (e.g. an unreadable run file) must
         // not turn this call into an error after the fact.
-        if let Err(e) =
-            append_done_guard_warning(handoff_dir, task_id, &post_diff_links, applied.doc_set, msg)
+        let docs = applied.doc_set.as_ref();
+        if let Err(e) = append_done_guard_warning(handoff_dir, task_id, &post_diff_links, docs, msg)
         {
             msg.push_str(&format!("\nWarning: done_guard check failed: {e}"));
         }
     }
 
-    Ok(scan)
+    Ok(Propagated {
+        scan,
+        docs: applied.doc_set,
+    })
 }
 
-/// The scan of a propagation that followed a committed task write; its failure
-/// is reported, not returned.
-fn scan_or_warn(propagated: Result<Option<TaskScan>>, msg: &mut String) -> Option<TaskScan> {
+/// What writing the requirement side of a change leaves for what follows it.
+#[derive(Default)]
+pub(super) struct Propagated {
+    /// The task scan of the dev_stage recompute, when there was one.
+    pub scan: Option<TaskScan>,
+    /// The documents as the call left them, when it read them.
+    pub docs: Option<DocSet>,
+}
+
+/// The result of a propagation that followed a committed task write; its
+/// failure is reported, not returned.
+pub(super) fn propagated_or_warn(propagated: Result<Propagated>, msg: &mut String) -> Propagated {
     propagated.unwrap_or_else(|e| {
         msg.push_str(&format!(
             "\n{}",
             crate::mcp::handlers::docs::propagation_failed_warning(&e)
         ));
-        None
+        Propagated::default()
     })
 }
 
@@ -977,6 +990,7 @@ fn check_create_orphan_guard(
             status,
             labels: &data.labels,
             task_dir: None,
+            docs: plan.doc_set.as_ref(),
         },
         &plan.added,
     )
@@ -1406,7 +1420,7 @@ fn handle_update(
                 preloaded_doc_set,
                 review_transition,
             } = result?;
-            let scan = apply_requirement_updates_and_propagate(
+            let propagated = apply_requirement_updates_and_propagate(
                 handoff_dir,
                 task_id,
                 Some(&flock),
@@ -1421,8 +1435,9 @@ fn handle_update(
             let followups = StatusFollowups {
                 schedule_stale,
                 entered_done: status_changed && requested_status == Some("done"),
-                scan: scan.as_ref(),
+                scan: propagated.scan.as_ref(),
                 review_transition,
+                docs: propagated.docs.as_ref(),
             };
             followups.append(handoff_dir, tasks_dir, task_id, &mut msg);
             Ok(msg)
@@ -1452,7 +1467,7 @@ fn handle_update(
         review_transition,
     } = result?;
 
-    let scan = apply_requirement_updates_and_propagate(
+    let propagated = apply_requirement_updates_and_propagate(
         handoff_dir,
         task_id,
         None,
@@ -1467,8 +1482,9 @@ fn handle_update(
     let followups = StatusFollowups {
         schedule_stale,
         entered_done: status_changed && requested_status == Some("done"),
-        scan: scan.as_ref(),
+        scan: propagated.scan.as_ref(),
         review_transition,
+        docs: propagated.docs.as_ref(),
     };
     followups.append(handoff_dir, tasks_dir, task_id, &mut msg);
 
@@ -1486,6 +1502,8 @@ pub(super) struct StatusFollowups<'a> {
     pub scan: Option<&'a TaskScan>,
     /// The change the Review Board follows, if any.
     pub review_transition: Option<ReviewTransition>,
+    /// The documents as this call left them, when it has read them.
+    pub docs: Option<&'a DocSet>,
 }
 
 impl StatusFollowups<'_> {
@@ -1503,9 +1521,17 @@ impl StatusFollowups<'_> {
             task_id,
             self.entered_done,
             self.scan,
+            self.docs,
             msg,
         );
-        append_review_board_sync(handoff_dir, tasks_dir, task_id, self.review_transition, msg);
+        append_review_board_sync(
+            handoff_dir,
+            tasks_dir,
+            task_id,
+            self.review_transition,
+            self.docs,
+            msg,
+        );
     }
 }
 
@@ -1514,18 +1540,20 @@ impl StatusFollowups<'_> {
 /// (see [`crate::storage::review_autosync`]). A successful sync adds nothing to
 /// the reply; only warnings are shown. Best-effort: the change is already
 /// committed, so a board failure becomes a warning line instead of failing (and
-/// inviting a retry of) the update.
-fn append_review_board_sync(
+/// inviting a retry of) the update. `docs` are the documents when the caller
+/// has read them. Shared with `handoff_bulk_update_tasks`.
+pub(super) fn append_review_board_sync(
     handoff_dir: &std::path::Path,
     tasks_dir: &std::path::Path,
     task_id: &str,
     transition: Option<ReviewTransition>,
+    docs: Option<&DocSet>,
     msg: &mut String,
 ) {
     let Some(t) = transition else {
         return;
     };
-    let (task, enrich_warnings) = review_task_for(handoff_dir, tasks_dir, task_id, &t);
+    let (task, enrich_warnings) = review_task_for(handoff_dir, tasks_dir, task_id, &t, docs);
     for warning in &enrich_warnings {
         msg.push_str(&format!("\nWarning: review board: {warning}"));
     }
@@ -1555,6 +1583,7 @@ fn review_task_for(
     tasks_dir: &std::path::Path,
     task_id: &str,
     t: &ReviewTransition,
+    docs: Option<&DocSet>,
 ) -> (crate::storage::review_autosync::ReviewTask, Vec<String>) {
     use crate::storage::review_autosync::ReviewTask;
     let captured = || ReviewTask {
@@ -1571,7 +1600,7 @@ fn review_task_for(
         .and_then(|dir| dir.map(|d| read_task(&d)).transpose())
         .map(Option::flatten);
     match read {
-        Ok(Some((data, _))) => ReviewTask::from_task(handoff_dir, &data),
+        Ok(Some((data, _))) => ReviewTask::from_task(handoff_dir, &data, docs),
         Ok(None) => (
             captured(),
             vec![format!(
@@ -1610,6 +1639,7 @@ fn append_plan_update_needed(
     task_id: &str,
     transitioned_to_done: bool,
     scan: Option<&TaskScan>,
+    docs: Option<&DocSet>,
     msg: &mut String,
 ) {
     if !transitioned_to_done {
@@ -1620,7 +1650,8 @@ fn append_plan_update_needed(
             .ok_or_else(|| anyhow::anyhow!("task {task_id} not found"))?;
         let (data, _) = read_task(&task_dir)?
             .ok_or_else(|| anyhow::anyhow!("task {task_id} has no task file"))?;
-        crate::mcp::handlers::plan_links::plan_update_needed(handoff_dir, &data.task_links, scan)
+        let links = &data.task_links;
+        crate::mcp::handlers::plan_links::plan_update_needed(handoff_dir, links, scan, docs)
     })();
     match needed {
         Ok((entries, unjudged)) => {
@@ -1833,6 +1864,9 @@ pub(super) fn check_status_transition(
                 status: new_status,
                 labels: &data.labels,
                 task_dir: Some(task_dir),
+                docs: change
+                    .and_then(|c| c.plan.doc_set.as_ref())
+                    .or(preloaded_doc_set.as_ref()),
             },
             &links_after,
         )?
@@ -2150,6 +2184,7 @@ pub(super) const DONE_TASK_OVERWRITE_CODE: &str = "DONE_TASK_OVERWRITE";
 ///   is silent, while reopening a finished task under a new title is not,
 /// - the value sent equals the stored one, or there are no notes / list
 ///   entries to replace: nothing is lost,
+/// - `labels` keeps every stored label and only adds some (or reorders them),
 /// - the patch uses `notes_append`, which adds to the notes and is how a
 ///   finished task is meant to be annotated.
 ///
@@ -2215,7 +2250,13 @@ pub(super) fn done_task_overwrite_warnings(
     ] {
         if patch.get(field).is_some() {
             let sent = extract_string_array(patch, field);
-            list_overwrite(field, !stored.is_empty() && &sent != stored);
+            // Labels are a set that marks the task: adding one loses nothing.
+            let lost = if field == "labels" {
+                stored.iter().any(|label| !sent.contains(label))
+            } else {
+                &sent != stored
+            };
+            list_overwrite(field, !stored.is_empty() && lost);
         }
     }
     warnings
@@ -2324,14 +2365,14 @@ fn append_done_guard_warning(
     handoff_dir: &std::path::Path,
     task_id: &str,
     task_links: &[TaskLink],
-    propagated_doc_set: Option<crate::storage::docs::DocSet>,
+    propagated_doc_set: Option<&DocSet>,
     msg: &mut String,
 ) -> Result<()> {
     if !task_links.iter().any(|l| l.link_type == "requirement") {
         return Ok(());
     }
     let owned_doc_set;
-    let docs: &[crate::storage::docs::DocMetadata] = match &propagated_doc_set {
+    let docs: &[crate::storage::docs::DocMetadata] = match propagated_doc_set {
         Some(doc_set) => doc_set.docs(),
         None => {
             owned_doc_set = crate::storage::docs::DocSet::load(handoff_dir)?;
@@ -2361,7 +2402,7 @@ pub(super) fn propagate_and_check_done_guard(
     preloaded: Option<crate::storage::docs::DocSet>,
     warn_on_blockers: bool,
     msg: &mut String,
-) -> Result<Option<TaskScan>> {
+) -> Result<Propagated> {
     let mut affected = crate::mcp::handlers::docs::status_dependent_requirement_links(task_links);
     affected.extend(
         task_links
@@ -2391,12 +2432,15 @@ pub(super) fn propagate_and_check_done_guard(
     if warn_on_blockers {
         // Reported under its own label, not folded into the caller's
         // "dev_stage propagation failed" warning.
-        if let Err(e) = append_done_guard_warning(handoff_dir, task_id, task_links, propagated, msg)
-        {
+        let docs = propagated.as_ref();
+        if let Err(e) = append_done_guard_warning(handoff_dir, task_id, task_links, docs, msg) {
             msg.push_str(&format!("\nWarning: done_guard check failed: {e}"));
         }
     }
-    outcome
+    outcome.map(|scan| Propagated {
+        scan,
+        docs: propagated,
+    })
 }
 
 fn handle_move(tasks_dir: &std::path::Path, task_id: &str, new_parent_id: &str) -> Result<String> {
@@ -2562,7 +2606,8 @@ mod review_transition_tests {
         let dir = tempfile::tempdir().unwrap();
         let waiting = task(&["awaiting-merge"]);
         let t = ReviewTransition::of("in_progress", "review", &waiting).unwrap();
-        let (item, warnings) = review_task_for(dir.path(), &dir.path().join("tasks"), "t1", &t);
+        let (item, warnings) =
+            review_task_for(dir.path(), &dir.path().join("tasks"), "t1", &t, None);
         assert!(item.awaiting_merge);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
     }
@@ -2700,6 +2745,26 @@ mod done_task_overwrite_tests {
             );
             assert!(warn("done", &before, json!({ field: [] }), true).is_empty());
             assert!(warn("todo", &before, json!({ field: [] }), false).is_empty());
+        }
+    }
+
+    /// Labels are added to mark a finished task (`awaiting-merge`): only a
+    /// label that goes away is lost.
+    #[test]
+    fn only_a_removed_label_is_an_overwrite() {
+        let mut before = task("Ship the parser", None);
+        before.labels = vec!["a".into(), "b".into()];
+        for kept in [
+            json!(["a", "b", "awaiting-merge"]),
+            json!(["new", "b", "a"]),
+        ] {
+            let w = warn("review", &before, json!({ "labels": kept }), false);
+            assert!(w.is_empty(), "{kept}: {w:?}");
+        }
+        for lost in [json!(["a"]), json!(["a", "c"]), json!([])] {
+            let w = warn("done", &before, json!({ "labels": lost }), false);
+            assert_eq!(w.len(), 1, "{lost}: {w:?}");
+            assert!(w[0].contains("Overwriting labels of done task"), "{w:?}");
         }
     }
 
@@ -5057,6 +5122,90 @@ mod review_board_sync_tests {
             .unwrap()
             .unwrap();
         assert_eq!(status, "review");
+    }
+}
+
+/// An update of the status and the links of a task hands the documents it has
+/// read to the orphan guard, the review board and `plan_update_needed`.
+#[cfg(test)]
+mod one_document_read_tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::storage::docs::doc_set_io_counts;
+
+    /// A task `t1` in progress, a plan item `PL-1` and a requirement `FR-1`.
+    fn project(config: &str) -> (tempfile::TempDir, HandlerContext) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let handoff = tmp.path().join(".handoff");
+        std::fs::create_dir_all(handoff.join("tasks")).expect("tasks dir");
+        std::fs::write(
+            handoff.join("config.toml"),
+            format!("[project]\nname = \"t\"\n{config}"),
+        )
+        .expect("config");
+        let ctx = HandlerContext {
+            agent_id: None,
+            project_dir: tmp.path().to_path_buf(),
+            handoff_dir: handoff,
+        };
+        for (slug, doc_type, body) in [
+            ("plan", "plan", "# Plan\n\n## PL-1 One\n\nBody.\n"),
+            ("reqs", "spec", "# Reqs\n\n### FR-1 Item\n\nBody.\n"),
+        ] {
+            crate::mcp::handlers::docs::handle_doc_save(
+                &ctx,
+                &json!({ "slug": slug, "title": slug, "doc_type": doc_type,
+                         "layer": "requirement", "body": body }),
+            )
+            .expect("document");
+        }
+        handle(
+            &ctx,
+            &json!({ "task": { "id": "t1", "title": "a", "status": "in_progress",
+                               "plan_items": ["PL-1"],
+                               "schedule": { "estimate_hours": 1.0 } } }),
+        )
+        .expect("create");
+        (tmp, ctx)
+    }
+
+    fn reads_of(ctx: &HandlerContext, task: Value) -> (usize, String) {
+        let before = doc_set_io_counts::of(&ctx.handoff_dir).corpus_reads;
+        let msg = handle(ctx, &json!({ "task": task })).expect("update");
+        let after = doc_set_io_counts::of(&ctx.handoff_dir).corpus_reads;
+        (after - before, msg)
+    }
+
+    #[test]
+    fn a_status_and_link_update_reads_the_documents_once() {
+        for status in ["done", "review"] {
+            for guard in ["warn", "off"] {
+                let (_tmp, ctx) = project(&format!("[trace]\ndone_guard = \"{guard}\"\n"));
+                let (reads, msg) = reads_of(
+                    &ctx,
+                    json!({ "id": "t1", "status": status, "plan_items": ["PL-1"],
+                            "requirement_ids": ["FR-1"] }),
+                );
+                assert!(msg.contains(&format!("[{status}]")), "{msg}");
+                assert_eq!(reads, 1, "{status} {guard}: {msg}");
+                assert_eq!(
+                    msg.contains("plan_update_needed: "),
+                    status == "done",
+                    "{msg}"
+                );
+            }
+        }
+    }
+
+    /// Without a link in the call, what the done guard or the dev_stage
+    /// recompute has read is used again.
+    #[test]
+    fn a_status_update_reads_the_documents_at_most_twice() {
+        let (_tmp, ctx) = project("");
+        let (reads, msg) = reads_of(&ctx, json!({ "id": "t1", "status": "done" }));
+        assert!(msg.contains("plan_update_needed: "), "{msg}");
+        assert!(reads <= 2, "{reads}: {msg}");
     }
 }
 

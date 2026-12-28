@@ -38,6 +38,7 @@ For the heading structure, attribute lines and the plan-vs-requirement-vs-spec r
 4. **Save it**: `handoff_doc_save(slug="<project>-roadmap", title="<Project> Roadmap", doc_type="plan", layer="requirement", body=...)`. Every `PL-` heading carries `order` and `milestone`, so the response has no `DIAG-D004` warning; fix any it does return and save again.
 5. **Link the tasks to the SubItems**: `handoff_update_task(task={id, plan_items: ["PL-001"]})` for each task of the milestone (its requirement links stay). The `scaffold_suggestions` of the save list the SubItems that still have no task.
 6. **Reflect the order and dates**: `handoff_auto_schedule` (dry run first, then apply).
+7. **Ask how the plan is to be worked**, including what to do with the bugs and improvements it now holds, and record the answer: [plan-settings.md](plan-settings.md).
 
 ## Check the result
 

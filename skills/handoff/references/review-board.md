@@ -95,7 +95,14 @@ Route by `item_type`:
 
 - `decision`: apply the selected choice (and memo) to its target with
   `handoff_update_task` (notes/status), `handoff_doc_update_section`, or
-  `handoff_update_config`.
+  `handoff_update_config`. Read a memo first, before the ticks: unless it plainly
+  agrees with the recommendation, tell the user the direction you read, or ask.
+  Two or more ticked choices: ask. A `provisional` item (the work already goes on
+  with its `recommended` choice) is approved by that choice or by only the
+  confirmation box ticked; another choice means: correct the spec and create a task
+  labelled `rework` with the item's `task_id` as `origin_task_id`, and make the
+  unstarted tasks built on the old choice depend on it. A task blocked with
+  `waiting for R-nnn` goes back to `todo`.
 - `confirmation`: OK, proceed; NG, create a rework task quoting the memo.
 - `action`: record the completion in the linked task's notes.
 - An auto-synced Task Review item (`task_id`, no `item_type`, no selected

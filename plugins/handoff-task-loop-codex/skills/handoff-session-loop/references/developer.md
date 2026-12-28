@@ -8,6 +8,15 @@ Goal and done criteria:
 Allowed files: <paths or explicitly bounded scope>
 Relevant instructions and documents: <paths or summary>
 Known concurrent work: <other task IDs and excluded files>
+decision_mode: <board or ask>
+
+A design decision is a choice the spec and these instructions do not settle
+that changes what users see or how costly a later change is. Under board,
+implement the option you recommend; under ask, leave the part that depends on
+it unimplemented. Under either, never carry out: push, publishing, irreversible
+deletion or data migration, costs or contracts, rewriting a baseline the user
+approved, merging into the default branch, or what a `stop` section of the plan
+names. File nothing on the Review Board: report the decisions.
 
 Implement the smallest complete change. Inspect the current worktree before
 editing; preserve unrelated changes and do not touch excluded or concurrent
@@ -26,4 +35,7 @@ Report exactly:
 5. Remaining risks, blockers, or follow-up work; for each problem outside this
    task: kind (bug, improvement or spec), location (file:line), and whether the
    task cannot be finished without it
+6. Design decisions, or "none": for each, what is decided, the options with
+   their good and bad, the one you recommend, what switching later would take,
+   the files, and whether it is implemented or waits for the user
 ```

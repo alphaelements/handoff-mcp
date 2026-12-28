@@ -39,6 +39,7 @@ use super::review_lock::BoardLock;
 use super::review_scan::{
     attr_block_end, board_warnings, checkbox_state, fenced_flags, find_footer, heading, memo_rest,
     normalize_mixed_line_endings, parse_attr, parse_item_heading, parse_number, split_eol, Fence,
+    CONFIRMATION_LABEL,
 };
 
 /// Attribute keys in the order the tool writes them. A key the tool adds to
@@ -305,8 +306,11 @@ impl ReviewUpdates {
             validate_free_text("memo", memo)?;
             if let Some(line) = memo.lines().find(|l| checkbox_state(l).is_some()) {
                 bail!(
-                    "'updates.memo' must not contain a checkbox line (found '{line}'): it would \
-                     be read back as the item's own checkbox"
+                    "'updates.memo' must not contain a checkbox line (found '{line}'): a memo \
+                     is plain text. Of an item's checkbox lines, only a line labelled \
+                     {CONFIRMATION_LABEL} is its confirmation box (set it with \
+                     'updates.checkbox_checked'); the others are choices, and choices belong in \
+                     the body"
                 );
             }
         }
@@ -1064,6 +1068,33 @@ second memo line
 
     fn upd() -> ReviewUpdates {
         ReviewUpdates::default()
+    }
+
+    /// Only the line labelled `確認済み` is the confirmation box, so the
+    /// refusal of a memo says why every checkbox line is kept out of it.
+    #[test]
+    fn the_refusal_of_a_checkbox_line_in_a_memo_names_the_confirmation_box() {
+        for line in ["- [x] ship it", "- [ ] 確認済み"] {
+            let message = ReviewUpdates {
+                memo: Some(format!("note\n{line}")),
+                ..upd()
+            }
+            .validate()
+            .unwrap_err()
+            .to_string();
+            assert!(
+                message.starts_with(&format!(
+                    "'updates.memo' must not contain a checkbox line (found '{line}')"
+                )),
+                "{message}"
+            );
+            assert!(
+                message.contains("only a line labelled 確認済み"),
+                "{message}"
+            );
+            assert!(message.contains("choices belong in the body"), "{message}");
+            assert!(!message.contains("item's own checkbox"), "{message}");
+        }
     }
 
     // --- indexing ------------------------------------------------------

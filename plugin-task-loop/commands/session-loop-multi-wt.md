@@ -197,6 +197,9 @@ Do not run 1d-4 before a WT's tasks are actually done.
      user for confirmation before running `git worktree remove`, since the
      worktree may still be needed for manual inspection or the pending merge.
 
+   Never remove a worktree that holds uncommitted changes: a WT whose run returned design
+   decisions (5-wt-1) is cleaned up only after the manager has committed it in Step 6.
+
 ## Step 5-wt. Per-WT Workflow dispatch
 
 When Step 1b produced more than one group (approved in Step 1c), replace the
@@ -220,11 +223,23 @@ Steps 2-7 by itself, inside its own WT, without re-reading this file:
 - **Pipeline profile**: the profile chosen in Step 2b for this group's tasks
   (`express` / `standard` / `full`) — a subagent does not re-run 2b, it is
   told the answer.
+- **Design decisions**: the `decision_mode` that the primary manager resolved in Step 2 (item 6)
+  for this group's tasks, and its source. The subagent passes it in the Workflow `args`; without
+  it the workflow runs as `board`, whatever the user chose. Decisions found while planning are
+  settled by the primary manager before dispatch (filed under `board`, asked under `ask`), so the
+  tasks' `instructions` carry their `R-nnn` and chosen option, and the text of the plan's `stop`
+  section.
+- **The subagent files nothing and asks nothing**: it never calls `handoff_review_add`, and it
+  cannot ask the user. It skips "Design decisions of the reports" in its Step 6 and hands the
+  workflow's `design_decisions` back to the manager (under `express`, or when the workflow
+  returned none, it reads the `### Design decisions` sections of `dev_reports`). A task with a
+  part that waits for the user stays `in_progress`. When there is any decision, the subagent
+  does not commit: the manager commits after filing, so that the message can name the `R-nnn`.
 - **Procedure summary**: an abridged version of Steps 2-7 (plan → mark
   in_progress → `Workflow(name: "handoff-task-loop:session-execute", args: {...})`
   → process results, check off done_criteria, file discovered issues →
-  commit inside the WT branch → close its own session record) — a summary of
-  the steps, not a verbatim copy of this document.
+  commit inside the WT branch, unless there are design decisions → close its own session
+  record) — a summary of the steps, not a verbatim copy of this document.
 - **Report contract**: what to hand back to the manager on completion (see
   5-wt-3).
 
@@ -242,18 +257,23 @@ Agent({
 
     2. Execute session-loop.md Steps 2-7 for tasks: t50, t51, t52
        - Use profile: standard
+       - decision_mode: ask (source: the argument of this run). Pass it in the Workflow args
        - Use Workflow(name: "handoff-task-loop:session-execute", args: {...})
+       - Do not call handoff_review_add and do not ask the user: return design_decisions.
+         A task with a part that waits for the user stays in_progress
        - Follow the same procedure as the primary session-loop (task planning,
          in_progress marking, workflow launch, done_criteria check-off,
          discovered-issue filing, commit) — this WT's session-execute run is
          unmodified by multi-WT mode.
 
     3. After completion, commit changes on this WT's branch (per Step 6/7 of
-       session-loop.md). Do not merge or push — merging across WTs is the
+       session-loop.md). When there is any design decision, do not commit: leave
+       the changes in the worktree and report its path. Do not merge or push — merging across WTs is the
        manager's Step 9, run after every group reports back.
 
     4. Report back: session-execute result (passed/failed, dev_reports,
-       pending_followups), the commit hash, and any discovered issues.
+       pending_followups, design_decisions, decision_mode, warnings), the commit
+       hash or the uncommitted files, and any discovered issues.
   `,
 });
 ```
@@ -277,9 +297,11 @@ Wait for all subagents to complete (or fail) before moving to Step 6. From
 each subagent's report, collect:
 
 - The `session-execute` result for that WT (`passed`, `dev_reports`,
-  `pending_followups`, discovered issues — same shape as the conventional
-  Step 5 return value, since the subagent ran the identical Workflow).
-- The commit hash(es) the subagent produced on its WT branch.
+  `pending_followups`, `design_decisions`, `decision_mode`, `warnings`, discovered
+  issues — same shape as the conventional Step 5 return value, since the subagent ran
+  the identical Workflow).
+- The commit hash(es) the subagent produced on its WT branch, or, for a WT it left
+  uncommitted, the WT path and the changed files.
 - Any issues the subagent discovered outside its assigned task scope.
 
 ### 5-wt-4. Fault isolation
@@ -304,7 +326,8 @@ One WT's failure must not block or corrupt the others:
 
 > The per-WT subagents already ran their own Step 6 (checked off `done_criteria`,
 > marked their tasks `done`, filed discovered issues, committed) inside their own
-> worktrees. The manager's job here is to aggregate, not repeat.
+> worktrees. The manager's job here is to aggregate, not repeat. Design decisions are
+> the exception: only the manager files them, and it commits the WTs that have any.
 
 For each subagent's result collected in 5-wt-3:
 
@@ -317,12 +340,23 @@ For each subagent's result collected in 5-wt-3:
    "On success" step 3 procedure — duplicate-check via `handoff_list_tasks`,
    then `handoff_update_task` (omit `id`) with the same title/labels/notes
    convention.
-3. **Do not re-commit.** Each WT's subagent already committed on its own
-   branch. Merging onto the target branch is Step 9.
-4. **Aggregate a single report to the user**, per WT group: pass/fail,
+3. **Settle the design decisions** of every WT, as "Design decisions of the reports" of
+   `session-loop.md` and sections 3 to 5 of `Skill(handoff-task-loop:design-decisions)` say:
+   - File each on the Review Board once (two WTs can report the same one; under `ask` only the
+     stop-list ones) and write its `R-nnn` into the task notes. Read the `design_decisions:`
+     entries of `warnings` first.
+   - Under `ask`, ask the user the others now. With an answer, write it into the task's instructions
+     and run that group again in the same worktree (its session was closed: 1d-3, then 5-wt-1);
+     without one, set the task `blocked` with the question in its notes.
+   - A stop-list operation that waits: set the task `blocked` with `waiting for R-nnn`.
+4. **Commit what the subagents left uncommitted**, before Step 9 merges the branches: stage the
+   reported files with `git -C <wt-path> add`, then `git -C <wt-path> commit`, with each `R-nnn`
+   in the commit message (one commit per decision where the files allow it). Do not commit what
+   is on the stop list and was carried out. **Do not re-commit** what a subagent committed.
+5. **Aggregate a single report to the user**, per WT group: pass/fail,
    commit hash, discovered-issue count. Call out any failed or crashed group
    explicitly.
-5. Proceed to Step 7 to close the **primary** session.
+6. Proceed to Step 7 to close the **primary** session.
 
 ## Step 9. Merge orchestration
 

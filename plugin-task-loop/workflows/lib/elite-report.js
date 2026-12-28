@@ -307,11 +307,12 @@ function parseEliteTaskBlock(block, taskId, taskIds) {
  *   `request_changes`; copying it would hold every such task in `review` forever.
  *   As with the reviewer's own verdict, APPROVE means "nothing is left open":
  *   the review ran, and neither `### pendingFollowups` nor `fix_loop.unresolved`
- *   lists anything. Three more things are not an approval: a block whose
+ *   lists anything. `waitingTaskIds` are the tasks that wait for the user's
+ *   answer on a design decision. Three more things are not an approval: a block whose
  *   `**status**` is not `done` while it lists nothing open, stage findings that
  *   no fix-loop iteration accounts for, and a missing section.
  */
-function deriveEliteVerdicts(blocks, taskIds) {
+function deriveEliteVerdicts(blocks, taskIds, waitingTaskIds = []) {
   const ids = Array.isArray(taskIds) ? taskIds : [];
   const integration = { findings: [], missing: [], text: [] };
   const review = { findings: [], missing: [], text: [] };
@@ -420,8 +421,9 @@ function deriveEliteVerdicts(blocks, taskIds) {
           ),
         );
       }
-      // A failed suite already explains a block that does not claim `done`.
-      if (!suiteFailed && (p.status === 'needs_more_work' || p.status === 'blocked')) {
+      // A failed suite already explains a block that does not claim `done`, and so
+      // does a task that waits for the user's answer on a design decision.
+      if (!suiteFailed && !waitingTaskIds.includes(id) && (p.status === 'needs_more_work' || p.status === 'blocked')) {
         review.findings.push(
           finding(
             id,
