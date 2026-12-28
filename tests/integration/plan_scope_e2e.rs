@@ -95,6 +95,13 @@ fn add_task(server: &mut Server, id: &str, items: &[&str], labels: &[&str]) {
     );
 }
 
+fn set_labels(server: &mut Server, id: &str, labels: &[&str]) {
+    server.ok(
+        "handoff_update_task",
+        json!({ "task": { "id": id, "labels": labels } }),
+    );
+}
+
 fn finish(server: &mut Server, id: &str) {
     server.ok(
         "handoff_update_task",
@@ -409,6 +416,23 @@ fn an_approval_records_the_open_work_and_is_kept_as_it_was() {
     assert_eq!(p.record(&second).get("approval"), None);
     assert_eq!(p.resume()["approval_valid"], false);
     assert_eq!(p.approvals(), ["record", "record", "clear"]);
+}
+
+/// SPEC-RMAP-012 AC10, for a task of the plan's own work: `triage` holds
+/// nothing back there, but it was never approved.
+#[test]
+fn removing_triage_after_the_approval_does_not_approve_the_task() {
+    let (mut p, _) = Project::approved();
+    set_labels(&mut p.server, "t2", &[]);
+    let next = p
+        .server
+        .call("handoff_roadmap", json!({ "action": "next" }));
+    assert_eq!(next["approval"]["valid"], true, "{next}");
+    assert_eq!(
+        next["approval"]["unapproved_task_ids"],
+        json!(["t2"]),
+        "{next}"
+    );
 }
 
 #[test]

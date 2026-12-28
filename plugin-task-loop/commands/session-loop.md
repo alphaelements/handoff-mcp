@@ -54,7 +54,9 @@ Session N:
 > `Skill(handoff-task-loop:session-loop-multi-wt)` **before Step 2** and follow
 > its additional steps (1b–1d for WT grouping/setup, 5-wt for per-WT dispatch,
 > Step 9 for merge orchestration, Step 10 for cleanup). When `auto_assign = false`
-> (the default) or absent, ignore multi-WT entirely — the flow above runs unchanged.
+> (the default) or absent, ignore multi-WT — the flow above runs unchanged. The one
+> exception is a plan run with `track_mode: worktree`, or with tasks that wait for a
+> merge: it follows the section **Tracks** of that file (`session-loop-plan`, "Tracks").
 
 > **Onboarding checks (opt-in, off by default).** Two checks can run right after the
 > session is established, before any task is fetched: `[onboarding] preflight`
@@ -696,6 +698,7 @@ Workflow({
     profile: 'standard',        // express | standard | full | elite — as resolved in step 2b
     integration_expected: true,  // see step 2c
     decision_mode: 'board',      // 'board' | 'ask' — as resolved in step 2 (item 6)
+    // close_as: 'awaiting_merge', // only in a track worktree (session-loop-multi-wt, Tracks)
     trace_profile: 'standard',   // see step 2f (omit for minimal/bugfix)
     tasks: [
       {
@@ -755,6 +758,7 @@ The workflow returns:
 | `profile` | string | resolved profile |
 | `stages_run` | object | `{ specPrep, implement, test, integrate, review, reconcile }` |
 | `decision_mode` | string | `board` or `ask`, the mode the agents worked under |
+| `close_as` | string | `awaiting_merge`, present only when it was passed (a track worktree): see "Tasks of a track worktree" |
 | `design_decisions` | object[] | Every design decision the developer reports carry: `{ task_id, title, options[{label, pros, cons}], recommended, switch_cost, files[], implemented, stop }`. File them: see "Design decisions of the reports" |
 | `dev_reports` | (string\|null)[] | One per `dev_assignments` entry; `null` = developer crashed. Under `elite`: one per **task**, in `tasks` order — that task's `## dev result` block cut from the elite-developer's report; `null` = the report has no block for it |
 | `integration_report` | object\|null | `{ verdict, findings[], report }`. `null` under `express` or crash. Under `elite` it is derived from each block's `#### full_suite` (PASS only if every task's suite passed) and also carries `derived_from: 'elite-developer'` and `missing_sections[]` |
@@ -935,20 +939,37 @@ When you close tasks yourself (under `express`, on `passed: false`, or for a tas
 #### Review Board auto-sync
 
 Since v0.49.1, `handoff_update_task(status: "review")` automatically creates a Review Board
-item with the task's unchecked done_criteria. When the task later moves to `done`, the item
-is auto-resolved as `approved`; moving back to `in_progress` resolves it as `rework`.
+item with the task's unchecked done_criteria. A task labelled `awaiting-merge` (finished on a
+branch that is not merged yet) is the exception and gets no item. When the task later moves to
+`done`, the item is auto-resolved as `approved`; moving back to `in_progress` resolves it as
+`rework`.
 
-If the session produces **additional user-confirmation items** beyond the task's done_criteria
-(design decisions, spec choices, deployment approvals), register them manually:
-`handoff_review_add(title="...", category="User Decision", body="...")` — these are
-not covered by the automatic sync.
+What the automatic sync does not cover is registered once each:
+
+- design decisions, spec choices and every operation that waits for the user (push, publishing,
+  deploy and the rest of the stop list): as "Design decisions of the reports" and
+  `Skill(handoff-task-loop:design-decisions)` say, with `item_type="decision"`, choices as
+  checkboxes, and `recommended` with `provisional` where the work goes on;
+- something the user has to do or check by hand, such as a manual verification:
+  `handoff_review_add(title="...", category="...", item_type="action", task_id="<task>",
+  body="...")`, or `item_type="confirmation"` when the user only has to say yes or no.
+
+#### Tasks of a track worktree (`close_as`)
+
+When the run passed `close_as: "awaiting_merge"`, its branch is not merged, so no task of it is
+`done` yet. The closer leaves each task that meets the conditions of `done` in `review` with the
+label `awaiting-merge`. Wherever you close a task yourself (under `express`, where no closer runs;
+on `passed: false`; for a task of `closer_failed_tasks` or one a closer warning names), for a task
+that meets the conditions of `done` set `status: "review"` and the label `awaiting-merge` together
+in one `handoff_update_task` call, keeping its other labels. Any other task stays in `review`
+without the label. `done` comes after the merge (`session-loop-multi-wt`, Tracks).
 
 #### On success (passed: true, pending_followups empty)
 
 1. (done_criteria already checked off above)
 2. Mark tasks done: `handoff_update_task(task={ id, status: "done", notes_append: "..." })`
    (not a task that is still an orphan: see "Tasks left in review for a missing requirement
-   link" above)
+   link" above; under `close_as`, see "Tasks of a track worktree" instead)
 3. **File discovered issues**, every one, as `_bug-report-protocol.md` says:
    - Collect `### Discovered issues` from `dev_reports`, `integration_report`, `review_report`
    - Duplicate-check via `handoff_list_tasks`
@@ -1008,7 +1029,8 @@ Same as above, plus **before commit**:
    - Notes: problem, location, source stage, originating task_id, session ID
 3. Write a doc via `handoff_doc_save` for the batch — what's unresolved, recommended fix, open questions
 4. Tell the user explicitly — this is not a silent pass. If any `crashed: true`, call it out.
-5. Mark original tasks `done` — followups are separate backlog items
+5. Mark original tasks `done` (under `close_as`: `review` with `awaiting-merge`) — followups are
+   separate backlog items
 
 #### On failure (passed: false: a developer, the tester or the reviewer crashed or returned nothing usable)
 

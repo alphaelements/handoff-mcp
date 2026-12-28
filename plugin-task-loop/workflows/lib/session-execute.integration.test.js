@@ -3659,3 +3659,78 @@ test('a discarded report is quoted in the warning', async () => {
   );
   assert.match(r.warnings.join('\n'), /todo abc/);
 });
+
+// ============================================================
+// close_as: awaiting_merge — the Close stage of a track worktree (SPEC-RMAP-017)
+// ============================================================
+const trackArgs = () => ({ ...baseArgs(), profile: 'standard', close_as: 'awaiting_merge' });
+const WAITING_CLOSER = {
+  tasks_processed: [{ task_id: 't1', status_set: 'review', criteria_checked: [0], awaiting_merge: true }],
+};
+const waitingDisk = { tasks: [{ task_id: 't1', status: 'review', checked_indices: [0], awaiting_merge: true }] };
+
+test('close_as: the closer is told to leave finished tasks in review with the label, in one call', async () => {
+  const r = await runWorkflow(trackArgs(), { closerResult: WAITING_CLOSER, diskState: waitingDisk });
+  const prompt = promptFor(r, 'closer');
+  assert.match(prompt, /close_as: awaiting_merge/);
+  assert.match(prompt, /one `handoff_update_task` call/);
+  assert.match(prompt, /"awaiting-merge"/);
+  assert.match(prompt, /never `done`/);
+  assert.ok(optsFor(r, 'closer').schema.properties.tasks_processed.items.properties.awaiting_merge);
+});
+
+test('close_as: the verifier reads the label back and an honest result is clean', async () => {
+  const r = await runWorkflow(trackArgs(), { closerResult: WAITING_CLOSER, diskState: waitingDisk });
+  assert.match(promptFor(r, 'closer-verifier'), /awaiting_merge/);
+  assert.ok(optsFor(r, 'closer-verifier').schema.properties.tasks.items.properties.awaiting_merge);
+  assert.deepEqual(r.closer_failed_tasks, []);
+  assert.equal(r.close_as, 'awaiting_merge');
+});
+
+test('close_as: a task the closer marked done is reported as closer_failed', async () => {
+  const r = await runWorkflow(trackArgs(), {
+    closerResult: { tasks_processed: [{ task_id: 't1', status_set: 'done', criteria_checked: [0] }] },
+  });
+  assert.deepEqual(r.closer_failed_tasks, ['t1']);
+  assert.ok(r.warnings.some((w) => /^closer_failed:/.test(w) && /before the merge/.test(w)));
+});
+
+test('close_as: a failed close-out says how to close by hand: review and the label, never done', async () => {
+  const byHand = /^close_as: close t1 by hand as `review` with the label awaiting-merge \(in one call\), never `done`\.$/;
+  for (const options of [
+    { crashCloser: true },
+    { closerResult: { tasks_processed: [{ task_id: 't1', status_set: 'done', criteria_checked: [0] }] } },
+  ]) {
+    const r = await runWorkflow(trackArgs(), options);
+    assert.deepEqual(r.closer_failed_tasks, ['t1']);
+    assert.ok(r.warnings.some((w) => byHand.test(w)), JSON.stringify(r.warnings));
+  }
+  const honest = await runWorkflow(trackArgs(), { closerResult: WAITING_CLOSER, diskState: waitingDisk });
+  assert.ok(!honest.warnings.some((w) => /by hand/.test(w)));
+  const plain = await runWorkflow({ ...baseArgs(), profile: 'standard' }, { crashCloser: true });
+  assert.ok(!plain.warnings.some((w) => /awaiting-merge/.test(w)), JSON.stringify(plain.warnings));
+});
+
+test('close_as: omitted, the prompts, the schema keys used and the result stay as before', async () => {
+  const r = await runWorkflow({ ...baseArgs(), profile: 'standard' });
+  assert.doesNotMatch(promptFor(r, 'closer'), /close_as|awaiting/);
+  assert.doesNotMatch(promptFor(r, 'closer-verifier'), /awaiting/);
+  assert.ok(!('close_as' in r));
+});
+
+test('close_as: an unknown value is an error before any agent is launched', async () => {
+  for (const value of ['done', 'awaiting-merge', true]) {
+    let launched = 0;
+    await assert.rejects(
+      runWorkflow({ ...trackArgs(), close_as: value }, { onAgentCall: () => (launched += 1) }),
+      /unknown close_as .*awaiting_merge/,
+    );
+    assert.equal(launched, 0);
+  }
+});
+
+test('close_as: under express no closer runs, and the result still says how to close', async () => {
+  const r = await runWorkflow({ ...trackArgs(), profile: 'express' });
+  assert.ok(!r.calls.includes('closer'));
+  assert.equal(r.close_as, 'awaiting_merge');
+});

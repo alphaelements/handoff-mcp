@@ -10,7 +10,7 @@ use super::save_context::{
     append_session_event, prune_sessions_per_config, transition_group_member,
 };
 use super::session_roadmap::{self, caller_session_id, stamp_created_by, LazyProject};
-use super::update_task::extract_schedule;
+use super::update_task::{append_review_board_sync, extract_schedule, ReviewTransition};
 use super::{lineage, HandlerContext};
 use crate::storage::config::read_config;
 use crate::storage::docs::DocSet;
@@ -239,6 +239,8 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     // Every task written, parents before their children, as the payload gave it.
     let mut imported: Vec<(String, &Value)> = Vec::new();
     let mut origin_warnings: Vec<String> = Vec::new();
+    // The tasks written straight into `review`, for the Review Board.
+    let mut board_changes: Vec<(String, ReviewTransition)> = Vec::new();
 
     super::arg_check::reject_undeclared("handoff_import_context", "tasks", arguments)?;
     if let Some(tasks) = arguments.get("tasks").and_then(|v| v.as_array()) {
@@ -281,6 +283,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             let mut written = Written {
                 tasks: &mut imported,
                 warnings: &mut origin_warnings,
+                board_changes: &mut board_changes,
                 created_by_session: created_by_session.as_deref(),
             };
             let count =
@@ -304,6 +307,19 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         .collect();
     let (roadmap, roadmap_warnings) =
         auto_place::place_created(ctx, &created, &mut docs).into_bulk();
+
+    // After the placement, so that an item lists the links it wrote.
+    let mut board_warnings = String::new();
+    for (task_id, change) in board_changes {
+        append_review_board_sync(
+            handoff,
+            &tasks_dir,
+            &task_id,
+            Some(change),
+            docs.as_ref(),
+            &mut board_warnings,
+        );
+    }
 
     let skip_session_close = arguments
         .get("skip_session_close")
@@ -450,6 +466,11 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
 
     if session_saved {
         msg.push_str("\n  Session saved: yes");
+    }
+    let board_lines = board_warnings.lines().filter(|line| !line.is_empty());
+    for line in board_lines {
+        msg.push_str("\n  ");
+        msg.push_str(line);
     }
     for line in prune_lines.iter().chain(&close_notes) {
         msg.push_str("\n  ");
@@ -613,6 +634,7 @@ fn validate_task_recursive(
 struct Written<'w, 'p> {
     tasks: &'w mut Vec<(String, &'p Value)>,
     warnings: &'w mut Vec<String>,
+    board_changes: &'w mut Vec<(String, ReviewTransition)>,
     created_by_session: Option<&'w str>,
 }
 
@@ -686,6 +708,9 @@ fn create_task_recursive<'p>(
     write_task(&task_dir, status, &data)?;
     written.tasks.push((task_id.to_string(), task_val));
     written.warnings.extend(origin_warning);
+    if let Some(change) = ReviewTransition::of_created(status, &data) {
+        written.board_changes.push((task_id.to_string(), change));
+    }
 
     let mut count: u32 = 1;
 

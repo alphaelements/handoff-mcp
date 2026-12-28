@@ -228,3 +228,88 @@ test('a status mismatch and a requirement-link mismatch are both reported', () =
   );
   assert.deepEqual(mismatches.map((m) => m.kind), ['status', 'requirement_link']);
 });
+
+// ------------------------------------------------------------
+// close_as: awaiting_merge (SPEC-RMAP-017): a task finished on a track branch
+// is left in review with the label awaiting-merge, never done.
+// ------------------------------------------------------------
+const MERGE = { closeAs: 'awaiting_merge' };
+const merging = (task_id, status, awaiting_merge, extra = {}) => ({
+  task_id,
+  status,
+  checked_indices: [0],
+  awaiting_merge,
+  ...extra,
+});
+const claim = (extra) => ({ task_id: 't1', status_set: 'review', criteria_checked: [0], ...extra });
+
+test('close_as: review with the label on disk matches an awaiting_merge claim', () => {
+  const m = compareCloserClaimsWithDisk([claim({ awaiting_merge: true })], [merging('t1', 'review', true)], MERGE);
+  assert.deepEqual(m, []);
+});
+
+test('close_as: a task claimed done is a mismatch even when the disk says done', () => {
+  const m = compareCloserClaimsWithDisk(
+    [claim({ status_set: 'done' })],
+    [merging('t1', 'done', false)],
+    MERGE,
+  );
+  assert.deepEqual(m.map((x) => x.kind), ['awaiting_merge']);
+  assert.match(m[0].message, /must not be done before the merge/);
+});
+
+test('close_as: a claimed label that is not on disk is a mismatch', () => {
+  const m = compareCloserClaimsWithDisk([claim({ awaiting_merge: true })], [merging('t1', 'review', false)], MERGE);
+  assert.deepEqual(m.map((x) => x.kind), ['awaiting_merge']);
+  assert.match(m[0].message, /label awaiting-merge claimed but not on disk/);
+});
+
+test('close_as: a label on disk that was not claimed is a mismatch (plain review has no label)', () => {
+  const m = compareCloserClaimsWithDisk([claim({})], [merging('t1', 'review', true)], MERGE);
+  assert.deepEqual(m.map((x) => x.kind), ['awaiting_merge']);
+  assert.match(m[0].message, /carries the label awaiting-merge/);
+});
+
+test('close_as: a plain review without the label is accepted', () => {
+  const m = compareCloserClaimsWithDisk([claim({})], [merging('t1', 'review', false)], MERGE);
+  assert.deepEqual(m, []);
+});
+
+test('close_as: an awaiting_merge claim needs status_set review', () => {
+  const m = compareCloserClaimsWithDisk(
+    [claim({ status_set: 'in_progress', awaiting_merge: true })],
+    [merging('t1', 'in_progress', true)],
+    MERGE,
+  );
+  assert.deepEqual(m.map((x) => x.kind), ['awaiting_merge']);
+});
+
+test('close_as: an orphan task is left in plain review, never awaiting the merge', () => {
+  const m = compareCloserClaimsWithDisk(
+    [claim({ awaiting_merge: true, requirement_link_missing: true })],
+    [merging('t1', 'review', true, { orphan: true })],
+    MERGE,
+  );
+  assert.deepEqual(m.map((x) => x.kind), ['awaiting_merge']);
+  assert.match(m[0].message, /missing its requirement link/);
+});
+
+test('close_as: an observation without the label value cannot verify the claim', () => {
+  const m = compareCloserClaimsWithDisk(
+    [claim({ awaiting_merge: true })],
+    [{ task_id: 't1', status: 'review', checked_indices: [0] }],
+    MERGE,
+  );
+  assert.deepEqual(m.map((x) => x.kind), ['unverified']);
+});
+
+test('without close_as nothing about the label is judged', () => {
+  for (const options of [undefined, {}, { closeAs: null }]) {
+    const m = compareCloserClaimsWithDisk(
+      [{ task_id: 't1', status_set: 'done', criteria_checked: [0] }],
+      [merging('t1', 'done', true)],
+      options,
+    );
+    assert.deepEqual(m, []);
+  }
+});

@@ -12,7 +12,7 @@ use serde_json::{json, Map, Value};
 
 use super::selector::ScopePart;
 use super::settings::{Resolved, Setting};
-use super::{PlanState, Roadmap, RoadmapTask, TaskKind, TRIAGE_LABEL};
+use super::{PlanState, Roadmap, RoadmapTask, TaskKind};
 use crate::context::next_step::natural_order;
 use crate::storage::review_autosync::AWAITING_MERGE_LABEL;
 use crate::storage::tasks::{is_terminal_status, TaskIndex, TaskLock, UNKNOWN_IDENTITY};
@@ -90,7 +90,7 @@ impl IssueSettings {
             .any(|p| matches!(p, Placement::Parallel | Placement::Ask))
     }
 
-    pub(super) fn placement(&self, kind: TaskKind) -> Option<Placement> {
+    fn placement(&self, kind: TaskKind) -> Option<Placement> {
         match kind {
             TaskKind::Bug => Some(self.bugs),
             TaskKind::Improvement => Some(self.improvements),
@@ -417,8 +417,6 @@ struct Candidate<'a> {
     group: Group,
     /// Unfinished work on the main track depends on it.
     needed_by_main: bool,
-    /// The user has to sort it out first.
-    triage: bool,
 }
 
 impl Candidate<'_> {
@@ -564,7 +562,6 @@ fn candidates<'a>(
                 key,
                 group,
                 needed_by_main: false,
-                triage: placement == Some(Placement::Ask) && has_label(node, TRIAGE_LABEL),
             })
         })
         .collect();
@@ -702,7 +699,7 @@ fn place(c: &Candidate<'_>, inputs: &Inputs<'_>, nodes: &HashMap<&str, &TaskInde
     if status == "in_progress" {
         return Place::Resume(previous);
     }
-    if c.triage {
+    if c.task.awaits_triage {
         return Place::Discovered;
     }
     let dependencies = unfinished_dependencies(c.node, nodes);
@@ -1264,14 +1261,13 @@ t4 todo PL-2 #bug
 t5 todo PL-1 #bug #triage",
         );
         let got = w.run();
-        // Bugs are placed by `found_bugs`, which is parallel: no sorting out.
-        assert_eq!(got.discovered.len(), 1);
-        assert_eq!(got.discovered[0].id, "t1");
-        assert!(got.discovered[0].blocks.is_empty());
+        let found: Vec<&str> = got.discovered.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(found, ["t1", "t5"]);
+        assert!(got.discovered.iter().all(|d| d.blocks.is_empty()));
         // `t3` needs the bug `t4`, which therefore leads the bugs track.
         assert_eq!(ids(&got.main.batch), ["t2"]);
         assert!(got.main.queued.is_empty());
-        assert_eq!(ids(&bugs(&got).batch), ["t4", "t5"]);
+        assert_eq!(ids(&bugs(&got).batch), ["t4"]);
 
         w.settings.bugs = Placement::Ask;
         w.tree.push_str("\nt6 todo PL-2 after=t5");
@@ -1288,6 +1284,55 @@ t5 todo PL-1 #bug #triage",
                 ("t1", "improvement", vec![]),
             ]
         );
+    }
+
+    /// SPEC-RMAP-002: `triage` holds back every bug and improvement, however
+    /// the plan places its kind, and never the plan's own work.
+    #[test]
+    fn triage_holds_back_every_issue_whatever_the_setting() {
+        let tree = "
+t1 todo PL-1 #bug #triage
+t2 todo PL-1 #review-followup #triage
+t3 todo PL-1 #mainline #bug #triage
+t4 todo PL-1 #rework #triage
+t5 todo PL-1 #triage";
+        for placement in [
+            Placement::Parallel,
+            Placement::First,
+            Placement::After,
+            Placement::Ask,
+        ] {
+            let mut w = world(&TWO, tree);
+            w.settings = IssueSettings {
+                bugs: placement,
+                improvements: placement,
+            };
+            let got = w.run();
+            let found: Vec<&str> = got.discovered.iter().map(|d| d.id.as_str()).collect();
+            assert_eq!(found, ["t1", "t2"], "{placement:?}");
+            // The rework leads, so the plan's other work is queued behind it.
+            assert_eq!(ids(&got.main.batch), ["t4"], "{placement:?}");
+            assert_eq!(got.main.queued, ["t3", "t5"], "{placement:?}");
+        }
+    }
+
+    /// A bug the plan's work depends on says what it holds up, whatever place
+    /// its setting gives it.
+    #[test]
+    fn a_needed_bug_to_sort_out_names_what_it_blocks() {
+        for placement in [
+            Placement::Parallel,
+            Placement::First,
+            Placement::After,
+            Placement::Ask,
+        ] {
+            let mut w = world(&TWO, "t1 todo PL-1 #bug #triage\nt2 todo PL-1 after=t1");
+            w.settings.bugs = placement;
+            let got = w.run();
+            assert_eq!(got.discovered[0].id, "t1", "{placement:?}");
+            assert_eq!(got.discovered[0].blocks, ["t2"], "{placement:?}");
+            assert_eq!(blocked(&got), "t2:dependency(t1)", "{placement:?}");
+        }
     }
 
     #[test]
@@ -1823,6 +1868,24 @@ t6 todo PL-3 #bug order=1",
                 }
             }
             assert_eq!(got.remaining.total, expected.len(), "{context}");
+
+            // SPEC-RMAP-002: the setting of a kind never lets a labelled bug
+            // or improvement through, and the plan's own work is never held.
+            let held_for_triage = |id: &str| {
+                let task = roadmap.tasks.iter().find(|t| t.id == id).expect("task");
+                let line = lines
+                    .lines()
+                    .find(|l| l.split(' ').next() == Some(id))
+                    .expect("line");
+                line.contains(" #triage")
+                    && matches!(task.kind, TaskKind::Bug | TaskKind::Improvement)
+            };
+            for entry in &batched {
+                assert!(!held_for_triage(&entry.id), "{context}");
+            }
+            for found in &got.discovered {
+                assert!(held_for_triage(&found.id), "{context}");
+            }
 
             let has_work = !offered.is_empty() || !got.unlinked_items.is_empty();
             assert_eq!(

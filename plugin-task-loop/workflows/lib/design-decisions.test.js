@@ -188,6 +188,38 @@ test('punctuation and a separator line after "None" or an empty list are not tex
   }
 });
 
+test('text left beside the JSON is reported, and the entries are still read', () => {
+  const block = `\`\`\`json\n${JSON.stringify([entry()])}\n\`\`\``;
+  for (const [body, excerpt] of [
+    [`${block}\nAlso: I kept the old page size.`, 'Also: I kept the old page size.'],
+    [`I also chose the date format.\n${block}`, 'I also chose the date format.'],
+    [`${block}\n- None`, 'None'],
+    [`${block}\n\`\`\`js\nconst pageSize = 20;\n\`\`\``, 'const pageSize = 20;'],
+  ]) {
+    const got = extractDesignDecisions([`### Design decisions\n${body}\n\n### Wiring\n- x`], [['t1']]);
+    assert.deepEqual(got.decisions, [entry()], body);
+    assert.equal(got.problems.length, 1, body);
+    assert.match(got.problems[0], /t1/, body);
+    assert.match(got.problems[0], /outside its JSON/, body);
+    assert.ok(got.problems[0].includes(excerpt), `${excerpt}: ${got.problems[0]}`);
+  }
+});
+
+test('blank lines, a separator and a bare list mark beside the JSON are not text', () => {
+  const block = `\`\`\`json\n${JSON.stringify([entry()])}\n\`\`\``;
+  for (const body of [block, `\n${block}\n\n---\n`, `-\n${block}\n.`]) {
+    const got = extractDesignDecisions([`### Design decisions\n${body}`], [['t1']]);
+    assert.deepEqual(got, { decisions: [entry()], problems: [] }, body);
+  }
+});
+
+test('a long text beside the JSON is cut to an excerpt', () => {
+  const block = `\`\`\`json\n${JSON.stringify([entry()])}\n\`\`\``;
+  const got = extractDesignDecisions([`### Design decisions\n${block}\n${'word '.repeat(100)}`], [['t1']]);
+  assert.ok(got.problems[0].length < 300, got.problems[0]);
+  assert.match(got.problems[0], /…/);
+});
+
 test('every code block of the section is read', () => {
   const block = (list) => `\`\`\`json\n${JSON.stringify(list)}\n\`\`\``;
   const text = `### Design decisions\n${block([])}\n${block([entry()])}\n${block([entry({ title: 'Page size' })])}`;
@@ -348,6 +380,16 @@ test('an unreadable section reaches the manager as a warning', async () => {
     respond: developerReplies('### Design decisions\nwe picked option A'),
   });
   assert.equal(run.result.warnings.filter((w) => w.startsWith('design_decisions: ')).length, 1);
+});
+
+test('text beside the JSON reaches the manager as a warning, with the decision kept', async () => {
+  const run = await runWorkflow('session-execute', argsFor('session-execute', 'standard'), {
+    respond: developerReplies(report([entry()]).replace('\n\n### Discovered', '\nAlso chose B.\n\n### Discovered')),
+  });
+  const warnings = run.result.warnings.filter((w) => w.startsWith('design_decisions: '));
+  assert.equal(warnings.length, 1, warnings.join('\n'));
+  assert.match(warnings[0], /Also chose B\./);
+  assert.deepEqual(run.result.design_decisions, [entry()]);
 });
 
 test('a stop-list operation reported as carried out reaches the manager as a warning', async () => {

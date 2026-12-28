@@ -1749,6 +1749,12 @@ mod suspect_summary_tests {
         assert!(!out.contains("\"error\""), "{out}");
     }
 
+    /// A project whose tasks in review have no board, as one from before the
+    /// board was kept: creating them here files their items.
+    fn remove_board(ctx: &HandlerContext) {
+        std::fs::remove_file(ctx.handoff_dir.join("review_board.md")).expect("filed on creation");
+    }
+
     #[test]
     fn review_board_falls_back_to_review_task_count_without_a_board_file() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1756,6 +1762,7 @@ mod suspect_summary_tests {
         create_task(&ctx, "a", "review");
         create_task(&ctx, "b", "review");
         create_task(&ctx, "c", "todo");
+        remove_board(&ctx);
         let out = load(&ctx);
         assert_eq!(
             out["review_board"],
@@ -1773,6 +1780,7 @@ mod suspect_summary_tests {
         let tmp = tempfile::tempdir().unwrap();
         let ctx = init_project(&tmp);
         create_task(&ctx, "a", "review");
+        remove_board(&ctx);
         crate::storage::review_board::init_board(&ctx.handoff_dir).unwrap();
         assert_eq!(
             load(&ctx)["review_board"],

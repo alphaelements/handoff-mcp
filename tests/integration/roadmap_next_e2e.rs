@@ -958,10 +958,8 @@ fn a_lease_of_another_worktree_waits_and_a_needed_bug_is_discovered() {
     assert_eq!(resume(&in_worktree), ["t1"], "{in_worktree}");
 
     p.server.project = primary;
-    let got = next(
-        &mut p.server,
-        json!({ "overrides": { "found_bugs": "ask" } }),
-    );
+    // Bugs are run beside the plan by default; the label holds this one anyway.
+    let got = next(&mut p.server, json!({}));
     let t1 = listed(&got, "waiting", "t1");
     assert_eq!(t1["reason"], "leased", "{got}");
     assert_eq!(t1["session_id"], theirs.as_str());

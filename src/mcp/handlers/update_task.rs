@@ -1137,6 +1137,7 @@ pub(super) fn handle_create(
     // `write_task` above so the task file exists before
     // `link_requirements_to_task` resolves and reverse-links it.
     let mut msg = format!("Created task {new_id}: {title} [{status}]");
+    let board_change = ReviewTransition::of_created(status, &data);
     append_dangling_dependency_warnings(&dangling_dependencies, &mut msg);
     append_origin_warning(origin_warning, &mut msg);
     append_requirement_link_warnings(handoff_dir, &new_id, links, reads, &mut msg)?;
@@ -1150,6 +1151,15 @@ pub(super) fn handle_create(
     if let Some(warning) = orphan_warning {
         msg.push_str(&format!("\n{warning}"));
     }
+    // After the links are written: the board item lists them.
+    append_review_board_sync(
+        handoff_dir,
+        tasks_dir,
+        &new_id,
+        board_change,
+        reads.docs.as_ref(),
+        &mut msg,
+    );
 
     Ok((new_id, msg))
 }
@@ -1289,6 +1299,7 @@ fn handle_upsert_create(
     // `handle_create` above — upsert-create is a create path too and must
     // honor `requirement_ids` in the same call.
     let mut msg = format!("Created task {task_id}: {title} [{status}]");
+    let board_change = ReviewTransition::of_created(status, &data);
     append_dangling_dependency_warnings(&dangling_dependencies, &mut msg);
     append_origin_warning(origin_warning, &mut msg);
     append_requirement_link_warnings(handoff_dir, task_id, links, reads, &mut msg)?;
@@ -1302,6 +1313,14 @@ fn handle_upsert_create(
     if let Some(warning) = orphan_warning {
         msg.push_str(&format!("\n{warning}"));
     }
+    append_review_board_sync(
+        handoff_dir,
+        tasks_dir,
+        task_id,
+        board_change,
+        reads.docs.as_ref(),
+        &mut msg,
+    );
 
     Ok(msg)
 }
@@ -1535,13 +1554,15 @@ impl StatusFollowups<'_> {
     }
 }
 
-/// FR-RB-001/002: keeps the Review Board in step with a status change into or
-/// out of `review`, or with `awaiting-merge` changing on a task in `review`
+/// FR-RB-001/002: keeps the Review Board in step with a task created in
+/// `review`, a status change into or out of it, or with `awaiting-merge`
+/// changing on a task in `review`
 /// (see [`crate::storage::review_autosync`]). A successful sync adds nothing to
 /// the reply; only warnings are shown. Best-effort: the change is already
 /// committed, so a board failure becomes a warning line instead of failing (and
 /// inviting a retry of) the update. `docs` are the documents when the caller
-/// has read them. Shared with `handoff_bulk_update_tasks`.
+/// has read them. Shared with `handoff_bulk_update_tasks` and
+/// `handoff_import_context`.
 pub(super) fn append_review_board_sync(
     handoff_dir: &std::path::Path,
     tasks_dir: &std::path::Path,
@@ -1730,8 +1751,8 @@ struct UpdateLockedResult {
     review_transition: Option<ReviewTransition>,
 }
 
-/// A committed change that the Review Board follows: a status change that
-/// touches `review`, or `awaiting-merge` added to or removed from a task that
+/// A committed change that the Review Board follows: a task created in
+/// `review`, a status change that touches `review`, or `awaiting-merge` added to or removed from a task that
 /// stays in `review` (`from == to`). Carries what the board item needs from
 /// the task (captured under the task flock).
 pub(super) struct ReviewTransition {
@@ -1746,6 +1767,12 @@ impl ReviewTransition {
     /// `None` when the change does not touch `review`.
     pub(super) fn of(from: &str, to: &str, data: &TaskData) -> Option<Self> {
         (from != to && (from == "review" || to == "review")).then(|| Self::capture(from, to, data))
+    }
+
+    /// For a task that has just been created in `status`: there is none it
+    /// comes from, and it is filed like one that was moved to `review`.
+    pub(super) fn of_created(status: &str, data: &TaskData) -> Option<Self> {
+        Self::of("", status, data)
     }
 
     /// [`Self::of`] for a call that may also replace the labels;
@@ -5194,6 +5221,34 @@ mod one_document_read_tests {
                     status == "done",
                     "{msg}"
                 );
+            }
+        }
+    }
+
+    /// Naming the links the task already has changes none of them, so the
+    /// documents read to tell that are the ones everything after it uses.
+    #[test]
+    fn a_status_update_with_the_links_it_has_reads_the_documents_once() {
+        for status in ["done", "review"] {
+            for guard in ["warn", "off", "block"] {
+                let (_tmp, ctx) = project(&format!("[trace]\ndone_guard = \"{guard}\"\n"));
+                let links = json!({ "id": "t1", "plan_items": ["PL-1"],
+                                    "requirement_ids": ["FR-1"] });
+                reads_of(&ctx, links.clone());
+                let mut update = links;
+                update["status"] = json!(status);
+                if guard == "block" {
+                    // A draft requirement would refuse the change.
+                    crate::mcp::handlers::trace_update::handle_trace_update(
+                        &ctx,
+                        &json!({ "ops": [{ "op": "set", "item": "FR-1",
+                                            "approval": "approved" }] }),
+                    )
+                    .expect("approve");
+                }
+                let (reads, msg) = reads_of(&ctx, update);
+                assert!(msg.contains(&format!("[{status}]")), "{msg}");
+                assert_eq!(reads, 1, "{status} {guard}: {msg}");
             }
         }
     }

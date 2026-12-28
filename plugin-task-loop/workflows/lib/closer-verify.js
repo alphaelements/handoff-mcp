@@ -12,6 +12,52 @@
 
 // --- BEGIN INLINE: closer-verify ---
 
+/** The only value of `args.close_as`: the session ran on a branch that is not merged yet. */
+const CLOSE_AS_AWAITING_MERGE = 'awaiting_merge';
+
+/**
+ * Normalize `args.close_as` (SPEC-RMAP-017). Omitted means the Close stage works
+ * as always (`null`). With `awaiting_merge` a task that meets the conditions of
+ * `done` is left in `review` with the label `awaiting-merge`. Any other value
+ * throws: a typo must not let the closer mark unmerged work `done`.
+ */
+function resolveCloseAs(value) {
+  if (value === undefined || value === null || value === '') return null;
+  if (value === CLOSE_AS_AWAITING_MERGE) return value;
+  throw new Error(
+    `session-execute: unknown close_as ${JSON.stringify(value)}. Expected ${CLOSE_AS_AWAITING_MERGE}, or omit it.`,
+  );
+}
+
+/**
+ * What is wrong with one claim under `close_as: awaiting_merge`, or `null`.
+ * The task must not be `done`; `awaiting_merge: true` must be a `review` task
+ * that carries the label on disk and is not missing its requirement link; a
+ * `review` task claimed without it must not carry the label.
+ */
+function mergeWaitMismatch(claim, claimedStatus, observed) {
+  const wrong = (message) => ({ kind: 'awaiting_merge', message });
+  if (claimedStatus === 'done') {
+    return wrong('status done: a task of an unmerged branch must not be done before the merge');
+  }
+  const claimed = claim.awaiting_merge === true;
+  if (claimed && claimedStatus !== 'review') {
+    return wrong(`label awaiting-merge claimed but status_set is ${claimedStatus === null ? 'not set' : claimedStatus} (expected review)`);
+  }
+  if (claimed && claim.requirement_link_missing === true) {
+    return wrong('a task missing its requirement link is left in plain review, without the label awaiting-merge');
+  }
+  if (claimedStatus !== 'review') return null;
+  if (typeof observed.awaiting_merge !== 'boolean') {
+    return { kind: 'unverified', message: 'the label awaiting-merge could not be read back from disk (no awaiting_merge value)' };
+  }
+  if (claimed && !observed.awaiting_merge) return wrong('label awaiting-merge claimed but not on disk');
+  if (!claimed && observed.awaiting_merge) {
+    return wrong('left in plain review, but the task carries the label awaiting-merge on disk');
+  }
+  return null;
+}
+
 /**
  * Compare the closer's self-report with the state read back from disk.
  *
@@ -40,16 +86,21 @@
  * `error`, or no `status`) is 'unverified' — the check fails closed instead of
  * passing silently.
  *
+ * With `options.closeAs` `awaiting_merge` the claims are also judged by
+ * `mergeWaitMismatch`; without it nothing about the label is compared.
+ *
  * @param {Array<{task_id: string, status_set?: string, criteria_checked?: number[],
- *   requirement_link_missing?: boolean}>} claims
+ *   requirement_link_missing?: boolean, awaiting_merge?: boolean}>} claims
  *   the closer's `tasks_processed` entries
  * @param {Array<{task_id: string, status?: string, checked_indices?: number[], orphan?: boolean,
- *   error?: string}>|null} observed
+ *   awaiting_merge?: boolean, error?: string}>|null} observed
  *   what the verifier read back from disk
- * @returns {Array<{task_id: string, kind: 'status'|'criterion'|'requirement_link'|'unverified',
+ * @param {{closeAs?: string|null}} [options]
+ * @returns {Array<{task_id: string, kind: 'status'|'criterion'|'requirement_link'|'awaiting_merge'|'unverified',
  *   message: string, expected?: string, actual?: string, index?: number}>}
  */
-function compareCloserClaimsWithDisk(claims, observed) {
+function compareCloserClaimsWithDisk(claims, observed, options) {
+  const mergeWait = Boolean(options) && options.closeAs === CLOSE_AS_AWAITING_MERGE;
   const byTask = new Map();
   if (Array.isArray(observed)) {
     for (const o of observed) {
@@ -96,6 +147,10 @@ function compareCloserClaimsWithDisk(claims, observed) {
         message: `criterion index ${index} claimed checked but unchecked on disk`,
       });
     }
+    if (mergeWait) {
+      const problem = mergeWaitMismatch(claim, claimedStatus, o);
+      if (problem) mismatches.push({ task_id: id, ...problem });
+    }
     // The requirement-link rule: at most one finding per task.
     if (claim.requirement_link_missing === true) {
       if (claimedStatus !== 'review') {
@@ -130,4 +185,4 @@ function compareCloserClaimsWithDisk(claims, observed) {
 
 // --- END INLINE: closer-verify ---
 
-export { compareCloserClaimsWithDisk };
+export { compareCloserClaimsWithDisk, resolveCloseAs };

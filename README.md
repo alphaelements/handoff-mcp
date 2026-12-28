@@ -155,6 +155,14 @@ project has an active plan) works through a [plan](#continuing-a-plan) instead o
 all `todo` tasks: it shows the next tasks, asks for approval as the plan says,
 and goes on until something needs you.
 
+A plan can run found bugs beside its own work, and its `track_mode` says how:
+`alternate` takes turns between the two, `agents` does both in one session when
+their files are apart, and `worktree` gives each its own worktree and branch. A
+task finished on such a branch waits in `review` with the label `awaiting-merge`
+and is `done` only after the branch is merged and the whole test suite passes. A
+merge into a default branch always asks you first, and a merge that fails is
+undone.
+
 `/session-loop` and `/bugfix-loop` do not stop to ask about a design decision the
 spec leaves open: they take the option they recommend and file it on the User
 Review Board for you to confirm or change later. Pushing, publishing,
@@ -802,6 +810,8 @@ The value in force is the first found in the plan, then `config.toml`, then the 
 
 You do not need the setting names: the skills ask about them in plain words when a plan is created (`/requirement-loop`, by hand, or by migration) and before the first run of a plan you have not confirmed, with a recommendation and an "all recommended" answer. Later, say what you want ("fix the bugs first") and only that setting changes. The questions are in [plan-settings.md](skills/handoff/references/plan-settings.md).
 
+A project that keeps the order of its work in a hand-written progress file can ask the agent to move it to a plan document: the order becomes plan items and task order, standing rules, decisions and stop conditions become sections of the plan, and the file is kept ([procedure](skills/handoff/references/plan-migration.md#moving-a-progress-file-to-a-plan-document)).
+
 ### Plan scope and approval
 
 A session records which plans it works on, so the next one can go on with them. Pass these to `handoff_save_context` (or `handoff-mcp session save`):
@@ -834,7 +844,7 @@ Every change of an approval is logged as a `roadmap.approved` event. A task reme
 | `suggested_track` | With both tracks: the other one than the `track` recorded by the newest session on this scope (`main` when it recorded none or `both`), unless only that one has something to do |
 | `waiting` | `review`, `merge` (in review with the label `awaiting-merge`), `user_action` (label `user-action`), `leased` or `other_session` |
 | `blocked` | A `blocked` status (with the ids of its open review board items), unfinished or missing dependencies, or a task file that cannot be read |
-| `discovered` | Bugs and improvements labelled `triage` whose plan says `ask`, with the plan work they `blocks` |
+| `discovered` | Bugs and improvements labelled `triage`, whatever the plan's setting for their kind, with the plan work they `blocks` |
 | `unlinked_items` | Unfinished plan items without a task; with `before_batch: true`, make their tasks first |
 | `state` | `ready`, `merge_needed`, `approval_needed`, `waiting`, `blocked`, `discovered`, `complete`, `closed` or `no_plan` |
 

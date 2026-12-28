@@ -559,6 +559,52 @@ fn every_skill_is_structurally_sound() {
     );
 }
 
+/// Every `SKILL.md` below `dir`, leaving out hidden directories and what is
+/// built or installed rather than written here.
+fn every_skill_md(dir: &Path, out: &mut Vec<PathBuf>) {
+    const NOT_SOURCES: [&str; 3] = ["node_modules", "target", "tmp"];
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if path.is_dir() {
+            if !name.starts_with('.') && !NOT_SOURCES.contains(&name.as_str()) {
+                every_skill_md(&path, out);
+            }
+        } else if name == "SKILL.md" {
+            out.push(path);
+        }
+    }
+}
+
+/// The size budget holds for the skills of every plugin in this repository,
+/// not only the user-facing ones above.
+#[test]
+fn every_skill_md_of_the_repository_is_within_the_size_budget() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut found = Vec::new();
+    every_skill_md(root, &mut found);
+    for shipped in ["skills", "plugin", "plugin-task-loop", "plugins"] {
+        let dir = root.join(shipped);
+        assert!(
+            found.iter().any(|p| p.starts_with(&dir)),
+            "the walk saw no SKILL.md under {shipped}/"
+        );
+    }
+    let too_long: Vec<_> = found
+        .iter()
+        .filter_map(|path| {
+            let lines = fs::read_to_string(path).unwrap().lines().count();
+            let shown = path.strip_prefix(root).unwrap().display();
+            (lines > SKILL_MD_MAX_LINES).then(|| format!("{shown}: {lines} lines"))
+        })
+        .collect();
+    assert!(
+        too_long.is_empty(),
+        "SKILL.md over {SKILL_MD_MAX_LINES} lines; move detail to references/:\n{}",
+        too_long.join("\n")
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 5. Scheduled report generation guidance
 // ---------------------------------------------------------------------------

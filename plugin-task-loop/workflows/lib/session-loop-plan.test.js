@@ -352,9 +352,10 @@ for (const [name, text] of [
     );
   });
 
-  test(`${name}: parallel track modes are announced and design questions still asked`, () => {
+  // What each track mode does is pinned by session-loop-tracks.test.js.
+  test(`${name}: every track mode is described and design questions still asked`, () => {
     const f = flat(text);
-    assert.match(f, /`track_mode` is `agents` or `worktree`[^.]*one track per session/);
+    for (const mode of ['alternate', 'agents', 'worktree']) assert.ok(f.includes(`| \`${mode}\``), mode);
     assert.match(f, /valid approval[^.]*does not answer/i);
   });
 }

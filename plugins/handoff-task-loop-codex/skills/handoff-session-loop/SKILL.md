@@ -105,7 +105,8 @@ Before closing a task, file every issue and open finding found in it, as
 `references/issues.md` says, and every design decision a developer reported, as
 `references/decisions.md` says.
 
-Only the Manager may transition a task to `done`:
+Only the Manager may transition a task to `done`. A task worked in a track worktree of a plan is
+not `done` before the merge (`references/tracks.md`). Otherwise:
 
 1. Confirm every done criterion against the implementation, automated checks,
    and a real execution when the artifact has one.

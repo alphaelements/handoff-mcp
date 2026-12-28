@@ -7,6 +7,10 @@
 
 use std::path::Path;
 
+use serde_json::{json, Value};
+
+use crate::support::onboarding_e2e::Sandbox;
+
 fn repo() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
 }
@@ -17,6 +21,29 @@ fn read(relative: &str) -> String {
 }
 
 const GUIDE: &str = "skills/handoff-docs/references/plan-authoring.md";
+const MIGRATION: &str = "skills/handoff/references/plan-migration.md";
+const PROGRESS_HEADING: &str = "## Moving a progress file to a plan document";
+
+/// The procedure for progress files, up to the next heading of its level.
+fn progress_procedure() -> String {
+    let text = read(MIGRATION);
+    let start = text
+        .find(PROGRESS_HEADING)
+        .unwrap_or_else(|| panic!("`{PROGRESS_HEADING}` missing from {MIGRATION}"));
+    let mut fenced = false;
+    let mut out = String::new();
+    for (i, line) in text[start..].lines().enumerate() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+        }
+        if i > 0 && !fenced && line.starts_with("## ") {
+            break;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
 
 /// The sentence-level text of a markdown block that mentions `needle`.
 fn lines_with<'a>(text: &'a str, needle: &str) -> Vec<&'a str> {
@@ -144,6 +171,8 @@ fn spec_pla_010_ac6_plugin_skills_copy_is_in_sync() {
         "handoff-docs/SKILL.md",
         "handoff-docs/references/plan-authoring.md",
         "handoff/references/milestones.md",
+        "handoff/references/plan-migration.md",
+        "handoff/references/plan-settings.md",
         "handoff-getting-started/SKILL.md",
     ] {
         assert_eq!(
@@ -152,4 +181,217 @@ fn spec_pla_010_ac6_plugin_skills_copy_is_in_sync() {
             "plugin/skills/{rel} differs from skills/{rel}"
         );
     }
+}
+
+#[test]
+fn fr_rmap_013_progress_file_procedure_says_where_each_section_goes() {
+    let procedure = progress_procedure();
+    for needle in [
+        // Sections of guidance.
+        "- section: done",
+        "- section: rules",
+        "- section: decisions",
+        "- section: stop",
+        // Order of the work.
+        "one plan item per lane",
+        "plan_items",
+        "dependencies",
+        "`order`",
+        "mainline",
+        // Waiting on the user.
+        "user-action",
+        "due_date",
+        // What is not moved, and where the rest goes.
+        "handoff_roadmap(action=\"status\"",
+        "handoff_memory_save",
+        "plan-settings.md",
+        "notes_append",
+        // Work already on another plan, tasks under way, tasks on no item.
+        "pass both",
+        "in progress",
+        "off_roadmap",
+        // The check, the scope to go on with and the old file.
+        "handoff_roadmap(action=\"next\"",
+        "plan_scope",
+        "never delete",
+    ] {
+        assert!(
+            procedure.contains(needle),
+            "`{needle}` missing from the procedure"
+        );
+    }
+}
+
+#[test]
+fn spec_rmap_016_after_saving_a_plan_its_settings_are_asked() {
+    let guide = read(GUIDE);
+    let after = &guide[guide.find("## After saving").expect("After saving")..];
+    assert!(after.contains("(../../handoff/references/plan-settings.md)"));
+}
+
+#[test]
+fn spec_rmap_002_procedures_that_make_a_plan_label_a_planned_bug_fix_mainline() {
+    let requirement_loop = read("plugin-task-loop/commands/requirement-loop.md");
+    let roadmap = &requirement_loop[requirement_loop
+        .find("**Roadmap document**")
+        .expect("roadmap step")..];
+    let roadmap = &roadmap[..roadmap.find("**Gate #5").expect("gate 5")];
+    let milestones = read("skills/handoff/references/milestones.md");
+    let by_hand = &milestones[milestones
+        .find("## Plan document procedure")
+        .expect("section")..];
+    let by_hand = &by_hand[..by_hand
+        .find("## Roadmap settings of a plan")
+        .expect("next section")];
+    let migration = read(MIGRATION);
+    let from_tasks = &migration[..migration
+        .find(PROGRESS_HEADING)
+        .expect("progress procedure")];
+    for (name, text) in [
+        ("requirement-loop phase 5", roadmap),
+        ("milestones procedure", by_hand),
+        ("migration from milestones", from_tasks),
+        (
+            "migration from a progress file",
+            progress_procedure().as_str(),
+        ),
+    ] {
+        assert!(
+            text.contains("`mainline`"),
+            "{name} does not label a planned bug fix `mainline`"
+        );
+    }
+}
+
+/// FR-RMAP-013 AC1+AC2: the lane skeleton of the procedure, followed with the
+/// built binary, gives each lane its own next work and the sections of
+/// guidance.
+#[test]
+fn fr_rmap_013_lane_skeleton_gives_each_lane_its_next_work() {
+    let procedure = progress_procedure();
+    let skeleton = procedure
+        .split("```markdown\n")
+        .nth(1)
+        .and_then(|rest| rest.split("```").next())
+        .expect("a ```markdown skeleton in the procedure");
+    let skeleton: String = skeleton
+        .lines()
+        .map(|l| format!("{}\n", l.strip_prefix("   ").unwrap_or(l)))
+        .collect();
+
+    let sandbox = Sandbox::initialized("[milestones.\"v0.1.0\"]\nstatus = \"active\"\n");
+    let mut server = sandbox.server();
+    let saved = server.call(
+        "handoff_doc_save",
+        json!({ "slug": "acme-lanes", "title": "Acme lanes", "doc_type": "plan",
+                "layer": "requirement", "body": skeleton }),
+    );
+    // New items are announced (info); nothing of the skeleton is wrong.
+    let problems: Vec<&Value> = saved["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|w| w["severity"] != "info")
+        .collect();
+    assert!(problems.is_empty(), "{saved}");
+
+    // Lane A (PL-001): the file names t12 before t11. Lane B (PL-002): a bug
+    // fix that is planned work, then an improvement that was filed during work.
+    for (id, labels, item, order) in [
+        ("t11", json!([]), "PL-001", 2),
+        ("t12", json!([]), "PL-001", 1),
+        ("t21", json!(["bug", "mainline"]), "PL-002", 1),
+        ("t22", json!(["found-during-loop", "mainline"]), "PL-002", 2),
+    ] {
+        server.ok(
+            "handoff_update_task",
+            json!({ "task": { "id": id, "title": format!("work {id}"), "labels": labels,
+                              "plan_items": [item], "order": order } }),
+        );
+    }
+
+    for (item, head) in [("PL-001", "t12"), ("PL-002", "t21")] {
+        let next = server.call(
+            "handoff_roadmap",
+            json!({ "action": "next", "selector": item }),
+        );
+        let batch: Vec<&str> = next["tracks"]["main"]["batch"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no batch: {next}"))
+            .iter()
+            .filter_map(|e| e["id"].as_str())
+            .collect();
+        assert_eq!(batch.first(), Some(&head), "{item}: {next}");
+        assert_eq!(batch.len(), 2, "{item}: {next}");
+        let guidance: &Value = &next["guidance"][0];
+        for kind in ["rules", "decisions", "stop", "done"] {
+            assert!(guidance[kind].is_string(), "no {kind}: {next}");
+        }
+    }
+}
+
+/// FR-RMAP-013 AC2 and SPEC-RMAP-001: a task that keeps its phase item beside
+/// its lane leaves the phase unfinished, and the recorded scope lets a session
+/// that names no plan read the sections of guidance, though two plans have
+/// work.
+#[test]
+fn fr_rmap_013_a_kept_phase_stays_open_and_the_scope_leads_back_to_the_lanes() {
+    let sandbox = Sandbox::initialized("");
+    let mut server = sandbox.server();
+    for (slug, body) in [
+        (
+            "acme-phases",
+            "# Acme phases\n\n## PL-001 Export\n\n- order: 1\n",
+        ),
+        (
+            "acme-lanes",
+            "# Acme lanes\n\n## How we work\n\n- section: rules\n\nTest first.\n\n\
+             ## PL-002 Lane A\n\n- order: 1\n",
+        ),
+    ] {
+        server.call(
+            "handoff_doc_save",
+            json!({ "slug": slug, "title": slug, "doc_type": "plan",
+                    "layer": "requirement", "body": body }),
+        );
+    }
+    server.ok(
+        "handoff_update_task",
+        json!({ "task": { "id": "t31", "title": "write the export",
+                          "plan_items": ["PL-001", "PL-002"] } }),
+    );
+    server.ok(
+        "handoff_save_context",
+        json!({ "summary": "migrated", "session_status": "active",
+                "plan_scope": [{ "doc_id": "acme-lanes" }] }),
+    );
+
+    let status = server.call(
+        "handoff_roadmap",
+        json!({ "action": "status", "selector": "acme-phases" }),
+    );
+    let phase = &status["plans"][0]["items"][0];
+    assert_eq!(phase["complete"], false, "{status}");
+    assert_eq!(phase["counts"]["todo"], 1, "{status}");
+
+    let next = server.call("handoff_roadmap", json!({ "action": "next" }));
+    assert_eq!(next["scope"][0]["slug"], "acme-lanes", "{next}");
+    assert_eq!(next["tracks"]["main"]["batch"][0]["id"], "t31", "{next}");
+    assert_eq!(next["guidance"][0]["rules"], "Test first.", "{next}");
+}
+
+/// The procedure is found from the skill, its check of the other plans tells
+/// old findings from new ones, and the questions about the settings take what
+/// the progress file says as the recommendation, as the procedure does.
+#[test]
+fn fr_rmap_013_the_progress_file_procedure_agrees_with_what_leads_to_it() {
+    let skill = read("skills/handoff/SKILL.md");
+    assert!(lines_with(&skill, "references/plan-migration.md")
+        .iter()
+        .any(|l| l.contains("progress file")));
+    let settings = read("skills/handoff/references/plan-settings.md");
+    let recommendation = &settings[settings.find("## 2.").expect("section 2")..];
+    let recommendation = &recommendation[..recommendation.find("## 3.").expect("section 3")];
+    assert!(recommendation.contains("(plan-migration.md)"));
+    assert!(progress_procedure().contains("the status of step 2"));
 }

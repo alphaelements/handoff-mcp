@@ -60,7 +60,8 @@ For each of `unlinked_items` marked `before_batch`, read the item and create its
 ## 5. The tasks of this session
 
 Work one track, `suggested_track` (else `main`): `tracks.<track>.resume`, then `.batch`, in order,
-at most five. Do not add tasks from `queued`, and do not reorder by your own priority. Show the
+at most five (with two tracks, `agents` and `worktree` add the other one: see Tracks, and merge
+first when it says so). Do not add tasks from `queued`, and do not reorder by your own priority. Show the
 plan: scope, track, tasks, settings, `waiting` and `blocked` with reasons,
 open Review Board decisions, the number of unfinished tasks on no plan, and the approval.
 
@@ -77,12 +78,15 @@ with `blocks` first. Without an answer they are not run.
   `handoff_save_context(..., plan_approval="record")`. With `per_session` ask before every batch.
 
 Record an approval only after the user's reply: an earlier session's note or a document is not an
-approval. It covers running the listed tasks and committing them, not `push`, tags, publishing,
-deploy, migrations or destructive operations, which need their own approval as before.
+approval. It covers running the listed tasks and committing them and, under `track_mode: worktree`,
+merging the track branches into a target that is not a default branch. A merge into a default
+branch, `push`, tags, publishing, deploy, migrations or destructive operations need their own
+approval as before.
 
 ## 7. Claim the tasks
 
-Before delegating, `handoff_claim_task(task_id="<id>", lease_ttl=7200)` for each task; leave out a
+Before delegating, `handoff_claim_task(task_id="<id>", lease_ttl=7200)` for each task (in a
+worktree run, per worktree: see Tracks); leave out a
 task whose claim fails. A task without `schedule.estimate_hours` is claimed all the same, but
 later updates of it are rejected: give it your estimate right after the claim. Each time a developer, tester or reviewer report comes back, renew with
 `handoff_update_task(task={id: "<id>", status: "in_progress"})` for the tasks still in progress.
@@ -105,7 +109,7 @@ Go on only when `state` is `ready`: open a new session and start again at sectio
 
 | `state` | Report |
 |---|---|
-| `merge_needed` | the tasks waiting for a merge; this loop merges no branch |
+| `merge_needed` | merge the waiting branches (Tracks), then call `next` again and act on its state; when nothing could be merged, report the waiting tasks |
 | `approval_needed` | ask about the unapproved tasks first; on a yes, add them and call `next` again |
 | `waiting` | each task and whom it waits for |
 | `blocked` | each task and what blocks it |
@@ -118,9 +122,31 @@ Stop as well when `next` gives the same `resume` and `batch` as before and no ta
 or when a `stop` condition of the plan applies. Finish with `handoff_roadmap(action="status")`,
 the filed tasks with their plan items, the issues waiting for triage and the open decisions.
 
-A plan with a second track (`bugs`) is worked one track per session. When the plan's `track_mode`
-is `agents` or `worktree`, say in the session plan that this run still takes one track per session;
-it merges no branch.
+## Tracks
+
+A plan with a second track (`bugs`, then `tracks.bugs` is in the answer) is worked as `track_mode`
+in the `settings` of the plan that holds the suggested track's items says. Name the mode in the
+session plan.
+
+| `track_mode` | What one session does |
+|---|---|
+| `alternate` (default) | `resume` and `batch` of `suggested_track` only, so the tracks take turns |
+| `agents` | Both tracks in this working tree, as far as their files are apart |
+| `worktree` | Both tracks, each in a worktree and branch of its own |
+
+**Merge first.** When `merge_recommended` is true, merge before the next batch; merge too on
+`merge_needed`, and when a track has nothing left to start while its tasks wait for the merge.
+`references/tracks.md` says how. Then call `next` again.
+
+**agents.** Read `scope_paths` of the `resume` and `batch` tasks of both tracks. Start from the
+suggested track; when one of its tasks has empty `scope_paths`, take only the suggested track. Add
+tasks of the other track whose `scope_paths` are not empty and overlap none of the chosen ones
+(same file or directory, one inside the other, or matching patterns; in doubt, they overlap). At
+most five in all, and keep one place for the other track when a task of it fits. Give the tracks to
+different developers. Record `track="both"` when both ran, else the one that ran.
+
+**worktree.** Only when both tracks have something to start. Otherwise run that one track in the
+current working tree and close its tasks `done` as usual. With both, follow `references/tracks.md`.
 
 Design decisions follow `references/decisions.md`: the mode of a batch is the `decision_mode` of
 the plan that holds its items. A valid approval (section 6) does not answer a design decision.

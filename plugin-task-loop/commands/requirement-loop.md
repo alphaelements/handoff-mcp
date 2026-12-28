@@ -892,6 +892,8 @@ Phase 3 applies unchanged: independently verify the trees and lint counts yourse
    Contents: milestones, task ordering rationale, a Mermaid `gantt` of the scheduled tasks, the
    dependency list, and the open follow-ups from Phase 4. Add a SubItem per task and link it
    (task order/priority is propagated from the plan's SubItem order by `auto_schedule`).
+   A bug fix planned from the start gets the label `mainline` (beside `bug`; `labels` replaces the
+   list), so that it is worked in the order of the plan and not as a newly found issue.
 
 6. **Plan settings** - before asking for the approval, ask the user how this plan is to be worked,
    following the `handoff` skill's `references/plan-settings.md`: one message with every question,

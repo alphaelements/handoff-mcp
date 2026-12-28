@@ -577,7 +577,6 @@ pub(super) fn apply(
                         let terms = project.terms(&parts, &mut out.notes);
                         let approval = record(
                             &project.roadmap,
-                            &project.tree,
                             &parts,
                             &terms,
                             now,

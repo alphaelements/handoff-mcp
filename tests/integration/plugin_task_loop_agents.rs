@@ -627,7 +627,7 @@ fn session_closer_verifier_is_a_read_only_agent_the_workflow_launches() {
         "workflow must launch the verifier agent type"
     );
     assert!(
-        js.contains("compareCloserClaimsWithDisk(claims, observed)"),
+        js.contains("compareCloserClaimsWithDisk(claims, observed, { closeAs: CLOSE_AS })"),
         "the comparison must run in the workflow via the pure function"
     );
     assert!(

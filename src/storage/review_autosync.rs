@@ -1,7 +1,8 @@
 //! Automatic Review Board sync for task status changes (FR-RB-001, FR-RB-002).
 //!
 //! `handoff_update_task` calls [`on_status_change`] after a task's status has
-//! been written:
+//! been written, and so does every other operation that moves a task into
+//! `review` or creates one there (`handoff_import_context` included):
 //!
 //! - a change **to** `review` of a task labelled [`AWAITING_MERGE_LABEL`] adds
 //!   nothing: its work is finished and only waits to be merged;

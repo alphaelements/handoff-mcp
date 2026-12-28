@@ -3,7 +3,7 @@
 //! what the tools answer.
 
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
@@ -13,8 +13,6 @@ use super::docs::CallDocs;
 use super::session_roadmap::{LazyProject, Project};
 use super::task_reader::{Tasks, CREATED_BY_SESSION};
 use crate::roadmap::health::{detached, off_roadmap_tasks, triage_count};
-use crate::roadmap::next::IssueSettings;
-use crate::roadmap::settings::{resolve, Assignments, PlanSettings};
 use crate::roadmap::Roadmap;
 use crate::storage::config::{read_config_lenient, MilestoneConfig};
 use crate::storage::docs::{DocMetadata, DocSet};
@@ -60,20 +58,8 @@ pub(super) fn read_roadmap(handoff: &Path, docs: &[DocMetadata]) -> Result<Roadm
 /// nothing waits to be sorted out.
 pub(super) fn health(project: &Project<'_>) -> Option<Value> {
     let roadmap = project.roadmap();
-    let settings: BTreeMap<usize, IssueSettings> = (0..roadmap.plans.len())
-        .filter_map(|plan| {
-            let doc = project.doc(plan)?;
-            let resolved = resolve(
-                &doc.slug,
-                &PlanSettings::parse(doc.roadmap.as_ref()),
-                project.settings(),
-                &Assignments::new(),
-            );
-            Some((plan, IssueSettings::of(&resolved)))
-        })
-        .collect();
     let missing = off_roadmap_tasks(roadmap);
-    let triage = triage_count(roadmap, &settings);
+    let triage = triage_count(roadmap);
     if missing.is_empty() && triage == 0 {
         return None;
     }

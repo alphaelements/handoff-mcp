@@ -139,9 +139,15 @@ test('work already on the plan can be taken in, follow the settings, or wait', (
   const s = flat(section(REFERENCE, EXISTING));
   assert.match(s, /`mainline`/);
   assert.match(s, /`triage`/);
-  // `triage` alone holds a task back only for a kind the plan says to ask about.
-  assert.match(s, /`triage` holds a task back only[^.]*`ask`/);
-  assert.match(s, /`user-action`/);
+  // `triage` alone holds a bug or an improvement back, whatever its setting
+  // (SPEC-RMAP-002): no second label is needed to keep one waiting.
+  assert.match(s, /- c: add `triage`\./);
+  assert.match(s, /holds a bug or an improvement back whatever the setting of its kind/);
+  assert.doesNotMatch(s, /add `user-action`/);
+  // So following the settings takes a leftover label off the other kinds.
+  assert.match(s, /- b:[^-]*remove it from the others/);
+  // An earlier run may have left `user-action` on work now taken into the plan.
+  assert.match(s, /- a:[^-]*remove `triage` and `user-action`/);
 });
 
 test('a later wish changes one setting only and reports the change', () => {
@@ -150,6 +156,17 @@ test('a later wish changes one setting only and reports the change', () => {
   assert.match(s, /settings=\{found_bugs: "first"\}, confirmed=true\)/);
   assert.match(s, /without `questionnaire`/);
   assert.match(s, /`before`[^.]*`after`/);
+});
+
+test('a later wish to run a kind without asking offers to release what was left waiting', () => {
+  const s = flat(section(REFERENCE, LATER));
+  // The setting alone releases nothing (SPEC-RMAP-002).
+  assert.match(s, /`triage` holds a bug or an improvement back whatever the setting/);
+  assert.match(s, /`found_bugs` or `found_improvements`[^.]*anything but `ask`/);
+  assert.match(s, /unfinished `triage` tasks of that kind/);
+  assert.match(s, /list them[^.]*ask whether to remove the label/i);
+  // Silence is not a yes.
+  assert.match(s, /No answer[^.]*keep waiting/);
 });
 
 const CALLERS = [

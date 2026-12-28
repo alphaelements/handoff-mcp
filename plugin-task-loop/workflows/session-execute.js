@@ -88,6 +88,12 @@ export const meta = {
 //   // --- Design decisions (skills/design-decisions/SKILL.md) ---
 //   decision_mode?: 'board' | 'ask',   // default 'board'; an unknown value is an error
 //
+//   // --- Track worktree (commands/session-loop-multi-wt.md, "Tracks") ---
+//   close_as?: 'awaiting_merge',       // the branch is not merged yet: the Close stage
+//                                      // leaves finished tasks in `review` with the label
+//                                      // awaiting-merge instead of `done`. Omit otherwise;
+//                                      // any other value is an error
+//
 //   // --- Session context (fetched ONCE by the manager, injected into every agent) ---
 //   context: {
 //     branch: string,
@@ -833,6 +839,9 @@ const CLOSER_SCHEMA = {
           // verifier confirms it on disk and the task goes to `warnings`,
           // not to closer_failed_tasks.
           requirement_link_missing: { type: 'boolean' },
+          // close_as awaiting_merge only: the closer set `review` and the label
+          // awaiting-merge in one call instead of `done`.
+          awaiting_merge: { type: 'boolean' },
           // Plan SubItem dev_stage updates applied from update_task's
           // `plan_update_needed` (absent/empty when the task has no plan links).
           plan_updates: {
@@ -899,6 +908,8 @@ const CLOSER_VERIFIER_SCHEMA = {
           status: { type: 'string' },
           checked_indices: { type: 'array', items: { type: 'integer' } },
           orphan: { type: 'boolean' },
+          // close_as awaiting_merge only: whether the labels hold awaiting-merge.
+          awaiting_merge: { type: 'boolean' },
           error: { type: 'string' },
         },
         required: ['task_id', 'status', 'checked_indices'],
@@ -1814,6 +1825,52 @@ function buildWorkGroups(devAssignments, testAssignments) {
 // Source: plugin-task-loop/workflows/lib/closer-verify.js
 // Regenerate: ./scripts/sync-workflow-inline.sh
 
+/** The only value of `args.close_as`: the session ran on a branch that is not merged yet. */
+const CLOSE_AS_AWAITING_MERGE = 'awaiting_merge';
+
+/**
+ * Normalize `args.close_as` (SPEC-RMAP-017). Omitted means the Close stage works
+ * as always (`null`). With `awaiting_merge` a task that meets the conditions of
+ * `done` is left in `review` with the label `awaiting-merge`. Any other value
+ * throws: a typo must not let the closer mark unmerged work `done`.
+ */
+function resolveCloseAs(value) {
+  if (value === undefined || value === null || value === '') return null;
+  if (value === CLOSE_AS_AWAITING_MERGE) return value;
+  throw new Error(
+    `session-execute: unknown close_as ${JSON.stringify(value)}. Expected ${CLOSE_AS_AWAITING_MERGE}, or omit it.`,
+  );
+}
+
+/**
+ * What is wrong with one claim under `close_as: awaiting_merge`, or `null`.
+ * The task must not be `done`; `awaiting_merge: true` must be a `review` task
+ * that carries the label on disk and is not missing its requirement link; a
+ * `review` task claimed without it must not carry the label.
+ */
+function mergeWaitMismatch(claim, claimedStatus, observed) {
+  const wrong = (message) => ({ kind: 'awaiting_merge', message });
+  if (claimedStatus === 'done') {
+    return wrong('status done: a task of an unmerged branch must not be done before the merge');
+  }
+  const claimed = claim.awaiting_merge === true;
+  if (claimed && claimedStatus !== 'review') {
+    return wrong(`label awaiting-merge claimed but status_set is ${claimedStatus === null ? 'not set' : claimedStatus} (expected review)`);
+  }
+  if (claimed && claim.requirement_link_missing === true) {
+    return wrong('a task missing its requirement link is left in plain review, without the label awaiting-merge');
+  }
+  if (claimedStatus !== 'review') return null;
+  if (typeof observed.awaiting_merge !== 'boolean') {
+    return { kind: 'unverified', message: 'the label awaiting-merge could not be read back from disk (no awaiting_merge value)' };
+  }
+  if (claimed && !observed.awaiting_merge) return wrong('label awaiting-merge claimed but not on disk');
+  if (!claimed && observed.awaiting_merge) {
+    return wrong('left in plain review, but the task carries the label awaiting-merge on disk');
+  }
+  return null;
+}
+
 /**
  * Compare the closer's self-report with the state read back from disk.
  *
@@ -1842,16 +1899,21 @@ function buildWorkGroups(devAssignments, testAssignments) {
  * `error`, or no `status`) is 'unverified' — the check fails closed instead of
  * passing silently.
  *
+ * With `options.closeAs` `awaiting_merge` the claims are also judged by
+ * `mergeWaitMismatch`; without it nothing about the label is compared.
+ *
  * @param {Array<{task_id: string, status_set?: string, criteria_checked?: number[],
- *   requirement_link_missing?: boolean}>} claims
+ *   requirement_link_missing?: boolean, awaiting_merge?: boolean}>} claims
  *   the closer's `tasks_processed` entries
  * @param {Array<{task_id: string, status?: string, checked_indices?: number[], orphan?: boolean,
- *   error?: string}>|null} observed
+ *   awaiting_merge?: boolean, error?: string}>|null} observed
  *   what the verifier read back from disk
- * @returns {Array<{task_id: string, kind: 'status'|'criterion'|'requirement_link'|'unverified',
+ * @param {{closeAs?: string|null}} [options]
+ * @returns {Array<{task_id: string, kind: 'status'|'criterion'|'requirement_link'|'awaiting_merge'|'unverified',
  *   message: string, expected?: string, actual?: string, index?: number}>}
  */
-function compareCloserClaimsWithDisk(claims, observed) {
+function compareCloserClaimsWithDisk(claims, observed, options) {
+  const mergeWait = Boolean(options) && options.closeAs === CLOSE_AS_AWAITING_MERGE;
   const byTask = new Map();
   if (Array.isArray(observed)) {
     for (const o of observed) {
@@ -1897,6 +1959,10 @@ function compareCloserClaimsWithDisk(claims, observed) {
         index,
         message: `criterion index ${index} claimed checked but unchecked on disk`,
       });
+    }
+    if (mergeWait) {
+      const problem = mergeWaitMismatch(claim, claimedStatus, o);
+      if (problem) mismatches.push({ task_id: id, ...problem });
     }
     // The requirement-link rule: at most one finding per task.
     if (claim.requirement_link_missing === true) {
@@ -2036,6 +2102,9 @@ const THEMATIC_BREAK = /^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*$/gm;
 const CODE_FENCE = /```(?:json)?[ \t]*\n([\s\S]*?)\n[ \t]*```/g;
 const BULLET = /^[-*][ \t]+/;
 
+/** How much of the text left beside the JSON is quoted to the manager. */
+const OUTSIDE_EXCERPT_MAX = 80;
+
 /**
  * The entries of one `### Design decisions` body: an empty list for "None", null
  * when the body cannot be read, which the caller reports as a problem. Every code
@@ -2062,6 +2131,19 @@ function parseDecisionBody(body) {
   }
   if (entries.length === 0 && fenced.length > 0 && text.replace(CODE_FENCE, '').trim() !== '') return null;
   return entries;
+}
+
+/**
+ * What a body that has code blocks says beside them, as one line cut to an
+ * excerpt: nothing there is parsed, so it may be a decision nobody filed.
+ * Blank lines, separators and bare punctuation say nothing.
+ */
+function textOutsideJson(body) {
+  const rest = body.replace(THEMATIC_BREAK, '');
+  if (rest.search(CODE_FENCE) === -1) return '';
+  const text = rest.replace(CODE_FENCE, ' ').replace(/\s+/g, ' ').trim();
+  if (!/[\p{L}\p{N}]/u.test(text)) return '';
+  return text.length > OUTSIDE_EXCERPT_MAX ? `${text.slice(0, OUTSIDE_EXCERPT_MAX)}…` : text;
 }
 
 /** The text of a line that is written as a heading (`#`, bold, or the bare words), else null. */
@@ -2138,6 +2220,13 @@ function extractDesignDecisions(reports, owners) {
             `read; read the report and file its decisions by hand`,
         );
         continue;
+      }
+      const outside = textOutsideJson(section.body);
+      if (outside !== '') {
+        problems.push(
+          `the "Design decisions" section of the report for ${section.blockTask || owned.join(', ')} has text ` +
+            `outside its JSON, which was not read: "${outside}"; file by hand any decision it names`,
+        );
       }
       for (const e of entries) {
         const decision = {
@@ -2227,6 +2316,8 @@ function renderWaitingForCloser(decisions, mode) {
 // How design decisions are handled (skills/design-decisions/SKILL.md), and the
 // ones the developer reports carry, over all rounds.
 const DECISION_MODE = resolveDecisionMode(_args.decision_mode);
+// Set by a session that ran in a track worktree (SPEC-RMAP-017).
+const CLOSE_AS = resolveCloseAs(_args.close_as);
 let designDecisions = [];
 const designDecisionProblems = new Set();
 
@@ -2701,6 +2792,21 @@ function renderPendingFollowupsForCloser() {
     .join('\n');
 }
 
+/** How step 4 changes for a track worktree; '' without `close_as`. */
+function renderCloseAsForCloser() {
+  if (!CLOSE_AS) return '';
+  return [
+    `## close_as: ${CLOSE_AS} (the branch of this session is not merged yet; changes step 4)`,
+    `A task that meets every condition of \`done\` in step 4 is not set to \`done\`: in one \`handoff_update_task\` call`,
+    `set \`status: "review"\` together with the label "awaiting-merge", keeping the labels the task has:`,
+    `\`handoff_update_task(task={id, status: "review", labels: [<the labels read in step 4>, "awaiting-merge"]})\`.`,
+    `Report \`status_set: "review"\` and \`awaiting_merge: true\` for it.`,
+    `Any other task stays in plain \`review\` (or \`in_progress\`) exactly as step 4 says, without the label: if it`,
+    `already carries "awaiting-merge", pass the labels without it in that call. Set no task of this session`,
+    `to \`done\`.`,
+  ].join('\n');
+}
+
 // Read-only prompt: the verifier reports what is on disk and never judges or fixes.
 function buildCloserVerifierPrompt(taskIds) {
   return [
@@ -2709,6 +2815,9 @@ function buildCloserVerifierPrompt(taskIds) {
     `Tasks to read back: ${taskIds.join(', ')}`,
     ``,
     `For every task call handoff_get_task(task_id, include_orphan: true) (or the CLI \`handoff-mcp task get --task-id <id> --include-orphan true --project-dir .\`) and return, per task: task_id, status, checked_indices (the 0-based indices of the done_criteria whose "checked" is true), and orphan (the response's "orphan" field, true or false, verbatim; leave it out when the response has none). A task in review with orphan true is an expected state (the closer leaves a task with no requirement link in review): report it as it is. If a task cannot be read, return it with status "", checked_indices [] and an error message.`,
+    ...(CLOSE_AS
+      ? [`Return awaiting_merge for every task as well: true when the task's "labels" include "awaiting-merge", else false. A task in review with that label is an expected state (its branch is not merged yet).`]
+      : []),
     `Return only the structured result; error text may be in any language.`,
   ].join('\n');
 }
@@ -2752,6 +2861,7 @@ function buildCloserPrompt() {
     renderPendingFollowupsForCloser(),
     ``,
     renderWaitingForCloser(designDecisions, DECISION_MODE),
+    renderCloseAsForCloser(),
     `## Your procedure (per task, independently)`,
     `1. For every \`met: true\` line under \`### done_criteria progress\` in the task's developer`,
     `   report, call \`handoff_check_criterion(task_id, criterion_index, checked=true)\`.`,
@@ -5137,7 +5247,7 @@ if (sessionPassed && HAS_TEST_STAGE) {
       observed = verification.tasks;
     }
     const byTask = new Map();
-    for (const m of compareCloserClaimsWithDisk(claims, observed)) {
+    for (const m of compareCloserClaimsWithDisk(claims, observed, { closeAs: CLOSE_AS })) {
       if (!byTask.has(m.task_id)) byTask.set(m.task_id, []);
       byTask.get(m.task_id).push(m.message);
     }
@@ -5164,6 +5274,11 @@ if (sessionPassed && HAS_TEST_STAGE) {
   }
   if (Array.isArray(closerResult.warnings)) {
     closerWarnings.push(...closerResult.warnings);
+  }
+  if (CLOSE_AS && closerFailedTasks.length > 0) {
+    closerWarnings.push(
+      `close_as: close ${closerFailedTasks.join(', ')} by hand as \`review\` with the label awaiting-merge (in one call), never \`done\`.`,
+    );
   }
 }
 
@@ -5198,6 +5313,9 @@ return {
   // implemented, stop }); the manager files them on the Review Board.
   decision_mode: DECISION_MODE,
   design_decisions: designDecisions,
+  // Present only when `close_as` was given: tasks are not `done` until the
+  // branch is merged, also the ones the manager closes by hand.
+  ...(CLOSE_AS ? { close_as: CLOSE_AS } : {}),
   test_reports: [],
   integration_report: integrationResult,
   review_report: reviewResult,

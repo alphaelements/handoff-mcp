@@ -231,3 +231,38 @@ test('the workflow verifier prompt asks for orphan', () => {
   assert.ok(p.includes('orphan'));
   assert.ok(p.includes('--include-orphan true'));
 });
+
+// ------------------------------------------------------------
+// close_as: awaiting_merge (SPEC-RMAP-017) — a track worktree's branch is not merged yet
+// ------------------------------------------------------------
+
+test('the closer leaves a finished task of a track branch in review with the label, in one call', () => {
+  const s = flat(step(parse().body, '## Track worktrees (`close_as: awaiting_merge`)'));
+  assert.match(s, /every condition of `done`[^.]*one `handoff_update_task` call/);
+  assert.ok(s.includes('handoff_update_task(task={id, status: "review", labels: [<the task\'s labels>, "awaiting-merge"]})'), s);
+  assert.match(s, /`labels` replaces the list/);
+  assert.match(s, /`status_set: "review"` and `awaiting_merge: true`/);
+  assert.match(s, /plain `review`[^.]*without the label/);
+  assert.match(s, /never `done`/i);
+  assert.match(s, /Step 5/);
+});
+
+test('without close_as the closer closes as before', () => {
+  const s = flat(step(parse().body, '## Track worktrees (`close_as: awaiting_merge`)'));
+  assert.match(s, /only when the prompt gives `close_as: awaiting_merge`/i);
+});
+
+test('setting a task to review files no board item when it awaits the merge', () => {
+  assert.match(flat(parse().body), /labelled `awaiting-merge`[^.]*no item/);
+});
+
+test('the output lists awaiting_merge', () => {
+  const { body } = parse();
+  assert.ok(flat(body.slice(body.indexOf('## Output'))).includes('`awaiting_merge`'));
+});
+
+test('the verifier reports the label when the prompt asks for it', () => {
+  const f = flat(readFileSync(VERIFIER, 'utf8'));
+  assert.match(f, /`awaiting_merge`[^.]*`labels`[^.]*`awaiting-merge`/);
+  assert.match(f, /only when the prompt asks/i);
+});

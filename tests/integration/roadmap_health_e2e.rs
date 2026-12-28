@@ -251,22 +251,20 @@ fn load_context_counts_the_tasks_waiting_to_be_sorted_out() {
             json!({ "plan_items": ["PL-A-1"], "labels": ["review-followup", "triage"] }),
         );
     }
-    // Bugs are not asked about by default, so this one is just work.
+    // Bugs are not asked about by default; the label still holds this one.
     p.task(
         "t4",
         json!({ "plan_items": ["PL-A-1"], "labels": ["bug", "triage"] }),
     );
+    // The plan's own work is never sorted out.
+    p.task(
+        "t5",
+        json!({ "plan_items": ["PL-A-1"], "labels": ["mainline", "triage"] }),
+    );
     let health = p.load()["roadmap_health"].clone();
     assert_eq!(health["off_roadmap_count"], 0, "{health}");
-    assert_eq!(health["triage_count"], 2, "{health}");
+    assert_eq!(health["triage_count"], 3, "{health}");
     assert_eq!(ids_of(&health["task_ids"]), Vec::<&str>::new());
-    // A plan that asks about bugs too.
-    p.server.ok(
-        "handoff_roadmap",
-        json!({ "action": "configure", "doc_id": "alpha", "confirmed": true,
-                "settings": { "found_bugs": "ask" } }),
-    );
-    assert_eq!(p.load()["roadmap_health"]["triage_count"], 3);
 }
 
 /// NFR-RMAP-001: the two roadmap keys add at most 1 KB together. The length

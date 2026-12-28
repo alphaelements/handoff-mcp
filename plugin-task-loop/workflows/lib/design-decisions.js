@@ -114,6 +114,9 @@ const THEMATIC_BREAK = /^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*$/gm;
 const CODE_FENCE = /```(?:json)?[ \t]*\n([\s\S]*?)\n[ \t]*```/g;
 const BULLET = /^[-*][ \t]+/;
 
+/** How much of the text left beside the JSON is quoted to the manager. */
+const OUTSIDE_EXCERPT_MAX = 80;
+
 /**
  * The entries of one `### Design decisions` body: an empty list for "None", null
  * when the body cannot be read, which the caller reports as a problem. Every code
@@ -140,6 +143,19 @@ function parseDecisionBody(body) {
   }
   if (entries.length === 0 && fenced.length > 0 && text.replace(CODE_FENCE, '').trim() !== '') return null;
   return entries;
+}
+
+/**
+ * What a body that has code blocks says beside them, as one line cut to an
+ * excerpt: nothing there is parsed, so it may be a decision nobody filed.
+ * Blank lines, separators and bare punctuation say nothing.
+ */
+function textOutsideJson(body) {
+  const rest = body.replace(THEMATIC_BREAK, '');
+  if (rest.search(CODE_FENCE) === -1) return '';
+  const text = rest.replace(CODE_FENCE, ' ').replace(/\s+/g, ' ').trim();
+  if (!/[\p{L}\p{N}]/u.test(text)) return '';
+  return text.length > OUTSIDE_EXCERPT_MAX ? `${text.slice(0, OUTSIDE_EXCERPT_MAX)}…` : text;
 }
 
 /** The text of a line that is written as a heading (`#`, bold, or the bare words), else null. */
@@ -216,6 +232,13 @@ function extractDesignDecisions(reports, owners) {
             `read; read the report and file its decisions by hand`,
         );
         continue;
+      }
+      const outside = textOutsideJson(section.body);
+      if (outside !== '') {
+        problems.push(
+          `the "Design decisions" section of the report for ${section.blockTask || owned.join(', ')} has text ` +
+            `outside its JSON, which was not read: "${outside}"; file by hand any decision it names`,
+        );
       }
       for (const e of entries) {
         const decision = {

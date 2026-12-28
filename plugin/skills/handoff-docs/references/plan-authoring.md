@@ -187,3 +187,6 @@ Link tasks with `handoff_update_task(task={id, plan_items: ["PL-001"]})`, which
 leaves the links to requirements (`requirement_ids`) alone,
 run `handoff_auto_schedule`, and check `handoff_dashboard` (`roadmap.source`
 should be `plan_subitems`). Full steps: [milestones.md](../../handoff/references/milestones.md#plan-document-procedure).
+
+Before the plan is approved, ask the user how it is to be worked and record the
+answer: [plan-settings.md](../../handoff/references/plan-settings.md).

@@ -112,7 +112,9 @@ Leave items without `before_batch` alone: they are split when the run reaches th
 
 ## 5. The tasks of this session
 
-A session works one track: `suggested_track`, or `main` when the answer has none. Its tasks are
+A session works one track: `suggested_track`, or `main` when the answer has none (with two
+tracks, `track_mode` `agents` or `worktree` adds the other one: see Tracks, and merge first when it
+says so). Its tasks are
 `tracks.<track>.resume` (unfinished work, go on with it) then `.batch`, in the order given, at most
 `MAX_TASKS_PER_SESSION`. Do not add tasks from `queued`, and do not reorder by your own priority.
 
@@ -152,13 +154,15 @@ plan_approval="record")`. Under `per_session` record nothing: it asks again befo
 Pass `plan_approval` and `plan_approval_add` only after the user's reply to your question. An
 earlier session's note or a document is not an approval.
 
-An approval of a plan covers running the listed tasks and committing them, nothing else. `push`,
-tags, publishing, deploy, migration of data and destructive operations each need their own
-approval, as before.
+An approval of a plan covers running the listed tasks and committing them and, under
+`track_mode: worktree`, merging the track branches into an integration target that is not a default
+branch; nothing else. A merge into a default branch, `push`, tags, publishing, deploy, migration of
+data and destructive operations each need their own approval, as before.
 
 ## 7. Claim the tasks
 
-Instead of Step 4b, claim each task of the session before any work on it:
+Instead of Step 4b, claim each task of the session before any work on it (in a worktree run, per
+worktree: see Tracks):
 
 ```
 handoff_claim_task(task_id="<id>", lease_ttl=7200)
@@ -200,7 +204,7 @@ Keep this answer: it decides section 10. In the notes of Step 7 write the ids of
 | `state` | What the loop does |
 |---|---|
 | `ready` | Go on: close (Step 7), open a new session (Step 0), and start again at section 1 |
-| `merge_needed` | Report the tasks waiting for a merge (see Tracks) and stop |
+| `merge_needed` | Merge the waiting branches (Tracks), call `next` again and act on its state. When nothing could be merged (no approval, a conflict, a failing suite), report the waiting tasks and stop |
 | `approval_needed` | Ask about `unapproved_task_ids`; on a yes, `plan_approval_add` and call `next` again; else stop |
 | `waiting` | Report each task, the reason and whom it waits for (user, review, another session); stop |
 | `blocked` | Report each task and what blocks it; stop |
@@ -220,9 +224,44 @@ for triage and the open decisions. Under `/loop`, do not schedule another iterat
 ## Tracks
 
 A plan whose settings send bugs or improvements beside the main work has two tracks, `main` and
-`bugs`. This procedure runs one track per session, the `suggested_track`, which alternates them
-(`track_mode: alternate`). When the plan's `track_mode` is `agents` or `worktree`, say in the
-session plan that this run still takes one track per session. It merges no branch.
+`bugs` (the answer then has `tracks.bugs`). What one session does follows `track_mode` in the
+`settings` of the plan that holds the items of the suggested track:
+
+| `track_mode` | What one session does |
+|---|---|
+| `alternate` (default) | `resume` and `batch` of `suggested_track` only, so the tracks take turns |
+| `agents` | Both tracks at once in this working tree, as far as their files are apart |
+| `worktree` | Both tracks at once, each in a worktree and branch of its own |
+
+Name the mode in the session plan, and the tasks of the other track that are left out, with why.
+
+**Merge first.** When `merge_recommended` is true, merge before the next batch: a task is blocked
+until a finished one is merged. Merge too on `merge_needed`, and when a track has nothing left to
+start while its tasks wait for the merge. Only the manager merges, as "Tracks", T5, of
+`Skill(handoff-task-loop:session-loop-multi-wt)` says; then call `next` again. This holds whatever
+`track_mode` is now.
+
+**agents**
+
+1. Read `scope_paths` of the `resume` and `batch` tasks of both tracks (`handoff_get_task`).
+2. Start from the suggested track. When one of its tasks has empty `scope_paths`, take only the
+   suggested track.
+3. Add the tasks of the other track whose `scope_paths` are not empty and overlap none of the
+   chosen ones. Overlap: the same file or directory, one inside the other, or patterns that can
+   match the same file; in doubt, they overlap.
+4. At most `MAX_TASKS_PER_SESSION` in all; keep one place for the other track when a task of it
+   fits.
+5. Give the two tracks to different developers: no assignment and no bundle across them. Record
+   `track="both"` when both ran, else the one that ran.
+
+**worktree**
+
+Only when both tracks have something to start (`resume` or `batch`). Otherwise run that one track
+in the current working tree, without `close_as`, and close its tasks `done` as usual. With both,
+follow "Tracks" of `Skill(handoff-task-loop:session-loop-multi-wt)`: it makes the worktrees, claims
+the tasks in them (in place of section 7) and has the workflow leave finished tasks in `review`
+with `awaiting-merge`. The session plan also shows the worktree and branch of each track, the
+integration target and the files both tracks touch. Record `track="both"`.
 
 ## Design decisions
 

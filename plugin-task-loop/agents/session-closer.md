@@ -84,7 +84,8 @@ The manager's prompt gives you, per task:
 and, for the whole session:
 
 - the integration verdict, the review verdict (full profile only), and any pending
-  follow-ups (unresolved findings).
+  follow-ups (unresolved findings),
+- `close_as: awaiting_merge` when the session ran in a track worktree (see "Track worktrees").
 
 ## Procedure — run for each task independently
 
@@ -183,7 +184,7 @@ Record the value you set in `status_set`.
   task as `closer_failed`.
 
 > **Review Board auto-sync**: setting a task to `review` automatically creates a Review Board
-> item. No explicit `handoff_review_add` call is needed for the task itself. If you have
+> item, except for a task labelled `awaiting-merge`, which gets no item. No explicit `handoff_review_add` call is needed for the task itself. If you have
 > additional user-confirmation items (spec ambiguities), register them with
 > `handoff_review_add`. Design decisions are not yours to file: the manager files them from the
 > developer reports, so that each is filed once.
@@ -233,6 +234,21 @@ left out on purpose.
 - If the response carried `schedule_stale: true`, set `schedule_stale: true` on the task's
   entry. Do **not** run `handoff_auto_schedule` yourself; the manager does that once at
   session end (Step 7).
+
+## Track worktrees (`close_as: awaiting_merge`)
+
+Only when the prompt gives `close_as: awaiting_merge`: the branch this session worked on is not
+merged yet, so its work is not done. Without it, ignore this section.
+
+- A task that meets every condition of `done` in Step 4 is closed with one `handoff_update_task`
+  call that sets the status and the label together:
+  `handoff_update_task(task={id, status: "review", labels: [<the task's labels>, "awaiting-merge"]})`
+  (`labels` replaces the list: take the task's labels from the read of Step 4; on the CLI, the same
+  keys in `--task`). Report `status_set: "review"` and `awaiting_merge: true`.
+- Every other task stays in plain `review` (or `in_progress`) as Step 4 says, without the label:
+  when it already carries `awaiting-merge`, pass its labels without it in that same call.
+- Never `done` for a task of such a session, so Step 5 has nothing to apply. The manager sets
+  `done` after the merge.
 
 ## Issues and links are not yours to file or move
 
@@ -297,6 +313,6 @@ too, so report only what you wrote or read back.
 
 Return the structured result: `tasks_processed` (one entry per task, with `task_id`,
 `status_set`, `hours_logged`, `criteria_checked`, `trace_updated`, `requirement_ids_linked`,
-`requirement_link_missing`, `plan_updates`, `schedule_stale`, `ops_failed`, `unexecuted_ops`, `notes`),
+`requirement_link_missing`, `awaiting_merge` (only under `close_as`), `plan_updates`, `schedule_stale`, `ops_failed`, `unexecuted_ops`, `notes`),
 `warnings`, and `error` when applicable. Report only what you actually did — an entry for a
 call you did not make is worse than a warning.

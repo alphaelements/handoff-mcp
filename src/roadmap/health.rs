@@ -3,10 +3,9 @@
 //! `save_context`, the document and task tools and `handoff_roadmap status`
 //! report the same tasks.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
-use super::next::{IssueSettings, Placement};
-use super::{OffRoadmap, Roadmap, RoadmapTask, TaskKind};
+use super::{OffRoadmap, Roadmap, RoadmapTask};
 use crate::context::next_step::natural_order;
 
 /// The only status a task waits for triage in: once it is started, blocked or
@@ -37,26 +36,17 @@ pub fn off_roadmap_tasks(roadmap: &Roadmap) -> Vec<(&RoadmapTask, OffRoadmap)> {
     missing
 }
 
-/// The bugs and improvements that wait for the user to sort them out: `todo`
-/// ones labelled `triage` that the plan asks about, and those no open item
-/// holds. `settings` is per index into [`Roadmap::plans`]; a plan that is not
-/// named has the built-in ones. Zero without an active plan.
-pub fn triage_count(roadmap: &Roadmap, settings: &BTreeMap<usize, IssueSettings>) -> usize {
+/// The bugs and improvements that wait for the user to sort them out
+/// ([`RoadmapTask::awaits_triage`]) and are still `todo`, on a plan or not.
+/// Zero without an active plan.
+pub fn triage_count(roadmap: &Roadmap) -> usize {
     if !has_active_plan(roadmap) {
         return 0;
     }
     roadmap
         .tasks
         .iter()
-        .filter(|task| task.counts() && task.triage && task.status == WAITING_STATUS)
-        .filter(|task| matches!(task.kind, TaskKind::Bug | TaskKind::Improvement))
-        .filter(|task| {
-            front_open_item(roadmap, task).is_none_or(|item| {
-                let plan = roadmap.items[item].plan;
-                let settings = settings.get(&plan).copied().unwrap_or_default();
-                settings.placement(task.kind) == Some(Placement::Ask)
-            })
-        })
+        .filter(|task| task.counts() && task.awaits_triage && task.status == WAITING_STATUS)
         .count()
 }
 
@@ -85,7 +75,6 @@ pub fn detached(before: &Roadmap, after: &Roadmap) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::super::fixture::*;
-    use super::super::next::Placement;
     use super::*;
     use crate::storage::docs::DocMetadata;
 
@@ -151,7 +140,7 @@ t9 todo
             ),
         ] {
             assert!(off_roadmap_tasks(&r).is_empty());
-            assert_eq!(triage_count(&r, &BTreeMap::new()), 0);
+            assert_eq!(triage_count(&r), 0);
         }
     }
 
@@ -166,27 +155,12 @@ t4 done PL-002 #review-followup #triage
 t5 todo #review-followup #triage
 t6 todo PL-002 #mainline #triage
 t7 todo PL-002 #review-followup #triage #no-roadmap
-t8 in_progress PL-002 #review-followup #triage",
+t8 in_progress PL-002 #review-followup #triage
+t9 todo PL-002 #rework #bug #triage
+t10 todo PL-002 #triage",
         );
-        // By default only improvements are asked about.
-        assert_eq!(triage_count(&r, &BTreeMap::new()), 2);
-        let ask_bugs = BTreeMap::from([(
-            0,
-            IssueSettings {
-                bugs: Placement::Ask,
-                improvements: Placement::Parallel,
-            },
-        )]);
-        // t2 is now asked about, t1 no longer; t5 is on no plan.
-        assert_eq!(triage_count(&r, &ask_bugs), 2);
-        let ask_nothing = BTreeMap::from([(
-            0,
-            IssueSettings {
-                bugs: Placement::Parallel,
-                improvements: Placement::First,
-            },
-        )]);
-        assert_eq!(triage_count(&r, &ask_nothing), 1);
+        // t1, t2 and t5: whatever their plan says about their kind.
+        assert_eq!(triage_count(&r), 3);
     }
 
     #[test]

@@ -32,10 +32,11 @@ Read, without changing anything:
 For each setting, recommend the first that exists, and give the reason with it:
 
 1. the value the plan already holds (`source: plan`);
-2. the value in `config.toml`: `roadmap.defaults`, or `session_loop` for `decision_mode` and
+2. what the progress file being moved to this plan already says ([plan-migration.md](plan-migration.md));
+3. the value in `config.toml`: `roadmap.defaults`, or `session_loop` for `decision_mode` and
    `profile`;
-3. the value that the other plan with the newest `confirmed_at` holds itself (`source: plan`);
-4. this default:
+4. the value that the other plan with the newest `confirmed_at` holds itself (`source: plan`);
+5. this default:
 
 | setting | default |
 |---|---|
@@ -151,11 +152,10 @@ Apply the answer with `handoff_update_task`. `labels` replaces the list, so pass
 labels too.
 
 - a: add `mainline`, and remove `triage` and `user-action`.
-- b: add `triage` to those of a kind (bug or improvement) whose setting is `ask`. Change nothing
-  else.
-- c: add `triage`. Since `triage` holds a task back only for a kind whose setting is `ask`, add
-  `user-action` too for any other kind, so that it is listed as waiting for the user. When the
-  user says to do it, remove both.
+- b: add `triage` to those of a kind (bug or improvement) whose setting is `ask`, and remove it
+  from the others, where it would still hold them back. Change nothing else.
+- c: add `triage`. It holds a bug or an improvement back whatever the setting of its kind, so that
+  it is listed for the user to decide. When the user says to do it, remove the label.
 
 ## 6. Record the answer
 
@@ -189,5 +189,13 @@ Report the change in plain words from `changed`, with the values in `before` and
 example "Bugs are now fixed before the planned work goes on (until now: at the same time).
 Nothing else changed." Show any warnings. A recorded approval of the plan ends when its settings
 change, so say that the next session asks for it again.
+
+The new setting does not release work that was left waiting: `triage` holds a bug or an
+improvement back whatever the setting of its kind. So when the change is to `found_bugs` or
+`found_improvements` and the new value is anything but `ask`, look for unfinished `triage` tasks of
+that kind on this plan (`handoff_list_tasks(label_filter="triage")`; kinds and plan as in
+section 5). If there are any, list them by id and title with the report and ask whether to remove
+the label. Remove it only from those the user agrees to (`labels` replaces the list, so pass the
+other labels). No answer: they keep waiting, and say so.
 
 Set the `elite` profile only when the user asks for it by that name.

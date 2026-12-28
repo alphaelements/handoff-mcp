@@ -12,7 +12,7 @@ A plan document with `PL-` SubItems turns the Roadmap into `plan_subitems` mode 
 
 1. Create the document: `handoff_doc_save(slug="<project>-roadmap", title="<Project> Roadmap", doc_type="plan", layer="requirement", body=...)`. Body structure: H1 title, one H2 overview, then one H2 per phase headed `PL-<NUMBER> <name>`.
 2. Under each `PL-` heading add the attribute lines `- order: <n>` and `- milestone: <name>` (a `[milestones.<name>]` key; or pass the `milestone` argument once for the whole document), plus optionally `- priority: P0|P1|P2`. A missing `order` or milestone returns a `DIAG-D004` warning with `affected_items`; the save is not blocked.
-3. Link the existing tasks to the SubItems: `handoff_update_task(task={id, plan_items: ["PL-001"]})`. Saving the plan lists the unlinked items in `scaffold_suggestions`.
+3. Link the existing tasks to the SubItems: `handoff_update_task(task={id, plan_items: ["PL-001"]})`. Saving the plan lists the unlinked items in `scaffold_suggestions`. A bug fix planned from the start gets the label `mainline` (beside `bug`; `labels` replaces the list), so that it is worked in the order of the plan and not as a newly found issue.
 4. Run `handoff_auto_schedule` (dry run first, then apply) so task order and dates follow the SubItem `order`; re-run it when a save returns `schedule_stale`.
 5. Check the result in `handoff_dashboard`: `roadmap.source` must be `plan_subitems` and each milestone row carries `item_progress {total, implemented, tested}`.
 6. Ask the user how the plan is to be worked, and record the answer: [plan-settings.md](plan-settings.md).

@@ -57,6 +57,10 @@ fn no_board_and_review_tasks_returns_the_fallback_count() {
     add_task(&path, "review");
     add_task(&path, "review");
     add_task(&path, "todo");
+    // As a project from before the board was kept: creating the tasks filed
+    // their items.
+    std::fs::remove_file(std::path::Path::new(&path).join(".handoff/review_board.md"))
+        .expect("filed on creation");
     let rb = review_board(&path);
     assert_eq!(rb["pending_review_tasks_count"], 2);
     assert_eq!(rb["source"], "task_fallback");

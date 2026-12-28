@@ -27,7 +27,9 @@ pub const PLAN_DOC_TYPE: &str = "plan";
 const PLAN_ID_PREFIX: &str = "PL-";
 /// Label that keeps a task and the tasks below it off the roadmap.
 pub const NO_ROADMAP_LABEL: &str = "no-roadmap";
-/// Label of an issue the user has not yet decided to work on.
+/// Label of work the user has not yet decided on. It holds back only a bug or
+/// an improvement ([`RoadmapTask::awaits_triage`]), but no task that carries it
+/// is approved by name ([`RoadmapTask::has_triage_label`]).
 pub const TRIAGE_LABEL: &str = "triage";
 /// Milestone statuses whose items take no more work.
 const CLOSED_MILESTONE_STATUSES: [&str; 3] = ["completed", "released", "cancelled"];
@@ -132,8 +134,14 @@ pub struct RoadmapTask {
     /// Kept off the roadmap on purpose, or a task that only runs a test.
     pub excluded: bool,
     pub leaf: bool,
-    /// It carries the `triage` label.
-    pub triage: bool,
+    /// It carries [`TRIAGE_LABEL`], whatever its kind: an approval does not
+    /// record it (SPEC-RMAP-012).
+    pub has_triage_label: bool,
+    /// A bug or an improvement labelled [`TRIAGE_LABEL`]: the user has to sort
+    /// it out before it is run, however the plan places its kind. The plan's
+    /// own work and rework never wait for that (SPEC-RMAP-002). It says
+    /// nothing about the status: work already started is past this point.
+    pub awaits_triage: bool,
     /// It, or the ancestor it would inherit from, links to a plan item that no
     /// longer exists.
     dangling: bool,
@@ -342,15 +350,20 @@ impl Roadmap {
         };
 
         let index = self.tasks.len();
+        let kind = TaskKind::of(&task.labels);
+        let has_triage_label = task.labels.iter().any(|l| l == TRIAGE_LABEL);
+        let awaits_triage =
+            has_triage_label && matches!(kind, TaskKind::Bug | TaskKind::Improvement);
         self.tasks.push(RoadmapTask {
             id: task.id.clone(),
             title: task.title.clone(),
             status: task.status.clone(),
-            kind: TaskKind::of(&task.labels),
+            kind,
             items: here.items.clone(),
             excluded: off || only_runs_tests,
             leaf: task.children.is_empty(),
-            triage: task.labels.iter().any(|l| l == TRIAGE_LABEL),
+            has_triage_label,
+            awaits_triage,
             dangling: here.dangling,
         });
         if task.children.is_empty() {

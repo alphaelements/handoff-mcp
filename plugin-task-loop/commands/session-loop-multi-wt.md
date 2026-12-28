@@ -1,5 +1,5 @@
 ---
-description: "Multi-WT extension for session-loop — read this when config.toml [worktree.session_loop] auto_assign = true"
+description: "Multi-WT extension for session-loop — read this when config.toml [worktree.session_loop] auto_assign = true, or when a plan uses track_mode worktree or holds tasks that wait for a merge"
 ---
 
 # Multi-WT Session Loop Extension
@@ -7,6 +7,10 @@ description: "Multi-WT extension for session-loop — read this when config.toml
 This file contains the multi-worktree steps referenced by `session-loop.md`.
 **Read this only when `auto_assign = true` in `config.toml`.** When `auto_assign`
 is `false` (default) or absent, these steps do not apply.
+
+A plan run with `track_mode: worktree`, or with tasks that wait for a merge, also reads this file,
+whatever `auto_assign` says: see **Tracks** at the end. Without such a plan, that section does not
+apply and the steps below work as written.
 
 These steps interleave with the main session-loop procedure:
 - **Steps 1b–1d** run between Step 1 (fetch tasks) and Step 2 (plan implementation)
@@ -456,3 +460,321 @@ Runs after Step 9 completes or is abandoned. Only reachable in multi-WT mode.
 - **Do not push during merge orchestration** — local `main` only
 - **Do not skip the post-merge gate check** — two individually-green branches
   are not guaranteed to stay green when merged
+
+## Tracks
+
+Only for a plan whose work has two tracks, `main` and `bugs`, and whose `settings` say
+`track_mode: worktree`, and for merging what such a run left waiting. `auto_assign` does not
+matter here: the gate of Step 1b and the sentences that skip Steps 9 and 10 do not apply, and a
+merge of waiting tasks happens even when only one track waits. In every other case skip this
+section.
+
+A session uses worktrees only when both tracks have something to start (`resume` or `batch` in
+`tracks.main` and in `tracks.bugs`). When only one has, run it in the current working tree, without
+`close_as`, and close its tasks as `done` as usual.
+
+Each track gets one worktree and one branch. These steps above change:
+
+| Step | With tracks |
+|---|---|
+| 1b: tasks connected by dependencies share a group | Within one track only. A dependency across the tracks waits for the merge |
+| 1b: tasks with overlapping `scope_paths` share a group | The tracks stay apart. Name the files both touch in the plan |
+| 1b: one group or few tasks, no worktree | Use the worktrees whenever both tracks have something to start |
+| 1c: approval | Not asked when a `per_plan` approval is valid (`approval.valid`); show the plan all the same |
+| 1d-2: a new worktree | T2 |
+| 1d-3: claim after opening the session | T3: open the session with the worktree's `project_dir`, then claim |
+| 5-wt-1: the subagent | T3: `project_dir` on every handoff call, `close_as` in the Workflow |
+| 1d-4 and Step 6: `done` and release | Neither. Take the result of the run as it is (T4) |
+| 9: merge into `main` | Into the integration target (T5) |
+| 10: cleanup | T6 |
+
+### T1. Integration target and assignment plan
+
+The target is the first of:
+
+1. `integration_branch` in the `settings` of the plan. When that branch does not exist, create it
+   from the branch of 2 or 3: `git branch <name> <from>`.
+2. The base branch of the approval: `handoff_get_session(session_id="<the primary session>")`,
+   `roadmap.approval.base_branch`.
+3. The current branch of the primary worktree.
+
+Whether it is a default branch (run each block of this section as one shell call, with its
+variables set in the same call):
+
+<!-- git-step: default-branch -->
+```bash
+# TARGET: the integration target. Prints `default` or `not-default`.
+remote_heads=$(git for-each-ref --format='%(symref:short)' 'refs/remotes/*/HEAD')
+configured=$(git config --get init.defaultBranch || true)  # unset is normal: no extra name then
+# A remote added by hand records no HEAD here, so ask it. One that does not tell leaves the
+# question open, and an open question counts as `default`.
+unknown=
+for remote in $(git remote); do
+  git symbolic-ref --quiet "refs/remotes/$remote/HEAD" >/dev/null && continue
+  head=$(GIT_TERMINAL_PROMPT=0 git ls-remote --symref "$remote" HEAD |
+    awk '$1 == "ref:" && $3 == "HEAD" { sub("^refs/heads/", "", $2); print $2 }')
+  if [ -n "$head" ]; then
+    remote_heads=$(printf '%s\n%s/%s' "$remote_heads" "$remote" "$head")
+  else
+    unknown=$remote; echo "the default branch of remote $remote is unknown" >&2
+  fi
+done
+if [ -n "$unknown" ] || [ "$TARGET" = main ] || [ "$TARGET" = master ] || [ "$TARGET" = "$configured" ] ||
+   printf '%s\n' "$remote_heads" | sed 's|^[^/]*/||' | grep -Fxq -- "$TARGET"; then
+  echo default
+else
+  echo not-default
+fi
+```
+
+The plan of Step 1b becomes:
+
+```
+| Track | Tasks  | WT  | Branch                |
+|-------|--------|-----|-----------------------|
+| main  | t1, t3 | wt2 | feat/<plan-slug>-main |
+| bugs  | t2     | wt3 | feat/<plan-slug>-bugs |
+
+Integration target: <branch> (integration_branch | base branch of the approval | current branch)
+Merging into it: asks for its own approval (default branch) | covered by approving this plan
+Files both tracks touch: <list, or none>
+```
+
+`<plan-slug>` is the slug of the first plan of the scope. Later sessions reuse the same two
+branches.
+
+### T2. Worktrees
+
+- A worktree on the track's branch: reuse it.
+- The branch without a worktree: `git worktree add ../<project>-wt<N> <branch>`.
+- Neither: `git worktree add ../<project>-wt<N> -b <branch> <target>`, from the target.
+
+Before every dispatch, bring each track branch up to date, so that the track sees what was merged:
+
+<!-- git-step: update-track -->
+```bash
+set -eu
+# WORKTREE: the track's worktree. TARGET: the integration target.
+# A clean tree can still hold ignored files, which git overwrites or deletes without a word.
+in_the_way() { # $1: the diff that says what is about to be written
+  git diff -z --no-renames --name-only --diff-filter=AMT "$1" | xargs -0 sh -c '
+  for file do
+    # A directory that turns into a file takes what git does not track in it along.
+    if [ -d "$file" ] && [ ! -L "$file" ]; then git --literal-pathspecs ls-files --others -- "$file"; fi
+    path=$file
+    while [ "$path" != . ]; do
+      if [ -L "$path" ] || { [ -e "$path" ] && [ ! -d "$path" ]; }; then
+        git --literal-pathspecs ls-files --error-unmatch -- "$path" >/dev/null 2>&1 || printf "%s\n" "$path"
+      fi
+      path=$(dirname -- "$path")
+    done
+  done' sh
+}
+dirty=$(git -C "$WORKTREE" status --porcelain -- . ':(exclude).handoff')
+if [ -n "$dirty" ]; then
+  printf 'STOP: uncommitted changes in %s:\n%s\n' "$WORKTREE" "$dirty"; exit 10
+fi
+hidden=$(cd "$WORKTREE" && in_the_way "HEAD...$TARGET")
+if [ -n "$hidden" ]; then
+  printf 'STOP: %s would overwrite ignored files in %s:\n%s\n' "$TARGET" "$WORKTREE" "$hidden"; exit 13
+fi
+if ! git -C "$WORKTREE" merge --no-edit "$TARGET"; then
+  git -C "$WORKTREE" -c core.quotePath=false diff --name-only --diff-filter=U
+  if git -C "$WORKTREE" rev-parse -q --verify MERGE_HEAD >/dev/null; then
+    git -C "$WORKTREE" merge --abort
+  fi
+  echo "CONFLICT: $WORKTREE does not take $TARGET and was left as it was"; exit 11
+fi
+```
+
+- Exit 10: the uncommitted work of an unfinished task. Leave it, work on the branch as it is, and
+  say so.
+- Exit 13: the merge would overwrite an ignored file of that worktree. Nothing was changed: leave
+  the file, work on the branch as it is, and show it to the user.
+- Exit 11: when a task of this track went back to `todo` after a failed merge (T5), its developer
+  merges the target into the branch and resolves the conflict as part of the task. Otherwise report
+  it and work on the branch as it is.
+
+In a linked worktree, `.handoff` is a link to the state of the primary worktree, and git can list
+it as untracked. Never add or commit it: stage files by name.
+
+### T3. Sessions, claims and subagents
+
+For each worktree, before its subagent starts (this takes the place of the claim of the
+`session-loop-plan` skill: do not claim these tasks in the primary session):
+
+```
+handoff_save_context(project_dir="<worktree>", session_status="active",
+                     summary="<plan>: <track> track")                    // note the Session ID
+handoff_claim_task(project_dir="<worktree>", task_id="<id>", session_id="<that id>", lease_ttl=7200)
+handoff_update_task(project_dir="<worktree>", task={id: "<id>", notes_append: "merge branch: <branch>"})
+```
+
+The note tells every later session where the work of the task is. To the subagent prompt of 5-wt-1
+add:
+
+- Pass `project_dir: "<worktree>"` on every handoff call, its own session's close included.
+- Pass `close_as: "awaiting_merge"` in the Workflow `args`.
+- Where you close a task yourself instead of the closer (`express`, `passed: false`,
+  `closer_failed_tasks`), never set `done`: for a task that meets the conditions of `done`, set
+  `status: "review"` and the label `awaiting-merge` in one `handoff_update_task` call, with the
+  task's other labels (`labels` replaces the list). Any other task stays in `review` without it.
+- Never merge a branch, and never commit `.handoff`.
+
+### T4. After the run
+
+A task in `review` with the label `awaiting-merge` is finished and holds no claim; no item is filed
+for it on the Review Board. Record `track="both"` for the primary session.
+
+A task left in `review` without the label did not meet the conditions of `done`. When its check is
+done later (the user confirms it, or the gap is closed): before its branch is merged, add
+`awaiting-merge` and leave it in `review`; after the merge (its notes have a `merged:` line), set
+`done`. Never `done` before the merge, whoever closes it.
+
+### T5. Merging (Step 9 with tracks)
+
+Only the manager merges, never while a subagent is still active. Merge:
+
+- before the next batch, when `merge_recommended` is true,
+- when `state` is `merge_needed`,
+- when a track has nothing left to start while tasks of it wait for the merge.
+
+The tasks to merge are the `waiting` entries with reason `merge` (`waiting_total` says when the
+list is cut); the `merge branch:` note of each names its branch. Then, one branch at a time, the
+one the other track depends on first:
+
+1. When the branch also holds a task that is not finished (plain `review`, `in_progress`,
+   `blocked`), say so and ask before merging it.
+2. Approval. Into a default branch (T1), ask for this merge, naming branch, target and tasks:
+   a `per_plan` approval does not cover it. Into any other branch, ask only when neither the
+   approval of the assignment plan of this run nor a valid approval holds. On a no, the tasks keep
+   waiting.
+3. Merge. Every branch of a track is merged with a merge commit: the branch lives on after it.
+   Note the branch the primary worktree is on, and when this step is over switch back to it
+   (`git switch --no-overwrite-ignore <branch>`). When git refuses, stay where you are and tell the
+   user which file is in the way.
+
+<!-- git-step: merge -->
+```bash
+set -eu
+# TARGET: the integration target. BRANCH: the track branch. Run in the primary worktree.
+cd "$(git rev-parse --show-toplevel)"
+# What the track has not committed would be missing from the merge.
+track=$(git worktree list --porcelain |
+  awk -v ref="refs/heads/$BRANCH" '/^worktree /{dir=substr($0,10)} $1=="branch" && $2==ref {print dir}')
+if [ -n "$track" ]; then
+  left=$(git -C "$track" status --porcelain -- . ':(exclude).handoff')
+  if [ -n "$left" ]; then
+    printf 'STOP: uncommitted changes in %s:\n%s\n' "$track" "$left"; exit 14
+  fi
+fi
+dirty=$(git status --porcelain -- . ':(exclude).handoff')
+if [ -n "$dirty" ]; then
+  printf 'STOP: uncommitted changes in the working tree:\n%s\n' "$dirty"; exit 10
+fi
+git switch --quiet --no-overwrite-ignore "$TARGET"
+before=$(git rev-parse HEAD)
+# A clean tree can still hold ignored files, which git overwrites or deletes without a word.
+in_the_way() { # $1: the diff that says what is about to be written
+  git diff -z --no-renames --name-only --diff-filter=AMT "$1" | xargs -0 sh -c '
+  for file do
+    # A directory that turns into a file takes what git does not track in it along.
+    if [ -d "$file" ] && [ ! -L "$file" ]; then git --literal-pathspecs ls-files --others -- "$file"; fi
+    path=$file
+    while [ "$path" != . ]; do
+      if [ -L "$path" ] || { [ -e "$path" ] && [ ! -d "$path" ]; }; then
+        git --literal-pathspecs ls-files --error-unmatch -- "$path" >/dev/null 2>&1 || printf "%s\n" "$path"
+      fi
+      path=$(dirname -- "$path")
+    done
+  done' sh
+}
+hidden=$(in_the_way "HEAD...$BRANCH")
+if [ -n "$hidden" ]; then
+  printf 'STOP: %s would overwrite ignored files:\n%s\n' "$BRANCH" "$hidden"; exit 13
+fi
+if ! git merge --no-ff --no-edit "$BRANCH"; then
+  git -c core.quotePath=false diff --name-only --diff-filter=U
+  if git rev-parse -q --verify MERGE_HEAD >/dev/null; then git merge --abort; fi
+  echo "FAILED: the merge did not go through and was undone, $TARGET is still at $before"; exit 11
+fi
+echo "BEFORE=$before"
+echo "MERGED=$(git rev-parse HEAD)"
+```
+
+   - Exit 10 or 13: nothing was merged. Show what is in the way and ask the user. Never stash,
+     discard, move or commit the user's work to get past it.
+   - Exit 14: the track has not committed all its work. Commit what belongs to the waiting tasks
+     (stage by name), then run the step again. Ask the user about anything else.
+   - Exit 11: a conflict (or a hook refused the merge); the target is unchanged. A failed merge,
+     below.
+   - Any other exit: git itself refused or failed, for example because the target is checked out
+     in another worktree, or switching to it would overwrite an ignored file. Nothing was merged:
+     show the message and leave the file where it is.
+4. Run the project's whole test suite on the merged target, with the other gates of 9-4.
+5. All green: for every task of the branch that waits for the merge, one call (when `MERGED`
+   equals `BEFORE` the branch held nothing new: check first that the work of each task is in the
+   target):
+
+```
+handoff_update_task(task={id: "<id>", status: "done",
+                          labels: [<its labels without "awaiting-merge">],
+                          notes_append: "merged: <branch> into <target> (<MERGED>)"})
+```
+
+   Never remove the label in a call before this one: a `review` task without it gets a Review
+   Board item again. A task of the branch still in plain `review` gets the note only. Then apply
+   `plan_update_needed` and check the parent task, as `session-loop` Step 6 says.
+6. Anything fails: undo the merge, so that the target points to the commit it had before.
+
+<!-- git-step: undo -->
+```bash
+set -eu
+# TARGET, BEFORE, MERGED: as the merge step printed them. Run in the primary worktree.
+cd "$(git rev-parse --show-toplevel)"
+if [ "$(git branch --show-current)" != "$TARGET" ] || [ "$(git rev-parse HEAD)" != "$MERGED" ]; then
+  echo "STOP: $TARGET moved since the merge and was not undone"; exit 12
+fi
+dirty=$(git status --porcelain --untracked-files=no -- . ':(exclude).handoff')
+if [ -n "$dirty" ]; then
+  printf 'STOP: changes since the merge, so it was not undone:\n%s\n' "$dirty"; exit 10
+fi
+# A clean tree can still hold ignored files, which git overwrites or deletes without a word.
+in_the_way() { # $1: the diff that says what is about to be written
+  git diff -z --no-renames --name-only --diff-filter=AMT "$1" | xargs -0 sh -c '
+  for file do
+    # A directory that turns into a file takes what git does not track in it along.
+    if [ -d "$file" ] && [ ! -L "$file" ]; then git --literal-pathspecs ls-files --others -- "$file"; fi
+    path=$file
+    while [ "$path" != . ]; do
+      if [ -L "$path" ] || { [ -e "$path" ] && [ ! -d "$path" ]; }; then
+        git --literal-pathspecs ls-files --error-unmatch -- "$path" >/dev/null 2>&1 || printf "%s\n" "$path"
+      fi
+      path=$(dirname -- "$path")
+    done
+  done' sh
+}
+hidden=$(in_the_way "HEAD..$BEFORE")
+if [ -n "$hidden" ]; then
+  printf 'STOP: undoing would overwrite ignored files, so the merge was not undone:\n%s\n' "$hidden"; exit 13
+fi
+git reset --keep "$BEFORE"
+```
+
+   Exit 10, 12 or 13: the merge is still there. Tell the user what the target holds and why it was not
+   undone, and leave the decision to them. Never `git reset --hard`.
+
+**A failed merge** (a conflict or a failure after the merge): the tasks keep `review` and
+`awaiting-merge`. Add `merge failed: <conflicting files or failing tests>` to the notes of each
+(`notes_append`) and report it. When the same failure happens twice in a row (the last
+`merge failed:` note names the same files or tests), send the tasks back: one call with
+`status: "todo"` and the labels without `awaiting-merge`. Their developer then fixes it on the
+track branch.
+
+### T6. Cleanup (Step 10 with tracks)
+
+Keep the two branches, and their worktrees, for the next session. With `auto_cleanup = true` the
+worktrees are removed after each run (never one with uncommitted changes) and the branches stay.
+When the loop stops with nothing left to merge, remove the worktrees (ask first unless
+`auto_cleanup`) and delete the merged branches with `git branch -d`. Never push: the merge stays
+local until the user approves a push.

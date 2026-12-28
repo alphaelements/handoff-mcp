@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use super::selector::{ScopePart, ScopeRef};
 use super::settings::{Resolved, Setting, SETTINGS};
-use super::{Roadmap, TaskKind, TRIAGE_LABEL};
+use super::{Roadmap, TaskKind};
 use crate::storage::tasks::TaskIndex;
 
 /// The values `track` takes: what a session worked on.
@@ -225,27 +225,20 @@ fn walk<'t>(
 /// The approval of the work of `scope` as it is now.
 pub fn record(
     roadmap: &Roadmap,
-    tree: &[TaskIndex],
     scope: &[ScopePart],
     terms: &Terms,
     approved_at: &str,
     base_branch: Option<String>,
 ) -> Approval {
-    let mut triage: HashSet<&str> = HashSet::new();
-    walk(tree, &mut Vec::new(), &mut |task, _| {
-        if task.labels.iter().any(|l| l == TRIAGE_LABEL) {
-            triage.insert(&task.id);
-        }
-    });
     let items: Vec<usize> = items_of(roadmap, scope).into_iter().collect();
     Approval {
         approved_at: approved_at.to_string(),
         task_ids: roadmap
             .unfinished_tasks(&items)
             .into_iter()
-            .map(|t| &roadmap.tasks[t].id)
-            .filter(|id| !triage.contains(id.as_str()))
-            .cloned()
+            .map(|t| &roadmap.tasks[t])
+            .filter(|task| !task.has_triage_label)
+            .map(|task| task.id.clone())
             .collect(),
         item_ids: items
             .iter()
@@ -596,7 +589,6 @@ t5 todo PL-101";
     fn approve(project: &Project, text: &str) -> Approval {
         record(
             &project.roadmap,
-            &project.tree,
             &project.scope(text),
             &terms(true, false),
             DATE,
@@ -616,6 +608,14 @@ t5 todo PL-101";
         );
         assert_eq!(approval.approved_at, DATE);
         assert_eq!(approval.base_branch.as_deref(), Some("main"));
+        // SPEC-RMAP-012: a `triage` task is never approved by name, whatever
+        // its kind, even one that would be run without waiting.
+        let p_own = project(
+            "t1 todo PL-001 #triage\nt2 todo PL-001 #rework #triage\n\
+             t3 todo PL-001 #mainline #bug #triage\nt4 todo PL-001 #bug #triage\n\
+             t5 todo PL-001 #review-followup #triage",
+        );
+        assert!(approve(&p_own, "a").task_ids.is_empty());
         // Only the items of the scope.
         let approval = approve(&p, "a:PL-002 b");
         assert_eq!(approval.task_ids, ["t4", "t5"]);
@@ -727,6 +727,22 @@ t9 todo PL-004 #bug";
             covered("t7 todo PL-001 #bug #triage", &[], &terms(true, true)),
             ["t7"]
         );
+    }
+
+    /// SPEC-RMAP-012 AC10: the approval does not reach a task that carried
+    /// `triage` when it was given, also after the label is removed.
+    #[test]
+    fn removing_the_label_after_the_approval_does_not_approve_the_task() {
+        // t2 of `AT_APPROVAL` was labelled `triage`; here the label is gone.
+        for bugs_and_improvements in [false, true] {
+            let terms = terms(bugs_and_improvements, bugs_and_improvements);
+            assert!(covered("t2 todo PL-001", &[], &terms).is_empty());
+        }
+        // A bug or an improvement is covered by the setting of its kind, not
+        // by name, so only that setting reaches it.
+        let tree = "t2 todo PL-001 #review-followup";
+        assert!(covered(tree, &[], &terms(true, false)).is_empty());
+        assert_eq!(covered(tree, &[], &terms(true, true)), ["t2"]);
     }
 
     #[test]

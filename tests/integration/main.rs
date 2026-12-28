@@ -219,6 +219,7 @@ mod trace_tree_determinism;
 mod trace_tree_e2e;
 mod trace_tree_followups_e2e;
 mod trace_update_e2e;
+mod track_merge_e2e;
 mod unknown_milestone_warning_e2e;
 mod unreadable_docs_links_e2e;
 mod unreadable_tasks_e2e;
