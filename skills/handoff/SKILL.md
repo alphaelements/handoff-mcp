@@ -51,10 +51,10 @@ description: "Session handoff — load context at start, save at end, track task
    - `checklist`: at minimum, one item noting session establishment
    This ensures that if the conversation is interrupted, the session state
    (what was being worked on, inherited decisions, file pointers) survives.
-5. **Reflect answered Review Board items** — when `review_board.answered_items`
-   is non-empty, apply each answer to its target by `item_type`, then
-   `handoff_review_resolve` it and pass the returned decision to `add_decision`;
-   on failure do NOT call `handoff_review_resolve` and record a `caution` note.
+5. **Reflect answered Review Board items** — when `review_board.answered_count`
+   is above 0 (`answered_items` can be empty even then), apply each answer to its
+   target by `item_type`, then `handoff_review_resolve` it and pass the decision to
+   `add_decision`; on failure do NOT call `handoff_review_resolve`, add a `caution` note.
    Procedure: [references/review-board.md](references/review-board.md#reflecting-answered-items).
 6. Review the returned context:
    - **Suggestions first**: `suggestion` handoff_notes (from current session
@@ -364,7 +364,7 @@ working on it so two agents don't pick the same one:
 
 | tool | use |
 |---|---|
-| `handoff_claim_task(task_id, session_id?, lease_ttl?)` | exclusive claim with a lease (a todo/blocked task moves to in_progress); fails if another agent holds a live lease, takes over an expired one or one whose session is closed. The claim ends when the task leaves in_progress or its session closes; warns (never blocks) when `scope_paths` overlap another active task |
+| `handoff_claim_task(task_id, session_id?, lease_ttl?)` | exclusive claim with a lease (a todo/blocked task moves to in_progress); fails if another agent holds a live lease, takes over an expired one or one whose session is closed. The claim ends when the task leaves in_progress or its session closes, and goes to the new owner when that session is adopted or force-merged; warns (never blocks) when `scope_paths` overlap another active task |
 | `handoff_release_task(task_id, reason?, revert_status?)` | release your own live claim (refused if nobody holds the task); `review` / `done` pass the same guards as `update_task` |
 | `handoff_reclaim_task(task_id, reason?)` | management override: force-release anyone's claim, task back to todo, event recorded |
 | `handoff_list_agents(status?, include_tasks?)` | registered agents across worktrees with active/stale/disconnected status |

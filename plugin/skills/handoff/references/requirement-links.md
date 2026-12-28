@@ -29,6 +29,11 @@ reported by `handoff_trace_lint` (`task_orphan`) and warned about when it
 moves to `review`/`done` (`[trace] orphan_guard`); see the `handoff-trace`
 skill.
 
+A link to a plan item (an item of a `doc_type: plan` document) is not a
+requirement link: it says when the task is done, not what it is for. A task
+linked only to plan items counts as having no requirement link everywhere on
+this page, and needs `requirement_ids` or `no-trace` like any other.
+
 ## Later on
 
 | where | what happens to a task with no requirement link |
@@ -71,7 +76,7 @@ is Step 3b, right after the implementation and its tests:
   a failed close-out; link the task or label it `no-trace`, then mark it done.
 - A task labelled `no-trace`, a task with a requirement link, and a parent task whose
   subtasks are all accounted for are closed as usual. So is every task of a project with no
-  layer document: nothing here applies until the project has one.
+  layer document other than its plans: nothing here applies until the project has one.
 
 ## Fixing it
 

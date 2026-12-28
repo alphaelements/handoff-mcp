@@ -635,3 +635,312 @@ fn a_held_documents_lock_delays_a_reader_only_briefly_and_is_reported() {
     let warning = list["warnings"][0].as_str().unwrap_or_default();
     assert!(warning.contains("after a lease expired"), "{list}");
 }
+
+/// The directory of the task `id`.
+fn task_dir(p: &Project, id: &str) -> std::path::PathBuf {
+    handoff_mcp::storage::tasks::find_task_dir(&p.sandbox.handoff().join("tasks"), id).unwrap()
+}
+
+/// The task `id` as stored: its status and content.
+fn task(p: &Project, id: &str) -> (String, handoff_mcp::storage::tasks::TaskData) {
+    let (data, status) = handoff_mcp::storage::tasks::read_task(&task_dir(p, id))
+        .unwrap()
+        .unwrap();
+    (status, data)
+}
+
+fn link_labels(p: &Project, id: &str) -> Vec<String> {
+    let (_, data) = task(p, id);
+    let mut labels: Vec<String> = data
+        .task_links
+        .iter()
+        .filter_map(|l| l.label.clone())
+        .collect();
+    labels.sort();
+    labels
+}
+
+fn status_files(p: &Project, id: &str) -> usize {
+    std::fs::read_dir(task_dir(p, id))
+        .unwrap()
+        .filter(|e| {
+            let name = e.as_ref().unwrap().file_name();
+            name.to_string_lossy().starts_with("_task.")
+        })
+        .count()
+}
+
+/// The link of a document to a task is written by the process that saves the
+/// document. While another process holds the task (a claim being written), that
+/// write has to wait, or it brings back what the claim has replaced.
+#[test]
+fn a_link_change_from_the_document_side_waits_for_the_writer_of_the_task() {
+    let without_fr2 = "# Reqs\n\n### FR-1 Item\n\nBody.\n";
+    let unlink = r#"[{"op":"unlink","item":"FR-2","task":"t1"}]"#;
+    let cases: [(&str, &[&str]); 3] = [
+        ("save without the item", &["FR-1"]),
+        ("unlink", &["FR-1"]),
+        ("link the document", &["FR-1", "FR-2", "Reqs"]),
+    ];
+    for (case, expected) in cases {
+        let mut p = Project::new("todo");
+        let doc_id = task(&p, "t1").1.task_links[0].target.clone();
+        p.server.ok(
+            "handoff_doc_save",
+            json!({ "doc_id": doc_id,
+                    "body": format!("{without_fr2}\n### FR-2 Other\n\nBody.\n") }),
+        );
+        let args: &[&str] = match case {
+            "save without the item" => &["doc", "save", "--doc-id", &doc_id, "--body", without_fr2],
+            "unlink" => &["trace", "update", "--ops", unlink],
+            _ => &["doc", "save", "--doc-id", &doc_id, "--task-ids", "t1"],
+        };
+        p.server.ok(
+            "handoff_update_task",
+            json!({ "task": { "id": "t1", "requirement_ids": ["FR-1", "FR-2"] } }),
+        );
+        assert_eq!(link_labels(&p, "t1"), ["FR-1", "FR-2"]);
+
+        let dir = task_dir(&p, "t1");
+        let held = handoff_mcp::storage::tasks::lock_task(&dir).unwrap();
+        let docs = p.sandbox.handoff().join("docs");
+        let before = crate::support::onboarding_e2e::snapshot(&docs);
+        let mut command = p.sandbox.command();
+        command.args(args);
+        command.stdout(std::process::Stdio::null());
+        command.stderr(std::process::Stdio::null());
+        let mut writer = command.spawn().unwrap();
+
+        // Give the writer time to reach the task: until the documents are
+        // written, or for long enough where the task comes first.
+        let started = std::time::Instant::now();
+        while started.elapsed().as_secs() < 3
+            && crate::support::onboarding_e2e::snapshot(&docs) == before
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert_eq!(
+            link_labels(&p, "t1"),
+            ["FR-1", "FR-2"],
+            "{args:?} wrote a task another process holds"
+        );
+        assert!(writer.try_wait().unwrap().is_none(), "{args:?}");
+
+        // What the holder writes meanwhile: a claim.
+        let (status, mut data) = task(&p, "t1");
+        let now = chrono::Utc::now();
+        data.lock = Some(handoff_mcp::storage::tasks::TaskLock {
+            agent_id: "worker".to_string(),
+            session_id: "unknown".to_string(),
+            claimed_at: now.to_rfc3339(),
+            lease_expires_at: (now + chrono::Duration::minutes(10)).to_rfc3339(),
+            lease_ttl_seconds: 600,
+        });
+        data.updated_at = Some(now.to_rfc3339());
+        handoff_mcp::storage::tasks::write_task_transition(&dir, &status, "in_progress", &data)
+            .unwrap();
+        drop(held);
+
+        assert!(writer.wait().unwrap().success(), "{args:?}");
+        let (status, data) = task(&p, "t1");
+        assert_eq!(status, "in_progress", "{args:?}");
+        assert_eq!(data.lock.unwrap().agent_id, "worker", "{args:?}");
+        assert_eq!(link_labels(&p, "t1"), expected, "{args:?}");
+        assert_eq!(status_files(&p, "t1"), 1, "{args:?}");
+    }
+}
+
+/// A server that calls itself `agent`.
+fn server_as(p: &Project, agent: &str) -> Server {
+    let mut command = p.sandbox.command();
+    command.env("CLAUDE_CODE_SESSION_ID", agent);
+    Server::start(command, &p.sandbox.project)
+}
+
+/// The claimed tasks on the record of `agent`.
+fn claimed_by(p: &Project, agent: &str) -> Vec<String> {
+    handoff_mcp::storage::agents::read_agent(&p.sandbox.handoff(), agent)
+        .unwrap()
+        .map(|record| record.claimed_tasks)
+        .unwrap_or_default()
+}
+
+/// The new owner of a session goes on with its work: it renews and releases the
+/// claims the previous owner made through that session. A claim another worker
+/// made under the same session stays that worker's.
+#[test]
+fn taking_over_a_session_hands_its_claims_to_the_new_owner() {
+    for paused in [false, true] {
+        let p = Project::new("todo");
+        let mut first = server_as(&p, "agent-a");
+        first.ok("handoff_load_context", json!({}));
+        let session = session_id(&first.ok(
+            "handoff_save_context",
+            json!({ "summary": "working", "session_status": "active" }),
+        ));
+        first.ok(
+            "handoff_claim_task",
+            json!({ "task_id": "t1", "lease_ttl": 600 }),
+        );
+        first.ok(
+            "handoff_update_task",
+            json!({ "task": { "id": "t2", "title": "Two" } }),
+        );
+        let out = p.sandbox.cli(&[
+            "task",
+            "claim",
+            "--task-id",
+            "t2",
+            "--agent-id",
+            "worker",
+            "--session-id",
+            &session,
+        ]);
+        assert_eq!(out.code, 0, "{}", out.stdout);
+        if paused {
+            first.ok(
+                "handoff_save_context",
+                json!({ "summary": "break", "session_status": "paused",
+                        "pause_session_id": session }),
+            );
+            assert_eq!(task(&p, "t1").1.lock.unwrap().agent_id, "agent-a");
+        }
+        drop(first);
+
+        let mut second = server_as(&p, "agent-b");
+        let loaded = second.call(
+            "handoff_load_context",
+            json!({ "session_id": session, "adopt": true }),
+        );
+        assert_eq!(loaded["claimed_tasks"], json!(["t1"]), "{paused}: {loaded}");
+
+        let lock = task(&p, "t1").1.lock.unwrap();
+        assert_eq!(lock.agent_id, "agent-b", "{paused}");
+        assert_eq!(lock.session_id, session, "{paused}");
+        assert_eq!(
+            task(&p, "t2").1.lock.unwrap().agent_id,
+            "worker",
+            "{paused}"
+        );
+        assert_eq!(claimed_by(&p, "agent-a"), Vec::<String>::new(), "{paused}");
+        assert_eq!(claimed_by(&p, "agent-b"), ["t1"], "{paused}");
+
+        second.ok(
+            "handoff_update_task",
+            json!({ "task": { "id": "t1", "notes": "on it" } }),
+        );
+        let renewed = task(&p, "t1").1.lock.unwrap();
+        assert!(
+            renewed.lease_expires_at > lock.lease_expires_at,
+            "{paused}: {renewed:?}"
+        );
+        second.ok("handoff_release_task", json!({ "task_id": "t1" }));
+        assert!(task(&p, "t1").1.lock.is_none(), "{paused}");
+        assert_eq!(claimed_by(&p, "agent-b"), Vec::<String>::new(), "{paused}");
+    }
+}
+
+/// A lease that has run out is nobody's to take over: the load that adopts the
+/// session clears it, and must not list the task as claimed.
+#[test]
+fn taking_over_a_session_does_not_take_a_claim_that_has_run_out() {
+    let p = Project::new("todo");
+    let mut first = server_as(&p, "agent-a");
+    first.ok("handoff_load_context", json!({}));
+    let session = session_id(&first.ok(
+        "handoff_save_context",
+        json!({ "summary": "working", "session_status": "active" }),
+    ));
+    first.ok(
+        "handoff_claim_task",
+        json!({ "task_id": "t1", "lease_ttl": 0 }),
+    );
+    drop(first);
+
+    let mut second = server_as(&p, "agent-b");
+    let loaded = second.call(
+        "handoff_load_context",
+        json!({ "session_id": session, "adopt": true }),
+    );
+
+    assert_eq!(loaded["claimed_tasks"], json!([]), "{loaded}");
+    let (status, data) = task(&p, "t1");
+    assert_eq!(status, "todo");
+    assert!(data.lock.is_none(), "{:?}", data.lock);
+    assert_eq!(claimed_by(&p, "agent-a"), Vec::<String>::new());
+    assert_eq!(claimed_by(&p, "agent-b"), Vec::<String>::new());
+}
+
+#[test]
+fn a_forced_merge_hands_the_claims_to_the_owner_of_the_merged_session() {
+    let p = Project::new("todo");
+    let mut first = server_as(&p, "agent-a");
+    let mut second = server_as(&p, "agent-b");
+    let open = |server: &mut Server| {
+        server.ok("handoff_load_context", json!({}));
+        session_id(&server.ok(
+            "handoff_save_context",
+            json!({ "summary": "working", "session_status": "active" }),
+        ))
+    };
+    let theirs = open(&mut first);
+    first.ok("handoff_claim_task", json!({ "task_id": "t1" }));
+    let mine = open(&mut second);
+
+    second.ok(
+        "handoff_merge_sessions",
+        json!({ "source_session_ids": [theirs, mine], "target_session_id": mine,
+                "force_other_owner": true, "reason": "the other window is gone" }),
+    );
+
+    let lock = task(&p, "t1").1.lock.unwrap();
+    assert_eq!(lock.agent_id, "agent-b");
+    assert_eq!(lock.session_id, mine);
+    assert_eq!(claimed_by(&p, "agent-a"), Vec::<String>::new());
+    assert_eq!(claimed_by(&p, "agent-b"), ["t1"]);
+    second.ok("handoff_release_task", json!({ "task_id": "t1" }));
+}
+
+/// A short id that fits several open sessions names none of them, and the first
+/// part of a closed session's id is as closed as the whole id.
+#[test]
+fn a_short_session_id_that_names_no_single_open_session_is_warned_about() {
+    let claim = |p: &mut Project, given: &str, code: &str| {
+        let claimed = p.server.call(
+            "handoff_claim_task",
+            json!({ "task_id": "t1", "session_id": given }),
+        );
+        assert_eq!(claimed["lock"]["session_id"], "unknown", "{claimed}");
+        let warning = claimed["warnings"][0]["message"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(warning.contains(code), "{claimed}");
+        warning.to_string()
+    };
+
+    let mut p = Project::new("todo");
+    let first = p.open_session();
+    let dir = p.sandbox.handoff().join("sessions");
+    let file = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|f| f.to_string_lossy().ends_with(".active.json"))
+        .unwrap();
+    let twin = "s-20200101-000000-000001";
+    let copy = std::fs::read_to_string(&file)
+        .unwrap()
+        .replace(&first, twin);
+    std::fs::write(dir.join("20200101-000000-twin.active.json"), copy).unwrap();
+    let warning = claim(&mut p, "s-20", "ROADMAP_SESSION_AMBIGUOUS");
+    assert!(
+        warning.contains(&first) && warning.contains(twin),
+        "{warning}"
+    );
+
+    let mut p = Project::new("todo");
+    let closed = p.open_session();
+    p.server
+        .ok("handoff_save_context", json!({ "summary": "over" }));
+    claim(&mut p, &closed[..closed.len() - 2], "CLAIM_SESSION_CLOSED");
+}

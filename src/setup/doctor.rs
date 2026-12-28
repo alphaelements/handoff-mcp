@@ -250,6 +250,9 @@ pub fn diagnose(request: &DoctorRequest<'_>) -> Result<DoctorReport> {
 
     let mut warnings = Vec::new();
     let config = load_config(request.project_dir);
+    if let Ok(config) = &config {
+        warnings.extend(config.roadmap_problems());
+    }
     let claude_md = std::fs::read(request.project_dir.join("CLAUDE.md"))
         .ok()
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());

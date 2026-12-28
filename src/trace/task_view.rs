@@ -17,7 +17,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use super::adapter::collect_trace_items;
+use super::adapter::{collect_plan_item_ids, collect_trace_items};
 use super::engine::TraceGraph;
 use super::profile::resolve_project_profile;
 use super::types::{
@@ -177,6 +177,11 @@ pub fn compute_task_views(input: &TraceInput, graph: &TraceGraph) -> Vec<TaskTra
                     *layer_counts
                         .entry((layer.to_string(), role_str(role)))
                         .or_insert(0) += 1;
+                }
+                // A plan item says when the work is done, not what it has to
+                // satisfy: nothing about it blocks the task.
+                if input.plan_item_ids.contains(*item) {
+                    continue;
                 }
                 match role {
                     TaskLinkRole::Implements => {
@@ -416,6 +421,7 @@ pub fn compute_task_blockers_for_task(
         runs_latest_hashes,
         layer_registry: layer_registry.all().to_vec(),
         configured_layers,
+        plan_item_ids: collect_plan_item_ids(docs),
         ..Default::default()
     };
 

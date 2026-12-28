@@ -1,8 +1,11 @@
 //! Orphan tasks: tasks that sit outside requirement traceability.
 //!
 //! A task is an orphan when nothing ties it to a requirement: it carries no
-//! `requirement`-type task link, it is not deliberately excluded, and it is
-//! not a pure grouping task whose work is traced through its children. This
+//! `requirement`-type task link to something other than a plan item, it is not
+//! deliberately excluded, and it is not a pure grouping task whose work is
+//! traced through its children. A link to a plan item
+//! ([`crate::roadmap::is_plan_link`]) says when the work is done, not what it
+//! is for. This
 //! module holds the one predicate every consumer shares — the `task_orphan`
 //! lint rule, the orphan guard on `review`/`done` transitions, the creation
 //! guidance, and the report section — so they can never disagree about which
@@ -11,18 +14,19 @@
 //!
 //! The rule, for one task:
 //!
-//! - it is **accounted for** when it has a `requirement`-type link, carries
-//!   the [`NO_TRACE_LABEL`] label, or has status `skipped`;
+//! - it is **accounted for** when it has a requirement link, carries the
+//!   [`NO_TRACE_LABEL`] label, or has status `skipped`;
 //! - a task with children that is not accounted for itself is still excluded
 //!   when no task below it is an orphan, i.e. every leaf under it is
 //!   accounted for (a parent's own link never vouches for its children, and a
 //!   child's own link never vouches for the grandchildren);
 //! - every other task is an orphan, whatever its status (`done` included).
 //!
-//! Scope guard: a project with no layer document does not use requirement
-//! traceability at all, so nothing in it is an orphan
+//! Scope guard: a project with no layer document other than its plans does not
+//! use requirement traceability at all, so nothing in it is an orphan
 //! ([`traceability_in_use`]).
 
+use crate::roadmap::{is_plan_link, PLAN_DOC_TYPE};
 use crate::storage::docs::DocMetadata;
 use crate::storage::tasks::{TaskIndex, TaskLink};
 
@@ -48,15 +52,20 @@ pub struct TaskFacts {
 }
 
 impl TaskFacts {
-    /// The facts of an indexed task and its whole subtree.
-    pub fn from_index(task: &TaskIndex) -> Self {
+    /// The facts of an indexed task and its whole subtree. `docs` tells the
+    /// links to plan items from the requirement links.
+    pub fn from_index(docs: &[DocMetadata], task: &TaskIndex) -> Self {
         TaskFacts {
             id: task.id.clone(),
             title: task.title.clone(),
             status: task.status.clone(),
             labels: task.labels.clone(),
-            has_requirement_link: has_requirement_link(&task.task_links),
-            children: task.children.iter().map(TaskFacts::from_index).collect(),
+            has_requirement_link: has_requirement_link(docs, &task.task_links),
+            children: task
+                .children
+                .iter()
+                .map(|child| TaskFacts::from_index(docs, child))
+                .collect(),
         }
     }
 
@@ -77,16 +86,20 @@ pub struct OrphanTask {
     pub status: String,
 }
 
-/// True when `links` holds at least one `requirement`-type link. Links of any
-/// other type (`doc`, `url`, `file`, `task`) do not count.
-pub fn has_requirement_link(links: &[TaskLink]) -> bool {
-    links.iter().any(|l| l.link_type == REQUIREMENT_LINK_TYPE)
+/// True when `links` holds at least one `requirement`-type link that does not
+/// point at a plan item. Links of any other type (`doc`, `url`, `file`,
+/// `task`) do not count.
+pub fn has_requirement_link(docs: &[DocMetadata], links: &[TaskLink]) -> bool {
+    links
+        .iter()
+        .any(|l| l.link_type == REQUIREMENT_LINK_TYPE && !is_plan_link(docs, l))
 }
 
 /// Scope guard: the project uses requirement traceability when at least one
-/// of its documents declares a `layer`.
+/// of its documents other than a plan declares a `layer`.
 pub fn traceability_in_use(docs: &[DocMetadata]) -> bool {
-    docs.iter().any(|d| d.layer.is_some())
+    docs.iter()
+        .any(|d| d.layer.is_some() && d.doc_type != PLAN_DOC_TYPE)
 }
 
 /// Every orphan among `tasks` and their descendants, in natural task-id

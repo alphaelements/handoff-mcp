@@ -2,7 +2,6 @@ use std::collections::HashMap;
 
 use anyhow::{Context, Result};
 use chrono::Utc;
-use fs2::FileExt;
 use serde_json::Value;
 
 use super::milestones::{
@@ -267,7 +266,7 @@ fn with_creation_guidance(
                 .and_then(|v| v.as_str())
                 .unwrap_or(DEFAULT_NEW_TASK_STATUS),
             labels: &labels,
-            names_requirement_ids: !extract_string_array(task_val, "requirement_ids").is_empty(),
+            requirement_ids: &extract_string_array(task_val, "requirement_ids"),
         },
     );
     for line in lines {
@@ -364,7 +363,7 @@ fn append_requirement_link_warnings(
         role_changes: &[],
         also_recompute: &[],
     };
-    let applied = apply_requirement_diff_and_propagate(handoff_dir, task_id, diff, scan)?;
+    let applied = apply_requirement_diff_and_propagate(handoff_dir, task_id, None, diff, scan)?;
     for warning in &applied.warnings {
         msg.push_str(&format!("\n{warning}"));
     }
@@ -575,6 +574,7 @@ fn plan_requirement_change(
 fn apply_requirement_ids_diff(
     handoff_dir: &std::path::Path,
     task_id: &str,
+    flock: Option<&TaskFlock>,
     change: RequirementChange,
     msg: &mut String,
 ) -> Result<()> {
@@ -589,6 +589,7 @@ fn apply_requirement_ids_diff(
         crate::mcp::handlers::docs::backfill_missing_requirement_link_roles(
             handoff_dir,
             task_id,
+            flock,
             &diff.unchanged_role_none,
             &diff.roles,
         )?;
@@ -601,7 +602,8 @@ fn apply_requirement_ids_diff(
         also_recompute: &[],
     };
     let warnings =
-        apply_requirement_diff_and_propagate(handoff_dir, task_id, link_diff, &mut None)?.warnings;
+        apply_requirement_diff_and_propagate(handoff_dir, task_id, flock, link_diff, &mut None)?
+            .warnings;
     for warning in &warnings {
         msg.push_str(&format!("\n{warning}"));
     }
@@ -645,9 +647,8 @@ fn apply_role_changes_in_memory(
 /// dev_stage propagation happen for an existing-task update. Its
 /// `requirement_ids`-diffing side (`apply_requirement_ids_diff` /
 /// `apply_requirement_diff_and_propagate`) *does* mutate the task's own
-/// `task_links` — through `apply_requirement_reverse_links`'s call to
-/// `read_modify_write_task` (optimistic-retry, not this task's flock) — so
-/// it must run *inside* `handle_update`'s flock whenever `task_val` carries
+/// `task_links`, under the `flock` that `handle_update` passes down — and
+/// it must run *inside* that flock whenever `task_val` carries
 /// `requirement_ids` (round-3 rework, review round 2 MAJOR): otherwise two
 /// concurrent `handoff_update_task(requirement_ids=...)` calls on the same
 /// task can each diff against the same stale pre-lock snapshot and silently
@@ -671,6 +672,7 @@ fn apply_role_changes_in_memory(
 fn apply_requirement_updates_and_propagate(
     handoff_dir: &std::path::Path,
     task_id: &str,
+    flock: Option<&TaskFlock>,
     change: Option<RequirementChange>,
     existing_task_links: &[TaskLink],
     status_changed: bool,
@@ -688,7 +690,7 @@ fn apply_requirement_updates_and_propagate(
     // dropped unused.
     if !status_changed {
         if let Some(change) = change {
-            apply_requirement_ids_diff(handoff_dir, task_id, change, msg)?;
+            apply_requirement_ids_diff(handoff_dir, task_id, flock, change, msg)?;
         }
         return Ok(None);
     }
@@ -717,6 +719,7 @@ fn apply_requirement_updates_and_propagate(
         crate::mcp::handlers::docs::backfill_missing_requirement_link_roles(
             handoff_dir,
             task_id,
+            flock,
             &diff.unchanged_role_none,
             &diff.roles,
         )?;
@@ -733,6 +736,7 @@ fn apply_requirement_updates_and_propagate(
         crate::mcp::handlers::docs::apply_requirement_role_changes(
             handoff_dir,
             task_id,
+            flock,
             &diff.role_changes,
         )?;
         let effective_links = apply_role_changes_in_memory(existing_task_links, &diff.role_changes);
@@ -774,7 +778,8 @@ fn apply_requirement_updates_and_propagate(
     };
     let mut scan = None;
     let warnings =
-        apply_requirement_diff_and_propagate(handoff_dir, task_id, link_diff, &mut scan)?.warnings;
+        apply_requirement_diff_and_propagate(handoff_dir, task_id, flock, link_diff, &mut scan)?
+            .warnings;
     for warning in &warnings {
         msg.push_str(&format!("\n{warning}"));
     }
@@ -870,9 +875,7 @@ fn check_create_orphan_guard(
             labels: &data.labels,
             task_dir: None,
         },
-        crate::trace::orphan::has_requirement_link(&plan.added),
-        // Every link the task will have is counted above.
-        |_docs| false,
+        &plan.added,
     )
 }
 
@@ -1228,10 +1231,7 @@ fn handle_update(
     let task_dir = find_task_dir_by_id(tasks_dir, task_id)?
         .ok_or_else(|| anyhow::anyhow!("{}", suggest_task_id(tasks_dir, task_id)))?;
 
-    let lock_file = crate::storage::tasks::open_lock_file(&task_dir)?;
-    lock_file
-        .lock_exclusive()
-        .with_context(|| format!("Failed to acquire flock on {}", task_dir.display()))?;
+    let flock = crate::storage::tasks::lock_task(&task_dir)?;
 
     // M2-13 (wiki/260 §3.4): whether this call is changing `status` to
     // `review`/`done` at all — computed from the *request*, not the result,
@@ -1286,6 +1286,7 @@ fn handle_update(
             let scan = apply_requirement_updates_and_propagate(
                 handoff_dir,
                 task_id,
+                Some(&flock),
                 change,
                 &existing_task_links,
                 status_changed,
@@ -1303,7 +1304,7 @@ fn handle_update(
             followups.append(handoff_dir, tasks_dir, task_id, &mut msg);
             Ok(msg)
         })();
-        let _ = fs2::FileExt::unlock(&lock_file);
+        drop(flock);
         return outcome;
     }
 
@@ -1316,7 +1317,7 @@ fn handle_update(
     // `handoff_update_task`, `handoff_claim_task`, lease-expiry scan)
     // previously had to wait out the full propagation pass for no
     // correctness reason.
-    let _ = fs2::FileExt::unlock(&lock_file);
+    drop(flock);
 
     let UpdateLockedResult {
         mut msg,
@@ -1331,6 +1332,7 @@ fn handle_update(
     let scan = apply_requirement_updates_and_propagate(
         handoff_dir,
         task_id,
+        None,
         change,
         &existing_task_links,
         status_changed,
@@ -1689,9 +1691,7 @@ pub(super) fn check_status_transition(
                 labels: &data.labels,
                 task_dir: Some(task_dir),
             },
-            crate::trace::orphan::has_requirement_link(&links_after),
-            // Every link the task will have is counted above.
-            |_docs| false,
+            &links_after,
         )?
     } else {
         None
@@ -3101,7 +3101,7 @@ mod requirement_ids_diff_tests {
         )
         .unwrap()
         .expect("requirement_ids given");
-        apply_requirement_ids_diff(&handoff, "t1", change, &mut msg).unwrap();
+        apply_requirement_ids_diff(&handoff, "t1", None, change, &mut msg).unwrap();
 
         assert_eq!(
             crate::storage::tasks::task_file_write_count(&task_dir) - writes_before,
@@ -3129,6 +3129,7 @@ mod requirement_ids_diff_tests {
 mod flock_released_before_propagate_tests {
     use super::*;
     use crate::storage::docs::{write_doc, DocMetadata, SubItem, Verification, VerificationItem};
+    use fs2::FileExt;
 
     /// Writes `count` small requirement documents (`doc-0`..`doc-{count-1}`),
     /// each with one `SubItem`; `doc-0`'s `REQ-0` is linked to the test's task.
@@ -3294,6 +3295,7 @@ mod flock_released_before_propagate_tests {
 mod concurrent_requirement_ids_tests {
     use super::*;
     use crate::storage::docs::{write_doc, DocMetadata, SubItem, Verification, VerificationItem};
+    use fs2::FileExt;
 
     /// Writes `count` small requirement documents (`doc-0`..`doc-{count-1}`),
     /// each with one `SubItem` (`REQ-0`..`REQ-{count-1}`). Only `REQ-0` starts
@@ -4391,6 +4393,25 @@ mod done_guard_tests {
             &handoff,
             "[trace.done_guard]\nmode = \"block\"\ncheck_code_drift = false\n",
         );
+        let out = move_to_review(&tasks_dir, &handoff, "block").unwrap();
+        assert!(!out.contains("done_guard"), "{out}");
+    }
+
+    /// The same drift on an item of a plan document: a link to a plan item is
+    /// judged by no check of the guard (SPEC-RMAP-013).
+    #[test]
+    fn code_drift_of_a_plan_item_does_not_block() {
+        let (_tmp, tasks_dir, handoff) = setup_project_with_code_drift();
+        let mut doc = crate::storage::docs::read_doc(&handoff, "req-doc")
+            .unwrap()
+            .unwrap();
+        doc.doc_type = crate::roadmap::PLAN_DOC_TYPE.to_string();
+        write_doc(&handoff, &doc).unwrap();
+        let task_dir = tasks_dir.join("t1");
+        let (mut task, status) = read_task(&task_dir).unwrap().unwrap();
+        task.task_links[0].target = doc.id;
+        write_task(&task_dir, &status, &task).unwrap();
+        write_trace_config(&handoff, "[trace.done_guard]\nmode = \"block\"\n");
         let out = move_to_review(&tasks_dir, &handoff, "block").unwrap();
         assert!(!out.contains("done_guard"), "{out}");
     }

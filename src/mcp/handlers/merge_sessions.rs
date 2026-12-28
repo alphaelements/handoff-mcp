@@ -4,9 +4,10 @@ use serde_json::{json, Value};
 use super::save_context::{ambiguous_message, record_ownership_event};
 use super::HandlerContext;
 use crate::storage::session_target::{
-    resolve_session_target, Caller, Resolution, Target, TargetOp,
+    effective_owner, resolve_session_target, Caller, Resolution, Target, TargetOp,
 };
 use crate::storage::sessions::{is_closed_session, merge_sessions, read_session_entries};
+use crate::storage::tasks::Heir;
 
 pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let handoff = &ctx.handoff_dir;
@@ -106,10 +107,19 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
 
     // The work goes on in the merged session, unless that one is closed too: a
     // claim ends with its session.
-    let heir = (!is_closed_session(&sessions_dir, &result.merged_session_id))
-        .then_some(result.merged_session_id.as_str());
+    let survives = !is_closed_session(&sessions_dir, &result.merged_session_id);
     let mut claim_lines = Vec::new();
     for source in &result.closed_sessions {
+        // As the source was before the merge closed it.
+        let previous_owner = entries
+            .iter()
+            .find(|e| e.data.id.as_deref() == Some(source.as_str()))
+            .and_then(|e| effective_owner(&e.data));
+        let heir = survives.then_some(Heir {
+            session_id: &result.merged_session_id,
+            owner: result.merged_owner.as_deref(),
+            previous_owner,
+        });
         match crate::storage::tasks::settle_session_leases(handoff, source, heir) {
             Ok((moved, problems)) => {
                 if !moved.is_empty() {

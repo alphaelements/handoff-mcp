@@ -620,7 +620,8 @@ pub(super) fn parse_item(section: &str, span: &SectionSpan) -> ReviewSection {
         );
         parts.join("\n").trim().to_string()
     });
-    let status = detect_status(checkbox_checked, &memo);
+    let item_type = attr("item_type");
+    let status = detect_status(item_type.as_deref(), &body, checkbox_checked, &memo);
 
     let fenced = fenced_lines(&lines);
     let images = lines
@@ -643,7 +644,7 @@ pub(super) fn parse_item(section: &str, span: &SectionSpan) -> ReviewSection {
         date: attr("date"),
         task_id: attr("task_id"),
         doc_id: attr("doc_id"),
-        item_type: attr("item_type"),
+        item_type,
         expected_image: attr("expected_image"),
         actual_image: attr("actual_image"),
         diff_image: attr("diff_image"),

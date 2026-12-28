@@ -407,3 +407,93 @@ fn list_and_read_agree_on_status_for_an_add_body_with_memo_and_checkbox_lines() 
     let pending = text_of(&list(&p, json!({ "status_filter": "pending" })));
     assert_eq!(ids(&pending), ["R-001", "R-002"]);
 }
+
+/// FR-RMAP-017 AC6: ticking a choice of a `decision` item answers it, in every
+/// reader of the board. The same tick on another item type does not.
+#[test]
+fn a_ticked_choice_alone_answers_a_decision_item_everywhere() {
+    let dir = TempDir::new().unwrap();
+    let project_dir = init(&dir);
+    for (title, item_type) in [("Pick one", "decision"), ("Look", "confirmation")] {
+        let added = call(
+            "handoff_review_add",
+            json!({
+                "project_dir": project_dir,
+                "title": title,
+                "category": "C",
+                "item_type": item_type,
+                "body": "- [ ] Plan A\n- [ ] Plan B",
+            }),
+        );
+        assert!(!is_error(&added), "{added}");
+    }
+    let statuses = |v: &Value| -> Vec<String> {
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["status"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let list = |filter: Value| {
+        let mut args = json!({ "project_dir": project_dir });
+        if !filter.is_null() {
+            args["status_filter"] = filter;
+        }
+        text_of(&call("handoff_review_list", args))
+    };
+    assert_eq!(statuses(&list(Value::Null)), ["pending", "pending"]);
+
+    // The user ticks Plan A in both items and touches nothing else.
+    let board_path = dir.path().join(".handoff/review_board.md");
+    let board = std::fs::read_to_string(&board_path).unwrap();
+    std::fs::write(&board_path, board.replace("- [ ] Plan A", "- [x] Plan A")).unwrap();
+
+    let listed = list(Value::Null);
+    assert_eq!(statuses(&listed), ["answered", "pending"]);
+    assert_eq!(listed["summary"]["answered"], 1);
+    assert_eq!(listed["summary"]["pending"], 1);
+    let answered = list(json!("answered"));
+    assert_eq!(answered["items"].as_array().unwrap().len(), 1);
+    assert_eq!(answered["items"][0]["id"], "R-001");
+
+    let read = |id: &str| {
+        text_of(&call(
+            "handoff_review_read",
+            json!({ "project_dir": project_dir, "id": id }),
+        ))
+    };
+    let decision = read("R-001");
+    assert_eq!(decision["status"], "answered");
+    assert_eq!(decision["checkbox_checked"], false);
+    assert_eq!(decision["memo"], "");
+    assert_eq!(read("R-002")["status"], "pending");
+
+    for mode in ["compact", "full"] {
+        let context = text_of(&call(
+            "handoff_load_context",
+            json!({ "project_dir": project_dir, "task_tree": mode }),
+        ));
+        let summary = &context["review_board"];
+        assert_eq!(summary["answered_count"], 1, "{mode}: {summary}");
+        assert_eq!(summary["pending_count"], 1, "{mode}: {summary}");
+        assert_eq!(summary["answered_items"][0]["id"], "R-001", "{mode}");
+        assert_eq!(
+            summary["answered_items"][0]["selected"],
+            json!(["Plan A"]),
+            "{mode}"
+        );
+    }
+
+    // Unticking through handoff_review_update makes it pending again.
+    let updated = text_of(&call(
+        "handoff_review_update",
+        json!({
+            "project_dir": project_dir,
+            "id": "R-001",
+            "expected_hash": decision["content_hash"],
+            "updates": { "body": "- [ ] Plan A\n- [ ] Plan B" },
+        }),
+    ));
+    assert_eq!(updated["status"], "pending", "{updated}");
+}

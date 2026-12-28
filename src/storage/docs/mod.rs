@@ -217,6 +217,31 @@ pub fn write_doc_with_body(handoff_dir: &Path, doc: &DocMetadata, body: &str) ->
     Ok(path)
 }
 
+/// Replaces the `roadmap` key in a document's frontmatter and dates the
+/// change. Everything else is written back as stored, including the body and
+/// `content_hash`: [`write_doc`] would recompute the hash from a body that may
+/// have been edited by hand, and so hide that edit from drift checks.
+///
+/// The document must be in the frontmatter format, as any read through
+/// [`read_doc`] leaves it.
+pub fn write_doc_roadmap(
+    handoff_dir: &Path,
+    slug: &str,
+    roadmap: Option<serde_json::Value>,
+    now: &str,
+) -> Result<()> {
+    let path = doc_body_path(handoff_dir, slug);
+    let (mut doc, body) = frontmatter::read_frontmatter_doc(&path, slug)?
+        .ok_or_else(|| anyhow::anyhow!("document '{slug}' has no frontmatter"))?;
+    backfill_missing_timestamps_from_mtime(&mut doc, &path);
+    doc.roadmap = roadmap;
+    doc.updated_at = now.to_string();
+    frontmatter::write_frontmatter_doc(&path, &doc, &body)?;
+    invalidate_doc_cache(&path);
+    invalidate_trusted_hash(&path);
+    Ok(())
+}
+
 /// Computes a whole-document `content_hash` for `body` via the section-hash
 /// composition scheme (t370.15, PR-4: see [`split::compose_doc_hash`]'s doc
 /// comment) — the fallback [`write_doc_with_body`] uses when its caller

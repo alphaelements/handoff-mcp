@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use toml_edit::{DocumentMut, Item, TableLike, Value as TomlValue};
 
 use super::config_crud::validate_work_hours_table;
@@ -130,6 +130,7 @@ pub fn handle_update(ctx: &HandlerContext, arguments: &Value) -> Result<String> 
     let updates = updates
         .as_object()
         .ok_or_else(|| anyhow::anyhow!("'updates' must be an object"))?;
+    let updates = &merge_table_updates(updates);
 
     // Separate typed keys (settings/dashboard/project) from raw TOML keys
     let typed_keys = [
@@ -523,6 +524,9 @@ pub fn handle_update(ctx: &HandlerContext, arguments: &Value) -> Result<String> 
         if updates.keys().any(|k| is_session_loop_key(k)) {
             validate_session_loop(&rendered)?;
         }
+        if updates.keys().any(|k| is_section_key(k, ROADMAP_SECTION)) {
+            validate_roadmap(&rendered)?;
+        }
         if updates.keys().any(|k| is_section_key(k, COMMANDS_SECTION)) {
             validate_commands(&rendered)?;
         }
@@ -619,6 +623,46 @@ const SESSION_LOOP_SECTION: &str = "session_loop";
 /// (`session_loop`) or one of its keys (`session_loop.profile`)?
 fn is_session_loop_key(key: &str) -> bool {
     is_section_key(key, SESSION_LOOP_SECTION)
+}
+
+/// Top-level `[roadmap]` section (SPEC-RMAP-010).
+const ROADMAP_SECTION: &str = "roadmap";
+
+/// Tables that are updated key by key: writing the object as one value would
+/// drop every key it does not name.
+const MERGED_SECTIONS: [&str; 3] = [SESSION_LOOP_SECTION, ROADMAP_SECTION, "roadmap.defaults"];
+
+/// Splits a table given for one of [`MERGED_SECTIONS`] into one update per key.
+fn merge_table_updates(updates: &Map<String, Value>) -> Map<String, Value> {
+    fn add(out: &mut Map<String, Value>, key: String, value: &Value) {
+        match value {
+            Value::Object(table) if MERGED_SECTIONS.contains(&key.as_str()) => {
+                for (name, value) in table {
+                    add(out, format!("{key}.{name}"), value);
+                }
+            }
+            _ => {
+                out.insert(key, value.clone());
+            }
+        }
+    }
+    let mut out = Map::new();
+    for (key, value) in updates {
+        add(&mut out, key.clone(), value);
+    }
+    out
+}
+
+/// Rejects (before anything is written) a config text whose `[roadmap]` holds
+/// a key or value the readers would ignore.
+fn validate_roadmap(rendered: &str) -> Result<()> {
+    let config: Config = toml::from_str(rendered)
+        .map_err(|e| anyhow::anyhow!("invalid [{ROADMAP_SECTION}]: {e}"))?;
+    let problems = config.roadmap.problems();
+    if !problems.is_empty() {
+        anyhow::bail!(problems.join("; "));
+    }
+    Ok(())
 }
 
 /// Does this update key write the top-level `section`, as a whole (`section`)

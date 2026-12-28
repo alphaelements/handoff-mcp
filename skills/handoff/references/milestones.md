@@ -18,6 +18,14 @@ A plan document with `PL-` SubItems turns the Roadmap into `plan_subitems` mode 
 
 `plan_subitems` mode needs every SubItem to have a `stable_id`, that is, an ID-prefixed heading such as `## PL-001 ...`. A plan document without such headings leaves the roadmap in `milestone_fallback` mode (and `doc_save` adds `DIAG-D003` when it also has no layer). `dev_stage` and `depends_on` are not body attribute lines; do not write them. See the [plan authoring guide](../../handoff-docs/references/plan-authoring.md) for the heading structure, attribute lines, a full example and the plan-vs-requirement-vs-spec roles.
 
+## Roadmap settings of a plan
+
+`handoff_roadmap(action="configure", doc_id, settings={<name>: <value>}, reset=[<name>], confirmed?, questionnaire?)` changes how the work of one plan document is done: `found_bugs`, `found_improvements`, `track_mode`, `integration_branch`, `approval`, `decision_mode`, `profile`. Only the named settings change, and the reply lists every value in force with its source (plan, `config.toml`, built-in default). A call without `settings` changes nothing and reports them.
+
+- Pass `confirmed=true` only when the user chose or approved the values, and `questionnaire=true` only when they answered the questions about the whole plan.
+- Set `profile="elite"` only when the user asked for elite by that name.
+- Project-wide values: `[roadmap.defaults]`; `decision_mode` and `profile` go in `[session_loop]`.
+
 ## Migrating an existing project
 
 A project that already has milestones and tasks but no plan document (`handoff_doctor` `plan_exists` is `warn`, `handoff_load_context` returns `migration_hint`, or the dashboard roadmap has `migration_available: true`) follows [plan-migration.md](plan-migration.md) to generate the plan document from them.

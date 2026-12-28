@@ -142,6 +142,14 @@ pub struct DocMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub milestone: Option<String>,
 
+    /// Roadmap settings of a plan document (SPEC-RMAP-010), as written in the
+    /// frontmatter. Read and changed through `crate::roadmap::settings`, and
+    /// only by `handoff_roadmap(action="configure")`. Kept raw, so that a bad
+    /// hand-edited value leaves the document readable and keys this version
+    /// does not know survive a rewrite. Never written when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roadmap: Option<Value>,
+
     /// Source tracking for reversibility (spec §4.1 / §8).
     #[serde(default)]
     pub source: DocSource,
@@ -268,6 +276,7 @@ impl DocMetadata {
             layer: None,
             trace_profile: None,
             milestone: None,
+            roadmap: None,
             source: DocSource::default(),
             has_bom: false,
             line_ending: default_line_ending(),

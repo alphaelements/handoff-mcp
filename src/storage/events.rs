@@ -60,6 +60,12 @@ pub const EVENT_TASK_STATUS_CHANGED: &str = "task.status_changed";
 /// `keeper=<id>; absorbed=<id>[,<id>...]`.
 pub const EVENT_MEMORY_MERGED: &str = "memory.merged";
 
+/// `event` value of a change to a plan document's roadmap settings
+/// (`handoff_roadmap` `configure`). `detail` is the compact JSON object
+/// `{doc_id, slug, confirmed, questionnaire, changes: {<key>: {before,
+/// after}}}`.
+pub const EVENT_ROADMAP_CONFIGURED: &str = "roadmap.configured";
+
 /// Append a `task.status_changed` event when `from != to`; a no-op otherwise.
 ///
 /// `detail` is the compact JSON object `{"from":"<old>","to":"<new>"}`

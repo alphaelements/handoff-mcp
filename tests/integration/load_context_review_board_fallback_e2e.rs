@@ -92,13 +92,15 @@ fn answered_items_carry_choices_and_memo_and_stay_small_when_compact() {
     let (_d, path) = project();
     let mut board = String::from("## C\n");
     for i in 1..=50 {
-        let memo = if i <= 10 {
-            "あ".repeat(300)
+        // A ticked choice answers a `decision` item, so the 40 unanswered
+        // items have none.
+        let (memo, mark) = if i <= 10 {
+            ("あ".repeat(300), "x")
         } else {
-            String::new()
+            (String::new(), " ")
         };
         board.push_str(&format!(
-            "### Item {i} <!-- rb-id: R-{i:03} -->\n- item_type: decision\n- task_id: t{i}\n\n- [x] Option A\n- [ ] Option B\n\n- [ ] 確認済み\n\nメモ: {memo}\n"
+            "### Item {i} <!-- rb-id: R-{i:03} -->\n- item_type: decision\n- task_id: t{i}\n\n- [{mark}] Option A\n- [ ] Option B\n\n- [ ] 確認済み\n\nメモ: {memo}\n"
         ));
     }
     let board_path = std::path::Path::new(&path).join(".handoff/review_board.md");

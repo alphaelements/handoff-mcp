@@ -764,9 +764,31 @@ See [Project Memory](#project-memory-1) below for what it is and how to wire aut
 | `handoff_reclaim_task` | Forcibly reclaim another agent's task lock |
 | `handoff_list_agents` | List registered agents and their claimed tasks |
 
+### Roadmap settings
+
+| Tool | Purpose |
+|------|---------|
+| `handoff_roadmap` | `action="configure"`: change how the work of one plan document is done. CLI: `handoff-mcp roadmap configure --doc-id <id or slug> --set name=value [--reset name] [--confirmed] [--questionnaire]` |
+
+The settings are stored in the `roadmap` key of the plan document's frontmatter; the body, the plan items and `content_hash` do not change. Only the settings you name change.
+
+| Setting | Values (built-in default first) | Meaning |
+|---------|---------------------------------|---------|
+| `found_bugs` | `parallel`, `first`, `after`, `ask` | When to fix the bugs found while working |
+| `found_improvements` | `ask`, `parallel`, `first`, `after` | When to do the improvements found |
+| `track_mode` | `alternate`, `agents`, `worktree` | How the plan's work and the bugs run side by side |
+| `integration_branch` | none, or a branch name | Where `worktree` work is merged |
+| `approval` | `per_session`, `per_plan` | What one approval covers |
+| `decision_mode` | `board`, `ask` | Proceed on a recommendation and record it on the review board, or ask first |
+| `profile` | none, `express`, `standard`, `full`, `elite` | The session-loop profile |
+
+The value in force is the first found in the plan, then `config.toml`, then the built-in default, and every response names its source. `--set profile=null` stores "none", which overrides the config; `--reset profile` removes the setting. Pass `--confirmed` for values the user chose: they are dated, and `approval=per_plan`, `elite`, and `decision_mode=board` over a config that says `ask` apply from a plan only once confirmed. `--questionnaire` records that the user answered the questions about the whole plan. A value that has no effect (`track_mode` without a bugs track, `integration_branch` without `worktree`) is reported as `ROADMAP_SETTING_UNUSED`.
+
 ### User Review Board
 
 A plain Markdown file, `.handoff/review_board.md`, where the AI puts questions for the user to answer by ticking a checkbox or writing a memo. Open it in any editor or Markdown preview.
+
+An item counts as answered when its confirmation box (`確認済み`) is ticked or its memo line has text. A design decision (`item_type: decision`) also counts as answered when at least one of its choices (a `- [x] text` line outside code blocks) is ticked.
 
 | Tool | Purpose |
 |------|---------|
@@ -933,8 +955,9 @@ roll up their leaves' verification and progress; `handoff_trace_tree` (CLI
 `trace tree`) shows the nested view, and lint reports structural and
 missing-label problems.
 
-**Orphan tasks.** Once a project has a layer document, every task is expected
-to trace back to a requirement. `handoff_trace_lint` reports a task with no
+**Orphan tasks.** Once a project has a layer document other than a plan, every
+task is expected to trace back to a requirement (a link to a plan item does not
+count). `handoff_trace_lint` reports a task with no
 requirement link as a `task_orphan` warning, with its `task_id`, `title` and a
 `suggested_action`: link it with `handoff_update_task(task: {id,
 requirement_ids: [...]})`, or add the label `no-trace` when it is deliberately
@@ -1029,7 +1052,8 @@ be checked.
 | `off` | no check; the response is the same as without the guard |
 
 It uses the same rule as `task_orphan`, so a `no-trace` task, a parent traced
-through its children, and every task of a project without a layer document are
+through its children, and every task of a project without a layer document
+other than its plans are
 never affected. Set it with `handoff_update_config(updates: {"trace.orphan_guard": "block"})`;
 any other value is rejected.
 
@@ -1238,7 +1262,27 @@ audit = "npm audit"            # Dependency audit
 
 [release]                  # Pre-release check (see Release check)
 manual_checks = ["docs_updated", "store_listing"]   # Items a person confirms: manual:<name>
+
+[session_loop]             # See Roadmap settings
+# profile = "standard"     # express, standard, full, elite
+# decision_mode = "ask"    # board (default) or ask
+
+[roadmap]
+# auto_place = "auto"      # auto, suggest, off
+
+[roadmap.defaults]         # Plan settings, unless a plan says otherwise
+# found_bugs = "parallel"
+# found_improvements = "ask"
+# track_mode = "alternate"
+# integration_branch = "develop"
+# approval = "per_session"
 ```
+
+`decision_mode` and `profile` belong in `[session_loop]`, not in `[roadmap.defaults]`;
+`handoff_update_config` rejects them there, as it rejects unknown values. A bad value
+written by hand leaves the config readable and is reported by `handoff_doctor`. A table
+given to `handoff_update_config` for `session_loop`, `roadmap` or `roadmap.defaults`
+is merged key by key.
 
 `[commands]` is the source of truth for the project's commands; `handoff-mcp setup`
 fills it from the project's manifests (see
@@ -1533,8 +1577,8 @@ from the **AI-effort hours** used in scheduling and metrics:
   the field.
   `notes_append` adds to the notes without warning, and `force: true`
   suppresses the warning when the overwrite is intended.
-- In a project with at least one V-model layer document, creating a task
-  without `requirement_ids` is accepted, and `handoff_update_task` ends its
+- In a project with at least one V-model layer document other than a plan,
+  creating a task without `requirement_ids` is accepted, and `handoff_update_task` ends its
   response with two information lines: `Info [REQUIREMENT_LINK_MISSING]` (link
   the task to a requirement, or add the missing requirement) and
   `Info [TRACE_PROPOSE]` (`handoff_trace_propose(task_id)` lists candidates).

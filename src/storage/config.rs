@@ -5,6 +5,8 @@ use anyhow::{Context, Result};
 use serde::de::{self, SeqAccess};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::roadmap::settings::Setting;
+
 /// Convert a weekday name to its number (0=Sun..6=Sat).
 pub fn weekday_to_num(s: &str) -> Option<u32> {
     match s.to_lowercase().as_str() {
@@ -144,6 +146,11 @@ pub struct Config {
     /// section existed parsing and re-serializing unchanged.
     #[serde(default, skip_serializing_if = "ReleaseConfig::is_empty")]
     pub release: ReleaseConfig,
+    /// Project-wide roadmap settings: `[roadmap]` (SPEC-RMAP-010).
+    /// `serde(default)` + `skip_serializing_if` keep every config.toml written
+    /// before this section existed parsing and re-serializing unchanged.
+    #[serde(default, skip_serializing_if = "RoadmapConfig::is_empty")]
+    pub roadmap: RoadmapConfig,
 }
 
 /// Keys of the `[commands]` section, in the order they are listed to users.
@@ -470,6 +477,97 @@ impl ReleaseConfig {
     }
 }
 
+/// Values of `[roadmap] auto_place`, the default first.
+pub const AUTO_PLACE_MODES: &[&str] = &["auto", "suggest", "off"];
+
+const ROADMAP_AUTO_PLACE: &str = "auto_place";
+const ROADMAP_DEFAULTS: &str = "defaults";
+
+/// `[roadmap]` section (SPEC-RMAP-010): `auto_place`, and `[roadmap.defaults]`
+/// for the plan settings a project wants unless a plan says otherwise.
+///
+/// Kept as written: a bad hand-edited value must not make the whole
+/// `config.toml` unreadable, and a rewrite must not drop keys this version
+/// does not know. [`Self::problems`] says what is wrong; the config write path
+/// rejects it. An empty string, which a `null` update writes, means unset.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RoadmapConfig(pub Option<toml::Value>);
+
+fn is_unset(value: &toml::Value) -> bool {
+    value.as_str() == Some("")
+}
+
+impl RoadmapConfig {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    /// `[roadmap.defaults] <name>` as written.
+    pub fn default_value(&self, name: &str) -> Option<&toml::Value> {
+        self.0.as_ref()?.get(ROADMAP_DEFAULTS)?.get(name)
+    }
+
+    /// Everything in the section a reader ignores, one message each.
+    pub fn problems(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        let Some(section) = self.0.as_ref().filter(|v| !is_unset(v)) else {
+            return problems;
+        };
+        let Some(table) = section.as_table() else {
+            return vec![format!("[roadmap] is not a table: {section}")];
+        };
+        for (key, value) in table.iter().filter(|(_, v)| !is_unset(v)) {
+            match key.as_str() {
+                ROADMAP_AUTO_PLACE => {
+                    if !value
+                        .as_str()
+                        .is_some_and(|v| AUTO_PLACE_MODES.contains(&v))
+                    {
+                        problems.push(format!(
+                            "invalid roadmap.auto_place {value}: expected one of {}",
+                            AUTO_PLACE_MODES.join(", ")
+                        ));
+                    }
+                }
+                ROADMAP_DEFAULTS => match value.as_table() {
+                    Some(defaults) => problems.extend(
+                        defaults
+                            .iter()
+                            .filter(|(_, v)| !is_unset(v))
+                            .filter_map(|(name, v)| default_problem(name, v)),
+                    ),
+                    None => problems.push(format!("[roadmap.defaults] is not a table: {value}")),
+                },
+                other => problems.push(format!(
+                    "unknown key roadmap.{other}: [roadmap] holds auto_place and defaults"
+                )),
+            }
+        }
+        problems
+    }
+}
+
+/// What is wrong with one `[roadmap.defaults]` entry.
+fn default_problem(name: &str, value: &toml::Value) -> Option<String> {
+    let setting = match Setting::from_name(name) {
+        Ok(setting) => setting,
+        Err(e) => return Some(format!("roadmap.defaults.{name}: {e}")),
+    };
+    if setting.in_session_loop() {
+        return Some(format!(
+            "roadmap.defaults.{name} is not read: write {name} in [session_loop]"
+        ));
+    }
+    match value.as_str() {
+        Some(v) => setting
+            .check(Some(v))
+            .err()
+            .map(|e| format!("roadmap.defaults: {e}")),
+        None => Some(format!("roadmap.defaults.{name} must be a string: {value}")),
+    }
+}
+
 /// `value` when it is one of `accepted`, otherwise off.
 fn known_mode<'a>(value: Option<&'a str>, accepted: &[&str]) -> &'a str {
     value
@@ -493,7 +591,7 @@ pub const SESSION_LOOP_PROFILES: &[&str] = &["express", "standard", "full", "eli
 /// the raw TOML: every write that re-serializes [`Config`] drops a section
 /// `Config` does not model, which would silently undo a persistent
 /// `profile = "elite"`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionLoopConfig {
     /// Default pipeline profile (see [`SESSION_LOOP_PROFILES`]). Unset — or
     /// empty, which is what a `null` update writes — means "no configured
@@ -505,19 +603,40 @@ pub struct SessionLoopConfig {
     /// config write path calls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// How design decisions are handled: `board` or `ask` (SPEC-RMAP-010).
+    /// Held as written, so that a bad value of any type leaves the config
+    /// readable; readers take it as `ask`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_mode: Option<toml::Value>,
 }
 
 impl SessionLoopConfig {
     pub fn is_empty(&self) -> bool {
-        self.profile.is_none()
+        self.profile.is_none() && self.decision_mode.is_none()
     }
 
-    /// Rejects a `profile` the session-execute workflow would refuse.
+    /// Rejects a `decision_mode` that is not one of the two.
+    fn validate_decision_mode(&self) -> Result<(), String> {
+        let Some(value) = self.decision_mode.as_ref().filter(|v| !is_unset(v)) else {
+            return Ok(());
+        };
+        let checked = match value.as_str() {
+            Some(v) => Setting::DecisionMode.check(Some(v)),
+            None => Err(format!(
+                "invalid decision_mode {value}: expected board, ask"
+            )),
+        };
+        checked.map_err(|e| format!("invalid session_loop.decision_mode: {e}"))
+    }
+
+    /// Rejects a `profile` the session-execute workflow would refuse, and an
+    /// unknown `decision_mode`.
     ///
     /// Only the canonical lowercase names pass, although `resolveProfile`
     /// itself trims and lowercases: the stored value is what the skill hands
     /// on, so it is kept in one spelling.
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_decision_mode()?;
         match self.profile.as_deref() {
             None | Some("") => Ok(()),
             Some(profile) if SESSION_LOOP_PROFILES.contains(&profile) => Ok(()),
@@ -1578,7 +1697,18 @@ impl Config {
             commands: CommandsConfig::default(),
             onboarding: OnboardingConfig::default(),
             release: ReleaseConfig::default(),
+            roadmap: RoadmapConfig::default(),
         }
+    }
+}
+
+impl Config {
+    /// Roadmap-related values a reader ignores or takes as their safe side
+    /// (`[roadmap]` and `[session_loop]`).
+    pub fn roadmap_problems(&self) -> Vec<String> {
+        let mut problems = self.roadmap.problems();
+        problems.extend(self.session_loop.validate().err());
+        problems
     }
 }
 

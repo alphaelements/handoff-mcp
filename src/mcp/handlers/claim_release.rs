@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use super::{update_task, HandlerContext};
 use crate::storage::session_target::{caller_session, Caller, CallerSession};
-use crate::storage::sessions::{is_closed_session, read_session_entries};
+use crate::storage::sessions::{is_closed_session_prefix, read_session_entries};
 use crate::storage::tasks::{ExpiredLease, TaskData, TaskLink, UNKNOWN_IDENTITY};
 
 /// Default lease TTL (seconds) applied when `lease_ttl` is omitted: 30 minutes.
@@ -161,7 +161,22 @@ fn claiming_session(ctx: &HandlerContext, given: Option<&str>) -> (String, Optio
     if let [only] = open.as_slice() {
         return (only.to_string(), None);
     }
-    if open.is_empty() && is_closed_session(&sessions_dir, given) {
+    if !open.is_empty() {
+        return (
+            unknown(),
+            warning(
+                "info",
+                format!(
+                    "[ROADMAP_SESSION_AMBIGUOUS] {} open sessions have an id that starts with \
+                     {given} ({}), so the claim names none of them. Pass the whole session_id to \
+                     choose one.",
+                    open.len(),
+                    open.join(", ")
+                ),
+            ),
+        );
+    }
+    if is_closed_session_prefix(&sessions_dir, given) {
         return (
             unknown(),
             warning(

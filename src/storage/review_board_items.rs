@@ -18,6 +18,7 @@ use anyhow::{bail, Result};
 use serde::Serialize;
 use serde_json::Number;
 
+use super::review_board::DECISION_ITEM_TYPE;
 use super::review_scan::{checkbox_state, fenced_flags};
 use super::review_section::{index_sections, parse_item, ReviewSection};
 
@@ -96,9 +97,17 @@ impl ReviewItem {
 }
 
 /// The status rule shared by every reader: an item is `Answered` when its
-/// checkbox is checked or its memo has content, otherwise `Pending`.
-pub fn detect_status(checkbox_checked: bool, memo: &str) -> ReviewStatus {
-    if checkbox_checked || !memo.trim().is_empty() {
+/// confirmation checkbox is checked or its memo has content, and a `decision`
+/// item also when at least one of its choices is ticked (see
+/// [`selected_choices`]). Otherwise it is `Pending`.
+pub fn detect_status(
+    item_type: Option<&str>,
+    body: &str,
+    checkbox_checked: bool,
+    memo: &str,
+) -> ReviewStatus {
+    let chose = item_type == Some(DECISION_ITEM_TYPE) && !selected_choices(body).is_empty();
+    if checkbox_checked || !memo.trim().is_empty() || chose {
         ReviewStatus::Answered
     } else {
         ReviewStatus::Pending
@@ -123,7 +132,8 @@ pub const ANSWER_SUMMARY_MAX_CHARS: usize = 100;
 
 /// `answer_summary` of `load_context` for an answered item: the first
 /// [`ANSWER_SUMMARY_MAX_CHARS`] characters of the memo, or `checked` when the
-/// item is answered by its checkbox alone.
+/// item is answered by ticking alone (its checkbox, or a `decision` item's
+/// choice, which `selected` names).
 pub fn answer_summary(item: &ReviewItem) -> String {
     if item.memo.trim().is_empty() {
         "checked".to_string()
@@ -602,6 +612,79 @@ mod tests {
         );
         assert_eq!(items[0].status, ReviewStatus::Answered);
         assert_eq!(items[1].status, ReviewStatus::Pending);
+    }
+
+    /// An item of `item_type` (none when empty) with `body`, an unticked
+    /// confirmation box and an empty memo.
+    fn untouched_footer(item_type: &str, body: &str) -> ReviewItem {
+        let attr = if item_type.is_empty() {
+            String::new()
+        } else {
+            format!("- item_type: {item_type}\n")
+        };
+        one(&format!(
+            "### T <!-- rb-id: R-001 -->\n{attr}- date: 2026-12-28\n\n{body}\n\n- [ ] 確認済み\n\nメモ:\n"
+        ))
+    }
+
+    #[test]
+    fn decision_item_is_answered_by_a_ticked_choice_alone() {
+        for body in [
+            "- [x] A\n- [ ] B",
+            "- [ ] A\n- [X] B",
+            "Which one?\n\n- [x] A\n- [x] B",
+            "- [x] A",
+        ] {
+            let it = untouched_footer("decision", body);
+            assert_eq!(it.status, ReviewStatus::Answered, "{body}");
+            assert!(!it.checkbox_checked, "{body}");
+            assert_eq!(it.memo, "", "{body}");
+        }
+    }
+
+    #[test]
+    fn decision_item_without_a_ticked_choice_stays_pending() {
+        for body in [
+            "- [ ] A\n- [ ] B",
+            "no choices at all",
+            "```\n- [x] quoted example\n```\n- [ ] A",
+            "~~~\n- [x] quoted example\n~~~",
+            // The confirmation label is never a choice.
+            "- [x] 確認済み\n- [ ] A",
+            // Neither an indented line nor an empty one is a choice.
+            "  - [x] nested\n- [ ] A",
+            "- [x]\n- [ ] A",
+        ] {
+            assert_eq!(
+                untouched_footer("decision", body).status,
+                ReviewStatus::Pending,
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn ticked_lines_do_not_answer_other_item_types() {
+        for ty in ["confirmation", "information", "action", "Decision", ""] {
+            assert_eq!(
+                untouched_footer(ty, "- [x] A\n- [ ] B").status,
+                ReviewStatus::Pending,
+                "item_type {ty:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn summary_lists_a_choice_only_decision_as_answered() {
+        let s = summarize_board(
+            "## C\n### Pick <!-- rb-id: R-001 -->\n- item_type: decision\n\n- [x] A\n- [ ] B\n\n- [ ] 確認済み\n\nメモ:\n\
+### Check <!-- rb-id: R-002 -->\n- item_type: confirmation\n\n- [x] A\n\n- [ ] 確認済み\n\nメモ:\n",
+        );
+        assert_eq!((s.pending_count, s.answered_count), (1, 1));
+        let a = &s.answered_items[0];
+        assert_eq!(a.id.as_deref(), Some("R-001"));
+        assert_eq!(a.selected, ["A"]);
+        assert_eq!(a.answer_summary, "checked");
     }
 
     #[test]

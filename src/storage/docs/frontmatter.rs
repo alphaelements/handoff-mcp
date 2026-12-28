@@ -51,6 +51,8 @@ struct FrontmatterDoc {
     trace_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     milestone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    roadmap: Option<Value>,
     #[serde(default)]
     source: FrontmatterSource,
     #[serde(default)]
@@ -169,6 +171,7 @@ impl TryFrom<&DocMetadata> for FrontmatterDoc {
             layer: doc.layer.clone(),
             trace_profile: doc.trace_profile.clone(),
             milestone: doc.milestone.clone(),
+            roadmap: doc.roadmap.clone(),
             source: FrontmatterSource {
                 origin: doc.source.origin.clone(),
                 original_path: doc.source.original_path.clone(),
@@ -217,6 +220,7 @@ impl FrontmatterDoc {
             layer: self.layer,
             trace_profile: self.trace_profile,
             milestone: self.milestone,
+            roadmap: self.roadmap,
             source: DocSource {
                 origin: self.source.origin,
                 original_path: self.source.original_path,

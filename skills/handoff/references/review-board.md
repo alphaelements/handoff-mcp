@@ -29,16 +29,17 @@ Option A keeps everything in one file.
 - `priority`, `assignee`, `task_id` and `doc_id` appear only when given;
   `date` is always written. They are plain `- key: value` lines the user can
   edit.
-- An item the user has answered has `- [x] 確認済み` or text after `メモ:`.
+- An item the user has answered has `- [x] 確認済み` or text after `メモ:`. A
+  `decision` item is also answered once one of its choices is ticked.
 
 ## Tools
 
 | tool | use |
 |---|---|
 | `handoff_review_init()` | create the board with the default categories (設計判断, 実装確認, テスト確認, その他); an existing board is left byte-identical. Optional: `handoff_review_add` creates the board on first use |
-| `handoff_review_add(title, category, body?, priority?, assignee?, image_paths?, task_id?, doc_id?, item_type?)` | append an item at the end of the `##` section named `category` (created when missing); returns `{id, category, category_created, board_created, path}`. `item_type` (`decision` / `confirmation` / `information` / `action`) is stored as a first `- item_type:` line and read back by list and read; it is metadata only, the body template is the caller's job |
+| `handoff_review_add(title, category, body?, priority?, assignee?, image_paths?, task_id?, doc_id?, item_type?)` | append an item at the end of the `##` section named `category` (created when missing); returns `{id, category, category_created, board_created, path}`. `item_type` (`decision` / `confirmation` / `information` / `action`) is stored as a first `- item_type:` line and read back by list and read; the body template is the caller's job. Write the choices of a `decision` unticked: a ticked one counts as an answer |
 | `handoff_review_list(status_filter?, assignee_filter?, category_filter?)` | list the items with `{id, title, status, item_type, priority, assignee, date, has_images, category}` plus `{total, pending, answered}` counts, without loading the whole board; filters combine with AND, a missing board gives an empty list |
-| `handoff_review_read(id? \| seq?, format?)` | read ONE item section without loading the whole board. `id` is the stable id (`R-001`), `seq` the 0-based index among `###` items (`id` wins when both are given). Returns `{seq, id, title, category, body, status, item_type, priority, assignee, date, task_id, doc_id, images[], checkbox_checked, memo, content_hash}`; `format: "meta"` omits `body` and `memo`. `status` is `answered` once the user ticked the checkbox or wrote a memo, else `pending`. An unknown id, an out-of-range `seq`, neither argument, or a missing board is an error |
+| `handoff_review_read(id? \| seq?, format?)` | read ONE item section without loading the whole board. `id` is the stable id (`R-001`), `seq` the 0-based index among `###` items (`id` wins when both are given). Returns `{seq, id, title, category, body, status, item_type, priority, assignee, date, task_id, doc_id, images[], checkbox_checked, memo, content_hash}`; `format: "meta"` omits `body` and `memo`. `status` is `answered` once the user ticked the checkbox, wrote a memo or, in a `decision` item, ticked a choice, else `pending`. An unknown id, an out-of-range `seq`, neither argument, or a missing board is an error |
 | `handoff_review_update(id, expected_hash, updates)` | rewrite ONE item section under an optimistic lock; every other byte of the file is kept exactly and the file is replaced atomically. `updates` keys (at least one): `body`, `priority`, `assignee` (empty string removes the line), `checkbox_checked`, `memo` (empty clears it), `images` (replaces the body's image links; empty array removes them). Returns `{id, updated[], status, checkbox_checked, content_hash}` |
 | `handoff_review_resolve(id, decision, record_session_decision?)` | move ONE item (pending or answered) from the board to `.handoff/review_board_decisions.md`. The archive starts with `# Decisions`; each entry is `### <title> <!-- rb-id: R-NNN -->`, `- date:`, the item's `- item_type:` / `- task_id:` / `- doc_id:` (links back to the task and document) when it had them, `- original_id:` and the decision text followed by the checked body checkboxes (`**Selected choices:**`) and the memo (`**Memo:**`, quoted), newest entry first. The archive is written first, then the board (both atomically), so a failed board write keeps the entry and the item; a retry does not duplicate it. Resolved ids are never reused. Returns `{id, title, task_id, doc_id, memo, selected_choices[], decision: {decision, reason, confidence}, decisions_path, warnings[]}` (pass `decision` as-is to `handoff_save_context`); an unknown id or an empty decision is an error |
 
@@ -77,7 +78,8 @@ Review item offers none: its checkboxes are the task's done criteria).
 The default (compact) call lists **at most 3** answered items, each with its
 `selected` + `memo` text cut to 200 characters (`truncated: true` marks a cut
 entry), and keeps `review_board` under 2 KB; when titles alone would exceed that,
-trailing entries are dropped and `review_board.truncated` is `true`.
+trailing entries are dropped and `review_board.truncated` is `true`. When
+`pending_count` is 0 the list is empty, however many answers wait.
 `answered_count` always stays exact. A caller that must process every answered
 item (for example a session-loop that applies decisions) cannot rely on the
 compact list: call `handoff_review_list(status_filter: "answered")` and
@@ -85,9 +87,9 @@ compact list: call `handoff_review_list(status_filter: "answered")` and
 
 ## Reflecting answered items
 
-At session start (after the session is active), when `review_board.answered_items`
-is non-empty, process the answers. The compact list holds at most 3 items; when
-`answered_count` is larger, fetch all with
+At session start (after the session is active), when `review_board.answered_count`
+is above 0, process the answers. The compact list holds at most 3 items, and none
+once nothing is pending; when `answered_count` is larger than the list, fetch all with
 `handoff_review_list(status_filter: "answered")` and `handoff_review_read` per item.
 Route by `item_type`:
 

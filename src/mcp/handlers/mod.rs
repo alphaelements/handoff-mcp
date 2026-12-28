@@ -50,6 +50,7 @@ pub mod review_list;
 pub mod review_resolve;
 pub mod review_section;
 pub mod review_session_decision;
+pub mod roadmap;
 pub mod save_context;
 pub mod task_checklist;
 pub mod timer;
@@ -223,6 +224,7 @@ fn rewrites_documents(name: &str, arguments: &Value) -> bool {
             _ => false,
         },
         "handoff_trace_delta" => text("action") == Some("apply"),
+        "handoff_roadmap" => text("action") == Some("configure"),
         "handoff_trace_scaffold" | "handoff_trace_tasks" => text("mode") == Some("apply"),
         _ => false,
     }
@@ -340,6 +342,7 @@ fn dispatch_tool(ctx: &HandlerContext, name: &str, arguments: &Value) -> Result<
         "handoff_review_read" => review_section::handle_read(ctx, arguments),
         "handoff_review_update" => review_section::handle_update(ctx, arguments),
         "handoff_review_resolve" => review_resolve::handle(ctx, arguments),
+        "handoff_roadmap" => roadmap::handle(ctx, arguments),
         _ => Err(anyhow::anyhow!("Tool not implemented: {name}")),
     }
 }

@@ -369,9 +369,7 @@ fn apply_single_update(
                 labels: &data.labels,
                 task_dir: Some(&task_dir),
             },
-            crate::trace::orphan::has_requirement_link(&data.task_links),
-            // A bulk update adds no link.
-            |_docs| false,
+            &data.task_links,
         )?
     } else {
         None

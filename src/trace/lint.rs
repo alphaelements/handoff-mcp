@@ -680,7 +680,11 @@ pub fn evaluate(
 
     if wants("unbaselined") {
         if let Some(severity) = resolve_severity(Severity::Info, "unbaselined", &config.rules) {
-            for l in graph.unbaselined_links() {
+            for l in graph
+                .unbaselined_links()
+                .iter()
+                .filter(|l| !trace_input.plan_item_ids.contains(&l.item))
+            {
                 out.push(LintFinding {
                     rule: "unbaselined".to_string(),
                     task_detail: None,
@@ -694,7 +698,11 @@ pub fn evaluate(
                     ),
                 });
             }
-            for t in graph.unbaselined_tasks() {
+            for t in graph
+                .unbaselined_tasks()
+                .iter()
+                .filter(|t| !trace_input.plan_item_ids.contains(&t.item))
+            {
                 out.push(LintFinding {
                     rule: "unbaselined".to_string(),
                     task_detail: None,
@@ -869,6 +877,7 @@ pub fn evaluate(
         // to the `requirement` layer only — a right-side/verification item
         // is not expected to declare its own acceptance criteria.
         if layer == "requirement"
+            && !trace_input.plan_item_ids.contains(&item.stable_id)
             && item.acceptance_labels.is_empty()
             && wants("missing_acceptance")
         {
@@ -1345,6 +1354,7 @@ fn evaluate_tree_rules(
             // acceptance block, a verifier, an inline `method`/`test`, or an
             // explicit `waive-verify`.
             if is_leaf
+                && !trace_input.plan_item_ids.contains(id)
                 && graph.item_side(id) == Some(LayerSide::Left)
                 && item.acceptance_labels.is_empty()
                 && graph.verified_by(id).is_empty()
@@ -1472,6 +1482,7 @@ fn evaluate_missing_profile_layer(
             continue;
         };
         if item.implicit_of.is_some()
+            || trace_input.plan_item_ids.contains(&item.stable_id)
             || !graph.in_scope(&item.stable_id)
             || graph.tree().is_branch(&item.stable_id)
         {

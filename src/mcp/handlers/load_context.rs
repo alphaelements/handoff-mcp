@@ -27,7 +27,7 @@ use crate::storage::sessions::{
 };
 use crate::storage::task_scope;
 use crate::storage::tasks::{
-    build_task_index, build_task_index_with_expiry, TaskIndex, TaskSummary,
+    build_task_index, build_task_index_with_expiry, Heir, TaskIndex, TaskSummary,
 };
 
 /// Maximum depth (relative to the base project dir) scanned for nested
@@ -132,6 +132,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
 
     let entries = read_session_entries(&sessions_dir)?;
     let mut ownership_warnings: Vec<Warning> = Vec::new();
+    let mut taken_claims = TakenClaims::default();
 
     // Which session this call works with. Every choice goes through
     // `resolve_session_target`; a session owned by someone else is only taken
@@ -160,7 +161,14 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
                                     t.id
                                 );
                             }
-                            Some(adopt_into(ctx, &sessions_dir, entry, &caller, "active")?)
+                            Some(adopt_into(
+                                ctx,
+                                &sessions_dir,
+                                entry,
+                                &caller,
+                                "active",
+                                &mut taken_claims,
+                            )?)
                         }
                     }
                 } else {
@@ -198,7 +206,14 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
                     let activated = if caller.agent_id.is_some()
                         && caller.relation(&entry.data) != Relation::Mine
                     {
-                        adopt_into(ctx, &sessions_dir, entry, &caller, "active")?
+                        adopt_into(
+                            ctx,
+                            &sessions_dir,
+                            entry,
+                            &caller,
+                            "active",
+                            &mut taken_claims,
+                        )?
                     } else {
                         transition_session_checked(
                             &sessions_dir,
@@ -236,7 +251,14 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
                 match opens.first() {
                     Some(entry) => {
                         let activated = if caller.agent_id.is_some() {
-                            adopt_into(ctx, &sessions_dir, entry, &caller, "active")?
+                            adopt_into(
+                                ctx,
+                                &sessions_dir,
+                                entry,
+                                &caller,
+                                "active",
+                                &mut taken_claims,
+                            )?
                         } else {
                             transition_session_checked(
                                 &sessions_dir,
@@ -269,8 +291,16 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         // Best-effort GC of long-disconnected agent records; never let a GC
         // failure fail the whole load_context call.
         let _ = crate::storage::agents::gc_agents(handoff);
-        registered_agent_id = Some(agent.agent_id);
         claimed_tasks = agent.claimed_tasks;
+        // Claims taken over above, before this agent may have had a record to
+        // list them. Best-effort: the tasks' own locks hold the claims.
+        for task_id in taken_claims.tasks {
+            let _ = crate::storage::agents::add_claimed_task(handoff, &agent.agent_id, &task_id);
+            if !claimed_tasks.contains(&task_id) {
+                claimed_tasks.push(task_id);
+            }
+        }
+        registered_agent_id = Some(agent.agent_id);
     }
 
     // Accumulate every independent warning condition and join them, so one
@@ -282,6 +312,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         warnings.push(warning.into());
     }
     warnings.extend(ownership_warnings);
+    warnings.extend(taken_claims.problems.into_iter().map(Warning::from));
     warnings.extend(lease_warnings.into_iter().map(Warning::from));
 
     if let Some(warning) = history_limit_deprecation_warning(config.settings.history_limit) {
@@ -1106,9 +1137,20 @@ fn health_guidance_message(
     }
 }
 
+/// The claims that came to the caller with the sessions it took over.
+#[derive(Default)]
+struct TakenClaims {
+    /// Ids of the claimed tasks.
+    tasks: Vec<String>,
+    /// One warning per claim that could not be handed over.
+    problems: Vec<String>,
+}
+
 /// Hand `entry` to the caller and put it in `to_status`, logging
 /// `session.adopted` when it really changed owner (the old owner, new owner,
 /// and the worktree/scope the session had before are in the event detail).
+/// The claims the old owner made through the session come with it, into
+/// `claims`: it is the new owner that renews and releases them.
 /// The owner comparison happens inside the storage lock, so two processes
 /// adopting the same session cannot both win.
 fn adopt_into(
@@ -1117,6 +1159,7 @@ fn adopt_into(
     entry: &SessionEntry,
     caller: &Caller<'_>,
     to_status: &str,
+    claims: &mut TakenClaims,
 ) -> Result<SessionData> {
     let agent_id = caller
         .agent_id
@@ -1150,6 +1193,25 @@ fn adopt_into(
                 outcome.previous_scope.as_deref().unwrap_or("none"),
             )),
         );
+        let heir = Heir {
+            session_id,
+            owner: Some(agent_id),
+            previous_owner: Some(previous),
+        };
+        match crate::storage::tasks::settle_session_leases(&ctx.handoff_dir, session_id, Some(heir))
+        {
+            Ok((tasks, problems)) => {
+                claims.tasks.extend(tasks);
+                claims.problems.extend(
+                    problems
+                        .iter()
+                        .map(|p| format!("Warning: could not take over the claim on {p}")),
+                );
+            }
+            Err(e) => claims.problems.push(format!(
+                "Warning: could not look for the claims of {session_id}: {e:#}"
+            )),
+        }
     }
     Ok(outcome.data)
 }

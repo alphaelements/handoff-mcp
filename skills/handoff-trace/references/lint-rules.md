@@ -79,12 +79,18 @@ Every rule can be re-leveled or switched off in `[trace.lint.rules]`.
 
 | rule | default | fires when | how to fix |
 |---|---|---|---|
-| `task_orphan` | warning | a task has no requirement link at all (`requirement_ids` was never set; a document link does not count). One finding per task, whatever its status, `done` included. Not reported: a `skipped` task, a task labelled `no-trace`, and a parent task whose subtree is accounted for (every leaf task below it is linked, `no-trace` or `skipped`). A parent with an unlinked leaf anywhere below it is reported, and so is that leaf. A project with no layer document reports nothing | link the task with `handoff_update_task(task: {id, requirement_ids: [...]})` (`handoff_trace_propose` suggests candidates), or add the label `no-trace` when the task is deliberately outside requirement traceability |
+| `task_orphan` | warning | a task has no requirement link at all (`requirement_ids` was never set; a document link does not count, and neither does a link to a plan item). One finding per task, whatever its status, `done` included. Not reported: a `skipped` task, a task labelled `no-trace`, and a parent task whose subtree is accounted for (every leaf task below it is linked, `no-trace` or `skipped`). A parent with an unlinked leaf anywhere below it is reported, and so is that leaf. A project with no layer document other than plans reports nothing | link the task with `handoff_update_task(task: {id, requirement_ids: [...]})` (`handoff_trace_propose` suggests candidates), or add the label `no-trace` when the task is deliberately outside requirement traceability |
 
 `task_orphan` findings carry three more fields: `task_id` (the same id as
 `task`), `title`, and `suggested_action`. It is a different rule from
 `task_unlinked`, which is about a task that links a layer document but none
 of its items.
+
+Items of `doc_type: plan` documents are planned work, not requirements:
+`unverified`, `unrefined`, `orphan`, `missing_profile_layer`,
+`leaf_without_acceptance`, `missing_acceptance` and `unbaselined` do not report
+them, and they are left out of the coverage counts. Every other rule, your
+`[[trace.lint.require]]` rules included, applies to them as before.
 
 ### Format
 

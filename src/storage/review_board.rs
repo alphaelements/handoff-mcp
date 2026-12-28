@@ -38,10 +38,15 @@ pub const CHECKBOX_LINE: &str = "- [ ] 確認済み";
 /// Memo line every item ends with; the user writes after the colon.
 pub const MEMO_LINE: &str = "メモ:";
 
-/// Accepted `item_type` values (FR-RB-102). The type is metadata only: it is
-/// stored as a `- item_type:` attribute and read back by list and read; the
-/// template that shapes the body is the caller's (skill's) job.
-pub const ITEM_TYPES: [&str; 4] = ["decision", "confirmation", "information", "action"];
+/// The `item_type` of a design decision, whose ticked choices count as an
+/// answer (see [`super::review_board_items::detect_status`]).
+pub const DECISION_ITEM_TYPE: &str = "decision";
+
+/// Accepted `item_type` values (FR-RB-102). The type is stored as a
+/// `- item_type:` attribute and read back by list and read; the template that
+/// shapes the body is the caller's (skill's) job. The only behaviour that
+/// depends on it is the status rule of [`DECISION_ITEM_TYPE`].
+pub const ITEM_TYPES: [&str; 4] = [DECISION_ITEM_TYPE, "confirmation", "information", "action"];
 
 /// Path of the board file for a `.handoff/` directory.
 pub fn board_path(handoff_dir: &Path) -> PathBuf {

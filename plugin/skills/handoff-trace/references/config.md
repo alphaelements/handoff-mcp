@@ -19,7 +19,7 @@ configured, the effective behavior is:
 | used layers | auto-detected: every registered layer that has at least one item |
 | project profile | none (so no implicit acceptance items, no `default_needs` gating) |
 | `done_guard` | `warn` |
-| `orphan_guard` | `warn`, but silent until the project has a layer document (§5) |
+| `orphan_guard` | `warn`, but silent until the project has a layer document other than a plan (§5) |
 | `auto_layer` | `false` (documents only become layer documents when you pass `layer=`) |
 | lint | every built-in rule at its default severity, no policy rules |
 
@@ -380,8 +380,8 @@ check_code_drift = true      # impl_refs/test_refs file changed since its
                              # content_hash (code_drift) for the linked items
 ```
 
-The two spec-sync checks look only at the task's linked items (and their
-decomposition descendants). `handoff_bulk_update_tasks` applies the same guard to every
+The guard does not judge links to plan items. The two spec-sync checks look
+only at the task's linked items (and their decomposition descendants). `handoff_bulk_update_tasks` applies the same guard to every
 update that moves a task into `review`/`done`: in `block` mode the update is
 rejected into `errors[]` (the others still apply) unless the call carries
 `force: true`; in `warn` mode it is applied and a `warnings[]` entry
@@ -393,7 +393,7 @@ that writes task files directly — still bypass the guard.
 Applies when `handoff_update_task` moves a task to `review` or `done`, or
 creates one directly in either status, and the task is an **orphan**: it has
 no requirement link (`requirement_ids` was never set; a document link does
-not count). It is independent of `done_guard`: one looks at tasks without a
+not count, and neither does a link to a plan item). It is independent of `done_guard`: one looks at tasks without a
 link, the other at tasks with one.
 
 | value | behavior |
@@ -408,7 +408,7 @@ Never affected, under any value:
 - a task that gets its link in the same call (`requirement_ids` that
   resolve), and a task that keeps at least one link;
 - a parent task whose leaf tasks are all linked, `no-trace` or `skipped`;
-- every task of a project that has **no layer document**: such a project
+- every task of a project that has **no layer document** other than plans: such a project
   does not use requirement traceability.
 
 The judgement is the one the `task_orphan` lint rule makes

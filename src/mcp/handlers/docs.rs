@@ -22,6 +22,7 @@ use super::tree_guard::{
 };
 use super::{HandlerContext, StructuredWarning, Warning};
 use crate::context::injection::{rank_by_bm25_and_scope, RankConfig};
+use crate::roadmap::PLAN_DOC_TYPE;
 use crate::storage::check_dir_writable;
 use crate::storage::config::{
     push_config_warning, read_config, read_config_lenient, read_trace_config_lenient,
@@ -53,8 +54,8 @@ use crate::storage::docs::{
     UnreadableDoc, Verification, VerificationItem,
 };
 use crate::storage::tasks::{
-    check_task_writable, find_task_dir_by_id, read_modify_write_task, read_task, scan_task_links,
-    sync_doc_task_links, TaskData, TaskLink,
+    check_task_writable, find_task_dir_by_id, lock_task, read_modify_write_task, read_task,
+    scan_task_links, sync_doc_task_links, TaskData, TaskFlock, TaskLink,
 };
 use crate::trace::dev_stage::{
     dev_stage_change, follows_tasks, link_counts, recorded_dev_stage, LinkedTask, RequirementOwners,
@@ -514,7 +515,7 @@ fn unlink_task_from(handoff: &Path, task_id: &str, labels: &[&str]) -> Result<Op
         remove_labels: labels.to_vec(),
         ..Default::default()
     };
-    if !apply_requirement_reverse_links(handoff, task_id, &changes)? {
+    if !apply_requirement_reverse_links(handoff, task_id, None, &changes)? {
         return Ok(None);
     }
     let Some(task_dir) = find_task_dir_by_id(&handoff.join("tasks"), task_id)? else {
@@ -3965,8 +3966,10 @@ pub(crate) fn aggregate_requirements(docs: &[DocMetadata]) -> RequirementsSummar
                 // is a verification item (right-side layer body item), not
                 // a requirement — it is listed in `items` (with its
                 // `layer`/`category`) but excluded from every count above.
+                // An item of a plan document is planned work, not a
+                // requirement: listed the same way, counted nowhere.
                 let is_check = sub.category == "check";
-                if !is_check {
+                if !is_check && doc.doc_type != PLAN_DOC_TYPE {
                     summary.total += 1;
                     *summary.by_status.entry(status.to_string()).or_insert(0) += 1;
 
@@ -5103,9 +5106,13 @@ impl TaskLinkChanges<'_> {
 /// stable_id). Returns `false` (with nothing applied) when `task_id` doesn't
 /// resolve to a task directory; empty `changes` are a no-op success (the task
 /// is not even looked up).
+///
+/// The write is made under the task's `flock`: `held` is that lock when the
+/// caller has it already (`handoff_update_task`), else it is taken here.
 fn apply_requirement_reverse_links(
     handoff: &Path,
     task_id: &str,
+    held: Option<&TaskFlock>,
     changes: &TaskLinkChanges,
 ) -> Result<bool> {
     if changes.is_empty() {
@@ -5115,7 +5122,16 @@ fn apply_requirement_reverse_links(
     let Some(task_dir) = find_task_dir_by_id(&tasks_dir, task_id)? else {
         return Ok(false);
     };
-    read_modify_write_task(&task_dir, |data, status| {
+    let taken;
+    let flock = match held {
+        Some(flock) => flock,
+        None => {
+            taken = lock_task(&task_dir)?;
+            &taken
+        }
+    };
+    debug_assert_eq!(flock.task_dir(), task_dir);
+    read_modify_write_task(flock, |data, status| {
         changes.apply(&mut data.task_links);
         data.updated_at = Some(chrono::Utc::now().to_rfc3339());
         Ok(status.to_string())
@@ -5132,13 +5148,14 @@ fn apply_requirement_reverse_links(
 pub(crate) fn apply_requirement_role_changes(
     handoff: &Path,
     task_id: &str,
+    held: Option<&TaskFlock>,
     role_changes: &[(String, String)],
 ) -> Result<()> {
     let changes = TaskLinkChanges {
         role_changes,
         ..Default::default()
     };
-    apply_requirement_reverse_links(handoff, task_id, &changes)?;
+    apply_requirement_reverse_links(handoff, task_id, held, &changes)?;
     Ok(())
 }
 
@@ -5189,6 +5206,7 @@ fn categories_for_stable_ids(
 pub(crate) fn backfill_missing_requirement_link_roles(
     handoff: &Path,
     task_id: &str,
+    held: Option<&TaskFlock>,
     stable_ids: &[String],
     explicit_roles: &HashMap<String, String>,
 ) -> Result<()> {
@@ -5209,7 +5227,7 @@ pub(crate) fn backfill_missing_requirement_link_roles(
             (stable_id.clone(), role)
         })
         .collect();
-    apply_requirement_role_changes(handoff, task_id, &role_changes)
+    apply_requirement_role_changes(handoff, task_id, held, &role_changes)
 }
 
 /// t360.7 (wiki/220 §2.5 step 7): recomputes one requirement `SubItem`'s
@@ -5660,7 +5678,7 @@ pub(crate) fn change_requirement_links(
         role_changes: &[],
         also_recompute: &[],
     };
-    apply_requirement_diff_and_propagate(handoff, task_id, diff, scan)
+    apply_requirement_diff_and_propagate(handoff, task_id, None, diff, scan)
 }
 
 /// M2-13 rework (review round 2 MAJOR, wiki/260 §3.4): read-only preview of
@@ -6038,6 +6056,7 @@ fn read_linked_task(tasks_dir: &Path, task_id: &str) -> Result<Option<LinkedTask
 pub(crate) fn apply_requirement_diff_and_propagate(
     handoff: &Path,
     task_id: &str,
+    held: Option<&TaskFlock>,
     diff: LinkDiff<'_>,
     scan: &mut Option<TaskScan>,
 ) -> Result<AppliedLinkDiff> {
@@ -6133,16 +6152,17 @@ pub(crate) fn apply_requirement_diff_and_propagate(
         })?;
 
     let changes = link_changes_for_outcome(&outcome, &to_add_roles, role_changes);
-    let written = apply_requirement_reverse_links(handoff, task_id, &changes).map_err(|e| {
-        // One message with the whole cause: the tool response shows only the
-        // outermost error text.
-        anyhow::anyhow!(
-            "the documents were updated, but task {task_id} could not be written: {e:#}. Once \
+    let written =
+        apply_requirement_reverse_links(handoff, task_id, held, &changes).map_err(|e| {
+            // One message with the whole cause: the tool response shows only the
+            // outermost error text.
+            anyhow::anyhow!(
+                "the documents were updated, but task {task_id} could not be written: {e:#}. Once \
              it can be, retry the same call to finish the change \
              (handoff_doc_repair_task_ids instead brings the documents back in line with the \
              task files)"
-        )
-    })?;
+            )
+        })?;
     if !written {
         // `task_id` is the caller's own task (already resolved by
         // update_task before calling this function), so this should never
@@ -12195,6 +12215,7 @@ mod apply_requirement_links_tests {
         apply_requirement_role_changes(
             &handoff,
             "t1",
+            None,
             &[("REQ-A".to_string(), "executes".to_string())],
         )
         .unwrap();

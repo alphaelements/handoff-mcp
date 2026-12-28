@@ -52,7 +52,7 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "adopt": {
                         "type": "boolean",
-                        "description": "Take over a session that is still ACTIVE under another agent (e.g. after a restart, --continue or MCP reconnect gave you a new agent_id). Required together with session_id for another agent's active session; a paused or open session of another agent is resumed by session_id alone. The session's owner, worktree and scope become yours and a session.adopted event is logged."
+                        "description": "Take over a session that is still ACTIVE under another agent (e.g. after a restart, --continue or MCP reconnect gave you a new agent_id). Required together with session_id for another agent's active session; a paused or open session of another agent is resumed by session_id alone. The session's owner, worktree and scope become yours and a session.adopted event is logged. The claims its previous owner made through it become yours too."
                     },
                     "continue_from": {
                         "type": "string",
@@ -305,7 +305,7 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "handoff_get_task".to_string(),
-            description: "Get full task details (notes, done_criteria, labels, links) by task ID. Use when list_tasks summary is not enough. Response includes trace: {layers, blockers} when the task has at least one requirement-type task_links entry — layers is [{layer, role, count}] and blockers tallies not_run/failing/blocked/reverify/suspect among the linked items' direct verifiers (implements role) or the linked item's own result (executes role); null when the task has no requirement link. Read-only (E6): never writes runs/_latest.json or any document. With include_orphan=true the response also carries orphan: true|false — whether the task is an orphan by the rule of the task_orphan lint rule (no requirement link, not `no-trace`, not skipped, not a parent traced through its children; never in a project with no layer document). The session-closer uses it to decide between done and review; the key is absent unless asked for.".to_string(),
+            description: "Get full task details (notes, done_criteria, labels, links) by task ID. Use when list_tasks summary is not enough. Response includes trace: {layers, blockers} when the task has at least one requirement-type task_links entry — layers is [{layer, role, count}] and blockers tallies not_run/failing/blocked/reverify/suspect among the linked items' direct verifiers (implements role) or the linked item's own result (executes role); null when the task has no requirement link. Read-only (E6): never writes runs/_latest.json or any document. With include_orphan=true the response also carries orphan: true|false — whether the task is an orphan by the rule of the task_orphan lint rule (no requirement link, not `no-trace`, not skipped, not a parent traced through its children; a link to a plan item is not a requirement link; never in a project with no layer document other than plans). The session-closer uses it to decide between done and review; the key is absent unless asked for.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -323,7 +323,7 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "include_orphan": {
                         "type": "boolean",
-                        "description": "If true, add an 'orphan' boolean to the response: whether this task is outside requirement traceability, by the same rule as the task_orphan rule of handoff_trace_lint (true = no requirement-type task_links entry, not labelled `no-trace`, not skipped, not a parent whose leaf tasks are all linked/no-trace/skipped, and the project has at least one layer document; always false in a project with no layer document). Read-only. Default false, in which case the response has no 'orphan' key at all (answering can mean reading every document and the task's subtree). The call fails, instead of guessing, when the answer cannot be worked out (no readable layer document while some document is unreadable)."
+                        "description": "If true, add an 'orphan' boolean to the response: whether this task is outside requirement traceability, by the same rule as the task_orphan rule of handoff_trace_lint (true = no requirement-type task_links entry other than links to plan items, not labelled `no-trace`, not skipped, not a parent whose leaf tasks are all linked/no-trace/skipped, and the project has at least one layer document other than plans; always false otherwise). Read-only. Default false, in which case the response has no 'orphan' key at all (answering can mean reading every document and the task's subtree). The call fails, instead of guessing, when the answer cannot be worked out (no readable layer document while some document is unreadable)."
                     }
                 },
                 "required": ["task_id"]
@@ -482,7 +482,7 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "handoff_update_config".to_string(),
-            description: "Update the project's handoff configuration. Pass either `updates` (individual keys) or `preset` (a named set of values), not both. `updates` replies with plain text. `preset` replies with JSON {preset, applied, changes:[{key, old, new}], overwrites:[key], message}: keys that had no value are set at once; when the preset would replace a value the project already set (overwrites is not empty) nothing is written and applied=false unless confirm=true - show `changes` to the user and call again with confirm=true. `[commands]` values must be strings; `[onboarding]` values are validated (preflight: off/check/run, release_guard: off/warn/block, the switches are booleans, command_timeout_sec and smoke_timeout_sec are seconds >= 1). An ID prefix written to `trace.id_prefixes.<layer>` (or to a `trace.layer` declaration's `id_prefixes`) is an ASCII uppercase letter followed by uppercase letters or digits (RB, RB2, NFR2); any other shape (lowercase, a leading digit, `-`, non-ASCII) is saved as given and the reply carries a `Warning [UNPARSEABLE_ID_PREFIX]: ...` line, because no heading can match it. Milestones (`[milestones.<name>]` keys) alone do not populate the VSCode Roadmap tab: either create a plan document with requirement SubItems, or use a handoff-vscode release that reads the `roadmap` object of handoff_dashboard (`source: milestone_fallback`).".to_string(),
+            description: "Update the project's handoff configuration. Pass either `updates` (individual keys) or `preset` (a named set of values), not both. `updates` replies with plain text. `preset` replies with JSON {preset, applied, changes:[{key, old, new}], overwrites:[key], message}: keys that had no value are set at once; when the preset would replace a value the project already set (overwrites is not empty) nothing is written and applied=false unless confirm=true - show `changes` to the user and call again with confirm=true. A table given for `session_loop`, `roadmap` or `roadmap.defaults` is merged key by key, so other keys stay. `[session_loop] decision_mode` is board or ask; `[roadmap] auto_place` is auto, suggest or off; `[roadmap.defaults]` holds found_bugs, found_improvements, track_mode, integration_branch and approval (see handoff_roadmap), and decision_mode or profile written there is rejected. `[commands]` values must be strings; `[onboarding]` values are validated (preflight: off/check/run, release_guard: off/warn/block, the switches are booleans, command_timeout_sec and smoke_timeout_sec are seconds >= 1). An ID prefix written to `trace.id_prefixes.<layer>` (or to a `trace.layer` declaration's `id_prefixes`) is an ASCII uppercase letter followed by uppercase letters or digits (RB, RB2, NFR2); any other shape (lowercase, a leading digit, `-`, non-ASCII) is saved as given and the reply carries a `Warning [UNPARSEABLE_ID_PREFIX]: ...` line, because no heading can match it. Milestones (`[milestones.<name>]` keys) alone do not populate the VSCode Roadmap tab: either create a plan document with requirement SubItems, or use a handoff-vscode release that reads the `roadmap` object of handoff_dashboard (`source: milestone_fallback`).".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -660,7 +660,7 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "handoff_import_context".to_string(),
-            description: "Import existing handoff documents into .handoff/ management. AI reads the source material, structures it, and submits everything in one call. Supports nested task hierarchies via children field. Imported tasks carry no requirement link: in a project with at least one layer document the response ends with one `Info [REQUIREMENT_LINK_MISSING]: N imported task(s) have no requirement link: <ids> ...` line naming the imported tasks that are orphans (not labelled `no-trace`, not skipped, not a parent whose leaf tasks are all accounted for); link them afterwards with handoff_update_task(requirement_ids). The line is absent when there is none, and in a project with no layer document. The [trace] orphan_guard is not applied to an import.".to_string(),
+            description: "Import existing handoff documents into .handoff/ management. AI reads the source material, structures it, and submits everything in one call. Supports nested task hierarchies via children field. Imported tasks carry no requirement link: in a project with at least one layer document other than plans the response ends with one `Info [REQUIREMENT_LINK_MISSING]: N imported task(s) have no requirement link: <ids> ...` line naming the imported tasks that are orphans (not labelled `no-trace`, not skipped, not a parent whose leaf tasks are all accounted for); link them afterwards with handoff_update_task(requirement_ids). The line is absent when there is none, and in a project with no layer document other than plans. The [trace] orphan_guard is not applied to an import.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1504,7 +1504,7 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "handoff_merge_sessions".to_string(),
-            description: "Merge multiple sessions into one. Combines decisions, notes, references, and context_pointers. Detects duplicate decisions as conflicts. Source sessions (except the target) are closed by default.".to_string(),
+            description: "Merge multiple sessions into one. Combines decisions, notes, references, and context_pointers. Detects duplicate decisions as conflicts. Source sessions (except the target) are closed by default. The claims made for a closed source move to the merged session, and those its owner held pass to the owner of the merged session.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -2500,7 +2500,7 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "session_id": {
                         "type": "string",
-                        "description": "Session the claim belongs to; the claim ends when it is closed. Default: your own active session in this worktree (none is recorded when there is no such session or more than one, with an info warning for the latter). A closed session is not recorded and returns a warning."
+                        "description": "Session the claim belongs to; the claim ends when it is closed. Default: your own active session in this worktree (none is recorded when there is no such session or more than one, with an info warning for the latter; the same goes for a short id that fits several open sessions). A closed session is not recorded and returns a warning."
                     },
                     "lease_ttl": {
                         "type": "integer",
@@ -2562,7 +2562,7 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "handoff_review_list".to_string(),
-            description: "List the items on the User Review Board (`.handoff/review_board.md`) with their status, without loading the whole file into context. Returns {items: [{id, title, status, priority, assignee, date, has_images, has_comparison (expected_image and actual_image both present), expected_image, actual_image, diff_image, similarity_pct, threshold, category}], summary: {total, pending, answered}} in file order. status is `pending` (checkbox `[ ]` and an empty memo line) or `answered` (checkbox `[x]` or a non-empty memo line); `resolved` items have moved to the decisions file and are not listed. Filters combine with AND; a filter that matches nothing returns an empty list. A missing board file returns an empty list and creates nothing. Read-only.".to_string(),
+            description: "List the items on the User Review Board (`.handoff/review_board.md`) with their status, without loading the whole file into context. Returns {items: [{id, title, status, priority, assignee, date, has_images, has_comparison (expected_image and actual_image both present), expected_image, actual_image, diff_image, similarity_pct, threshold, category}], summary: {total, pending, answered}} in file order. status is `answered` when the confirmation checkbox is `[x]` or the memo line is not empty, and for an `item_type: decision` item also when at least one choice (a `- [x] text` line of the body, outside code blocks) is ticked; otherwise it is `pending`. `resolved` items have moved to the decisions file and are not listed. Filters combine with AND; a filter that matches nothing returns an empty list. A missing board file returns an empty list and creates nothing. Read-only.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -2588,7 +2588,7 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "handoff_review_read".to_string(),
-            description: "Read ONE item section of the User Review Board (`.handoff/review_board.md`) by stable id or 0-based seq, without loading the whole board. Returns {seq, id, title, category, body, status (pending|answered; a resolved item has left the board, so it is never returned), priority, assignee, date, task_id, doc_id, expected_image, actual_image, diff_image, similarity_pct, threshold (image comparison attributes, null when absent; similarity_pct and threshold are numbers, a non-numeric line is read as null with a warning), images[] (paths of the Markdown image links in the section), checkbox_checked, memo, content_hash}. status is `answered` when the user ticked the checkbox or wrote a memo, else `pending`. content_hash is the FNV-1a hash of the section's raw bytes: pass it back as expected_hash to handoff_review_update. format=\"meta\" omits body and memo. `seq` counts ### item sections only (not ## categories) in file order. When both id and seq are given, id wins. An unknown id, an out-of-range seq, neither argument, or a missing board is an error. Read-only.".to_string(),
+            description: "Read ONE item section of the User Review Board (`.handoff/review_board.md`) by stable id or 0-based seq, without loading the whole board. Returns {seq, id, title, category, body, status (pending|answered; a resolved item has left the board, so it is never returned), priority, assignee, date, task_id, doc_id, expected_image, actual_image, diff_image, similarity_pct, threshold (image comparison attributes, null when absent; similarity_pct and threshold are numbers, a non-numeric line is read as null with a warning), images[] (paths of the Markdown image links in the section), checkbox_checked, memo, content_hash}. status is `answered` when the user ticked the checkbox or wrote a memo, or, for an `item_type: decision` item, ticked at least one choice; else `pending`. content_hash is the FNV-1a hash of the section's raw bytes: pass it back as expected_hash to handoff_review_update. format=\"meta\" omits body and memo. `seq` counts ### item sections only (not ## categories) in file order. When both id and seq are given, id wins. An unknown id, an out-of-range seq, neither argument, or a missing board is an error. Read-only.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -2733,7 +2733,7 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                     "item_type": {
                         "type": "string",
                         "enum": ["decision", "confirmation", "information", "action"],
-                        "description": "Structured template kind, written as `- item_type: <value>` (first attribute line). Metadata only: the tool does not expand a template, the caller (skill) shapes the body (decision: checkbox choices with descriptions; confirmation: embedded image links; information; action). handoff_review_list and handoff_review_read return it. Any other value is rejected."
+                        "description": "Structured template kind, written as `- item_type: <value>` (first attribute line). The tool does not expand a template, the caller (skill) shapes the body (decision: checkbox choices with descriptions; confirmation: embedded image links; information; action). A `decision` item with a ticked choice counts as answered, so write its choices unticked. handoff_review_list and handoff_review_read return it. Any other value is rejected."
                     },
                     "task_id": {
                         "type": "string",
@@ -2895,6 +2895,50 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                     "cover_version": { "type": "string", "description": "format=pdf only: version label shown on the cover page (REQ-PDF-025), e.g. \"v1.2\". Passed to the template's conf function as version. Omit for none." },
                     "cover_status": { "type": "string", "description": "format=pdf only: lifecycle status shown on the cover page (REQ-PDF-025), e.g. \"Draft\" or \"Approved\". Passed to conf as status. Omit for none." },
                     "cover_organization": { "type": "string", "description": "format=pdf only: issuing organization shown on the cover page (REQ-PDF-025). Passed to conf as organization. Omit for none." }
+                },
+                "required": ["action"]
+            }),
+        },
+        ToolDefinition {
+            name: "handoff_roadmap".to_string(),
+            description: "Roadmap operations; `action` says which. action=\"configure\": change how the work of one plan document (doc_type \"plan\") is to be done. The settings are stored in the frontmatter key `roadmap` of the document; its body, items and content_hash do not change. Settings and their values (the built-in default first): found_bugs (parallel, first, after, ask), found_improvements (ask, parallel, first, after), track_mode (alternate, agents, worktree), integration_branch (null, or a branch name), approval (per_session, per_plan), decision_mode (board, ask), profile (null, express, standard, full, elite). Only the settings named in `settings` or `reset` change; null is a value of its own and only integration_branch and profile take it, while `reset` removes a setting so that the next source applies. Pass confirmed=true only when the user chose or approved the values in this conversation: they are dated, and changing a value without it removes its date. questionnaire=true (with confirmed=true) records that the user answered the questions about the whole plan. profile=elite needs confirmed=true and may be set only when the user asked for elite by that name. Each effective value comes from the first of: the plan, config.toml ([roadmap.defaults]; [session_loop] for decision_mode and profile), the built-in default. approval=per_plan, decision_mode=board over a config that says ask, and profile=elite apply from a plan only once confirmed; approval=per_plan in the config is not used. An unknown name or value is an error and nothing is changed. A call without settings, reset or questionnaire changes nothing and reports the settings in force. Returns {doc_id, slug, title, changed, before, after, settings: {doc_id, confirmed_at?, <name>: {value, source: plan|config|default, confirmed}}, warnings}; a value that has no effect is warned about (ROADMAP_SETTING_UNUSED). A change is recorded as a roadmap.configured event.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": {
+                        "type": "string",
+                        "description": "Project directory path. Defaults to current working directory."
+                    },
+                    "action": {
+                        "type": "string",
+                        "enum": ["configure"],
+                        "description": "The operation."
+                    },
+                    "doc_id": {
+                        "type": "string",
+                        "description": "configure: the id or slug of the plan document."
+                    },
+                    "settings": {
+                        "type": "object",
+                        "description": "configure: settings to change, as {name: value}, e.g. {\"found_bugs\": \"first\", \"profile\": null}. CLI: --set name=value, repeated (--set profile=null for none)."
+                    },
+                    "reset": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "configure: names of settings to remove from the plan. CLI: --reset name, repeated or comma-separated."
+                    },
+                    "confirmed": {
+                        "type": "boolean",
+                        "description": "configure: the user chose or approved the values of `settings`."
+                    },
+                    "questionnaire": {
+                        "type": "boolean",
+                        "description": "configure: the user answered the questions about the whole plan; needs confirmed=true."
+                    },
+                    "session_id": {
+                        "type": "string",
+                        "description": "Session recorded with the change. Defaults to your active session in this worktree."
+                    }
                 },
                 "required": ["action"]
             }),

@@ -459,17 +459,20 @@ fn session_loop_known_profiles_and_unset_pass_validation() {
     for profile in SESSION_LOOP_PROFILES {
         let cfg = SessionLoopConfig {
             profile: Some((*profile).to_string()),
+            ..SessionLoopConfig::default()
         };
         assert_eq!(cfg.validate(), Ok(()), "{profile}");
     }
     assert_eq!(SessionLoopConfig::default().validate(), Ok(()));
     let empty = SessionLoopConfig {
         profile: Some(String::new()),
+        ..SessionLoopConfig::default()
     };
     assert_eq!(empty.validate(), Ok(()));
     // Canonical spelling only: what is stored is what the skill passes on.
     let shouted = SessionLoopConfig {
         profile: Some("Elite".to_string()),
+        ..SessionLoopConfig::default()
     };
     assert!(shouted.validate().is_err());
 }

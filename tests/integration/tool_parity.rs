@@ -1285,7 +1285,7 @@ fn log_time_via_rmw_detects_stale_snapshot() {
     // White-box test of the optimistic-concurrency helper: a concurrent write
     // performed *inside* the mutate closure changes updated_at, so the commit
     // must retry rather than silently overwrite the concurrent change.
-    use handoff_mcp::storage::tasks::{read_modify_write_task, read_task, write_task};
+    use handoff_mcp::storage::tasks::{lock_task, read_modify_write_task, read_task, write_task};
 
     let dir = setup_project();
     call(
@@ -1298,7 +1298,8 @@ fn log_time_via_rmw_detects_stale_snapshot() {
     let td = task_dir.as_path();
 
     let injected = std::cell::Cell::new(false);
-    read_modify_write_task(td, |data, status| {
+    let flock = lock_task(td).unwrap();
+    read_modify_write_task(&flock, |data, status| {
         let sched = data.schedule.get_or_insert_with(Default::default);
         sched.actual_hours = Some(sched.actual_hours.unwrap_or(0.0) + 1.0);
         data.updated_at = Some("2999-01-01T00:00:00Z".to_string());

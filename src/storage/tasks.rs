@@ -1122,13 +1122,19 @@ pub(crate) fn task_file_write_count(task_dir: &Path) -> usize {
 /// atomic_write alone cannot (atomic_write stops *torn* reads, not *lost*
 /// updates).
 ///
+/// The `flock` keeps out other handoff-mcp processes, the retry covers writers
+/// that do not take it. The caller proves that it holds the lock by passing
+/// `flock` ([`lock_task`]), so that no write can start from a read that a claim
+/// or a status change has overtaken.
+///
 /// `mutate` receives the current `TaskData` and the resolved status, and returns
 /// the new status the task should have after the change (usually unchanged).
-pub fn read_modify_write_task<F>(task_dir: &Path, mut mutate: F) -> Result<()>
+pub fn read_modify_write_task<F>(flock: &TaskFlock, mut mutate: F) -> Result<()>
 where
     F: FnMut(&mut TaskData, &str) -> Result<String>,
 {
     const MAX_RETRIES: usize = 5;
+    let task_dir = flock.task_dir();
 
     for attempt in 0..=MAX_RETRIES {
         let (mut data, status) = read_task(task_dir)?
@@ -1172,36 +1178,44 @@ pub fn open_lock_file(task_dir: &Path) -> Result<std::fs::File> {
         .with_context(|| format!("Failed to open lock file: {}", lock_path.display()))
 }
 
-/// Takes the task's `flock`, which is held until the returned file is dropped.
+/// A held task `flock`, released when dropped. It is what a function takes to
+/// write a task its caller already holds: taking the same `flock` a second time
+/// would block for ever.
+#[derive(Debug)]
+pub struct TaskFlock {
+    task_dir: PathBuf,
+    _file: std::fs::File,
+}
+
+impl TaskFlock {
+    /// The directory of the task this lock protects.
+    pub fn task_dir(&self) -> &Path {
+        &self.task_dir
+    }
+}
+
+/// Takes the task's `flock`, which is held until the returned guard is dropped.
 /// Whoever reads a task and writes it back holds it from before the read, or a
-/// status or a claim another process wrote in between comes undone.
-pub fn lock_task(task_dir: &Path) -> Result<std::fs::File> {
+/// status or a claim another process wrote in between comes undone. Lock order:
+/// the documents lock (`storage::docs::lock`) before a task's.
+pub fn lock_task(task_dir: &Path) -> Result<TaskFlock> {
     let lock_file = open_lock_file(task_dir)?;
     lock_file
         .lock_exclusive()
         .with_context(|| format!("Failed to acquire flock on {}", task_dir.display()))?;
-    Ok(lock_file)
+    Ok(TaskFlock {
+        task_dir: task_dir.to_path_buf(),
+        _file: lock_file,
+    })
 }
 
-/// Same as [`read_modify_write_task`], but additionally holds an exclusive
-/// `flock` on the task directory's `.lock` file for the duration of the
-/// read-modify-write cycle. `read_modify_write_task`'s OCC retry loop only
-/// protects against concurrent writers *within this process*; `flock`
-/// extends that protection across processes (e.g. two MCP server instances
-/// in different worktrees), per spec 3.3/7.1.
+/// [`read_modify_write_task`] for a caller that does not hold the task's
+/// `flock` yet.
 pub fn read_modify_write_task_locked<F>(task_dir: &Path, mutate: F) -> Result<()>
 where
     F: FnMut(&mut TaskData, &str) -> Result<String>,
 {
-    let lock_file = open_lock_file(task_dir)?;
-    lock_file
-        .lock_exclusive()
-        .with_context(|| format!("Failed to acquire flock on {}", task_dir.display()))?;
-
-    let result = read_modify_write_task(task_dir, mutate);
-
-    let _ = fs2::FileExt::unlock(&lock_file);
-    result
+    read_modify_write_task(&lock_task(task_dir)?, mutate)
 }
 
 /// The last year an RFC 3339 timestamp can hold. A later expiry would be
@@ -1501,13 +1515,45 @@ pub fn record_lease_given_up(handoff_dir: &Path, task_id: &str, lock: &TaskLock,
     let _ = crate::storage::agents::remove_claimed_task(handoff_dir, &lock.agent_id, task_id);
 }
 
-/// Ends every claim made for the session `session_id`, or hands it over to the
-/// session `heir`, leaving the tasks in their status. Returns the ids of the
-/// tasks, in natural order, and one message per task that failed.
+/// Who takes over the claims of a session.
+#[derive(Debug, Clone, Copy)]
+pub struct Heir<'a> {
+    /// The session the claims name from now on; the same one when a session
+    /// only changes owner.
+    pub session_id: &'a str,
+    /// The owner of that session, when it has a known one.
+    pub owner: Option<&'a str>,
+    /// The agent that owned the claiming session until now. Its claims pass to
+    /// `owner`; a claim another agent made for the session stays that agent's.
+    pub previous_owner: Option<&'a str>,
+}
+
+impl Heir<'_> {
+    /// `lock` as the heir holds it. A lease that has run out keeps its owner:
+    /// it is nobody's to take over, and the next scan clears it.
+    fn take(&self, lock: &TaskLock) -> TaskLock {
+        let expired = chrono::DateTime::parse_from_rfc3339(&lock.lease_expires_at)
+            .is_ok_and(|at| at <= Utc::now());
+        let agent_id = match self.owner {
+            Some(owner) if !expired && Some(lock.agent_id.as_str()) == self.previous_owner => owner,
+            _ => &lock.agent_id,
+        };
+        TaskLock {
+            agent_id: agent_id.to_string(),
+            session_id: self.session_id.to_string(),
+            ..lock.clone()
+        }
+    }
+}
+
+/// Ends every claim made for the session `session_id`, or hands it over to
+/// `heir`, leaving the tasks in their status and their leases' expiry as it is.
+/// Returns the ids of the tasks whose claim changed, in natural order, and one
+/// message per task that failed.
 pub fn settle_session_leases(
     handoff_dir: &Path,
     session_id: &str,
-    heir: Option<&str>,
+    heir: Option<Heir<'_>>,
 ) -> Result<(Vec<String>, Vec<String>)> {
     fn held(tree: &[TaskIndex], session_id: &str, out: &mut Vec<String>) {
         for task in tree {
@@ -1532,9 +1578,15 @@ pub fn settle_session_leases(
     let mut problems = Vec::new();
     for id in ids {
         match settle_session_lease(&tasks_dir, &id, session_id, heir) {
-            Ok(Some(lock)) => {
-                if heir.is_none() {
-                    record_lease_given_up(handoff_dir, &id, &lock, SESSION_CLOSED.to_string());
+            Ok(Some((before, after))) => {
+                match after {
+                    None => {
+                        record_lease_given_up(handoff_dir, &id, &before, SESSION_CLOSED.to_string())
+                    }
+                    Some(after) if after.agent_id != before.agent_id => {
+                        move_claimed_task(handoff_dir, &before.agent_id, &after.agent_id, &id);
+                    }
+                    Some(_) => {}
                 }
                 released.push(id);
             }
@@ -1548,41 +1600,41 @@ pub fn settle_session_leases(
 /// Detail of the `task.released` event of a claim that ended with its session.
 const SESSION_CLOSED: &str = "session closed";
 
+/// Keeps the agents' `claimed_tasks` in step with a claim that changed hands.
+/// Best-effort, as in [`claim_task`]: the task's own lock holds the claim.
+fn move_claimed_task(handoff_dir: &Path, from: &str, to: &str, task_id: &str) {
+    let _ = crate::storage::agents::remove_claimed_task(handoff_dir, from, task_id);
+    let _ = crate::storage::agents::add_claimed_task(handoff_dir, to, task_id);
+}
+
 /// Clears or hands over the lock of `task_id` when it is still held for
-/// `session_id`, and returns it as it was.
+/// `session_id`. Returns it as it was and as it is now; `None` when nothing
+/// changed.
 fn settle_session_lease(
     tasks_dir: &Path,
     task_id: &str,
     session_id: &str,
-    heir: Option<&str>,
-) -> Result<Option<TaskLock>> {
+    heir: Option<Heir<'_>>,
+) -> Result<Option<(TaskLock, Option<TaskLock>)>> {
     let task_dir = find_task_dir(tasks_dir, task_id)?;
-    let lock_file = open_lock_file(&task_dir)?;
-    lock_file
-        .lock_exclusive()
-        .with_context(|| format!("Failed to acquire flock on {}", task_dir.display()))?;
-    let result = (|| -> Result<Option<TaskLock>> {
-        let Some((mut data, status)) = read_task(&task_dir)? else {
-            return Ok(None);
-        };
-        if data
-            .lock
-            .as_ref()
-            .is_none_or(|l| l.session_id != session_id)
-        {
-            return Ok(None);
-        }
-        let lock = data.lock.take();
-        data.lock = lock.clone().zip(heir).map(|(lock, heir)| TaskLock {
-            session_id: heir.to_string(),
-            ..lock
-        });
-        data.updated_at = Some(Utc::now().to_rfc3339());
-        write_task(&task_dir, &status, &data)?;
-        Ok(lock)
-    })();
-    let _ = fs2::FileExt::unlock(&lock_file);
-    result
+    let _flock = lock_task(&task_dir)?;
+    let Some((mut data, status)) = read_task(&task_dir)? else {
+        return Ok(None);
+    };
+    let Some(lock) = data.lock.clone().filter(|l| l.session_id == session_id) else {
+        return Ok(None);
+    };
+    let next = heir.map(|heir| heir.take(&lock));
+    if next
+        .as_ref()
+        .is_some_and(|n| n.agent_id == lock.agent_id && n.session_id == lock.session_id)
+    {
+        return Ok(None);
+    }
+    data.lock.clone_from(&next);
+    data.updated_at = Some(Utc::now().to_rfc3339());
+    write_task(&task_dir, &status, &data)?;
+    Ok(Some((lock, next)))
 }
 
 /// A task whose expired lease was cleared, as it was written back.
@@ -3154,7 +3206,7 @@ fn sync_one_doc_link(
         let Some(task_dir) = task_dir else {
             return Ok(false);
         };
-        read_modify_write_task(&task_dir, |data, status| {
+        read_modify_write_task_locked(&task_dir, |data, status| {
             change(data);
             Ok(status.to_string())
         })?;

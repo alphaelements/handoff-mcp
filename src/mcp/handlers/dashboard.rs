@@ -9,6 +9,7 @@ use serde_json::Value;
 use super::claim_release::{follow_up_expired_leases, reader_deadline};
 use super::plan_links::linked_stable_ids;
 use super::HandlerContext;
+use crate::roadmap::PLAN_DOC_TYPE;
 use crate::storage::agents::{compute_status, list_agents};
 use crate::storage::config::{read_config, Config, DashboardConfig};
 use crate::storage::docs::model::{DocMetadata, SubItem, UNSET_DEV_STAGE};
@@ -533,12 +534,12 @@ fn milestone_task_counts(nodes: &[TaskIndex], milestone: &str) -> (u32, u32) {
     })
 }
 
-/// `(total, covered)` over requirement SubItems (those with a `stable_id`)
-/// whose effective milestone is `milestone`.
+/// `(total, covered)` over requirement SubItems (those with a `stable_id`,
+/// outside plan documents) whose effective milestone is `milestone`.
 fn milestone_requirement_counts(docs: &[DocMetadata], milestone: &str) -> (u32, u32) {
     let mut total = 0;
     let mut covered = 0;
-    for doc in docs {
+    for doc in docs.iter().filter(|d| d.doc_type != PLAN_DOC_TYPE) {
         let Some(verification) = &doc.verification else {
             continue;
         };

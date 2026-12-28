@@ -18,8 +18,8 @@ use std::path::Path;
 use anyhow::Result;
 
 use crate::storage::config::read_config;
-use crate::storage::docs::DocMetadata;
 use crate::storage::orphan_tasks::task_is_orphan;
+use crate::storage::tasks::TaskLink;
 use crate::trace::orphan::{suggested_action, TaskFacts};
 
 /// Machine-readable code of the `warn`-mode line.
@@ -64,13 +64,9 @@ pub(super) fn is_guarded_status(status: &str) -> bool {
     status == "review" || status == "done"
 }
 
-/// Judges `task` entering a guarded status.
-///
-/// The task's requirement links once the call has been applied come in two
-/// parts: `keeps_requirement_link` (a link it already has and the call does
-/// not remove) and `gains_requirement_link`, which answers, given the
-/// project's documents, whether the call adds one (an id only counts when it
-/// resolves).
+/// Judges `task` entering a guarded status. `links` are its task links once
+/// the call has been applied; which of them are requirement links is the
+/// shared predicate's judgement.
 ///
 /// Returns the `warn`-mode line to append to the response, `None` when the
 /// guard has nothing to say, and an error when `block` rejects the call. A
@@ -82,20 +78,14 @@ pub(super) fn check_entering(
     force: bool,
     kind: Entering,
     task: &EnteringTask<'_>,
-    keeps_requirement_link: bool,
-    gains_requirement_link: impl FnOnce(&[DocMetadata]) -> bool,
+    links: &[TaskLink],
 ) -> Result<Option<String>> {
     let mode = resolve_mode(handoff_dir);
     let blocking = mode == MODE_BLOCK;
     if mode == MODE_OFF || (blocking && force) {
         return Ok(None);
     }
-    let orphan = match judge(
-        handoff_dir,
-        task,
-        keeps_requirement_link,
-        gains_requirement_link,
-    ) {
+    let orphan = match judge(handoff_dir, task, links) {
         Ok(orphan) => orphan,
         // One message with the whole cause: the tool response shows only the
         // outermost error text.
@@ -117,12 +107,7 @@ pub(super) fn check_entering(
 
 /// The shared predicate, applied to the task as the call would leave it
 /// (`crate::storage::orphan_tasks::task_is_orphan` reads what it needs).
-fn judge(
-    handoff_dir: &Path,
-    task: &EnteringTask<'_>,
-    keeps_requirement_link: bool,
-    gains_requirement_link: impl FnOnce(&[DocMetadata]) -> bool,
-) -> Result<bool> {
+fn judge(handoff_dir: &Path, task: &EnteringTask<'_>, links: &[TaskLink]) -> Result<bool> {
     task_is_orphan(
         handoff_dir,
         TaskFacts {
@@ -130,11 +115,11 @@ fn judge(
             title: task.title.to_string(),
             status: task.status.to_string(),
             labels: task.labels.to_vec(),
-            has_requirement_link: keeps_requirement_link,
+            has_requirement_link: false,
             children: Vec::new(),
         },
+        links,
         task.task_dir,
-        gains_requirement_link,
     )
 }
 
@@ -237,11 +222,21 @@ mod tests {
         assert!(!line.contains('\n'));
     }
 
-    /// A task that is accounted for by itself (its label, or a link it
-    /// keeps) is cleared before any document is read: here reading the
-    /// documents would fail, and `block` would turn that into an error.
+    fn requirement_link() -> Vec<TaskLink> {
+        vec![TaskLink {
+            target: "doc-1".to_string(),
+            link_type: "requirement".to_string(),
+            label: Some("REQ-001".to_string()),
+            ..Default::default()
+        }]
+    }
+
+    /// A task cleared by its own facts (its label) is cleared before any
+    /// document is read: here reading the documents would fail, and `block`
+    /// would turn that into an error. A link needs the documents, which tell
+    /// a requirement link from a link to a plan item.
     #[test]
-    fn a_task_accounted_for_by_itself_is_cleared_without_reading_the_documents() {
+    fn a_task_cleared_by_its_label_is_cleared_without_reading_the_documents() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("docs"), "not a directory").unwrap();
         std::fs::write(
@@ -249,7 +244,6 @@ mod tests {
             "[project]\nname = \"t\"\n[trace]\norphan_guard = \"block\"\n",
         )
         .unwrap();
-        let never = |_: &[DocMetadata]| -> bool { panic!("the documents must not be consulted") };
 
         let labels = vec!["no-trace".to_string()];
         let exempt = EnteringTask {
@@ -257,41 +251,15 @@ mod tests {
             ..entering("t1", "done")
         };
         assert_eq!(
-            check_entering(
-                tmp.path(),
-                false,
-                Entering::StatusChange,
-                &exempt,
-                false,
-                never
-            )
-            .unwrap(),
+            check_entering(tmp.path(), false, Entering::StatusChange, &exempt, &[]).unwrap(),
             None
         );
-        let linked = entering("t2", "review");
-        assert_eq!(
-            check_entering(
-                tmp.path(),
-                false,
-                Entering::StatusChange,
-                &linked,
-                true,
-                never
-            )
-            .unwrap(),
-            None
-        );
-        // Neither: the documents are needed, and here they cannot be read.
-        let bare = entering("t3", "review");
-        assert!(check_entering(
-            tmp.path(),
-            false,
-            Entering::StatusChange,
-            &bare,
-            false,
-            |_| false
-        )
-        .is_err());
+        for links in [requirement_link(), Vec::new()] {
+            let task = entering("t2", "review");
+            assert!(
+                check_entering(tmp.path(), false, Entering::StatusChange, &task, &links).is_err()
+            );
+        }
     }
 
     /// A project whose documents cannot be judged (here: `docs` is a file,
@@ -308,15 +276,8 @@ mod tests {
             "[project]\nname = \"t\"\n[trace]\norphan_guard = \"block\"\n",
         )
         .unwrap();
-        let err = check_entering(
-            tmp.path(),
-            false,
-            Entering::StatusChange,
-            &task,
-            false,
-            |_| false,
-        )
-        .unwrap_err();
+        let err =
+            check_entering(tmp.path(), false, Entering::StatusChange, &task, &[]).unwrap_err();
         // The outermost message alone (what a tool response shows) carries
         // the cause and the way out.
         let shown = err.to_string();
@@ -325,15 +286,7 @@ mod tests {
         assert!(shown.contains("force: true"), "{shown}");
         // force skips the check altogether.
         assert_eq!(
-            check_entering(
-                tmp.path(),
-                true,
-                Entering::StatusChange,
-                &task,
-                false,
-                |_| false
-            )
-            .unwrap(),
+            check_entering(tmp.path(), true, Entering::StatusChange, &task, &[]).unwrap(),
             None
         );
 
@@ -342,16 +295,9 @@ mod tests {
             "[project]\nname = \"t\"\n[trace]\norphan_guard = \"warn\"\n",
         )
         .unwrap();
-        let line = check_entering(
-            tmp.path(),
-            false,
-            Entering::StatusChange,
-            &task,
-            false,
-            |_| false,
-        )
-        .unwrap()
-        .expect("a warning line");
+        let line = check_entering(tmp.path(), false, Entering::StatusChange, &task, &[])
+            .unwrap()
+            .expect("a warning line");
         assert!(
             line.starts_with("Warning: orphan_guard check failed: "),
             "{line}"
@@ -363,15 +309,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            check_entering(
-                tmp.path(),
-                false,
-                Entering::StatusChange,
-                &task,
-                false,
-                |_| false
-            )
-            .unwrap(),
+            check_entering(tmp.path(), false, Entering::StatusChange, &task, &[]).unwrap(),
             None
         );
     }

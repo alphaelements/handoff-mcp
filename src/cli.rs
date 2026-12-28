@@ -210,7 +210,7 @@ fn dispatch(args: &[String]) -> anyhow::Result<String> {
 
     let tool_name = resolve_tool_name(group, action)?;
     let mut arguments = parse_flags(flag_args, &tool_name)?;
-    if tool_name == "handoff_report" {
+    if matches!(tool_name.as_str(), "handoff_report" | "handoff_roadmap") {
         arguments["action"] = json!(action);
     }
     // `doc save --body-file <path>`: read the file into `body`.
@@ -480,6 +480,9 @@ fn resolve_tool_name(group: &str, action: &str) -> anyhow::Result<String> {
             "handoff_report"
         }
 
+        // roadmap: like `report`, the action word is the tool's `action`.
+        ("roadmap", "configure") => "handoff_roadmap",
+
         _ => {
             if action.is_empty() {
                 anyhow::bail!(
@@ -507,6 +510,7 @@ pub const GROUPS: &[(&str, &str)] = &[
         "Session management (load, save, list, get, update)",
     ),
     ("config", "Configuration (get, update)"),
+    ("roadmap", "Plan settings (configure)"),
     (
         "memory",
         "Project memory (save, query, delete, cleanup, strip-usage-stats)",
@@ -631,6 +635,10 @@ fn group_actions(group: &str) -> Option<&'static [(&'static str, &'static str)]>
             ("get", "Get session detail (--session-id)"),
             ("update", "Update active session (--add-decision '{...}', ...)"),
         ],
+        "roadmap" => &[(
+            "configure",
+            "Change the settings of a plan document (--doc-id <id|slug>, --set name=value and --reset name, repeatable, --confirmed, --questionnaire, --session-id); --set profile=null stores none",
+        )],
         "config" => &[
             ("get", "Read project config"),
             (

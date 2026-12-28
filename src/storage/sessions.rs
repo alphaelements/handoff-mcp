@@ -1155,6 +1155,22 @@ pub fn update_active_session(
 /// Whether the session with exactly this id has ended. False when it is in any
 /// other status, cannot be found, or cannot be read.
 pub fn is_closed_session(sessions_dir: &Path, session_id: &str) -> bool {
+    closed_session_matching(sessions_dir, session_id, |id| id == session_id)
+}
+
+/// Whether a session whose id starts with `prefix` has ended, for callers that
+/// accept the first part of an id.
+pub fn is_closed_session_prefix(sessions_dir: &Path, prefix: &str) -> bool {
+    closed_session_matching(sessions_dir, prefix, |id| id.starts_with(prefix))
+}
+
+/// Whether a closed session has an id that `is_match`, which holds only for ids
+/// containing `text`.
+fn closed_session_matching(
+    sessions_dir: &Path,
+    text: &str,
+    is_match: impl Fn(&str) -> bool,
+) -> bool {
     let Ok(files) = std::fs::read_dir(sessions_dir) else {
         return false;
     };
@@ -1165,10 +1181,10 @@ pub fn is_closed_session(sessions_dir: &Path, session_id: &str) -> bool {
         }
         std::fs::read_to_string(file.path())
             .ok()
-            // Parsing every closed session is slow, and only one can match.
-            .filter(|text| text.contains(session_id))
-            .and_then(|text| serde_json::from_str::<SessionData>(&text).ok())
-            .is_some_and(|data| data.id.as_deref() == Some(session_id))
+            // Parsing every closed session is slow, and few can match.
+            .filter(|content| content.contains(text))
+            .and_then(|content| serde_json::from_str::<SessionData>(&content).ok())
+            .is_some_and(|data| data.id.as_deref().is_some_and(&is_match))
     })
 }
 
@@ -1428,8 +1444,10 @@ pub fn merge_sessions(
 
     update_session_in_place(sessions_dir, &target_actual_id, &target)?;
 
+    let merged_owner = crate::storage::session_target::effective_owner(&target).map(String::from);
     Ok(MergeResult {
         merged_session_id: target_actual_id,
+        merged_owner,
         merged_decisions,
         merged_notes,
         merged_references,
@@ -1500,6 +1518,8 @@ pub struct MergeConflict {
 #[derive(Debug)]
 pub struct MergeResult {
     pub merged_session_id: String,
+    /// The owner of the merged session, when it has a known one.
+    pub merged_owner: Option<String>,
     pub merged_decisions: usize,
     pub merged_notes: usize,
     pub merged_references: usize,

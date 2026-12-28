@@ -6,6 +6,7 @@
 //! milestones and the task tree.
 
 pub mod selector;
+pub mod settings;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
