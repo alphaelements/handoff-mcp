@@ -230,6 +230,16 @@ left out on purpose.
   entry. Do **not** run `handoff_auto_schedule` yourself; the manager does that once at
   session end (Step 7).
 
+## Issues and links are not yours to file or move
+
+You file no task. The manager files the pending follow-ups and the discovered issues of the
+reports, each with its `origin_task_id` (`_bug-report-protocol.md`). A problem you notice yourself
+goes into `warnings` as `<task_id>: issue: <location>: <problem>`, so that the manager files it.
+
+Adding links never needs replacing them: the `link` op of `handoff_trace_update` (Step 2) only adds.
+`requirement_ids` replaces the requirement links (Step 3 passes the existing ones too) and the
+server keeps the plan items; a task's place on the roadmap is `plan_items`, which you do not set.
+
 ## Milestone scope (reference)
 
 When a task belongs to a milestone, the milestone report

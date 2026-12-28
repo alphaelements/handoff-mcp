@@ -28,6 +28,9 @@
 //! task's own reverse requirement link) — nothing here ever touches a layer
 //! document.
 //!
+//! The items of plan documents are left out unless `items` names them: a plan
+//! says when the work is done, and the requirements say what it is.
+//!
 //! `items`/`select` argument validation (t360.20.16 rework, reviewer round
 //! 1): both keys are checked for *presence* before either is ever read as an
 //! array/object, so `items`/`select` being mutually exclusive is enforced
@@ -57,6 +60,7 @@ use super::session_roadmap::caller_session_id;
 use super::trace_readonly::{load_trace_input_over, HiddenTasks};
 use super::update_task::CallReads;
 use super::HandlerContext;
+use crate::roadmap::PLAN_DOC_TYPE;
 use crate::storage::config::{push_config_warning, read_config, read_trace_config_lenient};
 use crate::storage::docs::layer::LayerRegistry;
 use crate::storage::docs::model::{UNSET_DEV_STAGE, VALID_DEV_STAGES};
@@ -287,7 +291,8 @@ fn string_array(key: &str, noun: &str, v: &Value) -> Result<Vec<String>> {
 /// count against it); `default_milestone?` (REQ-MS-PIPE-003: milestone for
 /// generated tasks whose item has no effective milestone of its own).
 /// An item with a `- mock:` attribute additionally yields a `[VRT]` task
-/// (REQ-GUI-REQ-002).
+/// (REQ-GUI-REQ-002). The items of plan documents are candidates only when
+/// `items` names them.
 pub fn handle_trace_tasks(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let handoff = &ctx.handoff_dir;
 
@@ -498,6 +503,11 @@ pub fn handle_trace_tasks(ctx: &HandlerContext, arguments: &Value) -> Result<Str
     let mut seen_vrt_ids: HashSet<String> = HashSet::new();
 
     for doc in docs.iter() {
+        // A plan item says when the work is done, not what is to be built: it
+        // gets a task only when the call names it (SPEC-RMAP-013).
+        if items_arg.is_none() && doc.doc_type == PLAN_DOC_TYPE {
+            continue;
+        }
         let Some(v) = &doc.verification else {
             continue;
         };
@@ -886,6 +896,118 @@ mod tests {
 
     fn save(c: &HandlerContext, doc_id: &str, body: &str) {
         super::super::docs::handle_doc_save(c, &json!({ "doc_id": doc_id, "body": body })).unwrap();
+    }
+
+    /// A requirement `REQ-001`, and a plan whose item `PL-1` has a mock and
+    /// whose item `PL-2` has none.
+    fn plan_and_requirement() -> (TempDir, PathBuf, HandlerContext) {
+        let (tmp, handoff) = setup();
+        let c = ctx(handoff.clone());
+        for (slug, doc_type, body) in [
+            ("spec", "spec", "# S\n\n### REQ-001 R\n\nText.\n"),
+            (
+                "plan",
+                "plan",
+                "# P\n\n## PL-1 One\n\n- mock: docs/mock.png\n\nBody.\n\n## PL-2 Two\n\nBody.\n",
+            ),
+        ] {
+            super::super::docs::handle_doc_save(
+                &c,
+                &json!({ "slug": slug, "title": slug, "doc_type": doc_type,
+                         "layer": "requirement", "body": body }),
+            )
+            .unwrap();
+        }
+        (tmp, handoff, c)
+    }
+
+    /// The `(item, role)` of the entries of `key`.
+    fn entries(out: &Value, key: &str) -> Vec<(String, String)> {
+        out[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                let text = |name: &str| e[name].as_str().unwrap().to_string();
+                (text("item"), text("role"))
+            })
+            .collect()
+    }
+
+    fn pair(item: &str, role: &str) -> (String, String) {
+        (item.to_string(), role.to_string())
+    }
+
+    /// R-066: a plan item says when the work is done, so scanning the project
+    /// makes no task for it.
+    #[test]
+    fn plan_items_get_no_task_unless_named() {
+        let (_tmp, handoff, c) = plan_and_requirement();
+        let run = |args: Value| -> Value {
+            serde_json::from_str(&handle_trace_tasks(&c, &args).unwrap()).unwrap()
+        };
+
+        for scan in [
+            json!({}),
+            json!({ "select": { "layers": ["requirement"] } }),
+        ] {
+            let out = run(scan);
+            assert_eq!(
+                entries(&out, "planned"),
+                [pair("REQ-001", "implements")],
+                "{out}"
+            );
+        }
+        let out = run(json!({ "mode": "apply", "estimate_hours": 1.0 }));
+        assert_eq!(entries(&out, "created"), [pair("REQ-001", "implements")]);
+        assert_eq!(count_tasks(&handoff), 1);
+    }
+
+    #[test]
+    fn a_named_plan_item_gets_its_tasks() {
+        let (_tmp, handoff, c) = plan_and_requirement();
+        let out: Value = serde_json::from_str(
+            &handle_trace_tasks(
+                &c,
+                &json!({ "items": ["PL-1", "PL-2"], "mode": "apply", "estimate_hours": 1.0 }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            entries(&out, "created"),
+            [
+                pair("PL-1", "implements"),
+                pair("PL-1", "vrt"),
+                pair("PL-2", "implements")
+            ],
+            "{out}"
+        );
+        assert_eq!(count_tasks(&handoff), 3);
+    }
+
+    /// An id that a plan and another document both define is a requirement too.
+    #[test]
+    fn an_id_a_requirement_shares_with_a_plan_still_gets_a_task() {
+        let (_tmp, handoff, c) = plan_and_requirement();
+        super::super::docs::handle_doc_save(
+            &c,
+            &json!({ "slug": "other", "title": "other", "doc_type": "spec",
+                     "layer": "requirement", "body": "# O\n\n### PL-2 Also a requirement\n\nText.\n" }),
+        )
+        .unwrap();
+
+        let out: Value =
+            serde_json::from_str(&handle_trace_tasks(&c, &json!({})).unwrap()).unwrap();
+
+        let mut planned = entries(&out, "planned");
+        planned.sort();
+        assert_eq!(
+            planned,
+            [pair("PL-2", "implements"), pair("REQ-001", "implements")],
+            "{out} {handoff:?}"
+        );
     }
 
     #[test]

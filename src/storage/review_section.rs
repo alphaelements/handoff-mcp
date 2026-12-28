@@ -29,8 +29,12 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Map, Number, Value};
 
 use super::review_assets::{ensure_assets_ignored, normalize_image_path};
-use super::review_board::{assignee_warnings, board_path, CHECKBOX_LINE, MEMO_LINE};
-use super::review_board_items::{detect_status, ReviewStatus};
+use super::review_board::{
+    assignee_warnings, board_path, CHECKBOX_LINE, MEMO_LINE, PROVISIONAL_KEY, RECOMMENDED_KEY,
+};
+use super::review_board_items::{
+    choices, detect_status, recommended_selected, Recommendation, ReviewStatus,
+};
 use super::review_lock::BoardLock;
 use super::review_scan::{
     attr_block_end, board_warnings, checkbox_state, fenced_flags, find_footer, heading, memo_rest,
@@ -40,8 +44,10 @@ use super::review_scan::{
 /// Attribute keys in the order the tool writes them. A key the tool adds to
 /// an existing section is inserted at its place in this order; keys it does
 /// not know keep their position and sort after these.
-const ATTR_ORDER: [&str; 11] = [
+const ATTR_ORDER: [&str; 13] = [
     "item_type",
+    RECOMMENDED_KEY,
+    PROVISIONAL_KEY,
     "priority",
     "assignee",
     "task_id",
@@ -92,6 +98,8 @@ pub struct ReviewSection {
     pub doc_id: Option<String>,
     /// Structured-template kind (FR-RB-102), as written.
     pub item_type: Option<String>,
+    /// The `recommended` / `provisional` lines and what was ticked of them.
+    pub recommendation: Recommendation,
     /// Expected / golden image path (RB-011), as written.
     pub expected_image: Option<String>,
     pub actual_image: Option<String>,
@@ -126,6 +134,13 @@ impl ReviewSection {
         m.insert("task_id".into(), json!(self.task_id));
         m.insert("doc_id".into(), json!(self.doc_id));
         m.insert("item_type".into(), json!(self.item_type));
+        let rec = &self.recommendation;
+        m.insert(RECOMMENDED_KEY.into(), json!(rec.recommended));
+        m.insert(PROVISIONAL_KEY.into(), json!(rec.provisional));
+        m.insert(
+            "recommended_selected".into(),
+            json!(rec.recommended_selected),
+        );
         m.insert("expected_image".into(), json!(self.expected_image));
         m.insert("actual_image".into(), json!(self.actual_image));
         m.insert("diff_image".into(), json!(self.diff_image));
@@ -622,6 +637,14 @@ pub(super) fn parse_item(section: &str, span: &SectionSpan) -> ReviewSection {
     });
     let item_type = attr("item_type");
     let status = detect_status(item_type.as_deref(), &body, checkbox_checked, &memo);
+    let recommended = attr(RECOMMENDED_KEY);
+    let recommendation = Recommendation {
+        recommended_selected: recommended
+            .as_deref()
+            .and_then(|r| recommended_selected(&choices(&body), r)),
+        recommended,
+        provisional: attr(PROVISIONAL_KEY).is_some_and(|v| v.eq_ignore_ascii_case("true")),
+    };
 
     let fenced = fenced_lines(&lines);
     let images = lines
@@ -645,6 +668,7 @@ pub(super) fn parse_item(section: &str, span: &SectionSpan) -> ReviewSection {
         task_id: attr("task_id"),
         doc_id: attr("doc_id"),
         item_type,
+        recommendation,
         expected_image: attr("expected_image"),
         actual_image: attr("actual_image"),
         diff_image: attr("diff_image"),

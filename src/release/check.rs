@@ -15,6 +15,7 @@ use crate::setup::doctor::{
     DEPENDENCIES_AUDITED,
 };
 use crate::storage::config::Config;
+use crate::storage::review_board_items::PendingDecision;
 
 /// Every leaf task of the milestone is done or skipped.
 pub const TASKS_DONE: &str = "tasks_done";
@@ -70,6 +71,12 @@ pub struct ReleaseReport {
     pub items: Vec<ReleaseItem>,
     /// Commands whose result is still needed.
     pub commands_to_run: Vec<CommandToRun>,
+    /// Provisional decisions of the review board the user has not answered
+    /// (SPEC-RMAP-014). They are no item of the check and leave `ok` alone.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pending_decisions: Vec<PendingDecision>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// A task of the milestone.
@@ -203,6 +210,8 @@ pub fn evaluate(inputs: &ReleaseInputs<'_>) -> Evaluation {
             ok: items.iter().all(|item| item.status == CheckStatus::Pass),
             items,
             commands_to_run,
+            pending_decisions: Vec::new(),
+            warnings: Vec::new(),
         },
         judged,
     }

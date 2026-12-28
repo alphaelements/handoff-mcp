@@ -28,6 +28,8 @@ use crate::setup::doctor::{locate_handoff_dir, validate_results, CommandResult, 
 use crate::setup::secrets::check_secrets_untracked;
 use crate::storage::config::{read_config, Config};
 use crate::storage::docs::layer::REQUIREMENT_LAYER;
+use crate::storage::review_board::{board_path, BOARD_FILE};
+use crate::storage::review_board_items::{pending_provisional, PendingDecision};
 use crate::storage::tasks::read_task;
 use crate::trace::types::ItemState;
 use crate::trace::TraceGraph;
@@ -100,7 +102,47 @@ pub(crate) fn run(request: &ReleaseCheckRequest<'_>) -> Result<ReleaseReport> {
         record.updated_at = now;
         write_record(&handoff_dir, &record)?;
     }
-    Ok(evaluation.report)
+    let mut report = evaluation.report;
+    add_pending_decisions(&handoff_dir, &mut report);
+    Ok(report)
+}
+
+/// Names the provisional decisions the user has not answered: the work went on
+/// with the recommendation, so asking for a release has to show them. A board
+/// that cannot be read is warned about, so that "none" is not read into it.
+fn add_pending_decisions(handoff_dir: &Path, report: &mut ReleaseReport) {
+    let text = match std::fs::read_to_string(board_path(handoff_dir)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            report.warnings.push(format!(
+                "Warning [PENDING_DECISIONS_UNKNOWN]: {BOARD_FILE} cannot be read, so the \
+                 unanswered provisional decisions are not listed: {e}"
+            ));
+            return;
+        }
+    };
+    let pending = pending_provisional(&text);
+    if !pending.is_empty() {
+        report.warnings.push(pending_warning(&pending));
+        report.pending_decisions = pending;
+    }
+}
+
+fn pending_warning(pending: &[PendingDecision]) -> String {
+    let named: Vec<String> = pending
+        .iter()
+        .map(|d| match &d.id {
+            Some(id) => format!("{id} \"{}\"", d.title),
+            None => format!("\"{}\"", d.title),
+        })
+        .collect();
+    format!(
+        "Warning [PENDING_DECISIONS]: {} provisional decision(s) on the review board are not \
+         answered yet, and the recommended choice is in use: {}",
+        pending.len(),
+        named.join(", ")
+    )
 }
 
 /// The check as releasing a milestone reads it (SPEC-ONB-041): the items

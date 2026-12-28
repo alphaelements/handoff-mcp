@@ -17,9 +17,11 @@ use chrono::NaiveDate;
 
 use super::config::{push_config_warning, read_config_lenient};
 use super::review_assets::{ensure_assets_ignored, normalize_image_path};
+use super::review_board_items::{choices, match_choice};
 use super::review_lock::BoardLock;
 use super::review_scan::{
     board_warnings, heading, heading_id_numbers, normalize_mixed_line_endings, split_eol, Fence,
+    CONFIRMATION_LABEL,
 };
 
 /// File name of the board inside `.handoff/`.
@@ -48,6 +50,12 @@ pub const DECISION_ITEM_TYPE: &str = "decision";
 /// depends on it is the status rule of [`DECISION_ITEM_TYPE`].
 pub const ITEM_TYPES: [&str; 4] = [DECISION_ITEM_TYPE, "confirmation", "information", "action"];
 
+/// Attribute holding the choice a decision recommends (SPEC-RMAP-014).
+pub const RECOMMENDED_KEY: &str = "recommended";
+
+/// Attribute saying that the work already goes on with the recommendation.
+pub const PROVISIONAL_KEY: &str = "provisional";
+
 /// Path of the board file for a `.handoff/` directory.
 pub fn board_path(handoff_dir: &Path) -> PathBuf {
     handoff_dir.join(BOARD_FILE)
@@ -65,6 +73,11 @@ pub struct NewReviewItem<'a> {
     pub doc_id: Option<&'a str>,
     /// Structured-template kind, one of [`ITEM_TYPES`] (FR-RB-102).
     pub item_type: Option<&'a str>,
+    /// The choice of the body a decision recommends, in full or as the start
+    /// of exactly one; the full choice is written (SPEC-RMAP-014).
+    pub recommended: Option<&'a str>,
+    /// The work goes on with `recommended` until the user answers.
+    pub provisional: bool,
     /// Expected / golden image path (RB-011); written as an attribute line,
     /// not copied and not embedded.
     pub expected_image: Option<&'a str>,
@@ -216,13 +229,18 @@ impl<'a> ValidItem<'a> {
         let category = single_line("category", item.category)?
             .ok_or_else(|| anyhow::anyhow!("'category' must not be empty"))?;
 
+        let body = item.body.map(str::trim).filter(|b| !b.is_empty());
+        if let Some(body) = body {
+            validate_body(body)?;
+        }
+
         let mut attributes = Vec::new();
-        if let Some(ty) = item
+        let item_type = item
             .item_type
             .map(|v| single_line("item_type", v))
             .transpose()?
-            .flatten()
-        {
+            .flatten();
+        if let Some(ty) = item_type {
             if !ITEM_TYPES.contains(&ty) {
                 bail!(
                     "'item_type' must be one of {}: got {ty:?}",
@@ -230,6 +248,12 @@ impl<'a> ValidItem<'a> {
                 );
             }
             attributes.push(("item_type", ty.to_string()));
+        }
+        if let Some(choice) = recommended_choice(item, item_type, body)? {
+            attributes.push((RECOMMENDED_KEY, choice.to_string()));
+        }
+        if item.provisional {
+            attributes.push((PROVISIONAL_KEY, "true".to_string()));
         }
         for (key, value) in [
             ("priority", item.priority),
@@ -256,11 +280,6 @@ impl<'a> ValidItem<'a> {
             }
         }
 
-        let body = item.body.map(str::trim).filter(|b| !b.is_empty());
-        if let Some(body) = body {
-            validate_body(body)?;
-        }
-
         let images = item
             .image_paths
             .iter()
@@ -275,6 +294,48 @@ impl<'a> ValidItem<'a> {
             images,
         })
     }
+}
+
+/// The choice of `body` that `recommended` names, checked against the rules of
+/// SPEC-RMAP-014. `None` when the item recommends nothing.
+fn recommended_choice<'a>(
+    item: &NewReviewItem<'_>,
+    item_type: Option<&str>,
+    body: Option<&'a str>,
+) -> Result<Option<&'a str>> {
+    let recommended = item
+        .recommended
+        .map(|v| single_line(RECOMMENDED_KEY, v))
+        .transpose()?
+        .flatten();
+    if recommended.is_none() && !item.provisional {
+        return Ok(None);
+    }
+    if item_type != Some(DECISION_ITEM_TYPE) {
+        bail!(
+            "'{RECOMMENDED_KEY}' and '{PROVISIONAL_KEY}' are only for an item with item_type \
+             \"{DECISION_ITEM_TYPE}\""
+        );
+    }
+    let Some(recommended) = recommended else {
+        bail!("'{PROVISIONAL_KEY}' requires '{RECOMMENDED_KEY}': name the choice in use");
+    };
+    let offered = body.map(choices).unwrap_or_default();
+    let texts: Vec<&str> = offered.iter().map(|c| c.text).collect();
+    let index = match_choice(&texts, recommended).map_err(|mismatch| {
+        anyhow::anyhow!(
+            "'{RECOMMENDED_KEY}' {recommended:?} matches {mismatch} of the body. Give one choice \
+             in full, or the start of exactly one. Choices (`- [ ] text` lines outside code \
+             blocks, without {CONFIRMATION_LABEL}): {texts:?}"
+        )
+    })?;
+    if item.provisional && offered.iter().any(|c| c.checked) {
+        bail!(
+            "a '{PROVISIONAL_KEY}' item must not have a ticked choice: ticking is the user's \
+             answer, so write every choice as `- [ ]`"
+        );
+    }
+    Ok(Some(texts[index]))
 }
 
 /// Warnings for an `assignee` key about to be written (RB-012): one when the

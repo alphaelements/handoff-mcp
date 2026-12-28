@@ -150,6 +150,11 @@ review), `/research-loop` (multi-agent investigation, verification, spec
 drafting) and `/bugfix-loop` (one bug: failing test first, approval, fix, the
 same test, the full suite). See [plugin-task-loop/README.md](plugin-task-loop/README.md).
 
+`/session-loop plan: <selector>` (and `/session-loop` without arguments when the
+project has an active plan) works through a [plan](#continuing-a-plan) instead of
+all `todo` tasks: it shows the next tasks, asks for approval as the plan says,
+and goes on until something needs you.
+
 **Optional: memory auto-injection hooks**
 
 ```bash
@@ -811,8 +816,11 @@ Every change of an approval is logged as a `roadmap.approved` event. A task reme
 
 | Key | What it holds |
 |-----|---------------|
-| `tracks.main.resume` | Tasks in progress to go on with: claimed by your session, or by nobody who is still working on them |
-| `tracks.main.batch` | Tasks to start: at most `limit` (default 5), of the first plan item in order. `queued` counts the other startable ones |
+| `tracks.main` | The plan's own work, rework, and the bugs and improvements the plan places `first` or `after` |
+| `tracks.bugs` | The bugs and improvements the plan runs beside its work (`parallel` or `ask`). Present only when a plan of the scope has one of these |
+| `tracks.<track>.resume` | Tasks in progress to go on with: claimed by your session, or by nobody who is still working on them |
+| `tracks.<track>.batch` | Tasks to start: at most `limit` (default 5) per track. On `main`, of the first plan item in order; on `bugs`, what `main` depends on first, then by priority. `queued` counts the other startable ones |
+| `suggested_track` | With both tracks: the other one than the `track` recorded by the newest session on this scope (`main` when it recorded none or `both`), unless only that one has something to do |
 | `waiting` | `review`, `merge` (in review with the label `awaiting-merge`), `user_action` (label `user-action`), `leased` or `other_session` |
 | `blocked` | A `blocked` status (with the ids of its open review board items), unfinished or missing dependencies, or a task file that cannot be read |
 | `discovered` | Bugs and improvements labelled `triage` whose plan says `ask`, with the plan work they `blocks` |
@@ -821,13 +829,13 @@ Every change of an approval is logged as a `roadmap.approved` event. A task reme
 
 Also returned: `scope`, `resolved_by`, the `settings` of each plan in force (`--override name=value` changes one for this call), the [sections of guidance](#sections-of-guidance) of each plan document as `guidance`, `remaining` by kind, `approval` and `warnings`. While an approval of the session holds, `resume` and `batch` contain only the tasks it covers, and `approval.unapproved_task_ids` names the others that could be started. An override of `approval=per_session` sets the approval aside for that call.
 
-Tasks come in this order: rework (label `rework`), issues placed `first`, the plan's own work (by plan item `order`, task `order`, priority), then issues placed `after`, which wait until the plan's own work is finished. An issue the plan's own work depends on always comes first. There is one track, `main`, for now: bugs and improvements set to `parallel` or `ask` are listed behind the rest of it, and `warnings` says how many.
+Tasks on `main` come in this order: rework (label `rework`), issues placed `first`, the plan's own work (by plan item `order`, task `order`, priority), then issues placed `after`, which wait until the plan's own work is finished. An issue placed `after` that the plan's own work depends on is treated as `first`. A task is a bug with the label `bug`, an improvement with `found-during-loop` or `review-followup`; the labels `rework` and `mainline` keep it on `main` whatever else it carries.
 
 #### Sections of guidance
 
 A plan document can say how its work is to be done: a heading that is not a plan item, with `- section: rules`, `decisions`, `stop` or `done` in the first bullet list below it. The section runs to the next heading of the same or a higher level, or to the next plan item. `guidance` holds one entry per plan of the scope that has any: `{doc_id, rules, decisions, stop, done}`.
 
-The texts of all plans together hold 8,192 bytes. Beyond that `rules`, then `done`, then `decisions` are cut (in the last plan of the scope first), never `stop`, and the entry lists `truncated_sections: [{section, doc_id, seq}]`: read each with `handoff_doc_get(format="section")`. Saving a plan document with another `section` value warns (`UNKNOWN_PLAN_SECTION`).
+The texts of all plans together hold 8,192 bytes. Beyond that `decisions`, then `done`, then `rules` are cut (in the last plan of the scope first), never `stop`, and the entry lists `truncated_sections: [{section, doc_id, seq}]`: read each with `handoff_doc_get(format="section")`. Saving a plan document with another `section` value warns (`UNKNOWN_PLAN_SECTION`).
 
 ### Progress of the plans
 
@@ -845,6 +853,8 @@ With `all: true` (`--all`) it answers for every plan that has items, with its `s
 | `off_roadmap` | `{count, task_ids}`: unfinished tasks that no open plan item holds, listed once for the project |
 
 `--format markdown` prints the same numbers as tables.
+
+The `roadmap` object of `handoff_dashboard` and `handoff_get_metrics` (projects with milestones) carries the same numbers for every plan: `plans`, each `{doc_id, slug, title, state, item_progress, task_progress}`, and `off_roadmap`. The `item_progress` of a milestone row counts the items of all plans, not of the last updated one. A plan document that cannot be read is named in `warnings`.
 
 ### Putting new tasks on the roadmap
 
@@ -870,7 +880,7 @@ When nothing decides, `placed` is `false`, `Info [ROADMAP_UNPLACED]` follows, an
 The other creation paths apply the rules too, parents and origins first:
 
 - `handoff_import_context` (CLI `task import`) takes `plan_items` and `origin_task_id` per task, and judges `session` by your session as it was before the import.
-- `handoff_trace_tasks` with `mode="apply"` places the implementing tasks it creates, not the test runs or VRT tasks.
+- `handoff_trace_tasks` with `mode="apply"` places the implementing tasks it creates, not the test runs or VRT tasks. It makes no task for a plan item unless `items` names it.
 - `handoff_review_resolve` with `escalate` places the `user-action` task, with the item's `task_id` as its origin, and answers with `roadmap_placement`.
 
 The first two sum up all their tasks in `roadmap: {"placed":[{"task_id","items","reason"}],"unplaced":[...]}` (a line of the import's text, a key of the generator's JSON) and name the unplaced ones in a single `Info [ROADMAP_UNPLACED]`.
@@ -881,16 +891,20 @@ The first two sum up all their tasks in `roadmap: {"placed":[{"task_id","items",
 
 A plain Markdown file, `.handoff/review_board.md`, where the AI puts questions for the user to answer by ticking a checkbox or writing a memo. Open it in any editor or Markdown preview.
 
-An item counts as answered when its confirmation box (`確認済み`) is ticked or its memo line has text. A design decision (`item_type: decision`) also counts as answered when at least one of its choices (a `- [x] text` line outside code blocks) is ticked.
+A task that enters `review` gets an item of its own, except one labelled `awaiting-merge`: its work is finished on a branch and only waits to be merged. Adding that label to a task already in `review` resolves its pending item as `superseded`; removing it while the task stays in `review` files an item again.
+
+An item counts as answered when its confirmation box (`確認済み`) is ticked or its memo line has text. A design decision (`item_type: decision`) also counts as answered when at least one of its choices (a `- [x] text` line outside code blocks) is ticked. The confirmation box is only the line labelled `確認済み`; any other task-list line belongs to the body.
+
+A decision can say which choice the AI advises, and that the work already goes on with it: `handoff_review_add` takes `recommended` (one choice in full, or the start of exactly one, such as `Option A`; the full choice is written) and `provisional: true` (needs `recommended` and no ticked choice). Both become attribute lines (`- recommended:`, `- provisional: true`) and are only for `item_type: decision`. `handoff_review_list`, `handoff_review_read` and the answered items of `handoff_load_context` report them with `recommended_selected`: `true` when only the recommended choice is ticked, `false` when something else is, `null` when nothing is ticked or the recommendation names no single choice. `review_board.provisional_pending_count` counts the provisional decisions still waiting for you, and the [release check](#release-check) names them.
 
 | Tool | Purpose |
 |------|---------|
 | `handoff_review_init` | Create the board with the default categories (an existing board is left untouched) |
 | `handoff_review_add` | Append an item (`### title <!-- rb-id: R-NNN -->`, attribute lines, body, checkbox, memo line) to a category |
-| `handoff_review_list` | List all boards with pending/confirmed/total counts |
-| `handoff_review_read` | Read a board's items with status, memos, and image paths |
-| `handoff_review_update` | Check/uncheck items and record memos; validates assignee |
-| `handoff_review_resolve` | Mark a board as resolved; locks it against further changes |
+| `handoff_review_list` | List the items with their status and a pending/answered summary; filters by status, assignee and category |
+| `handoff_review_read` | Read one item, by id or position: body, status, memo, image paths and `content_hash` |
+| `handoff_review_update` | Change one item (body, priority, assignee, confirmation box, memo, images) under its `content_hash` |
+| `handoff_review_resolve` | Move one item to `review_board_decisions.md` with the decision taken (`escalate` turns it into a `user-action` task) |
 
 ### Document Management
 
@@ -1504,7 +1518,10 @@ milestone ships: is everything it promised done, verified and safe to release?
 | `manual:<name>` | a person confirmed it; one item per entry of `[release] manual_checks` (`manual` until then) |
 
 The answer is `{milestone, ok, items: [{id, status, detail, refs?, source?,
-checked_at?}], commands_to_run}`. **`ok` is true only when every item is
+checked_at?}], commands_to_run}`. While provisional decisions of the
+[review board](#user-review-board) are unanswered, it also holds
+`pending_decisions: [{id, title, task_id}]` and `warnings`; they do not change
+`ok`. **`ok` is true only when every item is
 `pass`**: an item that was skipped (not carried out) or still waits for a person
 keeps it false, so a project without a smoke command, an audit command or
 requirements for the milestone does not get `ok: true`.

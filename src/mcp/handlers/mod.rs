@@ -36,6 +36,7 @@ pub mod log_time;
 pub mod memory;
 pub mod merge_sessions;
 pub mod metrics;
+mod metrics_plans;
 pub mod milestones;
 pub mod next_step;
 mod orphan_guard;

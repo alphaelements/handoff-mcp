@@ -265,6 +265,28 @@ pub fn works_on(roadmap: &Roadmap, scope: &[ScopeRef], plan: usize) -> bool {
         .any(|part| part.plan == plan)
 }
 
+/// The `track` of the newest session that worked on an item of `parts`, to
+/// alternate the tracks with. A session that is still open and has recorded
+/// none has done no side yet, so it is passed over.
+pub fn last_track<'a>(
+    roadmap: &Roadmap,
+    parts: &[ScopePart],
+    sessions: &'a [SessionFacts],
+) -> Option<&'a str> {
+    let items: BTreeSet<usize> = parts.iter().flat_map(|p| roadmap.part_items(p)).collect();
+    sessions
+        .iter()
+        .filter(|s| s.track.is_some() || s.ended_at.is_some())
+        .filter(|s| {
+            roadmap
+                .recorded_scope(&s.scope)
+                .iter()
+                .any(|part| !roadmap.part_items(part).is_disjoint(&items))
+        })
+        .max_by(|a, b| (a.age, &a.id).cmp(&(b.age, &b.id)))
+        .and_then(|s| s.track.as_deref())
+}
+
 /// The newest sessions that had the plan in their scope. `done` is, per session
 /// id, the tasks it set to done.
 pub fn plan_sessions(
@@ -634,6 +656,44 @@ t2b review PL-002";
         assert!(rows[1].done_task_ids.is_empty());
         assert!(works_on(&roadmap, &sessions[12].scope, 1));
         assert!(!works_on(&roadmap, &sessions[12].scope, 0));
+    }
+
+    #[test]
+    fn the_last_track_is_that_of_the_newest_session_on_the_same_items() {
+        let roadmap = roadmap(&docs(), &[], "");
+        let on = |id: &str, day: u32, track: Option<&str>, doc: &str| SessionFacts {
+            track: track.map(str::to_string),
+            ..session(id, &format!("2026-01-{day:02}T00:00:00Z"), &[doc])
+        };
+        let last = |parts: &[ScopePart], sessions: &[SessionFacts]| {
+            last_track(&roadmap, parts, sessions).map(str::to_string)
+        };
+        let both = [whole(0)];
+        assert_eq!(last(&both, &[]), None);
+        let mut sessions = vec![
+            on("s2", 2, Some("bugs"), "d-a"),
+            on("s1", 1, Some("main"), "d-a"),
+            on("other", 9, Some("main"), "d-b"),
+        ];
+        assert_eq!(last(&both, &sessions).as_deref(), Some("bugs"));
+        assert_eq!(last(&[whole(1)], &sessions).as_deref(), Some("main"));
+
+        // One that has ended without a track did no side in particular.
+        sessions.push(on("s3", 3, None, "d-a"));
+        assert_eq!(last(&both, &sessions), None);
+        // One that is still open and has not taken a track says nothing yet.
+        sessions.last_mut().unwrap().ended_at = None;
+        assert_eq!(last(&both, &sessions).as_deref(), Some("bugs"));
+        sessions.last_mut().unwrap().track = Some("main".to_string());
+        assert_eq!(last(&both, &sessions).as_deref(), Some("main"));
+
+        // Items that do not overlap do not count.
+        let mut part_session = on("s4", 4, Some("main"), "d-a");
+        part_session.scope[0].items = vec!["PL-003".to_string()];
+        sessions.truncate(2);
+        sessions.push(part_session);
+        assert_eq!(last(&[part(0, &[0])], &sessions).as_deref(), Some("bugs"));
+        assert_eq!(last(&both, &sessions).as_deref(), Some("main"));
     }
 
     #[test]

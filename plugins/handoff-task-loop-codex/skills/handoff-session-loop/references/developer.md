@@ -23,5 +23,7 @@ Report exactly:
 2. Changed files
 3. Commands run and results
 4. Real-run verification performed or why it was not possible
-5. Remaining risks, blockers, or follow-up work
+5. Remaining risks, blockers, or follow-up work; for each problem outside this
+   task: kind (bug, improvement or spec), location (file:line), and whether the
+   task cannot be finished without it
 ```

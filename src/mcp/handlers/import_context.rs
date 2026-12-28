@@ -13,6 +13,7 @@ use super::session_roadmap::{self, caller_session_id, stamp_created_by, LazyProj
 use super::update_task::extract_schedule;
 use super::{lineage, HandlerContext};
 use crate::storage::config::read_config;
+use crate::storage::docs::DocSet;
 use crate::storage::git::capture_git_state;
 use crate::storage::session_target::{own_active_group, Caller, OWNER_V};
 use crate::storage::sessions::{
@@ -40,6 +41,7 @@ fn write_imported_session(
     sessions_dir: &Path,
     mut data: SessionData,
     own_active: OwnActive,
+    docs: Option<&DocSet>,
 ) -> Result<Vec<String>> {
     let session_id = data.id.get_or_insert_with(generate_session_id).clone();
     let (replaced, beside) = match own_active {
@@ -88,7 +90,7 @@ fn write_imported_session(
         &read_session_entries(sessions_dir)?,
         source,
         uncertain,
-        &mut LazyProject::new(&ctx.handoff_dir),
+        &mut LazyProject::over(&ctx.handoff_dir, docs),
         &mut warnings,
     );
     if beside.is_some() && roadmap.approval.take().is_some() {
@@ -211,6 +213,21 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         .and_then(|v| v.as_str())
         .unwrap_or("other");
 
+    // Checked before any task is written: a call rejected for its session must
+    // leave nothing behind.
+    let session = arguments
+        .get("session")
+        .map(|session| {
+            session
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .map(|summary| (session, summary))
+                .ok_or_else(|| {
+                    anyhow::anyhow!("'session.summary' is required when session is provided")
+                })
+        })
+        .transpose()?;
+
     let require_estimate_hours = read_config(&config_path)
         .map(|c| c.settings.require_estimate_hours)
         .unwrap_or(true);
@@ -296,14 +313,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let mut session_saved = false;
     let mut prune_lines: Vec<String> = Vec::new();
     let mut close_notes: Vec<String> = Vec::new();
-    if let Some(session) = arguments.get("session") {
-        let summary = session
-            .get("summary")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                anyhow::anyhow!("'session.summary' is required when session is provided")
-            })?;
-
+    if let Some((session, summary)) = session {
         let own_active =
             settle_own_active(ctx, &sessions_dir, skip_session_close, &mut close_notes)?;
         let git_state = capture_git_state(project_dir)?;
@@ -366,6 +376,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             &sessions_dir,
             data,
             own_active,
+            docs.as_ref(),
         )?);
 
         prune_lines.extend(prune_sessions_per_config(handoff, ctx.agent_id.as_deref())?);
@@ -418,6 +429,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
                 &sessions_dir,
                 data,
                 own_active,
+                docs.as_ref(),
             )?);
 
             prune_lines.extend(prune_sessions_per_config(handoff, ctx.agent_id.as_deref())?);
@@ -485,7 +497,12 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         )),
     }
 
-    for warning in origin_warnings.iter().chain(&roadmap_warnings) {
+    // The placement and the session both read the plans, and both say when
+    // one of them cannot be read: told once.
+    let new_warnings = roadmap_warnings
+        .iter()
+        .filter(|warning| !close_notes.contains(warning));
+    for warning in origin_warnings.iter().chain(new_warnings) {
         msg.push_str("\n  ");
         msg.push_str(warning);
     }

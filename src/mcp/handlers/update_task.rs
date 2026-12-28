@@ -13,11 +13,11 @@ use super::roadmap_health::DetachWatch;
 use super::session_roadmap::{caller_session_id, stamp_created_by};
 use super::HandlerContext;
 use crate::mcp::handlers::docs::{
-    apply_requirement_diff_and_propagate, plan_link_change, plan_link_change_from, LinkDiff,
-    LinkPlan, TaskScan,
+    apply_requirement_diff_and_propagate, plan_link_change_from, LinkDiff, LinkPlan, TaskScan,
 };
 use crate::storage::config::read_config;
 use crate::storage::docs::DocSet;
+use crate::storage::review_autosync::is_awaiting_merge;
 use crate::storage::tasks::*;
 
 /// wiki/260-vmodel-m2-design.md §3.4 (M2-13): `[trace] done_guard`
@@ -96,16 +96,17 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let _docs_lock = changes_links(task_val)
         .then(|| crate::storage::docs::lock_documents(handoff))
         .transpose()?;
+    let mut reads = CallReads::default();
 
     if let Some(existing_id) = task_id {
         if let Some(new_parent_id) = move_to {
-            return warning_when_detached(handoff, || {
+            return warning_when_detached(handoff, &mut reads, |_| {
                 handle_move(&tasks_dir, existing_id, new_parent_id)
             });
         }
         // Only a status change records the session.
         let session_id = task_val.get("status").and_then(|_| caller_session_id(ctx));
-        let update = || {
+        let update = |reads: &mut CallReads| {
             reject_origin_on_update(task_val)?;
             check_parent_of_existing(&tasks_dir, existing_id, arguments)?;
             handle_update(
@@ -118,6 +119,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
                 handoff,
                 &done_guard,
                 force,
+                &mut reads.docs,
             )
         };
         // An emptied `plan_items` asks for the task to leave the plan.
@@ -126,23 +128,22 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
                 .get("plan_items")
                 .and_then(Value::as_array)
                 .is_some_and(Vec::is_empty);
-        let update = || {
+        let update = |reads: &mut CallReads| {
             if watched {
-                warning_when_detached(handoff, update)
+                warning_when_detached(handoff, reads, update)
             } else {
-                update()
+                update(reads)
             }
         };
         if find_task_dir_by_id(&tasks_dir, existing_id)?.is_some() {
-            return update();
+            return update(&mut reads);
         }
         let creation = lock_task_creation(&tasks_dir)?;
         // Another process may have created it before the lock was taken.
         if find_task_dir_by_id(&tasks_dir, existing_id)?.is_some() {
             drop(creation);
-            return update();
+            return update(&mut reads);
         }
-        let mut reads = CallReads::default();
         return handle_upsert_create(
             creation,
             &tasks_dir,
@@ -165,7 +166,6 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("'task.title' is required for new tasks"))?;
 
-    let mut reads = CallReads::default();
     handle_create(
         &tasks_dir,
         title,
@@ -189,10 +189,11 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
 /// (SPEC-RMAP-006). The check never fails the change.
 fn warning_when_detached(
     handoff: &std::path::Path,
-    change: impl FnOnce() -> Result<String>,
+    reads: &mut CallReads,
+    change: impl FnOnce(&mut CallReads) -> Result<String>,
 ) -> Result<String> {
-    let watch = DetachWatch::start(handoff);
-    let mut msg = change()?;
+    let watch = DetachWatch::start(handoff, &mut reads.docs);
+    let mut msg = change(reads)?;
     let warning = watch.and_then(|watch| match watch {
         Some(watch) => watch.warning(handoff),
         None => Ok(None),
@@ -444,6 +445,7 @@ fn append_requirement_link_warnings(
         role_warnings,
     } = links;
     msg.push_str(&role_warnings);
+    let ids: Vec<String> = plan.added.iter().filter_map(|l| l.label.clone()).collect();
     let diff = LinkDiff {
         plan,
         roles: &roles,
@@ -451,9 +453,23 @@ fn append_requirement_link_warnings(
         also_recompute: &[],
     };
     let applied =
-        apply_requirement_diff_and_propagate(handoff_dir, task_id, None, diff, &mut reads.scan)?;
-    reads.docs = applied.doc_set;
-    for warning in &applied.warnings {
+        apply_requirement_diff_and_propagate(handoff_dir, task_id, None, diff, &mut reads.scan);
+    let warnings = match applied {
+        Ok(applied) => {
+            reads.docs = applied.doc_set;
+            applied.warnings
+        }
+        Err(e) if ids.is_empty() => return Err(e),
+        // The task is written: the documents must not keep a link its file
+        // does not have.
+        Err(e) => {
+            reads.scan = None;
+            reads.docs = None;
+            auto_place::settle_failed_link(handoff_dir, task_id, &ids, e)
+                .unwrap_or_else(|e| vec![format!("Warning: {e:#}")])
+        }
+    };
+    for warning in &warnings {
         msg.push_str(&format!("\n{warning}"));
     }
     Ok(())
@@ -608,16 +624,17 @@ fn plan_requirement_change(
     handoff_dir: &std::path::Path,
     task_val: &Value,
     existing_task_links: &[TaskLink],
+    docs: &mut Option<DocSet>,
 ) -> Result<Option<RequirementChange>> {
-    let Some(mut requested) =
-        requested_links(handoff_dir, task_val, existing_task_links, &mut None)?
+    let Some(mut requested) = requested_links(handoff_dir, task_val, existing_task_links, docs)?
     else {
         return Ok(None);
     };
-    let decide = |ids: Vec<String>, role_warnings: &mut String| -> Result<_> {
+    let decide = |ids: Vec<String>, role_warnings: &mut String, loaded| -> Result<_> {
         let diff = compute_requirement_diff(task_val, ids, existing_task_links, role_warnings);
-        let plan = plan_link_change(
+        let plan = plan_link_change_from(
             handoff_dir,
+            loaded,
             existing_task_links,
             &diff.to_add,
             &diff.to_remove,
@@ -627,7 +644,7 @@ fn plan_requirement_change(
         Ok((diff, plan))
     };
     let mut role_warnings = String::new();
-    let (mut diff, mut plan) = decide(requested.ids(), &mut role_warnings)?;
+    let (mut diff, mut plan) = decide(requested.ids(), &mut role_warnings, docs.take())?;
     // Only now is it known which ids get a link.
     let added: Vec<&str> = plan
         .added
@@ -636,7 +653,8 @@ fn plan_requirement_change(
         .collect();
     if requested.keep_what_is_not_replaced(&added) {
         role_warnings.clear();
-        (diff, plan) = decide(requested.ids(), &mut role_warnings)?;
+        let loaded = plan.doc_set.take();
+        (diff, plan) = decide(requested.ids(), &mut role_warnings, loaded)?;
     }
     role_warnings.insert_str(0, &requested.notes);
     Ok(Some(RequirementChange {
@@ -868,23 +886,16 @@ fn apply_requirement_updates_and_propagate(
         also_recompute: &retained_requirement_stable_ids,
     };
     let mut scan = None;
-    let warnings =
-        apply_requirement_diff_and_propagate(handoff_dir, task_id, flock, link_diff, &mut scan)?
-            .warnings;
-    for warning in &warnings {
+    let applied =
+        apply_requirement_diff_and_propagate(handoff_dir, task_id, flock, link_diff, &mut scan)?;
+    for warning in &applied.warnings {
         msg.push_str(&format!("\n{warning}"));
     }
 
-    // M2-13 done guard `warn` mode: this combined link-diff+status-change
-    // path (the least common of the three — a `requirement_ids` add/remove
-    // in the *same* call as the status transition) doesn't plumb a
-    // preloaded `DocSet` into `apply_requirement_diff_and_propagate` above
-    // (`preloaded_doc_set`, loaded from this task's *pre*-diff links, would
-    // no longer reflect the links this diff just changed) — it re-reads
-    // this task's own file once (cheap: one task file, not the project
-    // corpus) to get the post-diff `task_links`, then pays its own
-    // `DocSet::load` inside `append_done_guard_warning`. `preloaded_doc_set`
-    // is intentionally left unused on this path.
+    // M2-13 done guard `warn` mode on this combined link-diff+status-change
+    // path: it judges the post-diff `task_links`, read back from the task file
+    // (one file, not the project corpus), over the documents as the write
+    // above left them.
     if warn_on_blockers {
         let post_diff_links = find_task_dir_by_id(&handoff_dir.join("tasks"), task_id)
             .ok()
@@ -895,7 +906,8 @@ fn apply_requirement_updates_and_propagate(
         // The task/link write above has already committed: a failure to
         // *compute* the advisory warning (e.g. an unreadable run file) must
         // not turn this call into an error after the fact.
-        if let Err(e) = append_done_guard_warning(handoff_dir, task_id, &post_diff_links, None, msg)
+        if let Err(e) =
+            append_done_guard_warning(handoff_dir, task_id, &post_diff_links, applied.doc_set, msg)
         {
             msg.push_str(&format!("\nWarning: done_guard check failed: {e}"));
         }
@@ -1335,6 +1347,7 @@ fn handle_update(
     handoff_dir: &std::path::Path,
     done_guard: &str,
     force: bool,
+    docs: &mut Option<DocSet>,
 ) -> Result<String> {
     let task_dir = find_task_dir_by_id(tasks_dir, task_id)?
         .ok_or_else(|| anyhow::anyhow!("{}", suggest_task_id(tasks_dir, task_id)))?;
@@ -1363,6 +1376,7 @@ fn handle_update(
         handoff_dir,
         done_guard,
         force,
+        docs,
     );
 
     // Round-3 rework (review round 2 MAJOR): `requirement_ids` is a
@@ -1470,7 +1484,7 @@ pub(super) struct StatusFollowups<'a> {
     pub entered_done: bool,
     /// The task scan of the dev_stage propagation, when there was one.
     pub scan: Option<&'a TaskScan>,
-    /// The status change, when it touches `review`.
+    /// The change the Review Board follows, if any.
     pub review_transition: Option<ReviewTransition>,
 }
 
@@ -1496,10 +1510,11 @@ impl StatusFollowups<'_> {
 }
 
 /// FR-RB-001/002: keeps the Review Board in step with a status change into or
-/// out of `review` (see [`crate::storage::review_autosync`]). A successful sync
-/// adds nothing to the reply; only warnings are shown. Best-effort: the
-/// status change is already committed, so a board failure becomes a warning
-/// line instead of failing (and inviting a retry of) the update.
+/// out of `review`, or with `awaiting-merge` changing on a task in `review`
+/// (see [`crate::storage::review_autosync`]). A successful sync adds nothing to
+/// the reply; only warnings are shown. Best-effort: the change is already
+/// committed, so a board failure becomes a warning line instead of failing (and
+/// inviting a retry of) the update.
 fn append_review_board_sync(
     handoff_dir: &std::path::Path,
     tasks_dir: &std::path::Path,
@@ -1514,13 +1529,13 @@ fn append_review_board_sync(
     for warning in &enrich_warnings {
         msg.push_str(&format!("\nWarning: review board: {warning}"));
     }
-    match crate::storage::review_autosync::on_status_change(
-        handoff_dir,
-        &task,
-        &t.from,
-        &t.to,
-        Utc::now().date_naive(),
-    ) {
+    let today = Utc::now().date_naive();
+    let synced = if t.from == t.to {
+        crate::storage::review_autosync::on_merge_wait_change(handoff_dir, &task, today)
+    } else {
+        crate::storage::review_autosync::on_status_change(handoff_dir, &task, &t.from, &t.to, today)
+    };
+    match synced {
         Ok(outcome) => {
             for warning in outcome.warnings {
                 msg.push_str(&format!("\nWarning: review board: {warning}"));
@@ -1546,6 +1561,7 @@ fn review_task_for(
         id: task_id.to_string(),
         title: t.title.clone(),
         done_criteria: t.done_criteria.clone(),
+        awaiting_merge: t.awaiting_merge,
         ..Default::default()
     };
     if t.to != "review" {
@@ -1678,29 +1694,47 @@ struct UpdateLockedResult {
     /// `None` under `warn`/`off`, when this call isn't transitioning into
     /// `review`/`done`, or when the task has no requirement link at all.
     preloaded_doc_set: Option<crate::storage::docs::DocSet>,
-    /// FR-RB-001/002: the task as it stood after a status change into or out
-    /// of `review`, for the Review Board sync. `None` for every other update.
+    /// FR-RB-001/002: the task as it stood after a change the Review Board
+    /// follows (see [`ReviewTransition`]). `None` for every other update.
     review_transition: Option<ReviewTransition>,
 }
 
-/// A committed status change that touches `review`, with what the Review
-/// Board item needs from the task (captured under the task flock).
+/// A committed change that the Review Board follows: a status change that
+/// touches `review`, or `awaiting-merge` added to or removed from a task that
+/// stays in `review` (`from == to`). Carries what the board item needs from
+/// the task (captured under the task flock).
 pub(super) struct ReviewTransition {
     from: String,
     to: String,
     title: String,
     done_criteria: Vec<crate::storage::tasks::DoneCriterion>,
+    awaiting_merge: bool,
 }
 
 impl ReviewTransition {
     /// `None` when the change does not touch `review`.
     pub(super) fn of(from: &str, to: &str, data: &TaskData) -> Option<Self> {
-        (from != to && (from == "review" || to == "review")).then(|| ReviewTransition {
+        (from != to && (from == "review" || to == "review")).then(|| Self::capture(from, to, data))
+    }
+
+    /// [`Self::of`] for a call that may also replace the labels;
+    /// `was_awaiting_merge` is what the task carried before it.
+    fn of_update(from: &str, to: &str, was_awaiting_merge: bool, data: &TaskData) -> Option<Self> {
+        if from == "review" && to == "review" {
+            return (was_awaiting_merge != is_awaiting_merge(data))
+                .then(|| Self::capture(from, to, data));
+        }
+        Self::of(from, to, data)
+    }
+
+    fn capture(from: &str, to: &str, data: &TaskData) -> Self {
+        ReviewTransition {
             from: from.to_string(),
             to: to.to_string(),
             title: data.title.clone(),
             done_criteria: data.done_criteria.clone(),
-        })
+            awaiting_merge: is_awaiting_merge(data),
+        }
     }
 }
 
@@ -1851,6 +1885,7 @@ fn handle_update_locked(
     handoff_dir: &std::path::Path,
     done_guard: &str,
     force: bool,
+    docs: &mut Option<DocSet>,
 ) -> Result<UpdateLockedResult> {
     let (mut data, current_status) = read_task(task_dir)?
         .ok_or_else(|| anyhow::anyhow!("Task file not found in {}", task_dir.display()))?;
@@ -1876,6 +1911,8 @@ fn handle_update_locked(
     // Milestone as stored before this patch, to tell a move into a frozen
     // milestone from a re-send of the unchanged name.
     let milestone_before = data.schedule.as_ref().and_then(|s| s.milestone.clone());
+
+    let was_awaiting_merge = is_awaiting_merge(&data);
 
     // Captured before the patch is applied, while `data` still holds what
     // the overwrite would destroy.
@@ -1976,7 +2013,7 @@ fn handle_update_locked(
         anyhow::bail!("Invalid status: {new_status}");
     }
 
-    let change = plan_requirement_change(handoff_dir, task_val, &data.task_links)?;
+    let change = plan_requirement_change(handoff_dir, task_val, &data.task_links, docs)?;
 
     let TransitionCheck {
         orphan_warning,
@@ -2079,7 +2116,8 @@ fn handle_update_locked(
     }
 
     let status_changed = new_status != current_status;
-    let review_transition = ReviewTransition::of(&current_status, new_status, &data);
+    let review_transition =
+        ReviewTransition::of_update(&current_status, new_status, was_awaiting_merge, &data);
     Ok(UpdateLockedResult {
         msg,
         change,
@@ -2496,6 +2534,41 @@ pub(super) fn non_empty(s: &str) -> Option<String> {
 }
 
 #[cfg(test)]
+mod review_transition_tests {
+    use super::*;
+
+    fn task(labels: &[&str]) -> TaskData {
+        serde_json::from_value(serde_json::json!({
+            "id": "t1", "title": "T", "labels": labels
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_task_staying_in_review_is_followed_only_when_awaiting_merge_flips() {
+        let followed = |was: bool, labels: &[&str]| {
+            ReviewTransition::of_update("review", "review", was, &task(labels)).is_some()
+        };
+        assert!(followed(false, &["awaiting-merge"]));
+        assert!(followed(true, &[]));
+        assert!(!followed(false, &["ux"]));
+        assert!(!followed(true, &["awaiting-merge"]));
+        let waiting = task(&["awaiting-merge"]);
+        assert!(ReviewTransition::of_update("todo", "todo", false, &waiting).is_none());
+    }
+
+    #[test]
+    fn a_task_that_cannot_be_read_back_still_counts_as_awaiting_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let waiting = task(&["awaiting-merge"]);
+        let t = ReviewTransition::of("in_progress", "review", &waiting).unwrap();
+        let (item, warnings) = review_task_for(dir.path(), &dir.path().join("tasks"), "t1", &t);
+        assert!(item.awaiting_merge);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+    }
+}
+
+#[cfg(test)]
 mod done_task_overwrite_tests {
     use super::*;
     use serde_json::json;
@@ -2710,6 +2783,7 @@ mod lease_tests {
             tmp.path(),
             "warn",
             false,
+            &mut None,
         )
         .unwrap();
 
@@ -2745,6 +2819,7 @@ mod lease_tests {
             tmp.path(),
             "warn",
             false,
+            &mut None,
         )
         .unwrap();
 
@@ -2774,6 +2849,7 @@ mod lease_tests {
             tmp.path(),
             "warn",
             false,
+            &mut None,
         )
         .unwrap();
 
@@ -2807,6 +2883,7 @@ mod lease_tests {
             tmp.path(),
             "warn",
             false,
+            &mut None,
         )
         .unwrap();
 
@@ -2833,6 +2910,7 @@ mod lease_tests {
             tmp.path(),
             "warn",
             false,
+            &mut None,
         )
         .unwrap();
 
@@ -2859,6 +2937,7 @@ mod lease_tests {
             tmp.path(),
             "warn",
             false,
+            &mut None,
         )
         .unwrap();
 
@@ -2887,6 +2966,7 @@ mod lease_tests {
             tmp.path(),
             "warn",
             false,
+            &mut None,
         )
         .unwrap();
 
@@ -2948,6 +3028,7 @@ mod lease_tests {
                     &tmp_path,
                     "warn",
                     false,
+                    &mut None,
                 )
                 .unwrap();
             }
@@ -3005,6 +3086,7 @@ mod lease_tests {
             tmp.path(),
             "warn",
             false,
+            &mut None,
         )
         .unwrap();
 
@@ -3034,6 +3116,7 @@ mod lease_tests {
             tmp.path(),
             "warn",
             false,
+            &mut None,
         )
         .unwrap();
 
@@ -3056,6 +3139,7 @@ mod lease_tests {
             tmp.path(),
             "warn",
             false,
+            &mut None,
         )
         .unwrap();
 
@@ -3069,6 +3153,7 @@ mod lease_tests {
             tmp.path(),
             "warn",
             false,
+            &mut None,
         )
         .unwrap_err();
         assert!(err.to_string().contains("Circular dependency"), "{err}");
@@ -3224,6 +3309,7 @@ mod requirement_ids_diff_tests {
             &handoff,
             &serde_json::json!({ "requirement_ids": ["REQ-A"] }),
             &existing,
+            &mut None,
         )
         .unwrap()
         .expect("requirement_ids given");
@@ -3374,6 +3460,7 @@ mod flock_released_before_propagate_tests {
                 &worker_handoff,
                 "warn",
                 false,
+                &mut None,
             )
         });
 
@@ -3583,6 +3670,7 @@ mod concurrent_requirement_ids_tests {
                 &worker_handoff,
                 "warn",
                 false,
+                &mut None,
             )
             .unwrap()
         });
@@ -3619,6 +3707,7 @@ mod concurrent_requirement_ids_tests {
                 &waiter_handoff,
                 "warn",
                 false,
+                &mut None,
             )
             .unwrap()
         });
@@ -3824,6 +3913,7 @@ mod done_guard_tests {
             &handoff,
             "warn",
             false,
+            &mut None,
         )
         .unwrap();
 
@@ -3852,6 +3942,7 @@ mod done_guard_tests {
             &handoff,
             "warn",
             false,
+            &mut None,
         )
         .unwrap();
 
@@ -3880,6 +3971,7 @@ mod done_guard_tests {
             &handoff,
             "block",
             false,
+            &mut None,
         )
         .unwrap_err();
 
@@ -3907,6 +3999,7 @@ mod done_guard_tests {
             &handoff,
             "off",
             false,
+            &mut None,
         )
         .unwrap();
 
@@ -3956,6 +4049,7 @@ mod done_guard_tests {
             &handoff,
             "warn",
             false,
+            &mut None,
         )
         .unwrap();
 
@@ -3979,6 +4073,7 @@ mod done_guard_tests {
             &handoff,
             "block",
             false,
+            &mut None,
         )
         .unwrap_err();
 
@@ -4005,6 +4100,7 @@ mod done_guard_tests {
             &handoff,
             "block",
             true,
+            &mut None,
         )
         .unwrap();
         assert!(result.contains("Updated task t1"));
@@ -4027,6 +4123,7 @@ mod done_guard_tests {
             &handoff,
             "off",
             false,
+            &mut None,
         )
         .unwrap();
 
@@ -4073,6 +4170,7 @@ mod done_guard_tests {
             &handoff,
             "warn",
             false,
+            &mut None,
         )
         .expect("the write committed; the advisory failure must not become an error");
 
@@ -4128,6 +4226,7 @@ mod done_guard_tests {
             &handoff,
             "block",
             false,
+            &mut None,
         )
         .unwrap();
 
@@ -4220,6 +4319,7 @@ mod done_guard_tests {
             &handoff,
             "block",
             false,
+            &mut None,
         )
         .unwrap_err();
 
@@ -4259,6 +4359,7 @@ mod done_guard_tests {
             &handoff,
             "block",
             false,
+            &mut None,
         )
         .unwrap();
         assert!(result.contains("Updated task t1"), "{result}");
@@ -4318,6 +4419,7 @@ mod done_guard_tests {
             &handoff,
             "block",
             false,
+            &mut None,
         )
         .unwrap();
         assert!(!result.contains("done_guard"), "{result}");
@@ -4430,6 +4532,7 @@ mod done_guard_tests {
             handoff,
             mode,
             false,
+            &mut None,
         )
     }
 
@@ -4581,6 +4684,7 @@ mod done_guard_tests {
             &handoff,
             "block",
             false,
+            &mut None,
         )
         .unwrap();
         assert!(!out.contains("done_guard"), "{out}");
@@ -4628,6 +4732,7 @@ mod baseline_schedule_tests {
             tmp,
             "warn",
             false,
+            &mut None,
         )
         .unwrap();
     }
@@ -4829,6 +4934,7 @@ mod review_board_sync_tests {
             tmp,
             "off",
             true,
+            &mut None,
         )
         .unwrap()
     }
@@ -4951,5 +5057,62 @@ mod review_board_sync_tests {
             .unwrap()
             .unwrap();
         assert_eq!(status, "review");
+    }
+}
+
+#[cfg(test)]
+mod new_task_link_failure_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// The task file cannot take the link after the plan document did: the item
+    /// must not keep a task that does not link to it.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_a_new_task_file_cannot_take_is_withdrawn_from_the_item() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let handoff = tmp.path().join(".handoff");
+        std::fs::create_dir_all(handoff.join("tasks")).expect("tasks dir");
+        let ctx = HandlerContext {
+            agent_id: None,
+            project_dir: tmp.path().to_path_buf(),
+            handoff_dir: handoff.clone(),
+        };
+        crate::mcp::handlers::docs::handle_doc_save(
+            &ctx,
+            &json!({ "slug": "plan", "title": "plan", "doc_type": "plan",
+                     "layer": "requirement", "body": "# Plan\n\n## PL-1 One\n\nBody.\n" }),
+        )
+        .expect("plan");
+        handle(&ctx, &json!({ "task": { "id": "t1", "title": "a" } })).expect("create");
+        let dir = find_task_dir_by_id(&handoff.join("tasks"), "t1")
+            .expect("lookup")
+            .expect("task");
+        let mut reads = CallReads::default();
+        let links = plan_new_task_links(&handoff, &json!({ "plan_items": ["PL-1"] }), &mut reads)
+            .expect("plan links");
+        let mode = |bits| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(bits));
+        mode(0o555).expect("read-only");
+
+        let mut msg = String::new();
+        let appended =
+            append_requirement_link_warnings(&handoff, "t1", links, &mut reads, &mut msg);
+        mode(0o755).expect("writable");
+
+        appended.expect("the task is created, so the link is only a warning");
+        assert!(
+            msg.contains("its link to PL-1 could not be written"),
+            "{msg}"
+        );
+        let docs = crate::storage::docs::read_all_docs(&handoff).expect("docs");
+        let listed = docs
+            .iter()
+            .flat_map(|d| d.verification.iter().flat_map(|v| &v.items))
+            .flat_map(|i| &i.sub_items)
+            .any(|s| !s.task_ids.is_empty());
+        assert!(!listed, "{msg}");
     }
 }

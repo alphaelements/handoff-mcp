@@ -20,19 +20,21 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Map, Value};
 
 use super::lineage::{self, NewSessionLineage};
+use super::roadmap_status::sessions_of;
 use super::session_roadmap::{self, LazyProject, Project};
 use super::task_reader::Tasks;
 use super::HandlerContext;
 use crate::roadmap::approval::{covered_tasks, is_valid, SessionRoadmap, Terms};
 use crate::roadmap::guidance::{self, PlanSections, Section};
 use crate::roadmap::next::{
-    ActiveSession, Inputs, IssueSettings, Next, State, DEFAULT_LIMIT, MAX_LIMIT,
+    has_bugs_track, ActiveSession, Inputs, IssueSettings, Next, State, DEFAULT_LIMIT, MAX_LIMIT,
 };
 use crate::roadmap::selector::{NoMatch, Recorded, Resolution, ScopePart};
 use crate::roadmap::settings::{
     apply, parse_assignments, resolve, Assignments, Change, ConfigSettings, PlanSettings, Resolved,
     Setting, ELITE_PROFILE,
 };
+use crate::roadmap::status::last_track;
 use crate::roadmap::{Roadmap, PLAN_DOC_TYPE};
 use crate::storage::config::{read_config_lenient, Config};
 use crate::storage::detect_session_scope;
@@ -655,7 +657,7 @@ pub(super) fn caller_scope<'a>(
         previous_session: inherited.refs(),
     };
     let source = own.unwrap_or(inherited);
-    warnings.extend(session_roadmap::gone(project.roadmap(), &source.scope));
+    warnings.extend(session_roadmap::gone(&project, &source.scope));
     let scope = CallerScope {
         caller,
         recorded,
@@ -759,6 +761,16 @@ fn next(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         .map(|(&plan, resolved)| (plan, IssueSettings::of(resolved)))
         .collect();
     let unreadable: Vec<String> = tasks.unreadable.iter().map(|(id, _)| id.clone()).collect();
+    // Only a choice between two tracks needs to know which was taken last.
+    let history = if has_bugs_track(&parts, &issue_settings) {
+        let mut skipped = Vec::new();
+        let history = sessions_of(&sessions_dir, &entries, roadmap, &parts, &mut skipped)?;
+        skipped.retain(|warning| !warnings.contains(warning));
+        warnings.extend(skipped);
+        history
+    } else {
+        Vec::new()
+    };
     let judged = crate::roadmap::next::next(&Inputs {
         roadmap,
         tree: project.tree(),
@@ -772,15 +784,8 @@ fn next(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         unreadable: &unreadable,
         now: Utc::now(),
         limit: args.limit,
+        last_track: last_track(roadmap, &parts, &history),
     });
-    if judged.bugs_in_main > 0 {
-        warnings.push(format!(
-            "Info [ROADMAP_BUGS_TRACK_PENDING]: {} unfinished task(s) that found_bugs / \
-             found_improvements = parallel or ask put on the bugs track are listed in main for \
-             now: after the other work of main, or first when that work depends on them.",
-            judged.bugs_in_main
-        ));
-    }
 
     let settings: Vec<Value> = parts
         .iter()

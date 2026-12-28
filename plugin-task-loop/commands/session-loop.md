@@ -1,6 +1,6 @@
 ---
 description: Automated task consumption loop — parallel TDD implementation, testing, and review per session (session manager procedure)
-argument-hint: '[task selector] [profile: name] e.g. t1,t2,t3 | t5- | t5-t9 | goal: condition | t1,t2 profile: elite'
+argument-hint: '[task selector | plan: <selector>] [profile: name] e.g. t1,t2,t3 | t5- | t5-t9 | goal: condition | plan: P0 | t1,t2 profile: elite'
 ---
 
 # Session-based Task Loop (Session Manager)
@@ -311,7 +311,8 @@ work on top of it would only hide the failure. Instead:
 
    Do not add the command or anything else to the title: the title is how the next run
    finds this task, so the project has at most one open `[smoke]` bug task however many
-   times the loop is started while the smoke check fails.
+   times the loop is started while the smoke check fails. It has no origin task; settle its
+   place on the plan and its requirement link as `_bug-report-protocol.md` says.
 3. Tell the user what failed (the command, the exit code or reason, the last lines of
    output), name the bug task (say whether it was filed now or already existed), and
    propose the next command: `/bugfix-loop task: <id>`.
@@ -320,6 +321,18 @@ work on top of it would only hide the failure. Instead:
    and end the loop. Do not start fixing the failure in this session.
 
 ### 1. Fetch tasks and split into sessions
+
+**Which run is this?** Decide before fetching any task.
+
+| Arguments | Run |
+|---|---|
+| task ids, a range, `t5-`, `goal:` | task run: the rest of this step |
+| `plan: <selector>` | plan run |
+| none, or only `profile:` | call `handoff_roadmap(action="next")` without `selector`: with `no_plan` (no active plan, or a server without the tool) a task run, with any other answer a plan run |
+
+For a **plan run** call `Skill(handoff-task-loop:session-loop-plan)` now. It takes over this step,
+Step 2e, Step 4b and the goal, and says where the other steps fit. With `plan:` and `no_plan` or an
+error, report it and stop. When both task ids and `plan:` are given, ask which is meant.
 
 ```
 # Tasks were specified (`/session-loop t75,t78`, or a closed range `t5-t9` expanded to
@@ -419,6 +432,8 @@ Stop at the first source that gives a profile:
    ```
    When it is set and non-empty, use it as is and skip the mechanical rules:
    task labels and estimates do not replace a configured profile.
+   In a plan run the configured default is instead the `settings` value of `profile` for the
+   plan of the batch (the plan's own value, else `config.toml`); absent means none.
 3. **Mechanical rules** — neither of the above (no `session_loop` key, or an
    empty `profile`): apply the rules below. They choose `express`, `standard` or
    `full`, and `standard` when nothing else matches.
@@ -527,6 +542,8 @@ applies in that case:
 
 ### 2e. Consult the roadmap (plan document, if one exists)
 
+A plan run skips this step: `handoff_roadmap(action="next")` has already ordered the work.
+
 The plan document (`doc_type: "plan"`) is created by `/requirement-loop` (Phase 5, roadmap) or by
 hand following the `handoff` skill's `references/milestones.md`; its `PL-` SubItem `order` is the
 intended implementation sequence. Use it as a tie-breaker for task priority. The plan is optional:
@@ -630,6 +647,8 @@ Before launching the Workflow, update every task in this session's scope to `in_
 ```
 handoff_update_task(task={ id, status: "in_progress" })  // once per task ID
 ```
+
+A plan run claims the tasks instead (`session-loop-plan`, "Claim the tasks").
 
 Do this **outside** the Workflow, not inside it — concurrent writes from parallel
 developers to the same task record is exactly the failure mode this avoids.
@@ -902,20 +921,13 @@ not covered by the automatic sync.
 2. Mark tasks done: `handoff_update_task(task={ id, status: "done", notes_append: "..." })`
    (not a task that is still an orphan: see "Tasks left in review for a missing requirement
    link" above)
-3. **File discovered issues** (follow `_bug-report-protocol.md`):
+3. **File discovered issues**, every one, as `_bug-report-protocol.md` says:
    - Collect `### Discovered issues` from `dev_reports`, `integration_report`, `review_report`
    - Duplicate-check via `handoff_list_tasks`
-   - Create via `handoff_update_task` (omit `id`): title `[bug]`/`[improvement]`/`[spec]`,
-     `labels: ["found-during-loop", "<type>"]`, priority matching severity
-   - In a project with layer documents the creation answers with
-     `Info [REQUIREMENT_LINK_MISSING]`. When you know which requirement the issue concerns
-     (a bug belongs to the requirement it violates), pass `requirement_ids` on creation;
-     otherwise leave the link for planning — the task is listed by the `task_orphan` lint
-     rule until it has one
-   - **Roadmap suggestion (advisory)**: if Step 2e found a plan document, tell the user for
-     each newly created task: "New task `<id>` is not on the roadmap. Consider adding it to
-     the plan document and re-running `handoff_auto_schedule`." Do **not** edit the plan
-     automatically. No plan document → say nothing.
+   - Create each with `origin_task_id`, a kind label and `found-during-loop`, `triage` when the
+     plan's setting for its kind is `ask`, `scope_paths`, and `requirement_ids` or `no-trace`
+   - Settle its place on the roadmap (`roadmap_placement`), and make a task that cannot be
+     finished without a filed bug depend on it
 4. Persist durable findings via `handoff_doc_save` / `handoff_memory_save` if warranted
 5. Run quality gates, then commit
 
@@ -957,11 +969,14 @@ nothing to do.
 Same as above, plus **before commit**:
 
 1. Duplicate-check each followup against `handoff_list_tasks`
-2. Create follow-up tasks via `handoff_update_task` (omit `id`):
+2. Create follow-up tasks via `handoff_update_task` (omit `id`), as `_bug-report-protocol.md`
+   says (`origin_task_id` = the followup's task, `triage`, `scope_paths`, requirement link or
+   `no-trace`, place on the roadmap), with:
    - Title: `[review-followup]` prefix (add `[agent-crashed]` if `crashed: true`)
    - Status: `todo` (backlog)
    - Priority: `high` for BLOCKER / `crashed: true`, `medium` for MAJOR, `low` for MINOR/NIT
-   - Labels: `["found-during-loop", "review-followup"]` (add `"agent-crash"` when `crashed: true`)
+   - Labels: `["found-during-loop", "review-followup"]` plus its kind, `bug` / `improvement` / `spec`
+     (add `"agent-crash"` when `crashed: true`)
    - Notes: problem, location, source stage, originating task_id, session ID
 3. Write a doc via `handoff_doc_save` for the batch — what's unresolved, recommended fix, open questions
 4. Tell the user explicitly — this is not a silent pass. If any `crashed: true`, call it out.
@@ -1006,6 +1021,10 @@ handoff_save_context(
 )
 ```
 
+A closing save that warns `ROADMAP_UNPLACED_IN_SESSION` names tasks still without a place on the
+roadmap: settle them (`_bug-report-protocol.md`). Then tell the user the tasks filed in this
+session, each with its plan item (or why it has none).
+
 **handoff_notes must include:**
 
 - `suggestion` (required): What's done + next action. Read at step 0 of the next session.
@@ -1015,6 +1034,8 @@ handoff_save_context(
 ### 8. Next session
 
 - If the goal is not yet met, `/loop` triggers the next iteration
+- A plan run goes on by itself or stops, by the state it asked for before closing
+  (`session-loop-plan`, "Go on or stop")
 - **Step 0 runs at the top of each iteration**, loading the handoff from step 7
 - This ensures "Session N completion -> Session N+1 start" is properly chained
 - Steps 0b and 0c follow Step 0 in every iteration, when their `[onboarding]` keys
@@ -1033,8 +1054,9 @@ only when they are not).
 | `t5-` | All todo from t5 onward | `/session-loop t5-` |
 | `t5-t9` | Range (inclusive) | `/session-loop t5-t9` |
 | `goal: <cond>` | Natural language stop condition | `/session-loop goal: ...` |
+| `plan: <selector>` | Run a plan: a plan's slug or id, a plan item, a milestone, or a word of a title or priority (Step 1) | `/session-loop plan: P0` |
 | `profile: <name>` | Pipeline profile for this run (step 2b); combines with any selector | `/session-loop t1,t2 profile: elite` |
-| (no args) | All todo tasks | `/session-loop` |
+| (no args) | The plan, when one decides (Step 1); else all todo tasks | `/session-loop` |
 
 - Tasks with non-`todo` status are skipped (reported to user). A named parent that is
   not `todo` (for example `in_progress`) is not skipped as a whole: its `todo` subtasks
@@ -1053,7 +1075,9 @@ only when they are not).
 ## Goal (stop condition)
 
 With task selector: Stop when all specified tasks are done.
-Without args (default): **Stop when zero todo tasks remain in handoff.**
+Without args, no plan (default): **Stop when zero todo tasks remain in handoff.**
+Plan run: the `state` of `next` decides (`session-loop-plan`, "Go on or stop"); the checks below do
+not apply.
 
 Each iteration checks the target tasks:
 - With a task selector naming ids:
@@ -1072,7 +1096,8 @@ If target tasks remain, continue. If zero, run completion procedure.
 
 ## Rules
 
-- **Do not start implementation without user approval** (session plan + uncertainties first)
+- **Do not start implementation without user approval** (session plan + uncertainties first).
+  In a plan run a recorded approval that still holds (`approval.valid`) is that approval.
 - **Never launch the Workflow after a failed preflight (Step 0b) or smoke check (Step 0c).**
   A failed check ends the session; it is not a warning to plan around.
 - **Never fake a completion report.** If the reviewer says FAIL, don't close the task.

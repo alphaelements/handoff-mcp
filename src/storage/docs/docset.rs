@@ -154,7 +154,10 @@ impl DocSet {
 
     fn load_with(handoff_dir: &Path, legacy: LegacyDocs) -> Result<Self> {
         #[cfg(test)]
-        io_counts::record(handoff_dir, |c| c.loads += 1);
+        io_counts::record(handoff_dir, |c| {
+            c.loads += 1;
+            c.corpus_reads += 1;
+        });
         let mut docs = Vec::new();
         let mut snapshot = HashMap::new();
         let mut unreadable = Vec::new();
@@ -207,6 +210,45 @@ impl DocSet {
             }
         }
         Ok(true)
+    }
+
+    /// Brings the set up to date with one document the caller has written or
+    /// deleted since the load. Only that file is read; changes to it that
+    /// were not flushed are dropped.
+    pub fn reread(&mut self, slug: &str) -> Result<()> {
+        // The order of `list_doc_slugs`: by file name.
+        let file_name = |slug: &str| format!("_doc.{slug}.md");
+        let name = file_name(slug);
+        self.slugs = list_doc_slugs(&self.handoff_dir)?;
+        for doc in self.docs.iter().filter(|d| d.slug == slug) {
+            self.dirty.remove(&doc.id);
+        }
+        self.docs.retain(|d| d.slug != slug);
+        self.unreadable.retain(|u| u.slug != slug);
+        self.snapshot.remove(slug);
+        match read_doc_with_stamp(&self.handoff_dir, slug, LegacyDocs::Migrate) {
+            Ok(Some((doc, stamp))) => {
+                self.snapshot
+                    .insert(doc.slug.clone(), stamp_from_cache(stamp));
+                let at = self.docs.partition_point(|d| file_name(&d.slug) < name);
+                self.docs.insert(at, doc);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let at = self
+                    .unreadable
+                    .partition_point(|u| file_name(&u.slug) < name);
+                let broken = super::describe_unreadable(slug.to_string(), &e);
+                self.unreadable.insert(at, broken);
+            }
+        }
+        self.index_by_id = self
+            .docs
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (d.id.clone(), i))
+            .collect();
+        Ok(())
     }
 
     /// Documents whose frontmatter failed to parse when this `DocSet` was
@@ -362,9 +404,9 @@ where
     }
 }
 
-/// Test-only per-project counters of [`DocSet::load`] calls and of
-/// [`DocSet::flush`] calls that wrote something, so a test can assert that one
-/// operation reads and writes the corpus once.
+/// Test-only per-project counters of [`DocSet::load`] calls, of
+/// [`DocSet::flush`] calls that wrote something and of every read of the whole
+/// corpus, so a test can assert that one operation reads and writes it once.
 #[cfg(test)]
 pub(crate) mod io_counts {
     use std::collections::HashMap;
@@ -375,6 +417,9 @@ pub(crate) mod io_counts {
     pub(crate) struct DocSetIo {
         pub(crate) loads: usize,
         pub(crate) writing_flushes: usize,
+        /// Reads of every document: [`super::DocSet::load`] and the
+        /// `read_all_docs` family alike.
+        pub(crate) corpus_reads: usize,
     }
 
     static COUNTS: OnceLock<Mutex<HashMap<PathBuf, DocSetIo>>> = OnceLock::new();
@@ -383,7 +428,7 @@ pub(crate) mod io_counts {
         COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
-    pub(super) fn record(handoff_dir: &Path, add: impl FnOnce(&mut DocSetIo)) {
+    pub(crate) fn record(handoff_dir: &Path, add: impl FnOnce(&mut DocSetIo)) {
         let mut counts = counts().lock().expect("doc set io counts poisoned");
         add(counts.entry(handoff_dir.to_path_buf()).or_default());
     }

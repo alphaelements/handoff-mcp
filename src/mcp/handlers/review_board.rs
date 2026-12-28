@@ -36,6 +36,15 @@ fn string_array<'a>(arguments: &'a Value, key: &str) -> Result<Vec<&'a str>> {
     }
 }
 
+/// Reads an optional flag; present-but-not-a-boolean is an error.
+fn optional_bool(arguments: &Value, key: &str) -> Result<Option<bool>> {
+    match arguments.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => bail!("'{key}' must be a boolean"),
+    }
+}
+
 /// Reads an optional JSON number; present-but-not-a-number is an error.
 fn optional_number(arguments: &Value, key: &str) -> Result<Option<f64>> {
     match arguments.get(key) {
@@ -80,6 +89,8 @@ pub fn handle_add(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         task_id: optional_str(arguments, "task_id")?,
         doc_id: optional_str(arguments, "doc_id")?,
         item_type: optional_str(arguments, "item_type")?,
+        recommended: optional_str(arguments, "recommended")?,
+        provisional: optional_bool(arguments, "provisional")?.unwrap_or(false),
         expected_image: optional_str(arguments, "expected_image")?,
         actual_image: optional_str(arguments, "actual_image")?,
         diff_image: optional_str(arguments, "diff_image")?,

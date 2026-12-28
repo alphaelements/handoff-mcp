@@ -3,14 +3,20 @@
 //! `handoff_update_task` calls [`on_status_change`] after a task's status has
 //! been written:
 //!
-//! - a change **to** `review` adds one item to the [`AUTO_CATEGORY`] section
-//!   of `review_board.md` (creating the board when it is missing), carrying a
+//! - a change **to** `review` of a task labelled [`AWAITING_MERGE_LABEL`] adds
+//!   nothing: its work is finished and only waits to be merged;
+//! - any other change **to** `review` adds one item to the [`AUTO_CATEGORY`]
+//!   section of `review_board.md` (creating the board when it is missing), carrying a
 //!   `- task_id:` attribute and a rich body (FR-RB-101): the task's notes,
 //!   `done_criteria` checklist, linked requirements and changed files, plus
 //!   the VRT images of the linked requirements' latest visual evidence;
 //! - a change **away from** `review` resolves that item into the decisions
 //!   archive: `done` -> `approved`, `in_progress` -> `rework`, anything else ->
 //!   `superseded`.
+//!
+//! A task that stays in `review` follows the label too
+//! ([`on_merge_wait_change`]): adding it resolves the pending item as
+//! `superseded`, removing it files an item again.
 //!
 //! The item is found by its `task_id` attribute inside [`AUTO_CATEGORY`], so a
 //! second move to `review` never duplicates a pending item, and an item the
@@ -36,6 +42,10 @@ pub const AUTO_CATEGORY: &str = "Task Review";
 /// The status the Review Board follows.
 const REVIEW_STATUS: &str = "review";
 
+/// Label of a task in `review` that is finished on a branch not merged yet
+/// (SPEC-RMAP-017). Nothing of it is up for review.
+pub const AWAITING_MERGE_LABEL: &str = "awaiting-merge";
+
 /// `link_type` of a task link that points at a requirement `SubItem`.
 const REQUIREMENT_LINK_TYPE: &str = "requirement";
 
@@ -45,6 +55,11 @@ pub const MAX_NOTE_LINES: usize = 20;
 
 /// How many of the newest test runs are searched for VRT evidence.
 const VRT_TEST_RUN_WINDOW: usize = 50;
+
+/// Whether `data` carries [`AWAITING_MERGE_LABEL`].
+pub fn is_awaiting_merge(data: &TaskData) -> bool {
+    data.labels.iter().any(|l| l == AWAITING_MERGE_LABEL)
+}
 
 /// A requirement a task is linked to, for the item body.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +105,8 @@ pub struct ReviewTask {
     pub requirements: Vec<RequirementRef>,
     pub scope_paths: Vec<String>,
     pub vrt: Option<VrtImages>,
+    /// It carries [`AWAITING_MERGE_LABEL`].
+    pub awaiting_merge: bool,
 }
 
 impl ReviewTask {
@@ -101,6 +118,16 @@ impl ReviewTask {
     /// cannot be read the item is still created, without the titles or
     /// images, and the reason comes back as a warning for the caller to show.
     pub fn from_task(handoff_dir: &Path, data: &TaskData) -> (Self, Vec<String>) {
+        // No item is filed for it, so there is nothing to look up.
+        if is_awaiting_merge(data) {
+            let task = Self {
+                id: data.id.clone(),
+                title: data.title.clone(),
+                awaiting_merge: true,
+                ..Self::default()
+            };
+            return (task, Vec::new());
+        }
         let mut warnings = Vec::new();
         let ids = requirement_ids(data);
         let titles = match requirement_titles(handoff_dir, &ids) {
@@ -135,6 +162,7 @@ impl ReviewTask {
             requirements,
             scope_paths: data.scope_paths.clone(),
             vrt,
+            awaiting_merge: false,
         };
         (task, warnings)
     }
@@ -238,12 +266,30 @@ pub fn on_status_change(
         return Ok(SyncOutcome::default());
     }
     if to == REVIEW_STATUS {
+        if task.awaiting_merge {
+            return Ok(SyncOutcome::default());
+        }
         return add_for_task(handoff_dir, task, date);
     }
     if from == REVIEW_STATUS {
-        return resolve_for_task(handoff_dir, &task.id, to, date);
+        let cause = format!("{from} -> {to}");
+        return resolve_for_task(handoff_dir, &task.id, resolution_for(to), &cause, date);
     }
     Ok(SyncOutcome::default())
+}
+
+/// Syncs the board after [`AWAITING_MERGE_LABEL`] was added to or removed
+/// from `task` while it stayed in `review`; `task.awaiting_merge` says which.
+pub fn on_merge_wait_change(
+    handoff_dir: &Path,
+    task: &ReviewTask,
+    date: NaiveDate,
+) -> Result<SyncOutcome> {
+    if task.awaiting_merge {
+        let cause = format!("labelled {AWAITING_MERGE_LABEL}");
+        return resolve_for_task(handoff_dir, &task.id, "superseded", &cause, date);
+    }
+    add_for_task(handoff_dir, task, date)
 }
 
 /// Ids of the pending auto items of `task_id` on the board (none when the
@@ -302,11 +348,11 @@ fn add_for_task(handoff_dir: &Path, task: &ReviewTask, date: NaiveDate) -> Resul
 fn resolve_for_task(
     handoff_dir: &Path,
     task_id: &str,
-    to: &str,
+    resolution: &str,
+    cause: &str,
     date: NaiveDate,
 ) -> Result<SyncOutcome> {
-    let resolution = resolution_for(to);
-    let decision = format!("resolution: {resolution} (task {task_id}: review -> {to})");
+    let decision = format!("resolution: {resolution} (task {task_id}: {cause})");
     let mut notes = Vec::new();
     let mut warnings = Vec::new();
     for id in pending_item_ids(handoff_dir, task_id)? {
@@ -627,6 +673,20 @@ mod tests {
     }
 
     #[test]
+    fn a_task_waiting_for_its_merge_gets_no_item() {
+        let (_d, h) = setup();
+        let mut waiting = task("t1", &[]);
+        waiting.awaiting_merge = true;
+        let outcome = on_status_change(&h, &waiting, "in_progress", "review", date()).unwrap();
+        assert!(outcome.warnings.is_empty());
+        assert!(!board_path(&h).exists());
+        // Another task of the same project still gets one.
+        to_review(&h, "t2", &[]);
+        assert!(board(&h).contains("task_id: t2"));
+        assert!(!board(&h).contains("task_id: t1"));
+    }
+
+    #[test]
     fn transitions_not_involving_review_do_nothing() {
         let (_d, h) = setup();
         for (from, to) in [
@@ -681,6 +741,7 @@ mod tests {
             ],
             scope_paths: vec!["src/a.rs".to_string(), "tests/b.rs".to_string()],
             vrt: None,
+            awaiting_merge: false,
         }
     }
 

@@ -68,7 +68,7 @@ fn facts(data: &SessionData, ended: bool, record: SessionRoadmap) -> SessionFact
 
 /// The sessions that had one of `parts` in their scope: every unfinished one,
 /// and of the closed ones enough for the newest of each plan.
-fn sessions_of(
+pub(super) fn sessions_of(
     sessions_dir: &Path,
     entries: &[SessionEntry],
     roadmap: &Roadmap,

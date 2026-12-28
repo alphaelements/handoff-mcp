@@ -1776,7 +1776,8 @@ mod suspect_summary_tests {
         crate::storage::review_board::init_board(&ctx.handoff_dir).unwrap();
         assert_eq!(
             load(&ctx)["review_board"],
-            json!({ "pending_count": 0, "answered_count": 0, "answered_items": [] })
+            json!({ "pending_count": 0, "answered_count": 0, "provisional_pending_count": 0,
+                    "answered_items": [] })
         );
     }
 
@@ -1943,7 +1944,8 @@ mod suspect_summary_tests {
         let rb = load(&ctx)["review_board"].clone();
         assert_eq!(
             rb,
-            json!({ "pending_count": 0, "answered_count": 0, "answered_items": [] })
+            json!({ "pending_count": 0, "answered_count": 0, "provisional_pending_count": 0,
+                    "answered_items": [] })
         );
     }
 

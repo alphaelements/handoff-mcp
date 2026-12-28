@@ -19,7 +19,7 @@ use serde::Serialize;
 use serde_json::Number;
 
 use super::review_board::DECISION_ITEM_TYPE;
-use super::review_scan::{checkbox_state, fenced_flags};
+use super::review_scan::{checkbox_state, fenced_flags, CONFIRMATION_LABEL};
 use super::review_section::{index_sections, parse_item, ReviewSection};
 
 /// Review state of an item.
@@ -85,6 +85,8 @@ pub struct ReviewItem {
     pub checkbox_checked: bool,
     /// Text the user wrote after `メモ:` (trimmed; empty when none).
     pub memo: String,
+    /// What a decision recommends and whether the user picked it.
+    pub recommendation: Recommendation,
 }
 
 impl ReviewItem {
@@ -112,6 +114,110 @@ pub fn detect_status(
     } else {
         ReviewStatus::Pending
     }
+}
+
+/// The recommendation of a decision (SPEC-RMAP-014), as every reader reports it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Recommendation {
+    /// The `- recommended:` line; `None` when absent.
+    pub recommended: Option<String>,
+    /// `- provisional: true`: the work goes on with `recommended`.
+    pub provisional: bool,
+    /// See [`recommended_selected`].
+    pub recommended_selected: Option<bool>,
+}
+
+impl Recommendation {
+    /// The item neither recommends a choice nor is provisional.
+    pub fn is_unset(&self) -> bool {
+        self.recommended.is_none() && !self.provisional
+    }
+}
+
+/// A task-list line of an item body that offers a choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Choice<'a> {
+    pub checked: bool,
+    pub text: &'a str,
+}
+
+/// Why a recommendation does not name one choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChoiceMismatch {
+    Unknown,
+    Ambiguous,
+}
+
+impl std::fmt::Display for ChoiceMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unknown => "no choice",
+            Self::Ambiguous => "more than one choice",
+        })
+    }
+}
+
+/// The position of the choice `recommended` names: the one equal to it, else
+/// the only one starting with it, so a short name such as "Option A" works.
+pub fn match_choice(choices: &[&str], recommended: &str) -> Result<usize, ChoiceMismatch> {
+    let recommended = recommended.trim();
+    let matching = |matches: &dyn Fn(&str) -> bool| -> Vec<usize> {
+        (0..choices.len())
+            .filter(|&i| matches(choices[i]))
+            .collect()
+    };
+    let mut found = matching(&|c| c == recommended);
+    if found.is_empty() {
+        found = matching(&|c| c.starts_with(recommended));
+    }
+    match found[..] {
+        [index] => Ok(index),
+        [] => Err(ChoiceMismatch::Unknown),
+        _ => Err(ChoiceMismatch::Ambiguous),
+    }
+}
+
+/// `true` when the recommended choice and no other is ticked, `false` when
+/// something else is ticked. `None` when nothing is ticked, and when
+/// `recommended` names no single choice (any more): the answer cannot be
+/// compared then, so the reader has to ask instead of taking it as a rejection.
+pub fn recommended_selected(choices: &[Choice<'_>], recommended: &str) -> Option<bool> {
+    let ticked: Vec<usize> = (0..choices.len()).filter(|&i| choices[i].checked).collect();
+    if ticked.is_empty() {
+        return None;
+    }
+    let texts: Vec<&str> = choices.iter().map(|c| c.text).collect();
+    let index = match_choice(&texts, recommended).ok()?;
+    Some(ticked == [index])
+}
+
+/// An unanswered provisional decision, as `handoff_release_check` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PendingDecision {
+    pub id: Option<String>,
+    pub title: String,
+    pub task_id: Option<String>,
+}
+
+impl ReviewItem {
+    /// The work goes on with the recommendation and the user has not answered.
+    fn is_pending_provisional(&self) -> bool {
+        self.recommendation.provisional && self.status == ReviewStatus::Pending
+    }
+}
+
+/// The provisional decisions of a board the user has not answered, in file
+/// order.
+pub fn pending_provisional(text: &str) -> Vec<PendingDecision> {
+    parse_items(text)
+        .into_iter()
+        .filter(ReviewItem::is_pending_provisional)
+        .map(|item| PendingDecision {
+            id: item.id,
+            title: item.title,
+            task_id: item.task_id,
+        })
+        .collect()
 }
 
 /// Parses every `###` item of a board in file order.
@@ -156,15 +262,21 @@ pub struct AnsweredItem {
     pub item_type: Option<String>,
     pub task_id: Option<String>,
     pub doc_id: Option<String>,
-    /// `selected` / `memo` were cut by [`BoardSummary::compacted`]. Absent
+    /// `recommended`, `provisional` and `recommended_selected`; all three are
+    /// absent when the item recommends nothing.
+    #[serde(flatten)]
+    pub recommendation: Option<Recommendation>,
+    /// `selected` / `memo` / `recommended` were cut by
+    /// [`BoardSummary::compacted`]. Absent
     /// from the JSON when nothing was cut.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
 }
 
 impl AnsweredItem {
-    /// A copy whose free text (`selected` first, then `memo`) fits
-    /// `max_chars` Unicode characters together; the short fields are kept.
+    /// A copy whose free text (`selected` first, then `memo`, then
+    /// `recommended`) fits `max_chars` Unicode characters together; the short
+    /// fields are kept.
     fn with_text_limit(&self, max_chars: usize) -> AnsweredItem {
         let mut remaining = max_chars;
         let mut truncated = self.truncated;
@@ -182,6 +294,10 @@ impl AnsweredItem {
             .filter(|c| !c.is_empty())
             .collect();
         let memo = cut(&self.memo);
+        let recommendation = self.recommendation.clone().map(|mut r| {
+            r.recommended = r.recommended.map(|t| cut(&t)).filter(|t| !t.is_empty());
+            r
+        });
         let answer_summary = if self.memo.trim().is_empty() {
             self.answer_summary.clone()
         } else {
@@ -191,6 +307,7 @@ impl AnsweredItem {
             answer_summary,
             selected,
             memo,
+            recommendation,
             truncated,
             ..self.clone()
         }
@@ -202,6 +319,8 @@ impl AnsweredItem {
 pub struct BoardSummary {
     pub pending_count: usize,
     pub answered_count: usize,
+    /// Provisional decisions among the pending items.
+    pub provisional_pending_count: usize,
     /// Answered items in file order. Resolved items live in the decisions
     /// file, so every answered item still on the board is unresolved.
     pub answered_items: Vec<AnsweredItem>,
@@ -254,17 +373,18 @@ impl BoardSummary {
     }
 }
 
-/// Text of every checked task-list line (`- [x] ...`) of an item body, in
-/// order. The confirmation checkbox, lines inside fenced code and the
-/// task-state checklist that autosync renders (see [`is_done_criteria_label`])
-/// are not choices: a pre-checked task criterion is not a user's selection.
-pub fn selected_choices(body: &str) -> Vec<String> {
+/// The task-list lines (`- [ ] ...`, `- [x] ...`) of an item body that offer a
+/// choice, in order. The confirmation checkbox, lines inside fenced code and
+/// the task-state checklist that autosync renders (see
+/// [`is_done_criteria_label`]) are not choices: a pre-checked task criterion is
+/// not a user's selection.
+pub fn choices(body: &str) -> Vec<Choice<'_>> {
     let lines: Vec<&str> = body.lines().collect();
     let fenced = fenced_flags(&lines);
     let mut in_criteria = false;
     let mut out = Vec::new();
-    for (line, fenced) in lines.iter().zip(&fenced) {
-        if *fenced {
+    for (line, fenced) in lines.into_iter().zip(fenced) {
+        if fenced {
             continue;
         }
         if line.trim().is_empty() {
@@ -273,16 +393,28 @@ pub fn selected_choices(body: &str) -> Vec<String> {
             in_criteria = true;
             continue;
         }
-        if in_criteria || checkbox_state(line) != Some(true) {
+        if in_criteria {
             continue;
         }
+        let Some(checked) = checkbox_state(line) else {
+            continue;
+        };
         // "- [x]" is 5 ASCII bytes.
         let text = line[5..].trim();
         if !text.is_empty() && text != CONFIRMATION_LABEL {
-            out.push(text.to_string());
+            out.push(Choice { checked, text });
         }
     }
     out
+}
+
+/// Text of every ticked choice of an item body (see [`choices`]).
+pub fn selected_choices(body: &str) -> Vec<String> {
+    choices(body)
+        .into_iter()
+        .filter(|c| c.checked)
+        .map(|c| c.text.to_string())
+        .collect()
 }
 
 /// The choices a user selected on one item. An auto-synced Task Review item
@@ -302,18 +434,19 @@ fn is_done_criteria_label(line: &str) -> bool {
     line.starts_with("**Done criteria**")
 }
 
-/// Label of the confirmation checkbox every item ends with.
-const CONFIRMATION_LABEL: &str = "確認済み";
-
 /// Summarizes a board text using the same parse as `handoff_review_list`.
 pub fn summarize_board(text: &str) -> BoardSummary {
     let mut pending_count = 0;
+    let mut provisional_pending_count = 0;
     let mut answered_items = Vec::new();
     for span in index_sections(text) {
         let raw = &text[span.start..span.end];
         let section = parse_item(raw, &span);
         match section.status {
-            ReviewStatus::Pending => pending_count += 1,
+            ReviewStatus::Pending => {
+                pending_count += 1;
+                provisional_pending_count += usize::from(section.recommendation.provisional);
+            }
             ReviewStatus::Answered => {
                 let item = ReviewItem::from(section.clone());
                 answered_items.push(AnsweredItem {
@@ -325,6 +458,7 @@ pub fn summarize_board(text: &str) -> BoardSummary {
                     item_type: section.item_type.clone(),
                     task_id: section.task_id.clone(),
                     doc_id: section.doc_id.clone(),
+                    recommendation: Some(section.recommendation.clone()).filter(|r| !r.is_unset()),
                     truncated: false,
                 });
             }
@@ -334,6 +468,7 @@ pub fn summarize_board(text: &str) -> BoardSummary {
     BoardSummary {
         pending_count,
         answered_count: answered_items.len(),
+        provisional_pending_count,
         answered_items,
         truncated: false,
     }
@@ -360,6 +495,7 @@ impl From<ReviewSection> for ReviewItem {
             has_images: !section.images.is_empty(),
             checkbox_checked: section.checkbox_checked,
             memo: section.memo,
+            recommendation: section.recommendation,
         }
     }
 }
@@ -372,6 +508,86 @@ mod tests {
         let mut items = parse_items(text);
         assert_eq!(items.len(), 1, "expected one item in:\n{text}");
         items.remove(0)
+    }
+
+    #[test]
+    fn a_recommendation_names_the_equal_choice_or_the_only_one_it_starts() {
+        let choices = ["A: one", "AB: two", "Plan", "Plan B", "案 C"];
+        for (given, expected) in [
+            ("A:", Ok(0)),
+            (" AB ", Ok(1)),
+            ("Plan", Ok(2)),
+            ("Plan B", Ok(3)),
+            ("案", Ok(4)),
+            ("A", Err(ChoiceMismatch::Ambiguous)),
+            ("Pla", Err(ChoiceMismatch::Ambiguous)),
+            ("one", Err(ChoiceMismatch::Unknown)),
+            ("a: one", Err(ChoiceMismatch::Unknown)),
+        ] {
+            assert_eq!(match_choice(&choices, given), expected, "{given:?}");
+        }
+        assert_eq!(match_choice(&[], "A"), Err(ChoiceMismatch::Unknown));
+    }
+
+    #[test]
+    fn the_recommendation_is_compared_with_what_is_ticked() {
+        for (body, recommended, expected) in [
+            ("- [ ] A\n- [ ] B", "A", None),
+            ("- [x] A\n- [ ] B", "A", Some(true)),
+            ("- [ ] A\n- [X] B", "A", Some(false)),
+            ("- [x] A\n- [x] B", "A", Some(false)),
+            ("- [x] A\n- [ ] B", "Z", None),
+            // The confirmation box and fenced lines offer nothing.
+            ("- [x] 確認済み\n- [ ] A", "A", None),
+            ("```\n- [x] B\n```\n- [ ] A", "A", None),
+        ] {
+            assert_eq!(
+                recommended_selected(&choices(body), recommended),
+                expected,
+                "{body:?} {recommended}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_unanswered_provisional_items_are_pending_decisions() {
+        let board = "### A <!-- rb-id: R-001 -->\n- provisional: true\n- task_id: t1\n\n\
+                     ### B <!-- rb-id: R-002 -->\n- provisional: TRUE\n\n\
+                     ### C <!-- rb-id: R-003 -->\n- provisional: true\n\nメモ: ok\n\n\
+                     ### D <!-- rb-id: R-004 -->\n- provisional: false\n\n\
+                     ### E\n- recommended: x\n";
+        let pending = pending_provisional(board);
+        let ids: Vec<_> = pending.iter().map(|d| d.id.as_deref()).collect();
+        assert_eq!(ids, [Some("R-001"), Some("R-002")]);
+        assert_eq!(pending[0].title, "A");
+        assert_eq!(pending[0].task_id.as_deref(), Some("t1"));
+        assert_eq!(summarize_board(board).provisional_pending_count, 2);
+    }
+
+    /// A long recommendation is cut like the other free text, instead of
+    /// pushing whole entries out of the compact form.
+    #[test]
+    fn a_long_recommendation_is_cut_before_an_entry_is_dropped() {
+        let long = "r".repeat(900);
+        let board: String = (1..=3)
+            .map(|n| {
+                format!(
+                    "### T{n} <!-- rb-id: R-00{n} -->\n- item_type: decision\n\
+                     - recommended: {long}\n- provisional: true\n\n- [x] {long}\n\n\
+                     - [ ] 確認済み\n\nメモ:\n\n"
+                )
+            })
+            .collect();
+        let got = summarize_board(&board).compacted(3, 200, 2048);
+        assert_eq!(got.answered_items.len(), 3);
+        assert!(!got.truncated);
+        assert!(serde_json::to_string(&got).unwrap().len() < 2048);
+        for item in &got.answered_items {
+            assert!(item.truncated);
+            let recommendation = item.recommendation.as_ref().unwrap();
+            assert!(recommendation.provisional);
+            assert_eq!(recommendation.recommended_selected, Some(true));
+        }
     }
 
     #[test]

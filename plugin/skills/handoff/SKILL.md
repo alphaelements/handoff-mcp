@@ -1,6 +1,6 @@
 ---
 name: handoff
-description: "Session handoff — load context at start, save at end, track tasks during work. Triggers on session start, session end, task tracking, or when the user says 'handoff', 'save context', 'load context', 'what was I working on', 'resume', 'milestone', 'frozen', 'マイルストーン', 'リリーススコープ', 'depends_on', 'milestone report', 'capacity', 'metrics', 'timer', 'report', 'calendar', 'labels', 'bulk_update', or 'events'."
+description: "Session handoff — load context at start, save at end, track tasks during work. Triggers on session start, session end, task tracking, or when the user says 'handoff', 'save context', 'load context', 'what was I working on', 'resume', 'milestone', 'frozen', 'マイルストーン', 'リリーススコープ', 'depends_on', 'milestone report', 'capacity', 'metrics', 'timer', 'report', 'calendar', 'labels', 'bulk_update', 'events', 'continue the plan', 'continue the roadmap', '計画の続き', or 'ロードマップの続き'."
 ---
 
 # Handoff Skill
@@ -26,8 +26,7 @@ description: "Session handoff — load context at start, save at end, track task
 3. If `paused_sessions` are returned, show them to the user (ID, summary,
    branch). To resume: `handoff_load_context(session_id: "s-...")`.
    To discard: `handoff_save_context(close_session_id: "s-...")` — a paused
-   (or open) session may be closed even when another agent owns it (a
-   `session.foreign_close` event is logged).
+   (or open) session may be closed even when another agent owns it (`session.foreign_close` is logged).
    **Sessions owned by another agent** (another window) are never picked
    implicitly. They appear in `adoptable_sessions` (ID, summary, branch,
    `updated_at`; no body). If one is yours — after a restart, `--continue` or
@@ -76,6 +75,8 @@ description: "Session handoff — load context at start, save at end, track task
      "First-time setup" if the user wants it.
 7. Briefly summarize the current state to the user and start working
    immediately from the suggestion — do not repeat completed verification.
+8. **Asked to continue a plan or the roadmap?** Follow
+   [references/continue-plan.md](references/continue-plan.md) instead of the suggestion.
 
 ## During Work
 
@@ -466,7 +467,7 @@ When the user ends the session (or says "save context", "handoff", etc.):
 
 3. Call `handoff_save_context` with:
    - `summary`: one sentence describing what was accomplished.
-   - `decisions`: key decisions made, each with `reason` and `confidence`.
+   - `decisions`: key decisions made, each with `reason` and `confidence` (the server warns if empty).
    - `blockers`: anything preventing progress.
    - `checklist`: items for the next session or user to verify. Mark
      completed items as `checked: true` before saving. The server warns
@@ -480,7 +481,6 @@ When the user ends the session (or says "save context", "handoff", etc.):
      not files that are already complete. If a file was changed and is done,
      mention it in a `context` handoff_note instead.
      The server warns if empty.
-   - `decisions`: the server warns if empty.
    - `references`: relevant docs, issues, MRs. The server warns if empty.
 
    By default, `save_context` writes the handoff data into the active

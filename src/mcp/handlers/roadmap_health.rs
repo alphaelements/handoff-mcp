@@ -9,6 +9,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
+use super::docs::CallDocs;
 use super::session_roadmap::{LazyProject, Project};
 use super::task_reader::{Tasks, CREATED_BY_SESSION};
 use crate::roadmap::health::{detached, off_roadmap_tasks, triage_count};
@@ -16,7 +17,7 @@ use crate::roadmap::next::IssueSettings;
 use crate::roadmap::settings::{resolve, Assignments, PlanSettings};
 use crate::roadmap::Roadmap;
 use crate::storage::config::{read_config_lenient, MilestoneConfig};
-use crate::storage::docs::{read_all_docs, DocMetadata};
+use crate::storage::docs::{DocMetadata, DocSet};
 use crate::storage::tasks::{build_task_index, find_task_dir_by_id, read_task, TaskIndex};
 
 /// Ids `roadmap_health` of `load_context` names; the count covers the rest.
@@ -162,6 +163,7 @@ fn detached_by_doc_change(
     handoff: &Path,
     old: Option<&DocMetadata>,
     new: Option<&DocMetadata>,
+    corpus: &mut CallDocs<'_>,
 ) -> Result<Vec<String>> {
     // Without a single id on either side, no plan item can have changed.
     let Some(changed) = [old, new]
@@ -171,7 +173,8 @@ fn detached_by_doc_change(
     else {
         return Ok(Vec::new());
     };
-    let mut docs = read_all_docs(handoff).context("Failed to read documents")?;
+    let set = corpus.set().context("Failed to read documents")?;
+    let mut docs = set.docs().to_vec();
     docs.retain(|doc| doc.id != changed.id);
     let mut docs_before = docs.clone();
     docs_before.extend(old.cloned());
@@ -201,8 +204,9 @@ pub(super) fn report_detached(
     handoff: &Path,
     old: Option<&DocMetadata>,
     new: Option<&DocMetadata>,
+    corpus: &mut CallDocs<'_>,
 ) -> (Option<(&'static str, Value)>, Option<String>) {
-    match detached_by_doc_change(handoff, old, new) {
+    match detached_by_doc_change(handoff, old, new, corpus) {
         Ok(ids) => ((!ids.is_empty()).then(|| (DETACHED_KEY, json!(ids))), None),
         Err(e) => (
             None,
@@ -222,11 +226,16 @@ pub(super) struct DetachWatch {
 
 impl DetachWatch {
     /// `None` when no open item holds any unfinished task, so none can leave.
-    pub(super) fn start(handoff: &Path) -> Result<Option<Self>> {
-        let docs = read_all_docs(handoff).context("Failed to read documents")?;
-        if !has_plan_items(&docs)? {
+    /// The documents are read into `loaded`, which the change goes on with.
+    pub(super) fn start(handoff: &Path, loaded: &mut Option<DocSet>) -> Result<Option<Self>> {
+        let doc_set = match loaded {
+            Some(doc_set) => doc_set,
+            empty => empty.insert(DocSet::load(handoff).context("Failed to read documents")?),
+        };
+        if !has_plan_items(doc_set.docs())? {
             return Ok(None);
         }
+        let docs = doc_set.docs().to_vec();
         let before = Self::judge(handoff, &docs)?;
         // Against an empty roadmap, everything an open item holds is detached.
         let holds_any = !detached(&before, &Roadmap::default()).is_empty();

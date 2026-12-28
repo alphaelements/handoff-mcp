@@ -1,0 +1,218 @@
+---
+name: session-loop-plan
+description: How /session-loop runs a plan ("continue the plan", plan selector or an active roadmap) - pick the work with handoff_roadmap next, record the plan scope and approval, claim the tasks, run them, and decide whether to go on. Followed by /session-loop from its Step 1; not started on its own.
+---
+
+# Running a plan in the session loop
+
+`/session-loop` loads this at Step 1 when the run follows a plan. It takes the place of Step 1
+(which tasks), Step 2e (their order), Step 4b (marking them started) and the goal (when to stop).
+Every other step of `session-loop` applies unchanged: the sections below say where they fit.
+
+One pass of the loop, after Step 0 (and 0a to 0c):
+
+```
+take over a session left open -> next -> scope and guidance -> settings -> tasks for empty items
+-> this session's tasks -> Step 2 to 2g -> approval -> claim -> Step 3, 5, 6
+-> record the track, ask next -> Step 7 -> go on (new session) or stop
+```
+
+## 1. Take over a session that was left open
+
+A session that was never closed can still hold tasks of the plan. It is one when the `next`
+answer of section 2 has, for a session listed in `adoptable_sessions` of `handoff_load_context`:
+
+- a `waiting` entry with reason `leased` or `other_session` and that `session_id`, or
+- a `resume` entry with that `previous_session_id`.
+
+Then ask the user whether to take it over, naming the session, its summary and its tasks. It may
+still be at work in another window, so no answer means no. To take it over:
+
+```
+handoff_load_context(session_id="<id>", adopt=true)     // adopt=true: it is still active
+handoff_save_context(session_id="<the session opened in Step 0>", summary="Replaced by <id>")
+```
+
+The second call closes the empty session this run opened: with two active sessions of your own,
+`next` takes neither as yours. Then ask `next` again, without `selector`.
+
+## 2. Get the work
+
+```
+handoff_roadmap(action="next", selector="<selector>")   // only the first call of the loop
+handoff_roadmap(action="next")                          // every later call, or with no selector
+```
+
+The selector is passed on the first call only, even when the arguments of a later iteration still
+carry it: from then on the recorded scope decides, so that finished items do not move the run
+elsewhere.
+
+- `ambiguous: true`: show the `candidates` (title, slug, items, `remaining`, `last_progress_at`)
+  and ask the user; call again with the chosen plan slug or item id. Start nothing before that.
+- An error (the selector matches nothing) or `state: "no_plan"` for a `plan:` selector: show it,
+  close the session (Step 7) and stop. Never fall back to all `todo` tasks.
+- `warnings`: show them. `ROADMAP_SESSION_AMBIGUOUS`: pass `session_id` on every call.
+- When `state` is not `ready`, there is nothing to run: act on it as section 10 says.
+
+**Record the scope** of the first answer. From `scope`, keep `doc_id` and `items` of each plan, in
+order:
+
+```
+handoff_save_context(session_status="active", summary="Session N: <plan titles>",
+                     plan_scope=[{doc_id, items}])
+```
+
+The next session takes the scope over by itself. This is the loop's scope. When a later answer's
+`scope` holds a plan or item outside it (another plan, or the whole plan where the loop started on
+one item), report and stop: the loop never moves to another plan.
+
+**Read the guidance.** `guidance` holds, per plan, `rules`, `decisions`, `stop` and `done`. An
+entry with `truncated_sections: [{section, doc_id, seq}]` is cut off: read each listed section
+before planning or starting anything, with
+`handoff_doc_get(doc_id="<doc_id>", format="section", seq=<seq>)`. Then:
+
+- `stop`: conditions that end the loop. Check them before each session and each task; when one
+  applies, stop and ask the user.
+- `rules`, `decisions`, `done`: copy what applies into each task's `instructions`.
+
+With several plans in the scope, a batch follows the settings and guidance of the plan that holds
+its items (`handoff_roadmap(action="status")` lists the item ids of each plan).
+
+## 3. Plan settings
+
+`settings` gives each plan's values with their source (`plan`, `config`, `default`) and whether
+the user confirmed them. Show them in the session plan (section 5) with what each means, never the
+bare name alone.
+
+Change nothing on your own. `handoff_roadmap(action="configure", ...)` with `confirmed: true`
+records a choice of the user: call it only after the user told you the value.
+
+## 4. Make tasks for items that have none
+
+`unlinked_items` are plan items with no task. For each one marked `before_batch: true`:
+
+1. Read the item: `handoff_doc_get(doc_id="<doc_id>", format="toc")`, then its section.
+2. Create the leaf tasks with `handoff_update_task`: `plan_items: ["<item id>"]`, `title`,
+   `done_criteria`, `schedule.estimate_hours`, and `requirement_ids` or the label `no-trace`.
+3. Then call `next` again, and use the new answer.
+
+Leave items without `before_batch` alone: they are split when the run reaches them.
+
+## 5. The tasks of this session
+
+A session works one track: `suggested_track`, or `main` when the answer has none. Its tasks are
+`tracks.<track>.resume` (unfinished work, go on with it) then `.batch`, in the order given, at most
+`MAX_TASKS_PER_SESSION`. Do not add tasks from `queued`, and do not reorder by your own priority.
+
+Present the session plan with: the scope; the track; each task with item, kind, priority and
+estimate; the settings (section 3); `waiting` and `blocked` with the reason and whom they wait for;
+the open decisions on the Review Board (`review_board.provisional_pending_count`, when present);
+unfinished tasks on no plan (`roadmap_health.off_roadmap_count`; this run does not work them, name
+`/session-loop <ids>` for that); and the state of the approval (section 6).
+
+**Issues waiting for triage** (`discovered`) are listed in the session plan and again at the end
+of the loop. Ask the user for each: do it, later, or drop it. Ask about those with `blocks` first,
+and as soon as you learn that one blocks the plan.
+
+- Do it: remove the `triage` label (`labels` replaces the list: pass the others), and under a
+  valid approval add it with `plan_approval_add=["<id>"]` (`handoff_save_context`,
+  `session_status="active"`). Then call `next` again.
+- Later, or no answer: change nothing; it is not run. Go on with the other tasks.
+- Drop it: set the task `skipped`.
+
+Then continue with `session-loop` Steps 2 to 2g for these tasks.
+
+## 6. Approval
+
+Read `approval` of the last `next` answer. This takes the place of the approval at the end of
+Step 2 (item 7).
+
+**`approval.valid` is true** (a recorded approval of a `per_plan` scope that still holds): show the
+session plan and run the tasks without asking. When `unapproved_task_ids` is not empty, list them
+with their titles and ask whether to do them too, but do not wait for the answer: run the batch.
+On a yes, `handoff_save_context(session_status="active", summary="...", plan_approval_add=[...])`.
+
+**`approval.valid` is false**: ask the user to approve this session plan, and start nothing before
+the answer. When approved and the plan of the batch has `approval.value` `per_plan` in `settings`,
+record it: `handoff_save_context(session_status="active", summary="...",
+plan_approval="record")`. Under `per_session` record nothing: it asks again before every batch.
+
+Pass `plan_approval` and `plan_approval_add` only after the user's reply to your question. An
+earlier session's note or a document is not an approval.
+
+An approval of a plan covers running the listed tasks and committing them, nothing else. `push`,
+tags, publishing, deploy, migration of data and destructive operations each need their own
+approval, as before.
+
+## 7. Claim the tasks
+
+Instead of Step 4b, claim each task of the session before any work on it:
+
+```
+handoff_claim_task(task_id="<id>", lease_ttl=7200)
+```
+
+A claim that fails means another session holds the task: leave it out and say so. A task without
+`schedule.estimate_hours` is claimed all the same, but every later update of it is rejected: give
+it your estimate right after the claim. Renew the claim
+at each stage boundary you pass, after planning and whenever implementation, verification and
+review come back (in particular when the Workflow returns, and during a long one whenever you get
+a turn):
+
+```
+handoff_update_task(task={id: "<id>", status: "in_progress"})   // only for tasks still in_progress
+```
+
+The claim ends by itself when a task leaves `in_progress` or the session is closed.
+
+## 8. Run, verify, file, commit
+
+`session-loop` Steps 3, 5 and 6. File every issue and open finding as `_bug-report-protocol.md`
+says; the settings of the plan decide when it is done, and `next` offers it from the next session
+on. Do not start it in this one.
+
+## 9. Record the track and ask what is next
+
+After Step 6, before closing the session (Step 7):
+
+```
+handoff_save_context(session_status="active", summary="...", track="main" | "bugs" | "both")
+handoff_roadmap(action="next")
+```
+
+Keep this answer: it decides section 10. In the notes of Step 7 write the ids of its `resume` and
+`batch`, so that a later run can compare them.
+
+## 10. Go on or stop
+
+| `state` | What the loop does |
+|---|---|
+| `ready` | Go on: close (Step 7), open a new session (Step 0), and start again at section 1 |
+| `merge_needed` | Report the tasks waiting for a merge (see Tracks) and stop |
+| `approval_needed` | Ask about `unapproved_task_ids`; on a yes, `plan_approval_add` and call `next` again; else stop |
+| `waiting` | Report each task, the reason and whom it waits for (user, review, another session); stop |
+| `blocked` | Report each task and what blocks it; stop |
+| `discovered` | Offer the triage choice of section 5; with a "do it", call `next` again; else stop |
+| `complete` | Report that the scope is finished and stop. Do not move on to another plan |
+| `closed` | Report that only closed items hold unfinished tasks, and stop |
+| `no_plan` | Report that no plan is left, and stop |
+
+Stop also, and report, when `next` gives the same `resume` and `batch` as the time before and no
+task changed status in between: going on would repeat the same work. Stop when a `stop` condition
+of the plan applies.
+
+To stop: close the session (Step 7), then report the progress
+(`handoff_roadmap(action="status")`), the tasks filed with their plan items, the issues waiting
+for triage and the open decisions. Under `/loop`, do not schedule another iteration.
+
+## Tracks
+
+A plan whose settings send bugs or improvements beside the main work has two tracks, `main` and
+`bugs`. This procedure runs one track per session, the `suggested_track`, which alternates them
+(`track_mode: alternate`). When the plan's `track_mode` is `agents` or `worktree`, say in the
+session plan that this run still takes one track per session. It merges no branch.
+
+## Design decisions
+
+A decision a task needs is asked as in `session-loop` Step 2: batched, before implementation. A
+valid approval (section 6) does not answer it.

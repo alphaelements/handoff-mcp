@@ -139,8 +139,8 @@ Stop before changing a public interface.
   is not read, and documents of another `doc_type` are not interpreted.
 - Another value is warned about on save (`UNKNOWN_PLAN_SECTION`) and the text
   is left out.
-- All plans of an answer together hold 8 KB. Beyond that `rules`, then `done`,
-  then `decisions` are cut; `stop` never is. An entry that was cut lists
+- All plans of an answer together hold 8 KB. Beyond that `decisions`, then
+  `done`, then `rules` are cut; `stop` never is. An entry that was cut lists
   `truncated_sections: [{section, doc_id, seq}]`: read each with
   `handoff_doc_get(doc_id, format="section", seq)` before starting the work.
 - Changing `rules` or `stop` ends a recorded plan approval; `decisions` and

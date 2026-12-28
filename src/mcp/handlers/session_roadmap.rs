@@ -11,7 +11,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use super::auto_place::unreadable_plans_warning;
+use super::auto_place::{may_be_plan, unreadable_plans_warning};
 use super::task_reader::CREATED_BY_SESSION;
 use super::HandlerContext;
 use crate::roadmap::approval::{
@@ -23,7 +23,9 @@ use crate::roadmap::selector::ScopePart;
 use crate::roadmap::settings::{resolve, Assignments, ConfigSettings, PlanSettings};
 use crate::roadmap::{PlanState, Roadmap, PLAN_DOC_TYPE};
 use crate::storage::config::{read_config_lenient, Config};
-use crate::storage::docs::{read_all_docs_with_unreadable, read_doc_body, DocMetadata};
+use crate::storage::docs::{
+    list_doc_slugs, read_all_docs_with_unreadable, read_doc_body, DocMetadata, DocSet,
+};
 use crate::storage::events::{append_event, EventRecord, EVENT_ROADMAP_APPROVED};
 use crate::storage::git::current_branch;
 use crate::storage::session_target::{caller_session, Caller, CallerSession};
@@ -174,6 +176,8 @@ pub(super) struct LazyProject<'a> {
     /// The config, and the whole task tree if there is one, that the caller
     /// has read itself.
     known: Option<(&'a Config, Option<&'a [TaskIndex]>)>,
+    /// The documents, when the caller has read them itself.
+    docs: Option<&'a DocSet>,
     project: Option<Project<'a>>,
 }
 
@@ -182,7 +186,17 @@ impl<'a> LazyProject<'a> {
         Self {
             handoff_dir,
             known: None,
+            docs: None,
             project: None,
+        }
+    }
+
+    /// For a caller that may have read the documents, so that they are not
+    /// read again.
+    pub(super) fn over(handoff_dir: &'a Path, docs: Option<&'a DocSet>) -> Self {
+        Self {
+            docs,
+            ..Self::new(handoff_dir)
         }
     }
 
@@ -204,6 +218,7 @@ impl<'a> LazyProject<'a> {
         Self {
             handoff_dir: project.handoff_dir,
             known: None,
+            docs: None,
             project: Some(project),
         }
     }
@@ -217,8 +232,11 @@ impl<'a> LazyProject<'a> {
         let project = match self.project.take() {
             Some(project) => project,
             None => {
-                let (docs, unreadable) = read_all_docs_with_unreadable(self.handoff_dir)
-                    .context("Failed to read documents")?;
+                let (docs, unreadable) = match self.docs {
+                    Some(set) => (set.docs().to_vec(), set.unreadable().to_vec()),
+                    None => read_all_docs_with_unreadable(self.handoff_dir)
+                        .context("Failed to read documents")?,
+                };
                 let mut project = match self.known {
                     Some((config, tree)) => {
                         Project::build(self.handoff_dir, docs, Some(config), None, tree)?
@@ -338,6 +356,22 @@ impl<'a> Project<'a> {
 
     pub(super) fn settings(&self) -> &ConfigSettings {
         &self.settings
+    }
+
+    /// Whether the plan `doc_id` may only be unreadable: it was not read, and
+    /// neither was a file that may be a plan.
+    fn may_be_unread(&self, doc_id: &str) -> bool {
+        if self.docs.iter().any(|d| d.id == doc_id) {
+            return false;
+        }
+        let read: HashSet<&str> = self.docs.iter().map(|d| d.slug.as_str()).collect();
+        // A directory that cannot be listed leaves it just as unknown.
+        list_doc_slugs(self.handoff_dir).map_or(true, |slugs| {
+            slugs
+                .iter()
+                .filter(|slug| !read.contains(slug.as_str()))
+                .any(|slug| may_be_plan(self.handoff_dir, slug))
+        })
     }
 
     /// The document of the plan at `plan` in [`Roadmap::plans`].
@@ -760,7 +794,7 @@ pub(super) fn resume(request: ResumeRequest<'_, '_>) -> Resume {
     };
     let roadmap = &project.roadmap;
     let parts = roadmap.recorded_scope(&record.refs());
-    out.warnings.extend(gone(roadmap, &record.scope));
+    out.warnings.extend(gone(project, &record.scope));
     if roadmap.scope_state(&parts) != PlanState::Active {
         return out;
     }
@@ -784,12 +818,17 @@ pub(super) fn resume(request: ResumeRequest<'_, '_>) -> Resume {
     out
 }
 
-/// A warning about the plans and items of `scope` that no longer exist.
-pub(super) fn gone(roadmap: &Roadmap, scope: &[ScopeEntry]) -> Option<String> {
+/// A warning about the plans and items of `scope` that no longer exist. A plan
+/// that may only be unreadable is not one of them: the calls report that
+/// themselves.
+pub(super) fn gone(project: &Project<'_>, scope: &[ScopeEntry]) -> Option<String> {
+    let roadmap = &project.roadmap;
     let mut missing = Vec::new();
     for entry in scope {
         let Some(plan) = roadmap.plans.iter().find(|p| p.doc_id == entry.doc_id) else {
-            missing.push(format!("plan {}", entry.doc_id));
+            if !project.may_be_unread(&entry.doc_id) {
+                missing.push(format!("plan {}", entry.doc_id));
+            }
             continue;
         };
         missing.extend(
@@ -873,4 +912,87 @@ fn fitted(
         .map(build)
         .find(fits)
         .unwrap_or_else(|| build(last))
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::mcp::handlers::{docs, load_context, roadmap, save_context};
+
+    /// A project with a plan `plan` and an active session whose scope it is.
+    fn scoped_project() -> (TempDir, HandlerContext) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let handoff_dir = tmp.path().join(".handoff");
+        std::fs::create_dir_all(handoff_dir.join("tasks")).expect("tasks dir");
+        std::fs::create_dir_all(handoff_dir.join("sessions")).expect("sessions dir");
+        std::fs::write(handoff_dir.join("config.toml"), "[project]\nname = \"p\"\n")
+            .expect("config");
+        let ctx = HandlerContext {
+            agent_id: Some("agent".to_string()),
+            project_dir: tmp.path().to_path_buf(),
+            handoff_dir,
+        };
+        save_doc(&ctx, "plan", "plan", "# Plan\n\n## PL-1 One\n\nBody.\n");
+        save_context::handle(
+            &ctx,
+            &json!({ "summary": "s", "session_status": "active",
+                     "plan_scope": [{ "doc_id": "plan", "items": ["PL-1"] }] }),
+        )
+        .expect("save session");
+        (tmp, ctx)
+    }
+
+    fn save_doc(ctx: &HandlerContext, slug: &str, doc_type: &str, body: &str) {
+        docs::handle_doc_save(
+            ctx,
+            &json!({ "slug": slug, "title": slug, "doc_type": doc_type,
+                     "layer": "requirement", "body": body }),
+        )
+        .expect("save doc");
+    }
+
+    fn break_frontmatter(ctx: &HandlerContext, slug: &str) {
+        let path = crate::storage::docs::doc_body_path(&ctx.handoff_dir, slug);
+        let text = std::fs::read_to_string(&path).expect("read");
+        std::fs::write(&path, text.replacen("title:", "title: [", 1)).expect("write");
+    }
+
+    /// What `load_context` and `roadmap next` answer.
+    fn answers(ctx: &HandlerContext) -> [String; 2] {
+        [
+            load_context::handle(ctx, &json!({})).expect("load"),
+            roadmap::handle(ctx, &json!({ "action": "next" })).expect("next"),
+        ]
+    }
+
+    /// An unreadable plan is still in the plans: saying otherwise would read as
+    /// if its items had been removed.
+    #[test]
+    fn an_unreadable_plan_is_not_reported_as_gone() {
+        let (_tmp, ctx) = scoped_project();
+        break_frontmatter(&ctx, "plan");
+
+        for answer in answers(&ctx) {
+            assert!(!answer.contains("PLAN_SCOPE_GONE"), "{answer}");
+            assert!(answer.contains("could not be read") || answer.contains("cannot be read"));
+        }
+    }
+
+    #[test]
+    fn a_deleted_plan_is_reported_as_gone_beside_an_unreadable_other_document() {
+        let (_tmp, ctx) = scoped_project();
+        save_doc(&ctx, "spec", "spec", "# S\n\n### REQ-001 R\n\nText.\n");
+        break_frontmatter(&ctx, "spec");
+        std::fs::remove_file(crate::storage::docs::doc_body_path(
+            &ctx.handoff_dir,
+            "plan",
+        ))
+        .expect("delete the plan");
+
+        for answer in answers(&ctx) {
+            assert!(answer.contains("PLAN_SCOPE_GONE"), "{answer}");
+        }
+    }
 }

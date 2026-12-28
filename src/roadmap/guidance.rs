@@ -22,11 +22,12 @@ const BULLETS: [&str; 3] = ["- ", "* ", "+ "];
 /// Bytes of guidance text one answer holds over all its plans.
 pub const MAX_BYTES: usize = 8 * 1024;
 /// The kinds that are cut to stay within [`MAX_BYTES`], in the order they are
-/// cut. `stop` is never cut.
+/// cut: the rules are followed throughout the work, so they stay longest.
+/// `stop` is never cut.
 const CUT_ORDER: [SectionKind; 3] = [
-    SectionKind::Rules,
-    SectionKind::Done,
     SectionKind::Decisions,
+    SectionKind::Done,
+    SectionKind::Rules,
 ];
 /// Code of the warning about a `- section:` value that names no kind.
 const UNKNOWN_SECTION_WARNING: &str = "UNKNOWN_PLAN_SECTION";
@@ -507,17 +508,19 @@ mod tests {
     /// every plan before the next one.
     #[test]
     fn a_later_plan_is_cut_first_and_one_kind_before_the_next() {
-        use SectionKind::{Done, Rules};
+        use SectionKind::{Decisions, Done, Rules};
         let plan = [
             part(Rules, &"r".repeat(3000), 0),
-            part(Done, &"d".repeat(2000), 1),
+            part(Decisions, &"c".repeat(1000), 1),
+            part(Done, &"d".repeat(2000), 2),
         ];
         let fitted = fit(&[&plan, &plan]);
-        // 10000 bytes, 1808 too many, all from the rules of the second plan.
+        // 12000 bytes, 3808 too many: both decisions, then the done of the
+        // second plan; no rules.
         assert_eq!(lengths(&fitted[0]), [3000, 0, 0, 2000]);
-        assert_eq!(lengths(&fitted[1]), [1192, 0, 0, 2000]);
-        assert_eq!(fitted[0].cut, []);
-        assert_eq!(fitted[1].cut, [(Rules, 0..1)]);
+        assert_eq!(lengths(&fitted[1]), [3000, 0, 0, 192]);
+        assert_eq!(fitted[0].cut, [(Decisions, 1..2)]);
+        assert_eq!(fitted[1].cut, [(Decisions, 1..2), (Done, 2..3)]);
     }
 
     #[test]

@@ -28,6 +28,7 @@ implementation, adversarial testing, and architectural review.
   requirement-registrar (Sonnet — registers finished requirement docs: trace_scaffold, trace_tasks, lint verification)
 - **Workflow** — `session-execute` (parallel implement -> test -> review -> close, with owner-limited rework)
 - **Command** — `/session-loop` (session manager orchestrator)
+- **Plan runs** — `/session-loop plan: <selector>` (a plan's slug or id, a plan item, a milestone, or a word of a title or priority), and `/session-loop` without arguments in a project with an active plan, take their tasks from `handoff_roadmap(action="next")`: the plan scope is recorded, approval follows the plan's `approval` setting, tasks are claimed, and the loop goes on only while `next` says `ready`. The procedure is the `session-loop-plan` skill
 - **Protocol** — `_bug-report-protocol` (discovered issue tracking)
 
 ### Research loop

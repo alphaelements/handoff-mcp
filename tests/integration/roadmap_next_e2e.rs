@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use crate::support::onboarding_e2e::{ids, snapshot, CliOutput, Sandbox, Server};
 
 const TOOL: &str = "handoff_roadmap";
-const SAVE: &str = "handoff_save_context";
+pub(crate) const SAVE: &str = "handoff_save_context";
 
 fn plan_body(prefix: &str, rules: &str) -> String {
     format!(
@@ -20,7 +20,7 @@ fn plan_body(prefix: &str, rules: &str) -> String {
 }
 
 /// Creates or rewrites the plan document `slug`.
-fn save_plan(server: &mut Server, slug: &str, prefix: &str, rules: &str) {
+pub(crate) fn save_plan(server: &mut Server, slug: &str, prefix: &str, rules: &str) {
     let mut args = json!({ "slug": slug, "title": format!("Plan {prefix}"), "doc_type": "plan",
                            "layer": "requirement", "body": plan_body(prefix, rules) });
     if let Ok(text) = server.call_text(
@@ -33,7 +33,7 @@ fn save_plan(server: &mut Server, slug: &str, prefix: &str, rules: &str) {
     server.ok("handoff_doc_save", args);
 }
 
-fn task(server: &mut Server, id: &str, items: &[&str], extra: Value) {
+pub(crate) fn task(server: &mut Server, id: &str, items: &[&str], extra: Value) {
     let mut args = json!({ "task": { "id": id, "title": format!("Task {id}"),
                                      "plan_items": items } });
     for (key, value) in extra.as_object().expect("object") {
@@ -46,21 +46,21 @@ fn task(server: &mut Server, id: &str, items: &[&str], extra: Value) {
     server.ok("handoff_update_task", args);
 }
 
-fn set(server: &mut Server, id: &str, status: &str) {
+pub(crate) fn set(server: &mut Server, id: &str, status: &str) {
     server.ok(
         "handoff_update_task",
         json!({ "task": { "id": id, "status": status, "schedule": { "estimate_hours": 1 } } }),
     );
 }
 
-fn configure(server: &mut Server, doc: &str, settings: Value) {
+pub(crate) fn configure(server: &mut Server, doc: &str, settings: Value) {
     server.ok(
         TOOL,
         json!({ "action": "configure", "doc_id": doc, "confirmed": true, "settings": settings }),
     );
 }
 
-fn next(server: &mut Server, mut args: Value) -> Value {
+pub(crate) fn next(server: &mut Server, mut args: Value) -> Value {
     args["action"] = json!("next");
     server.call(TOOL, args)
 }
@@ -78,7 +78,7 @@ fn session_id(text: &str) -> String {
         .to_string()
 }
 
-fn start(server: &mut Server, extra: Value) -> String {
+pub(crate) fn start(server: &mut Server, extra: Value) -> String {
     let mut args = json!({ "summary": "work", "session_status": "active" });
     for (key, value) in extra.as_object().expect("object") {
         args[key.as_str()] = value.clone();
@@ -86,14 +86,14 @@ fn start(server: &mut Server, extra: Value) -> String {
     session_id(&server.ok(SAVE, args))
 }
 
-fn close(server: &mut Server, id: &str) {
+pub(crate) fn close(server: &mut Server, id: &str) {
     server.ok(
         SAVE,
         json!({ "summary": "done for now", "close_session_id": id }),
     );
 }
 
-fn warnings(response: &Value) -> String {
+pub(crate) fn warnings(response: &Value) -> String {
     response["warnings"]
         .as_array()
         .expect("warnings")
@@ -103,15 +103,15 @@ fn warnings(response: &Value) -> String {
         .join("\n")
 }
 
-fn batch(response: &Value) -> Vec<&str> {
+pub(crate) fn batch(response: &Value) -> Vec<&str> {
     ids(&response["tracks"]["main"]["batch"])
 }
 
-fn resume(response: &Value) -> Vec<&str> {
+pub(crate) fn resume(response: &Value) -> Vec<&str> {
     ids(&response["tracks"]["main"]["resume"])
 }
 
-fn queued(response: &Value) -> Vec<&str> {
+pub(crate) fn queued(response: &Value) -> Vec<&str> {
     response["tracks"]["main"]["queued"]["ids"]
         .as_array()
         .expect("queued ids")
@@ -120,7 +120,7 @@ fn queued(response: &Value) -> Vec<&str> {
         .collect()
 }
 
-fn unapproved(response: &Value) -> Vec<&str> {
+pub(crate) fn unapproved(response: &Value) -> Vec<&str> {
     response["approval"]["unapproved_task_ids"]
         .as_array()
         .expect("unapproved")
@@ -130,7 +130,7 @@ fn unapproved(response: &Value) -> Vec<&str> {
 }
 
 /// The entry `id` of the list `name`.
-fn listed<'a>(response: &'a Value, name: &str, id: &str) -> &'a Value {
+pub(crate) fn listed<'a>(response: &'a Value, name: &str, id: &str) -> &'a Value {
     response[name]
         .as_array()
         .expect("list")
@@ -140,13 +140,13 @@ fn listed<'a>(response: &'a Value, name: &str, id: &str) -> &'a Value {
 }
 
 /// A project with the plan `alpha` (`PL-A-1`, `PL-A-2`).
-struct Project {
-    sandbox: Sandbox,
-    server: Server,
+pub(crate) struct Project {
+    pub(crate) sandbox: Sandbox,
+    pub(crate) server: Server,
 }
 
 impl Project {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::with_config("")
     }
 
@@ -158,7 +158,7 @@ impl Project {
     }
 
     /// `alpha` approved per plan, a session that records an approval of it.
-    fn approved(build: impl FnOnce(&mut Server)) -> (Self, String) {
+    pub(crate) fn approved(build: impl FnOnce(&mut Server)) -> (Self, String) {
         let mut p = Self::new();
         build(&mut p.server);
         configure(&mut p.server, "alpha", json!({ "approval": "per_plan" }));
@@ -169,7 +169,7 @@ impl Project {
         (p, id)
     }
 
-    fn cli(&self, args: &[&str]) -> CliOutput {
+    pub(crate) fn cli(&self, args: &[&str]) -> CliOutput {
         let mut all = vec!["roadmap", "next"];
         all.extend_from_slice(args);
         self.sandbox.cli(&all)
@@ -253,7 +253,7 @@ fn mcp_and_cli_give_the_same_answer() {
     assert_eq!(got["scope"][0]["slug"], "alpha");
     assert_eq!(got["scope"][0]["items"], json!([]));
     assert_eq!(batch(&got), ["t1", "t2"]);
-    assert_eq!(queued(&got), ["t3", "t4"]);
+    assert_eq!(queued(&got), ["t3"]);
     let first = &got["tracks"]["main"]["batch"][0];
     assert_eq!(first["item"], "PL-A-1");
     assert_eq!(first["kind"], "mainline");
@@ -266,11 +266,7 @@ fn mcp_and_cli_give_the_same_answer() {
     assert_eq!(got["guidance"][0]["stop"], "Stop on a conflict.");
     assert_eq!(got["approval"]["valid"], false);
     assert_eq!(got["settings"][0]["found_bugs"]["value"], "parallel");
-    assert!(got["tracks"].get("bugs").is_none(), "{got}");
-    assert!(
-        warnings(&got).contains("ROADMAP_BUGS_TRACK_PENDING"),
-        "{got}"
-    );
+    assert_eq!(got["tracks"]["bugs"]["batch"][0]["id"], "t4", "{got}");
 
     for (args, cli) in [
         (json!({}), vec![]),
@@ -738,7 +734,8 @@ fn an_approval_limits_the_work_to_what_it_covers() {
     let got = next(&mut p.server, json!({}));
     assert!(resume(&got).is_empty(), "{got}");
     assert!(unapproved(&got).contains(&"t1"));
-    assert!(queued(&got).contains(&"t1"));
+    // Improvements asked about run beside the plan's work.
+    assert_eq!(got["tracks"]["bugs"]["queued"]["ids"][0], "t1", "{got}");
 
     for i in 6..=8 {
         set(&mut p.server, &format!("t{i}"), "done");

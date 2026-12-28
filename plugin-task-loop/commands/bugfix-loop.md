@@ -106,6 +106,9 @@ in a terminal), close the session and end. Create no task and no document.
      })
      ```
 
+   With a plan, a creation that answers `ROADMAP_UNPLACED` leaves the task off the roadmap:
+   settle its place as `_bug-report-protocol.md` says (a plan item, or `no-roadmap` with the reason).
+
 2. **The `bugfixes` document.** A project has exactly one, and every bug adds its items to
    it. `handoff_doc_get(doc_id="bugfixes", format="meta")`; only when it does not exist,
    create it:
@@ -367,8 +370,11 @@ handoff_save_context(session_status="closed",
 
 Then report to the user: the outcome, the task id and its status, the `REQ-BUG-` and
 `AT-BUG-` items, the files changed, and the recorded results. File anything else you or
-the agents found on the way as its own task (`_bug-report-protocol.md`); do not fix a
-second bug in this run.
+the agents found on the way, and every finding left open, as its own task by
+`_bug-report-protocol.md`: this bug task as `origin_task_id`, its kind label, `triage` by the
+plan's settings, `scope_paths`, a requirement link or `no-trace`, and its place on the plan. A
+finding this fix cannot do without becomes a dependency of the bug task. Name each filed task
+and its plan item in the report; do not fix a second bug in this run.
 
 ## How a run ends
 

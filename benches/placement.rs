@@ -14,7 +14,7 @@ mod roadmap_common;
 
 use std::path::Path;
 
-use roadmap_common::{add_plan, binaries, fixture, median, report, run, work_on_the_plan};
+use roadmap_common::{add_plan, binaries, fixture, median, report, run, work_on_the_plan, RUNS};
 
 const IMPORTED: usize = 20;
 
@@ -127,15 +127,10 @@ fn main() {
         );
     }
 
-    // An older binary may not take `plan_items` in an import.
+    // Each kind of import and binary gets a project of its own, so that both
+    // binaries are timed on the same tasks.
     let origin = r#","origin_task_id":"t1""#;
     let named = r#","plan_items":["PL-003"]"#;
-    if let Some(older) = &baseline {
-        report(
-            &format!("older binary, import of {IMPORTED} tasks, not placed"),
-            median(older, &project, import("oldi", ""), "Import complete"),
-        );
-    }
     for (label, id, extra, expected) in [
         ("not placed", "newi", "", "ROADMAP_UNPLACED"),
         (
@@ -151,9 +146,26 @@ fn main() {
             "\"reason\":\"explicit\"",
         ),
     ] {
-        report(
-            &format!("this binary, import of {IMPORTED} tasks, {label}"),
-            median(&current, &project, import(id, extra), expected),
-        );
+        for (name, prefix, bin) in &binaries {
+            let project = fixture(&tmp.path().join(format!("{prefix}-{id}")));
+            add_plan(&current, &project);
+            work_on_the_plan(&current, &project);
+            let label = format!("{name}, import of {IMPORTED} tasks, {label}");
+            let tasks = import(id, extra);
+            let mut expected = expected;
+            if *bin != current.as_path() {
+                if extra.is_empty() {
+                    expected = "Import complete";
+                }
+                // An older binary may ignore what would place the tasks.
+                let args = tasks(RUNS);
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                if !run(bin, &project, &args).contains(expected) {
+                    println!("{label}: not supported");
+                    continue;
+                }
+            }
+            report(&label, median(bin, &project, tasks, expected));
+        }
     }
 }

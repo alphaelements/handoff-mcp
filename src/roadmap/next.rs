@@ -14,6 +14,7 @@ use super::selector::ScopePart;
 use super::settings::{Resolved, Setting};
 use super::{PlanState, Roadmap, RoadmapTask, TaskKind, TRIAGE_LABEL};
 use crate::context::next_step::natural_order;
+use crate::storage::review_autosync::AWAITING_MERGE_LABEL;
 use crate::storage::tasks::{is_terminal_status, TaskIndex, TaskLock, UNKNOWN_IDENTITY};
 
 /// Status of a task whose file cannot be read; the caller puts it in the tree.
@@ -30,7 +31,6 @@ const QUEUED_IDS_MAX: usize = 5;
 /// A session not updated for this long no longer holds the tasks it names.
 const SESSION_LIVE_HOURS: i64 = 24;
 
-const AWAITING_MERGE_LABEL: &str = "awaiting-merge";
 pub(super) const USER_ACTION_LABEL: &str = "user-action";
 
 /// Where a plan wants the issues of one kind (`found_bugs`,
@@ -83,6 +83,13 @@ impl IssueSettings {
         }
     }
 
+    /// Whether the plan has issues to be done beside its own work.
+    fn has_bugs_track(&self) -> bool {
+        [self.bugs, self.improvements]
+            .iter()
+            .any(|p| matches!(p, Placement::Parallel | Placement::Ask))
+    }
+
     pub(super) fn placement(&self, kind: TaskKind) -> Option<Placement> {
         match kind {
             TaskKind::Bug => Some(self.bugs),
@@ -99,6 +106,17 @@ pub struct ActiveSession {
     /// When it was last saved; `None` counts as just now.
     pub updated_at: Option<DateTime<Utc>>,
     pub related_task_ids: Vec<String>,
+}
+
+/// Whether a plan of `scope` has a bugs track, so that the answer has one.
+pub fn has_bugs_track(scope: &[ScopePart], settings: &BTreeMap<usize, IssueSettings>) -> bool {
+    scope.iter().any(|part| {
+        settings
+            .get(&part.plan)
+            .copied()
+            .unwrap_or_default()
+            .has_bugs_track()
+    })
 }
 
 /// What [`next`] judges.
@@ -124,8 +142,10 @@ pub struct Inputs<'a> {
     /// Ids of tasks whose file cannot be read.
     pub unreadable: &'a [String],
     pub now: DateTime<Utc>,
-    /// Batch size, 1 to [`MAX_LIMIT`].
+    /// Batch size per track, 1 to [`MAX_LIMIT`].
     pub limit: usize,
+    /// The `track` recorded by the newest session that worked on the scope.
+    pub last_track: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -140,6 +160,14 @@ pub enum State {
     Complete,
     Closed,
     NoPlan,
+}
+
+/// One of the two sides the work runs on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackName {
+    Main,
+    Bugs,
 }
 
 /// A task that can be worked on now.
@@ -165,6 +193,24 @@ pub struct Track {
     pub batch: Vec<Entry>,
     /// Every queued task, in order.
     pub queued: Vec<String>,
+}
+
+impl Track {
+    /// Whether there is something to go on with or to start.
+    fn has_work(&self) -> bool {
+        !self.resume.is_empty() || !self.batch.is_empty()
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "resume": self.resume,
+            "batch": self.batch,
+            "queued": {
+                "count": self.queued.len(),
+                "ids": head(&self.queued, QUEUED_IDS_MAX),
+            },
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -271,6 +317,10 @@ pub struct Remaining {
 pub struct Next {
     pub state: State,
     pub main: Track,
+    /// `None` when no plan of the scope has a bugs track.
+    pub bugs: Option<Track>,
+    /// The track to take up next, when there are two.
+    pub suggested_track: Option<TrackName>,
     pub waiting: Vec<Waiting>,
     pub blocked: Vec<Blocked>,
     pub discovered: Vec<Discovered>,
@@ -280,8 +330,6 @@ pub struct Next {
     /// Something is blocked until a finished task is merged.
     pub merge_recommended: bool,
     pub remaining: Remaining,
-    /// Tasks of the bugs track, which `main` lists for now.
-    pub bugs_in_main: usize,
 }
 
 impl Next {
@@ -289,6 +337,8 @@ impl Next {
         Self {
             state,
             main: Track::default(),
+            bugs: None,
+            suggested_track: None,
             waiting: Vec::new(),
             blocked: Vec::new(),
             discovered: Vec::new(),
@@ -296,7 +346,6 @@ impl Next {
             unapproved: Vec::new(),
             merge_recommended: false,
             remaining: Remaining::default(),
-            bugs_in_main: 0,
         }
     }
 
@@ -304,17 +353,14 @@ impl Next {
     pub fn to_json(&self) -> Map<String, Value> {
         let mut out = Map::new();
         out.insert("state".to_string(), json!(self.state));
-        out.insert(
-            "tracks".to_string(),
-            json!({ "main": {
-                "resume": self.main.resume,
-                "batch": self.main.batch,
-                "queued": {
-                    "count": self.main.queued.len(),
-                    "ids": head(&self.main.queued, QUEUED_IDS_MAX),
-                },
-            }}),
-        );
+        let mut tracks = json!({ "main": self.main.to_json() });
+        if let Some(bugs) = &self.bugs {
+            tracks["bugs"] = bugs.to_json();
+        }
+        out.insert("tracks".to_string(), tracks);
+        if let Some(track) = self.suggested_track {
+            out.insert("suggested_track".to_string(), json!(track));
+        }
         out.insert(
             "merge_recommended".to_string(),
             json!(self.merge_recommended),
@@ -344,8 +390,8 @@ fn limited<T: Serialize>(out: &mut Map<String, Value>, name: &str, list: &[T]) {
     }
 }
 
-/// The groups of the order of `main`, front first. `Bugs` holds the tasks of
-/// the bugs track until it is shown on its own.
+/// The groups of the order of `main`, front first, then the bugs track, which
+/// has an order of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Group {
     Rework,
@@ -369,6 +415,8 @@ struct Candidate<'a> {
     item: usize,
     key: ItemKey,
     group: Group,
+    /// Unfinished work on the main track depends on it.
+    needed_by_main: bool,
     /// The user has to sort it out first.
     triage: bool,
 }
@@ -389,10 +437,13 @@ impl Candidate<'_> {
             .cmp(&other.group)
             .then_with(|| match self.group {
                 // Issues go by how urgent they are before the order of the plan.
-                Group::Bugs => self
-                    .priority_rank()
-                    .cmp(&other.priority_rank())
-                    .then_with(|| self.key.cmp(&other.key))
+                // What holds up the main track first. Items do not bound the
+                // track, so their place in the document does not count.
+                Group::Bugs => other
+                    .needed_by_main
+                    .cmp(&self.needed_by_main)
+                    .then_with(|| self.priority_rank().cmp(&other.priority_rank()))
+                    .then_with(|| (self.key.0, self.key.1).cmp(&(other.key.0, other.key.1)))
                     .then_with(|| order(self).cmp(&order(other))),
                 _ => self
                     .key
@@ -470,7 +521,8 @@ fn needed_by<'a>(
     needed
 }
 
-/// The unfinished tasks of the scope in the order of `main`.
+/// The unfinished tasks of the scope, those of `main` in their order and then
+/// those of the bugs track in theirs.
 fn candidates<'a>(
     inputs: &Inputs<'a>,
     nodes: &HashMap<&'a str, &'a TaskIndex>,
@@ -495,12 +547,11 @@ fn candidates<'a>(
                 .copied()
                 .unwrap_or_default();
             let placement = settings.placement(task.kind);
-            let needed = needed.contains_key(task.id.as_str());
             let group = match placement {
                 None if task.kind == TaskKind::Rework => Group::Rework,
                 None => Group::Mainline,
                 // What the plan's own work depends on cannot wait behind it.
-                Some(_) if needed => Group::First,
+                Some(Placement::After) if needed.contains_key(task.id.as_str()) => Group::First,
                 Some(Placement::First) => Group::First,
                 Some(Placement::After) => Group::After,
                 Some(Placement::Parallel | Placement::Ask) => Group::Bugs,
@@ -512,10 +563,16 @@ fn candidates<'a>(
                 item,
                 key,
                 group,
+                needed_by_main: false,
                 triage: placement == Some(Placement::Ask) && has_label(node, TRIAGE_LABEL),
             })
         })
         .collect();
+    let main = out.iter().filter(|c| c.group != Group::Bugs);
+    let holds_up_main = needed_by(main.map(|c| c.task.id.as_str()), nodes);
+    for c in &mut out {
+        c.needed_by_main = holds_up_main.contains_key(c.task.id.as_str());
+    }
     out.sort_by(|a, b| a.compare(b));
     out
 }
@@ -656,8 +713,8 @@ fn place(c: &Candidate<'_>, inputs: &Inputs<'_>, nodes: &HashMap<&str, &TaskInde
 }
 
 /// Where every unfinished task of the scope stands and what comes next. Each
-/// of them is in exactly one of resume, batch, queued, discovered, waiting and
-/// blocked.
+/// of them is in exactly one of the resume, batch and queued of one track,
+/// discovered, waiting and blocked.
 pub fn next(inputs: &Inputs<'_>) -> Next {
     let roadmap = inputs.roadmap;
     let mut nodes = HashMap::new();
@@ -690,9 +747,9 @@ pub fn next(inputs: &Inputs<'_>) -> Next {
     let gated = !unlinked.is_empty() || work.clone().next().is_some();
 
     let mut out = Next::empty(State::Complete);
-    // The front item of the work of `main` that can be started or resumed.
+    let mut bugs = Track::default();
+    // The front item of the work of `main` that can be started.
     let mut batch_key: Option<ItemKey> = None;
-    let mut resumed_in_main = false;
     let mut batch_head: Option<(Group, usize)> = None;
     for c in candidates(inputs, &nodes, &needed, &keys, &tasks) {
         out.remaining.total += 1;
@@ -701,12 +758,11 @@ pub fn next(inputs: &Inputs<'_>) -> Next {
             TaskKind::Bug => out.remaining.bug += 1,
             TaskKind::Improvement => out.remaining.improvement += 1,
         }
-        if c.group == Group::Bugs {
-            out.bugs_in_main += 1;
-        }
         let covered = inputs.covered.is_none_or(|set| set.contains(&c.index));
         let id = c.task.id.clone();
         let title = c.task.title.clone();
+        let beside = c.group == Group::Bugs;
+        let track = if beside { &mut bugs } else { &mut out.main };
         match place(&c, inputs, &nodes) {
             Place::Waiting(reason) => out.waiting.push(Waiting { id, title, reason }),
             Place::Blocked(reason) => {
@@ -721,30 +777,36 @@ pub fn next(inputs: &Inputs<'_>) -> Next {
                 id,
                 title,
             }),
-            Place::Resume(previous) if covered => {
-                resumed_in_main |= c.group != Group::Bugs;
-                out.main.resume.push(c.entry(roadmap, previous));
-            }
-            Place::Ready if c.group == Group::After && gated => out.main.queued.push(id),
+            Place::Resume(previous) if covered => track.resume.push(c.entry(roadmap, previous)),
+            Place::Ready if c.group == Group::After && gated => track.queued.push(id),
             Place::Ready if covered => {
-                // Only the tasks of the head's group, and for the plan's own
-                // work only those of its item.
-                let (group, item) = *batch_head.get_or_insert((c.group, c.item));
-                let same_item = !matches!(group, Group::Mainline | Group::After) || c.item == item;
-                if c.group == group && same_item && out.main.batch.len() < inputs.limit {
-                    if c.group != Group::Bugs {
+                // The bugs track is bounded by the limit alone. On `main` only
+                // the tasks of the head's group are taken, and for the plan's
+                // own work only those of its item.
+                let fits = beside || {
+                    let (group, item) = *batch_head.get_or_insert((c.group, c.item));
+                    let same_item =
+                        !matches!(group, Group::Mainline | Group::After) || c.item == item;
+                    c.group == group && same_item
+                };
+                if fits && track.batch.len() < inputs.limit {
+                    if !beside {
                         batch_key = Some(batch_key.map_or(c.key, |k| k.min(c.key)));
                     }
-                    out.main.batch.push(c.entry(roadmap, None));
+                    track.batch.push(c.entry(roadmap, None));
                 } else {
-                    out.main.queued.push(id);
+                    track.queued.push(id);
                 }
             }
             Place::Resume(_) | Place::Ready => {
                 out.unapproved.push(id.clone());
-                out.main.queued.push(id);
+                track.queued.push(id);
             }
         }
+    }
+    if has_bugs_track(inputs.scope, inputs.settings) {
+        out.suggested_track = Some(suggested(inputs.last_track, &out.main, &bugs));
+        out.bugs = Some(bugs);
     }
 
     let listed: HashSet<&str> = out.blocked.iter().map(|b| b.id.as_str()).collect();
@@ -760,7 +822,7 @@ pub fn next(inputs: &Inputs<'_>) -> Next {
         .collect();
     out.blocked.extend(unreadable);
 
-    let idle = batch_key.is_none() && !resumed_in_main;
+    let idle = batch_key.is_none() && out.main.resume.is_empty();
     out.unlinked_items = unlinked
         .iter()
         .enumerate()
@@ -782,11 +844,26 @@ pub fn next(inputs: &Inputs<'_>) -> Next {
     out
 }
 
+/// The other track than the last one taken, unless only the last one has
+/// something to do.
+fn suggested(last: Option<&str>, main: &Track, bugs: &Track) -> TrackName {
+    let (turn, other) = if last == Some("main") {
+        ((TrackName::Bugs, bugs), (TrackName::Main, main))
+    } else {
+        ((TrackName::Main, main), (TrackName::Bugs, bugs))
+    };
+    if !turn.1.has_work() && other.1.has_work() {
+        other.0
+    } else {
+        turn.0
+    }
+}
+
 /// The first state of SPEC-RMAP-008 that applies.
 fn state(inputs: &Inputs<'_>, next: &Next) -> State {
     let merge = |w: &Waiting| w.reason == WaitReason::Merge;
-    if !next.main.resume.is_empty()
-        || !next.main.batch.is_empty()
+    if next.main.has_work()
+        || next.bugs.as_ref().is_some_and(Track::has_work)
         || !next.unlinked_items.is_empty()
     {
         State::Ready
@@ -849,6 +926,7 @@ mod tests {
         ended: Vec<&'static str>,
         reviews: Vec<(&'static str, &'static str)>,
         limit: usize,
+        last_track: Option<&'static str>,
     }
 
     fn world(items: &[&str], tree: &str) -> World {
@@ -862,6 +940,7 @@ mod tests {
             ended: Vec::new(),
             reviews: Vec::new(),
             limit: DEFAULT_LIMIT,
+            last_track: None,
         }
     }
 
@@ -912,6 +991,7 @@ mod tests {
                 unreadable: &[],
                 now: at(NOW),
                 limit: self.limit,
+                last_track: self.last_track,
             })
         }
     }
@@ -951,6 +1031,10 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join(" ")
+    }
+
+    fn bugs(next: &Next) -> &Track {
+        next.bugs.as_ref().expect("a bugs track")
     }
 
     fn unlinked(next: &Next) -> Vec<(&str, bool)> {
@@ -1068,8 +1152,8 @@ t2 done PL-2",
             "t1 todo PL-1 after=t2\nt2 todo PL-1 after=t1 #bug\nt3 done PL-2",
         )
         .run();
-        // The bug the mainline needs is ordered in front of it.
-        assert_eq!(blocked(&got), "t2:dependency(t1) t1:dependency(t2)");
+        // The bugs track is listed after the main one.
+        assert_eq!(blocked(&got), "t1:dependency(t2) t2:dependency(t1)");
         assert_eq!(got.state, State::Blocked);
     }
 
@@ -1184,9 +1268,10 @@ t5 todo PL-1 #bug #triage",
         assert_eq!(got.discovered.len(), 1);
         assert_eq!(got.discovered[0].id, "t1");
         assert!(got.discovered[0].blocks.is_empty());
-        // `t3` needs the bug `t4`, which therefore comes first.
-        assert_eq!(ids(&got.main.batch), ["t4"]);
-        assert_eq!(got.main.queued, ["t2", "t5"]);
+        // `t3` needs the bug `t4`, which therefore leads the bugs track.
+        assert_eq!(ids(&got.main.batch), ["t2"]);
+        assert!(got.main.queued.is_empty());
+        assert_eq!(ids(&bugs(&got).batch), ["t4", "t5"]);
 
         w.settings.bugs = Placement::Ask;
         w.tree.push_str("\nt6 todo PL-2 after=t5");
@@ -1257,38 +1342,134 @@ t5 todo PL-1 #bug #triage",
         assert_eq!(got.state, State::Ready);
     }
 
-    /// Until the bugs track is shown, its tasks follow the other work of
-    /// `main`, so that none is lost.
     #[test]
-    fn the_bugs_track_follows_the_other_work_of_main() {
+    fn bugs_and_improvements_to_be_done_beside_the_plan_are_a_track_of_their_own() {
         let w = world(
             &TWO,
-            "t1 todo PL-1 #bug\nt2 todo PL-2\nt3 todo PL-2 #found-during-loop",
+            "t1 todo PL-1 #bug\nt2 todo PL-2\nt3 todo PL-2 #found-during-loop\n\
+             t4 todo PL-2 #bug #mainline",
         );
         let got = w.run();
-        assert_eq!(ids(&got.main.batch), ["t2"]);
-        assert_eq!(got.main.queued, ["t1", "t3"]);
-        assert_eq!(got.bugs_in_main, 2);
-
-        // Waiting mainline work does not hold them back; its order is by
-        // priority and not bounded by items.
-        let got = world(
-            &TWO,
-            "t1 todo PL-1 #bug\nt2 review PL-1\nt3 todo PL-2 #bug pri=high",
-        )
-        .run();
-        assert_eq!(ids(&got.main.batch), ["t3", "t1"]);
+        assert_eq!(ids(&got.main.batch), ["t2", "t4"]);
+        assert!(got.main.queued.is_empty());
+        assert_eq!(ids(&bugs(&got).batch), ["t1", "t3"]);
+        assert_eq!(bugs(&got).batch[0].kind, "bug");
+        assert_eq!(bugs(&got).batch[0].item, "PL-1");
+        assert_eq!(bugs(&got).batch[1].kind, "improvement");
         assert_eq!(got.state, State::Ready);
+    }
 
-        // What the mainline depends on comes first.
-        let got = world(
+    #[test]
+    fn the_bugs_track_goes_by_need_priority_and_the_order_of_the_plan() {
+        let three = [
+            "PL-1 One | order=1",
+            "PL-2 Two | order=2",
+            "PL-3 Also two | order=2",
+        ];
+        let mut w = world(
+            &three,
+            "
+t1 todo PL-2 #bug
+t2 todo PL-1 #bug
+t3 todo PL-2 #bug pri=high
+t4 todo PL-2 #bug pri=low
+t5 todo PL-1 after=t4
+t6 todo PL-3 #bug order=1",
+        );
+        let got = w.run();
+        // Needed, then priority, then the item's order; items of the same
+        // order are told apart by the task's order, not by the document.
+        assert_eq!(ids(&bugs(&got).batch), ["t4", "t3", "t2", "t6", "t1"]);
+        assert!(got.main.batch.is_empty());
+        assert_eq!(blocked(&got), "t5:dependency(t4)");
+
+        // The batch is not bounded by items, only by the limit.
+        w.limit = 2;
+        let got = w.run();
+        assert_eq!(ids(&bugs(&got).batch), ["t4", "t3"]);
+        assert_eq!(bugs(&got).queued, ["t2", "t6", "t1"]);
+    }
+
+    #[test]
+    fn what_an_issue_on_main_needs_leads_the_bugs_track() {
+        let mut w = world(
             &TWO,
-            "t1 todo PL-1\nt2 todo PL-1 after=t4\nt3 todo PL-1 #bug pri=high\n\
-             t4 todo PL-2 #bug",
-        )
-        .run();
-        assert_eq!(ids(&got.main.batch), ["t4"]);
-        assert_eq!(got.main.queued, ["t1", "t3"]);
+            "t1 todo PL-1 #bug after=t3\nt2 todo PL-1 #review-followup pri=high\n\
+             t3 todo PL-1 #review-followup",
+        );
+        w.settings = IssueSettings {
+            bugs: Placement::First,
+            improvements: Placement::Parallel,
+        };
+        assert_eq!(ids(&bugs(&w.run()).batch), ["t3", "t2"]);
+    }
+
+    #[test]
+    fn a_bugs_track_is_there_only_when_a_plan_of_the_scope_has_one() {
+        let mut w = world(&TWO, "t1 todo PL-1 #bug");
+        for (bug_setting, improvements, there) in [
+            (Placement::Parallel, Placement::First, true),
+            (Placement::Ask, Placement::First, true),
+            (Placement::First, Placement::Parallel, true),
+            (Placement::After, Placement::Ask, true),
+            (Placement::First, Placement::After, false),
+            (Placement::After, Placement::First, false),
+        ] {
+            w.settings = IssueSettings {
+                bugs: bug_setting,
+                improvements,
+            };
+            let got = w.run();
+            let context = format!("{bug_setting:?} {improvements:?}");
+            assert_eq!(got.bugs.is_some(), there, "{context}");
+            assert_eq!(got.suggested_track.is_some(), there, "{context}");
+            let json = Value::Object(got.to_json());
+            assert_eq!(json["tracks"].get("bugs").is_some(), there, "{context}");
+            assert_eq!(json.get("suggested_track").is_some(), there, "{context}");
+        }
+    }
+
+    #[test]
+    fn the_suggested_track_follows_the_last_one_and_has_work() {
+        let mut w = world(&TWO, "t1 todo PL-1\nt2 todo PL-1 #bug");
+        for (last, suggested) in [
+            (None, TrackName::Main),
+            (Some("main"), TrackName::Bugs),
+            (Some("bugs"), TrackName::Main),
+            (Some("both"), TrackName::Main),
+        ] {
+            w.last_track = last;
+            assert_eq!(w.run().suggested_track, Some(suggested), "{last:?}");
+        }
+        let json = Value::Object(w.run().to_json());
+        assert_eq!(json["suggested_track"], "main");
+
+        // The side whose turn it is has nothing to do.
+        w.tree = "t1 review PL-1\nt2 todo PL-1 #bug\nt3 done PL-2".to_string();
+        w.last_track = None;
+        assert_eq!(w.run().suggested_track, Some(TrackName::Bugs));
+        w.tree = "t1 in_progress PL-1\nt2 review PL-1 #bug\nt3 done PL-2".to_string();
+        w.last_track = Some("main");
+        assert_eq!(w.run().suggested_track, Some(TrackName::Main));
+        // Neither has: the turn stands.
+        w.tree = "t1 review PL-1\nt2 review PL-1 #bug\nt3 done PL-2".to_string();
+        assert_eq!(w.run().suggested_track, Some(TrackName::Bugs));
+    }
+
+    #[test]
+    fn an_approval_picks_from_each_track_apart() {
+        let mut w = world(
+            &TWO,
+            "t1 todo PL-1\nt2 todo PL-1 #bug\nt3 todo PL-1 #bug\nt4 done PL-2",
+        );
+        w.covered = Some(vec!["t3"]);
+        let got = w.run();
+        assert!(got.main.batch.is_empty());
+        assert_eq!(got.main.queued, ["t1"]);
+        assert_eq!(ids(&bugs(&got).batch), ["t3"]);
+        assert_eq!(bugs(&got).queued, ["t2"]);
+        assert_eq!(got.unapproved, ["t1", "t2"]);
+        assert_eq!(got.state, State::Ready);
     }
 
     #[test]
@@ -1353,8 +1534,8 @@ t5 todo PL-1 #bug #triage",
         let mut w = world(&TWO, "t1 in_progress PL-1 #found-during-loop\nt2 done PL-2");
         w.covered = Some(Vec::new());
         let got = w.run();
-        assert!(got.main.resume.is_empty());
-        assert_eq!(got.main.queued, ["t1"]);
+        assert!(bugs(&got).resume.is_empty());
+        assert_eq!(bugs(&got).queued, ["t1"]);
         assert_eq!(got.unapproved, ["t1"]);
         assert_eq!(got.state, State::ApprovalNeeded);
     }
@@ -1397,6 +1578,7 @@ t5 todo PL-1 #bug #triage",
             unreadable: &[],
             now: at(NOW),
             limit: DEFAULT_LIMIT,
+            last_track: None,
         });
         assert_eq!(got.state, State::Closed);
         assert_eq!(got.remaining.total, 0);
@@ -1430,6 +1612,7 @@ t5 todo PL-1 #bug #triage",
             unreadable: &unreadable,
             now: at(NOW),
             limit: DEFAULT_LIMIT,
+            last_track: None,
         });
         assert_eq!(blocked(&got), "t9:unreadable");
         assert_eq!(got.state, State::Blocked);
@@ -1592,11 +1775,15 @@ t5 todo PL-1 #bug #triage",
                 .map(|t| roadmap.tasks[t].id.as_str())
                 .collect();
 
+            w.last_track = [None, Some("main"), Some("bugs")][random.below(3) as usize];
             let got = w.run();
+            let tracks: Vec<&Track> = std::iter::once(&got.main).chain(&got.bugs).collect();
             let mut placed: Vec<&str> = Vec::new();
-            placed.extend(ids(&got.main.resume));
-            placed.extend(ids(&got.main.batch));
-            placed.extend(got.main.queued.iter().map(String::as_str));
+            for track in &tracks {
+                placed.extend(ids(&track.resume));
+                placed.extend(ids(&track.batch));
+                placed.extend(track.queued.iter().map(String::as_str));
+            }
             placed.extend(got.waiting.iter().map(|e| e.id.as_str()));
             placed.extend(got.blocked.iter().map(|e| e.id.as_str()));
             placed.extend(got.discovered.iter().map(|e| e.id.as_str()));
@@ -1607,15 +1794,42 @@ t5 todo PL-1 #bug #triage",
                 expected,
                 "{context}"
             );
-            assert!(got.main.batch.len() <= w.limit, "{context}");
-            for entry in got.main.resume.iter().chain(&got.main.batch) {
+            let offered: Vec<&Entry> = tracks
+                .iter()
+                .flat_map(|t| t.resume.iter().chain(&t.batch))
+                .collect();
+            let batched: Vec<&Entry> = tracks.iter().flat_map(|t| &t.batch).collect();
+            for track in &tracks {
+                assert!(track.batch.len() <= w.limit, "{context}");
+            }
+            for entry in &offered {
                 assert_ne!(entry.item, "PL-0", "{context}");
+            }
+            let beside = |p| matches!(p, Placement::Parallel | Placement::Ask);
+            assert_eq!(
+                got.bugs.is_some(),
+                beside(w.settings.bugs) || beside(w.settings.improvements),
+                "{context}"
+            );
+            // Only the issues a plan puts beside its work go to the bugs track.
+            if let Some(track) = &got.bugs {
+                for entry in track.resume.iter().chain(&track.batch) {
+                    let placement = match entry.kind {
+                        "bug" => w.settings.bugs,
+                        "improvement" => w.settings.improvements,
+                        other => panic!("{other} on the bugs track: {context}"),
+                    };
+                    assert!(beside(placement), "{context}");
+                }
             }
             assert_eq!(got.remaining.total, expected.len(), "{context}");
 
-            let has_work = !got.main.resume.is_empty()
-                || !got.main.batch.is_empty()
-                || !got.unlinked_items.is_empty();
+            let has_work = !offered.is_empty() || !got.unlinked_items.is_empty();
+            assert_eq!(
+                got.suggested_track.is_some(),
+                got.bugs.is_some(),
+                "{context}"
+            );
             assert_eq!(got.state == State::Ready, has_work, "{context}");
             let finished = expected.is_empty() && got.unlinked_items.is_empty();
             // Unfinished work of the closed item alone leaves the scope closed.
@@ -1642,7 +1856,7 @@ t5 todo PL-1 #bug #triage",
                 })
                 .collect();
             let ready: HashSet<&str> = ready_tasks(&facts).iter().map(|t| t.id.as_str()).collect();
-            for entry in &got.main.batch {
+            for entry in &batched {
                 assert!(ready.contains(entry.id.as_str()), "{context}");
             }
             for blocked in &got.blocked {
@@ -1675,6 +1889,7 @@ t5 todo PL-1 #bug #triage",
             unreadable: &[],
             now: at(NOW),
             limit: DEFAULT_LIMIT,
+            last_track: None,
         });
         assert_eq!(ids(&got.main.batch), ["t2"]);
         assert_eq!(got.remaining.total, 1);

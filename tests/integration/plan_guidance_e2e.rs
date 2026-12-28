@@ -287,15 +287,15 @@ fn guidance_over_the_limit_keeps_every_stop_and_says_how_to_read_the_rest() {
     for (entry, prefix) in entries.iter().zip(["A", "B"]) {
         assert!(text(entry, "stop").ends_with(&format!("END-stop-{prefix}")));
     }
-    // 20 KB against 8 KB: all rules and done texts go, then the decisions of
+    // 20 KB against 8 KB: all decisions and done texts go, then the rules of
     // the later plan alone are enough.
-    assert_eq!(cut_kinds(&entries[0]), ["rules", "done"], "{got}");
+    assert_eq!(cut_kinds(&entries[0]), ["decisions", "done"], "{got}");
     assert_eq!(
         cut_kinds(&entries[1]),
-        ["rules", "done", "decisions"],
+        ["decisions", "done", "rules"],
         "{got}"
     );
-    assert!(text(&entries[0], "decisions").ends_with("END-decisions-A"));
+    assert!(text(&entries[0], "rules").ends_with("END-rules-A"));
 
     // Every entry names a section that holds the whole text.
     for entry in entries {
@@ -312,13 +312,13 @@ fn guidance_over_the_limit_keeps_every_stop_and_says_how_to_read_the_rest() {
 }
 
 #[test]
-fn rules_are_cut_first_then_done_then_decisions_at_a_character_boundary() {
+fn decisions_are_cut_first_then_done_then_rules_at_a_character_boundary() {
     let mut p = Project::new();
     // Three bytes to a character, so most limits fall inside one.
-    let rules = "あ".repeat(1000);
+    let decisions = "あ".repeat(1000);
     let sections = [
-        section("rules", &rules),
-        section("decisions", &long("decisions", 3000)),
+        section("rules", &long("rules", 3000)),
+        section("decisions", &decisions),
         section("done", &long("done", 3000)),
     ]
     .concat();
@@ -326,23 +326,24 @@ fn rules_are_cut_first_then_done_then_decisions_at_a_character_boundary() {
 
     let got = p.next();
     let entry = &guidance(&got)[0];
-    assert_eq!(cut_kinds(entry), ["rules"], "{entry}");
-    assert!(rules.starts_with(text(entry, "rules")), "{entry}");
+    assert_eq!(cut_kinds(entry), ["decisions"], "{entry}");
+    assert!(decisions.starts_with(text(entry, "decisions")), "{entry}");
     assert!(total_bytes(&got) <= LIMIT && total_bytes(&got) > LIMIT - 3);
 
-    // More than all of `rules` over the limit: `done` goes next.
+    // More than all of `decisions` over the limit: `done` goes next, and the
+    // rules stay whole.
     let sections = [
-        section("rules", &long("rules", 1000)),
-        section("decisions", &long("decisions", 5000)),
+        section("rules", &long("rules", 5000)),
+        section("decisions", &long("decisions", 1000)),
         section("done", &long("done", 5000)),
     ]
     .concat();
     p.resave(&saved, "A", &sections);
     let got = p.next();
     let entry = &guidance(&got)[0];
-    assert_eq!(cut_kinds(entry), ["rules", "done"], "{entry}");
-    assert_eq!(text(entry, "rules"), "");
-    assert!(text(entry, "decisions").ends_with("END-decisions"));
+    assert_eq!(cut_kinds(entry), ["decisions", "done"], "{entry}");
+    assert_eq!(text(entry, "decisions"), "");
+    assert!(text(entry, "rules").ends_with("END-rules"));
     assert_eq!(total_bytes(&got), LIMIT);
 }
 
@@ -368,7 +369,7 @@ fn only_rules_and_stop_end_an_approval_cut_or_not() {
     let mut p = Project::new();
     let body = |rules: &str, other: &str| {
         [
-            section("rules", &long(rules, 6000)),
+            section("rules", &long(rules, 9000)),
             section("stop", "Stop."),
             section("decisions", &long(other, 3000)),
             section("done", &long(other, 3000)),

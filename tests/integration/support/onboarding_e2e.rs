@@ -6,7 +6,7 @@
 //! every test file uses every helper.
 #![allow(dead_code)]
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -362,7 +362,9 @@ pub fn ids(list: &Value) -> Vec<&str> {
         .collect()
 }
 
-/// Every file under `dir` with its content.
+/// Every file under `dir` with its content. A file that is gone by the time it
+/// is read (a temporary file renamed into place while another process writes)
+/// is left out; `dir` itself must exist.
 pub fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     let mut files = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
@@ -375,10 +377,39 @@ pub fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
                 // Always empty, and unreadable on Windows while it is held.
                 files.push((path, Vec::new()));
             } else {
-                files.push((path.clone(), std::fs::read(&path).unwrap()));
+                match std::fs::read(&path) {
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    content => files.push((path, content.unwrap())),
+                }
             }
         }
     }
     files.sort();
     files
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::snapshot;
+
+    /// A dangling link is listed by `read_dir` and then not found by the read,
+    /// exactly like a temporary file that is renamed away in between.
+    #[test]
+    fn snapshot_skips_a_file_that_is_gone_when_it_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = dir.path().join("kept");
+        std::fs::write(&kept, b"x").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("gone"), dir.path().join("listed")).unwrap();
+
+        assert_eq!(snapshot(dir.path()), [(kept, b"x".to_vec())]);
+    }
+
+    /// An empty snapshot of a missing directory would make every "nothing was
+    /// written" comparison pass.
+    #[test]
+    #[should_panic(expected = "NotFound")]
+    fn snapshot_of_a_missing_directory_still_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        snapshot(&dir.path().join("missing"));
+    }
 }
