@@ -40,6 +40,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A task waiting for a review or an answer no longer goes back to `todo` when its claim expires.** A claimed task that was moved to `review`, `blocked` or `skipped` kept its lease, and when that ran out (30 minutes by default) the task returned to the backlog and could be started again without the answer. Now only an `in_progress` task goes back.
 - **`handoff_bulk_update_tasks`, `handoff_check_criterion`, `handoff_log_time`, `handoff_auto_schedule` and the task links written from the document side (`handoff_doc_save`, `handoff_trace_update` link and unlink) no longer undo what another process writes to the same task at the same moment.** They could bring back an old status or claim and leave two status files for one task.
 - **`handoff-mcp setup --force` no longer deletes what follows the `Session Handoff` section under a level 1 heading**: it removed everything up to the next `## ` heading. It now stops at the next level 1 or level 2 heading, and headings inside code blocks no longer end the section early.
+- **A session saved and closed in one call from a linked worktree now belongs to the primary session**, like one created active and closed later: it records that session in `parent_session_id` and `continues`, takes over its plan record, and is no longer offered as a previous session of its own beside it.
+- **`handoff_import_context` with `skip_session_close` no longer loses the plan scope**: the imported session takes the scope of your active session (not its approval).
+- **`handoff_doc_query` no longer reports a document as `index_pending`, without a document hash, when its index was finished while the answer was being put together.**
 
 ## [0.51.4] - 2026-12-26
 

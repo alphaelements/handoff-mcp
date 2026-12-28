@@ -1021,3 +1021,122 @@ fn a_linked_worktree_is_told_the_plan_it_will_take_over() {
         "{output}"
     );
 }
+
+/// An import that leaves the caller's session open beside the new one hands on
+/// the scope of that session. The approval stays with the session it was given
+/// to, and the new one continues what it would have continued anyway.
+#[test]
+fn an_import_beside_the_active_session_takes_its_scope_and_not_its_approval() {
+    for extra in [
+        json!({ "raw_notes": "from the old tracker", "skip_session_close": true }),
+        json!({ "session": { "summary": "imported work" }, "skip_session_close": true }),
+    ] {
+        let (mut p, first) = Project::approved();
+        let alpha = p.doc_id("alpha");
+        let output = import(&mut p.server, extra.clone());
+        assert!(
+            output.contains("the approval of the active session was not taken over"),
+            "{extra}: {output}"
+        );
+        let imported = session_with_status(&p, "open");
+        let scope = json!({ "scope": [{ "doc_id": alpha, "items": [] }] });
+        assert_eq!(p.record(&imported), scope, "{extra}");
+        assert_eq!(p.session(&imported)["continues"], json!([]), "{extra}");
+        assert_eq!(p.record(&first)["approval"]["task_ids"], json!(["t1"]));
+
+        close(&mut p.server, &first);
+        let loaded = p.server.call(LOAD, json!({}));
+        assert_eq!(loaded["session_id"], imported, "{extra}: {loaded}");
+        let resume = &loaded["roadmap_resume"];
+        assert_eq!(resume["scope"][0]["doc_id"], alpha, "{extra}: {loaded}");
+        assert_eq!(resume["approval_valid"], false, "{extra}: {loaded}");
+    }
+}
+
+/// The work beside which something is imported decides the scope, not the
+/// closed session the import happens to continue.
+#[test]
+fn an_import_beside_an_active_session_without_a_scope_has_none() {
+    let (mut p, first) = Project::approved();
+    close(&mut p.server, &first);
+    let second = start(&mut p.server, json!({ "plan_scope": [] }));
+    assert_eq!(p.record(&second), Value::Null);
+    import(
+        &mut p.server,
+        json!({ "raw_notes": "n", "skip_session_close": true }),
+    );
+    let imported = session_with_status(&p, "open");
+    assert_eq!(p.record(&imported), Value::Null);
+}
+
+/// A linked worktree of the project, on a branch of its own.
+fn linked_worktree(p: &Project) -> String {
+    p.sandbox.git(&["init", "-q", "-b", "main"]);
+    p.sandbox
+        .git(&["commit", "-q", "--allow-empty", "-m", "start"]);
+    let worktree = p.sandbox.project.with_file_name("linked");
+    p.sandbox.git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "linked",
+        worktree.to_str().expect("path"),
+    ]);
+    handoff_mcp::storage::paths::canonicalize(&worktree)
+        .expect("canonical worktree")
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Creating a session and closing it in one call records what creating it
+/// active and closing it later does: a session of the worktree under the
+/// primary's one, with the plan `load_context` showed there.
+#[test]
+fn a_save_that_closes_at_once_in_a_linked_worktree_hangs_off_the_primary_session() {
+    for predecessor in [false, true] {
+        let mut p = Project::new();
+        let worktree = linked_worktree(&p);
+        per_plan(&mut p.server, "alpha");
+        let earlier = predecessor.then(|| {
+            let id = start(&mut p.server, json!({}));
+            close(&mut p.server, &id);
+            id
+        });
+        let primary = start(
+            &mut p.server,
+            json!({ "plan_scope": [{ "doc_id": "alpha" }], "plan_approval": "record" }),
+        );
+        if let Some(earlier) = &earlier {
+            assert_eq!(p.session(&primary)["continues"], json!([earlier]));
+        }
+
+        let loaded = p.server.call(LOAD, json!({ "project_dir": worktree }));
+        assert_eq!(loaded["roadmap_resume"]["approval_valid"], true, "{loaded}");
+        let output = p.server.ok(
+            SAVE,
+            json!({ "summary": "in the worktree", "project_dir": worktree }),
+        );
+        let child = p.session(&session_id(&output));
+        assert_eq!(child["scope"], "worktree", "{child}");
+        assert_eq!(child["parent_session_id"], primary, "{child}");
+        assert_eq!(child["continues"], json!([primary]), "{child}");
+        assert_eq!(child["roadmap"], p.record(&primary), "{child}");
+
+        // It does not take the place of the primary's line.
+        close(&mut p.server, &primary);
+        let next = p.server.call(LOAD, json!({}));
+        assert_eq!(next["previous_session"]["id"], primary, "{next}");
+    }
+}
+
+#[test]
+fn an_explicit_project_dir_reaches_that_directory() {
+    let mut p = Project::new();
+    let elsewhere = p.sandbox.project.with_file_name("elsewhere");
+    std::fs::create_dir(&elsewhere).expect("dir");
+    let loaded = p
+        .server
+        .call(LOAD, json!({ "project_dir": elsewhere.to_string_lossy() }));
+    assert_eq!(loaded["status"], "not_initialized", "{loaded}");
+}

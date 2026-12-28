@@ -15,25 +15,39 @@ use crate::storage::config::read_config;
 use crate::storage::git::capture_git_state;
 use crate::storage::session_target::{own_active_group, Caller, OWNER_V};
 use crate::storage::sessions::{
-    generate_session_id, read_session_entries, write_open_session, SessionData,
+    generate_session_id, read_session_entries, write_open_session, SessionData, SessionEntry,
 };
 use crate::storage::tasks::*;
 
+/// The caller's own active session an import is written over or beside.
+enum OwnActive {
+    /// Closed by this import, which takes its place.
+    Replaced(String),
+    /// Left open (`skip_session_close`); the import is added beside it.
+    Beside(String),
+    None,
+}
+
 /// Write an imported session as `open` and record its `session.created`
 /// event (carrying the caller's `agent_id`). The id is assigned here so the
-/// event can name the session the writer creates. Like every new session it
-/// takes over the roadmap record of the session it continues; returns the
-/// warnings about that and about the choice of that session.
+/// event can name the session the writer creates. It takes over the roadmap
+/// record of the caller's own active session, else of the session it continues;
+/// returns the warnings about that and about the choice of that session.
 fn write_imported_session(
     ctx: &HandlerContext,
     sessions_dir: &Path,
     mut data: SessionData,
-    closed_active: Option<String>,
+    own_active: OwnActive,
 ) -> Result<Vec<String>> {
     let session_id = data.id.get_or_insert_with(generate_session_id).clone();
+    let (replaced, beside) = match own_active {
+        OwnActive::Replaced(id) => (Some(id), None),
+        OwnActive::Beside(id) => (None, Some(id)),
+        OwnActive::None => (None, None),
+    };
     // The import replaces the caller's own active session, so it continues
     // that one; with none to replace it decides like any other creation.
-    let (continues, uncertain, mut warnings) = match closed_active {
+    let (continues, uncertain, mut warnings) = match replaced {
         Some(id) => {
             lineage::forget(&ctx.handoff_dir, &ctx.project_dir.to_string_lossy());
             (vec![id], false, Vec::new())
@@ -52,15 +66,29 @@ fn write_imported_session(
             (found.continues, found.uncertain, found.warnings)
         }
     };
-    data.roadmap = session_roadmap::inherited(
+    // Beside an active session the work in hand is that session's, whatever
+    // the import continues, so its plan scope is taken. The approval is not:
+    // the user gave it to that session, which goes on.
+    let (source, uncertain) = match &beside {
+        Some(id) => (std::slice::from_ref(id), false),
+        None => (continues.as_slice(), uncertain),
+    };
+    let mut roadmap = session_roadmap::inherited(
         sessions_dir,
         &read_session_entries(sessions_dir)?,
-        &continues,
+        source,
         uncertain,
         &mut LazyProject::new(&ctx.handoff_dir),
         &mut warnings,
-    )
-    .to_value();
+    );
+    if beside.is_some() && roadmap.approval.take().is_some() {
+        warnings.push(
+            "Warning: the approval of the active session was not taken over; it stays with \
+             that session."
+                .to_string(),
+        );
+    }
+    data.roadmap = roadmap.to_value();
     lineage::stamp_new(&mut data, continues, &ctx.project_dir);
     write_open_session(sessions_dir, &data)?;
     append_session_event(
@@ -88,7 +116,7 @@ fn close_own_active_sessions(
         worktree: &worktree,
     };
     let entries = read_session_entries(sessions_dir)?;
-    let mut latest: Option<(Option<&str>, &str)> = None;
+    let mut closed = Vec::new();
     for entry in own_active_group(&entries, &caller) {
         if !transition_group_member(ctx, sessions_dir, entry, &caller, "closed", notes)? {
             continue;
@@ -104,13 +132,41 @@ fn close_own_active_sessions(
                 &ctx.handoff_dir,
                 id,
             ));
-            let key = (entry.data.ended_at.as_deref(), id);
-            if latest.is_none_or(|l| key > l) {
-                latest = Some(key);
-            }
+            closed.push(entry);
         }
     }
-    Ok(latest.map(|(_, id)| id.to_string()))
+    Ok(latest_id(closed))
+}
+
+/// The id of the most recently updated of `entries`.
+fn latest_id<'a>(entries: impl IntoIterator<Item = &'a SessionEntry>) -> Option<String> {
+    entries
+        .into_iter()
+        .filter_map(|e| Some((e.data.ended_at.as_deref(), e.data.id.as_deref()?)))
+        .max()
+        .map(|(_, id)| id.to_string())
+}
+
+/// Close the caller's own active sessions, or with `keep` find the one that
+/// stays beside the import.
+fn settle_own_active(
+    ctx: &HandlerContext,
+    sessions_dir: &Path,
+    keep: bool,
+    notes: &mut Vec<String>,
+) -> Result<OwnActive> {
+    if !keep {
+        let closed = close_own_active_sessions(ctx, sessions_dir, notes)?;
+        return Ok(closed.map_or(OwnActive::None, OwnActive::Replaced));
+    }
+    let worktree = ctx.project_dir.to_string_lossy();
+    let caller = Caller {
+        agent_id: ctx.agent_id.as_deref(),
+        worktree: &worktree,
+    };
+    let entries = read_session_entries(sessions_dir)?;
+    let kept = latest_id(own_active_group(&entries, &caller));
+    Ok(kept.map_or(OwnActive::None, OwnActive::Beside))
 }
 
 /// Ownership of a session written by this call: the caller's identity (none
@@ -222,11 +278,8 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
                 anyhow::anyhow!("'session.summary' is required when session is provided")
             })?;
 
-        let closed_active = if skip_session_close {
-            None
-        } else {
-            close_own_active_sessions(ctx, &sessions_dir, &mut close_notes)?
-        };
+        let own_active =
+            settle_own_active(ctx, &sessions_dir, skip_session_close, &mut close_notes)?;
         let git_state = capture_git_state(project_dir)?;
         let now = Utc::now().to_rfc3339();
 
@@ -286,7 +339,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             ctx,
             &sessions_dir,
             data,
-            closed_active,
+            own_active,
         )?);
 
         prune_lines.extend(prune_sessions_per_config(handoff, ctx.agent_id.as_deref())?);
@@ -294,11 +347,8 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         session_saved = true;
     } else if let Some(raw_notes) = arguments.get("raw_notes").and_then(|v| v.as_str()) {
         if !raw_notes.is_empty() {
-            let closed_active = if skip_session_close {
-                None
-            } else {
-                close_own_active_sessions(ctx, &sessions_dir, &mut close_notes)?
-            };
+            let own_active =
+                settle_own_active(ctx, &sessions_dir, skip_session_close, &mut close_notes)?;
             let git_state = capture_git_state(project_dir)?;
             let now = Utc::now().to_rfc3339();
 
@@ -341,7 +391,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
                 ctx,
                 &sessions_dir,
                 data,
-                closed_active,
+                own_active,
             )?);
 
             prune_lines.extend(prune_sessions_per_config(handoff, ctx.agent_id.as_deref())?);

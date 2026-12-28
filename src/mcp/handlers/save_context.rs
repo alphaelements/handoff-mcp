@@ -228,6 +228,14 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         let new_id = generate_session_id();
         let mut data = handoff_updates.clone();
         data.id = Some(new_id.clone());
+        // A session closed as soon as it is created is the same session as one
+        // closed later: in a linked worktree it hangs off the primary's too, and
+        // takes over the plan `load_context` showed there. (Only here: an
+        // update that closes a session leaves its parent alone.)
+        if !keep_active && detected_scope == "worktree" {
+            data.parent_session_id =
+                find_active_primary_session_id(&sessions_dir, ctx.agent_id.as_deref())?;
+        }
         let continues = lineage::continues_for_new(&lineage::NewSessionLineage {
             ctx,
             sessions_dir: &sessions_dir,

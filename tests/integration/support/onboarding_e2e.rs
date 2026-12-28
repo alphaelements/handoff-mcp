@@ -285,9 +285,12 @@ impl Server {
             .clone()
     }
 
-    /// Calls `tool` on this server's project; `Ok(text)` or `Err(error text)`.
+    /// Calls `tool` on `arguments.project_dir`, else on this server's project;
+    /// `Ok(text)` or `Err(error text)`.
     pub fn call_text(&mut self, tool: &str, mut arguments: Value) -> Result<String, String> {
-        arguments["project_dir"] = json!(self.project.to_string_lossy());
+        if arguments.get("project_dir").is_none() {
+            arguments["project_dir"] = json!(self.project.to_string_lossy());
+        }
         let response = self.request(
             "tools/call",
             json!({ "name": tool, "arguments": arguments }),
