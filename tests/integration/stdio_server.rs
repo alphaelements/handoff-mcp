@@ -9,7 +9,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
@@ -35,7 +35,7 @@ impl Server {
     /// via the `HANDOFF_MCP_REQUEST_TIMEOUT_SECS` env var so timeout-path
     /// tests don't need to wait on the production 30s default.
     fn spawn_with_timeout(timeout_secs: Option<u64>) -> Self {
-        let mut cmd = Command::new(binary());
+        let mut cmd = crate::support::binary::command(binary());
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

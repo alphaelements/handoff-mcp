@@ -16,6 +16,7 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use serde_json::Value;
 
+use super::session_roadmap::caller_session_id;
 use super::{update_task, HandlerContext};
 use crate::storage::session_target::{caller_session, Caller, CallerSession};
 use crate::storage::sessions::{is_closed_session_prefix, read_session_entries};
@@ -266,6 +267,7 @@ pub fn handle_release(ctx: &HandlerContext, arguments: &Value) -> Result<String>
             &from,
             revert_status,
             Some(agent_id),
+            caller_session_id(ctx).as_deref(),
         );
         let entering_guarded = matches!(revert_status, "review" | "done");
         let propagation = update_task::propagate_and_check_done_guard(
@@ -387,6 +389,7 @@ pub fn handle_reclaim(ctx: &HandlerContext, arguments: &Value) -> Result<String>
             &from,
             "todo",
             Some(reclaimer_agent_id),
+            caller_session_id(ctx).as_deref(),
         );
         for warning in propagate_dev_stage(&ctx.handoff_dir, &data.task_links) {
             msg.push_str(&format!("\n{warning}"));
@@ -452,6 +455,8 @@ pub(crate) fn follow_up_expired_leases(
             &lease.task_id,
             &lease.from,
             "todo",
+            None,
+            // An expiry is nobody's change.
             None,
         );
         links.extend(lease.data.task_links.iter().cloned());

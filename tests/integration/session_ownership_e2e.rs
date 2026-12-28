@@ -30,7 +30,7 @@ struct Server {
 
 impl Server {
     fn spawn(agent: &str, project_dir: &Path) -> Self {
-        let mut cmd = Command::new(binary());
+        let mut cmd = crate::support::binary::command(binary());
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -1065,7 +1065,7 @@ fn keep_active_on_an_ownerless_session_claims_it_for_the_caller() {
 }
 
 fn cli(dir: &Path, args: &[&str]) -> (bool, String) {
-    let out = Command::new(binary())
+    let out = crate::support::binary::command(binary())
         .args(args)
         .arg("--project-dir")
         .arg(dir)

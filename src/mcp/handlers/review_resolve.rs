@@ -6,6 +6,7 @@ use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
 use super::review_session_decision;
+use super::session_roadmap::caller_session_id;
 use super::update_task;
 use super::HandlerContext;
 use crate::storage::review_board::DECISIONS_FILE;
@@ -92,6 +93,7 @@ fn create_escalation_task(ctx: &HandlerContext, id: &str, reason: &str) -> Resul
         &update_task::resolve_done_guard(&ctx.handoff_dir),
         false,
         &mut None,
+        caller_session_id(ctx).as_deref(),
     )?;
     Ok(task_id)
 }

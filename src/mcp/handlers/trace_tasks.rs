@@ -49,6 +49,7 @@ use std::path::Path;
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
+use super::session_roadmap::caller_session_id;
 use super::HandlerContext;
 use crate::storage::config::{push_config_warning, read_config, read_trace_config_lenient};
 use crate::storage::docs::layer::LayerRegistry;
@@ -404,6 +405,7 @@ pub fn handle_trace_tasks(ctx: &HandlerContext, arguments: &Value) -> Result<Str
     // create straight into "review"/"done" automatically gets the project's
     // real configured policy, not a stale assumption.
     let done_guard = super::update_task::resolve_done_guard(handoff);
+    let created_by_session = caller_session_id(ctx);
 
     // E6 (wiki/260 §4.9's own note: "グラフは読み取り専用経路（trace_readonly.rs）
     // で作り"): the same fully-read-only load trace_lint/trace_matrix/trace_impact
@@ -740,6 +742,7 @@ pub fn handle_trace_tasks(ctx: &HandlerContext, arguments: &Value) -> Result<Str
             &done_guard,
             false,
             &mut task_scan,
+            created_by_session.as_deref(),
         )?;
         // `handle_create`'s own message is "Created task <id>: <title>
         // [<status>]" optionally followed by "\nWarning: ..." lines (e.g. a

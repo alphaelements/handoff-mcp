@@ -136,8 +136,9 @@ pub enum Previous {
         /// it may be the caller's own (after a restart or reconnect) and
         /// `adopt` is a sensible suggestion.
         in_flight_here: bool,
-        /// The highest-ranked candidate, for a creation that must record one.
-        best: String,
+        /// The highest-ranked candidate: what a creation records, and whose
+        /// plan scope it takes over.
+        best: Option<SessionData>,
     },
 }
 
@@ -261,10 +262,7 @@ fn ambiguous(
                 .find(|a| a.id.as_deref() == Some(id.as_str()))
         })
         .any(|a| caller.in_worktree(a));
-    let best = ranked
-        .first()
-        .and_then(|r| r.head.session.id.clone())
-        .unwrap_or_default();
+    let best = ranked.first().map(|r| r.head.session.clone());
     Previous::Ambiguous {
         other_heads: ranked.iter().map(|r| other_head_json(r, stale)).collect(),
         stale,
@@ -456,12 +454,12 @@ pub fn continues_for_new(req: &NewSessionLineage<'_>) -> Result<NewContinues> {
         Previous::FromActive(session) => out.continues.extend(session.id),
         Previous::None => {}
         Previous::Ambiguous { best, stale, .. } => {
-            out.continues.push(best);
+            out.continues.extend(best.and_then(|s| s.id));
             out.uncertain = true;
             out.warnings.push(format!(
                 "Warning: continues_uncertain: the previous session could not be told apart{}; \
-                 recorded the best candidate. Pass continues (or continue_from to \
-                 handoff_load_context) to be explicit.",
+                 recorded the best candidate. To be explicit, pass continue_from to \
+                 handoff_load_context first, or continues to handoff_save_context.",
                 if stale {
                     " (every candidate is old)"
                 } else {

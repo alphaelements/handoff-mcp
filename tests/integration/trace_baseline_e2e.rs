@@ -22,7 +22,7 @@ struct Server {
 
 impl Server {
     fn spawn() -> Self {
-        let mut cmd = Command::new(binary());
+        let mut cmd = crate::support::binary::command(binary());
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

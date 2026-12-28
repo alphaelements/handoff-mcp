@@ -414,7 +414,7 @@ fn every_command_in_the_cli_tables_exists_in_the_binary() {
     let mut seen = 0;
     for (name, _) in HANDOFF_WRITER_AGENTS {
         for (tool, group, action) in cli_table_rows(&agent_text(name)) {
-            let output = std::process::Command::new(env!("CARGO_BIN_EXE_handoff-mcp"))
+            let output = crate::support::binary::handoff_mcp()
                 .args([&group, &action, "--project-dir"])
                 .arg(empty.path())
                 .output()
@@ -554,7 +554,7 @@ fn developer_report_format_asks_for_actual_time() {
 fn cli_task_log_time_writes_the_time_log_on_disk() {
     let dir = tempfile::TempDir::new().unwrap();
     let run = |args: &[&str]| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_handoff-mcp"))
+        crate::support::binary::handoff_mcp()
             .args(args)
             .arg("--project-dir")
             .arg(dir.path())

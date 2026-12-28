@@ -24,6 +24,9 @@ use crate::storage::events::{append_event, EventRecord, EVENT_ROADMAP_CONFIGURED
 use crate::storage::session_target::{caller_session, Caller, CallerSession};
 use crate::storage::sessions::read_session_entries;
 
+/// Code of the warning about a `confirmed` that had nothing to date.
+const NOTHING_TO_CONFIRM_WARNING: &str = "ROADMAP_NOTHING_TO_CONFIRM";
+
 type Action = fn(&HandlerContext, &Value) -> Result<String>;
 
 const ACTIONS: &[(&str, Action)] = &[("configure", configure)];
@@ -186,6 +189,15 @@ fn configure(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         if let Err(e) = recorded {
             warnings.push(format!("the change was saved but not recorded: {e:#}"));
         }
+    }
+
+    // Only a named value and the answered questionnaire are dated.
+    if change.confirmed && change.set.is_empty() && !change.questionnaire {
+        warnings.push(format!(
+            "Warning [{NOTHING_TO_CONFIRM_WARNING}]: there was no value to confirm: name the \
+             values in `settings`, or pass `questionnaire` when the user answered the questions \
+             about the whole plan"
+        ));
     }
 
     let plan = PlanSettings::parse(applied.after.as_ref());

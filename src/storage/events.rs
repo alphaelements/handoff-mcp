@@ -66,10 +66,16 @@ pub const EVENT_MEMORY_MERGED: &str = "memory.merged";
 /// after}}}`.
 pub const EVENT_ROADMAP_CONFIGURED: &str = "roadmap.configured";
 
+/// The approval of a plan scope was recorded, extended or ended
+/// (SPEC-RMAP-012). `session_id` is the session that holds it; `detail` is the
+/// compact JSON object `{action: record|add|clear|scope_changed|merge, ...}`.
+pub const EVENT_ROADMAP_APPROVED: &str = "roadmap.approved";
+
 /// Append a `task.status_changed` event when `from != to`; a no-op otherwise.
 ///
 /// `detail` is the compact JSON object `{"from":"<old>","to":"<new>"}`
 /// (`EventRecord::detail` is a string, so the object is carried serialized).
+/// `session_id` is the session of whoever changed it, when that is known.
 /// Callers invoke this only after the status write has committed and treat a
 /// failure as best-effort, like the lease events: losing an audit line must
 /// not undo or fail an already-committed task update.
@@ -79,6 +85,7 @@ pub fn append_status_changed(
     from: &str,
     to: &str,
     agent_id: Option<&str>,
+    session_id: Option<&str>,
 ) -> Result<()> {
     if from == to {
         return Ok(());
@@ -90,7 +97,7 @@ pub fn append_status_changed(
             event: EVENT_TASK_STATUS_CHANGED.to_string(),
             task_id: Some(task_id.to_string()),
             agent_id: agent_id.map(str::to_string),
-            session_id: None,
+            session_id: session_id.map(str::to_string),
             detail: Some(serde_json::json!({ "from": from, "to": to }).to_string()),
         },
     )

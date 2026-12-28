@@ -52,6 +52,7 @@ pub mod review_section;
 pub mod review_session_decision;
 pub mod roadmap;
 pub mod save_context;
+pub(crate) mod session_roadmap;
 pub mod task_checklist;
 pub mod timer;
 pub mod trace;

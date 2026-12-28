@@ -11,19 +11,21 @@ use super::plan_links::PLAN_DOC_TYPE;
 use super::save_context::{
     ambiguous_message, append_session_event, append_session_event_with_detail, entry_for,
 };
+use super::session_roadmap;
 use super::{HandlerContext, StructuredWarning, Warning};
 use crate::storage::agents::{
     generate_agent_id, read_agent, write_agent, AgentRecord, AgentStatus,
 };
 use crate::storage::config::read_config;
+use crate::storage::detect_session_scope;
 use crate::storage::referrals::read_referral_summaries;
 use crate::storage::session_target::{
     activatable_open, adoptable, effective_owner, resolve_session_target, updated_at, Caller,
     Relation, Resolution, TargetOp, EVENT_ADOPTED,
 };
 use crate::storage::sessions::{
-    adopt_session, read_session_entries, transition_session_checked, OwnerStamp, SeenSession,
-    SessionData, SessionEntry,
+    adopt_session, find_active_primary_session_id, read_session_entries,
+    transition_session_checked, OwnerStamp, SeenSession, SessionData, SessionEntry,
 };
 use crate::storage::task_scope;
 use crate::storage::tasks::{
@@ -368,6 +370,45 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             warnings.push(warning.into());
         }
     }
+    // SPEC-RMAP-012: the plan scope the caller goes on with. That of its own
+    // session when it has one, else that of the session a new one would
+    // continue: in a linked worktree the primary's active session comes first
+    // (`lineage::continues_for_new`).
+    let parent_session: Option<&SessionData> =
+        if selected_session.is_none() && detect_session_scope(project_dir) == "worktree" {
+            find_active_primary_session_id(&sessions_dir, agent_id.as_deref())?
+                .and_then(|id| entry_for(&entries, &id))
+                .map(|entry| &entry.data)
+        } else {
+            None
+        };
+    // An ambiguous choice still has a best candidate, which a save takes the
+    // scope of but not the approval.
+    let (guessed_session, guessed) = match &previous {
+        Previous::Ambiguous { best, .. } => (best.as_ref(), true),
+        _ => (None, false),
+    };
+    let known_session = selected_session
+        .as_ref()
+        .or(parent_session)
+        .or(previous_closed_session);
+    let roadmap_resume = known_session
+        .or(guessed_session)
+        .map(|session| {
+            // The tree read above serves when no finished task was left out.
+            let complete = count_tasks(&task_tree) == task_summary.total as usize;
+            session_roadmap::resume(&session_roadmap::ResumeRequest {
+                handoff_dir: handoff,
+                config: &config,
+                tree: complete.then_some(&task_tree[..]),
+                session,
+                previous: previous_closed_session,
+                guessed: guessed && known_session.is_none(),
+            })
+        })
+        .unwrap_or_default();
+    warnings.extend(roadmap_resume.warnings.into_iter().map(Warning::from));
+
     let previous_related: &[String] = previous_closed_session
         .map(|prev| prev.related_task_ids.as_slice())
         .unwrap_or_default();
@@ -411,6 +452,9 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
 
     if !warnings.is_empty() {
         result["warnings"] = serde_json::to_value(&warnings).context("serialize warnings")?;
+    }
+    if let Some(resume) = roadmap_resume.value {
+        result["roadmap_resume"] = resume;
     }
 
     if let Some(ref session) = selected_session {
@@ -688,7 +732,11 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     result["docs_health"] = docs_health;
 
     // FR-PLA-005: milestones are defined but no plan document backs them.
-    match plan_migration_hint(handoff, config.milestones.len()) {
+    match plan_migration_hint(
+        handoff,
+        config.milestones.len(),
+        roadmap_resume.has_plan_document,
+    ) {
         Ok(Some(hint)) => result["migration_hint"] = hint,
         Ok(None) => {}
         // Documents that cannot be listed must not cost the caller its
@@ -744,17 +792,32 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     serde_json::to_string_pretty(&result).context("Failed to serialize context")
 }
 
+fn count_tasks(tree: &[TaskIndex]) -> usize {
+    tree.iter().map(|t| 1 + count_tasks(&t.children)).sum()
+}
+
 /// FR-PLA-005: the `migration_hint` of the response — `Some` exactly when the
 /// project defines at least one milestone (`milestone_count > 0`) and no
 /// document has `doc_type` `plan`, whatever its layer or content. Documents
 /// are only read for a project that has milestones, so every other project
-/// pays nothing.
-fn plan_migration_hint(handoff: &Path, milestone_count: usize) -> Result<Option<Value>> {
+/// pays nothing. `has_plan_document` saves the read when the caller already
+/// knows the answer.
+fn plan_migration_hint(
+    handoff: &Path,
+    milestone_count: usize,
+    has_plan_document: Option<bool>,
+) -> Result<Option<Value>> {
     if milestone_count == 0 {
         return Ok(None);
     }
-    let docs = crate::storage::docs::read_all_docs(handoff).context("Failed to read documents")?;
-    if docs.iter().any(|d| d.doc_type == PLAN_DOC_TYPE) {
+    let has_plan_document = match has_plan_document {
+        Some(known) => known,
+        None => crate::storage::docs::read_all_docs(handoff)
+            .context("Failed to read documents")?
+            .iter()
+            .any(|d| d.doc_type == PLAN_DOC_TYPE),
+    };
+    if has_plan_document {
         return Ok(None);
     }
     Ok(Some(serde_json::json!({

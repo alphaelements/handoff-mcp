@@ -630,7 +630,7 @@ fn group_actions(group: &str) -> Option<&'static [(&'static str, &'static str)]>
         ],
         "session" => &[
             ("load", "Load context at session start (--session-id)"),
-            ("save", "Save context at session end (--summary, --session-status, ...)"),
+            ("save", "Save context at session end (--summary, --session-status, --plan-scope '<JSON>', --plan-approval record|clear, --plan-approval-add <ids>, --track main|bugs|both, ...)"),
             ("list", "List sessions (--status-filter, --limit)"),
             ("get", "Get session detail (--session-id)"),
             ("update", "Update active session (--add-decision '{...}', ...)"),

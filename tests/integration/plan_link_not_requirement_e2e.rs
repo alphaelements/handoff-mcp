@@ -40,6 +40,18 @@ impl Project {
         );
     }
 
+    /// Saves a new body over the document `slug`.
+    fn resave_doc(&mut self, slug: &str, body: &str) {
+        let id = self
+            .server
+            .call("handoff_doc_get", json!({ "doc_id": slug }))["id"]
+            .clone();
+        self.server.ok(
+            "handoff_doc_save",
+            json!({ "doc_id": id, "slug": slug, "title": slug, "body": body }),
+        );
+    }
+
     fn config(&mut self, updates: Value) {
         self.server
             .ok("handoff_update_config", json!({ "updates": updates }));
@@ -403,4 +415,58 @@ fn user_require_rules_still_apply_to_plan_items() {
     );
     let items = p.items_of("all_done_by_task");
     assert!(items.contains(&"PL-002".to_string()), "{items:?}");
+}
+
+#[test]
+fn a_suspect_on_a_plan_item_is_listed_but_not_counted() {
+    let mut p = Project::new();
+    p.save_plan();
+    p.save_requirements();
+    p.create(
+        "t1",
+        json!({ "plan_items": ["PL-001"], "requirement_ids": ["REQ-001"] }),
+    );
+    // Both definitions change after the task was linked to them.
+    p.resave_doc(
+        "plan",
+        &PLAN_BODY.replace("the first thing", "the first thing, revised"),
+    );
+    p.resave_doc(
+        "reqs",
+        &REQUIREMENT_BODY.replace("does the first thing", "does the first thing, revised"),
+    );
+
+    // The plan item's link is suspect ...
+    let listed = p
+        .server
+        .call("handoff_trace_suspect", json!({ "action": "list" }));
+    assert!(listed.to_string().contains("PL-001"), "{listed}");
+    // ... and only the requirement's is counted.
+    let report = p.server.call("handoff_trace_report", json!({}));
+    assert_eq!(
+        report["coverage"]["requirement"]["suspect"],
+        json!({ "links": 0, "tasks": 1, "results": 0, "items": 1 }),
+        "{report}"
+    );
+}
+
+#[test]
+fn an_unbaselined_link_from_a_plan_item_to_another_item_is_not_reported() {
+    let mut p = Project::new();
+    // Saved before their upstream exists, so neither link has a baseline.
+    p.save_doc(
+        "plan",
+        "plan",
+        "basic_spec",
+        "# Plan\n\n## PL-001 Lower\n\n- refines: REQ-001\n\nBody.\n",
+    );
+    p.save_doc(
+        "design",
+        "spec",
+        "basic_spec",
+        "# Design\n\n## SPEC-001 Design\n\n- refines: REQ-002\n\nBody.\n",
+    );
+    p.save_requirements();
+
+    assert_eq!(p.items_of("unbaselined"), ["SPEC-001"]);
 }

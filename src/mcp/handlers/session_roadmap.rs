@@ -1,0 +1,802 @@
+//! The I/O side of the roadmap record of a session (SPEC-RMAP-012), and of
+//! the session a task change is made from (SPEC-RMAP-003). Reads the plan
+//! documents, the settings, the task tree and the sessions, and hands them to
+//! [`crate::roadmap`], which judges.
+
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashSet};
+use std::path::Path;
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+
+use super::HandlerContext;
+use crate::roadmap::approval::{
+    inherit, is_valid, record, union, Approval, PlanTerms, ScopeEntry, SessionRoadmap, Terms,
+    TRACKS,
+};
+use crate::roadmap::guidance::{joined, sections, SectionKind};
+use crate::roadmap::selector::ScopePart;
+use crate::roadmap::settings::{resolve, Assignments, ConfigSettings, PlanSettings};
+use crate::roadmap::{PlanState, Roadmap, PLAN_DOC_TYPE};
+use crate::storage::config::{read_config_lenient, Config};
+use crate::storage::docs::{read_all_docs, read_doc_body, DocMetadata};
+use crate::storage::events::{append_event, EventRecord, EVENT_ROADMAP_APPROVED};
+use crate::storage::git::current_branch;
+use crate::storage::session_target::{caller_session, Caller, CallerSession};
+use crate::storage::sessions::{
+    read_session_entries, read_session_roadmaps, SessionData, SessionEntry,
+};
+use crate::storage::tasks::{build_task_index, TaskIndex};
+
+/// Key of a task that names the session it was created in.
+const CREATED_BY_SESSION: &str = "created_by_session";
+/// The call that continues the recorded work.
+const RESUME_HINT: &str = "handoff_roadmap(action: \"next\")";
+/// `roadmap_resume` adds no more than this to a response (NFR-RMAP-001).
+const RESUME_MAX_BYTES: usize = 1024;
+/// How much of the scope `roadmap_resume` lists, tried in this order until it
+/// fits: (plans, items per plan, characters of a title, with slug).
+const RESUME_DETAIL: [(usize, usize, usize, bool); 6] = [
+    (usize::MAX, usize::MAX, usize::MAX, true),
+    (10, 10, 60, true),
+    (5, 5, 30, true),
+    (3, 3, 15, true),
+    (2, 2, 0, true),
+    (1, 1, 0, false),
+];
+/// Missing plans and items named in one warning.
+const NAMED_MAX: usize = 5;
+
+/// The session the call comes from: the caller's one active session in its
+/// worktree. `None` without an identity, with several, and when the sessions
+/// cannot be read: what a task change records about it is left out then, and
+/// the change itself does not depend on it.
+pub(super) fn caller_session_id(ctx: &HandlerContext) -> Option<String> {
+    ctx.agent_id.as_deref()?;
+    let entries = read_session_entries(&ctx.handoff_dir.join("sessions")).ok()?;
+    let worktree = ctx.project_dir.to_string_lossy();
+    let caller = Caller {
+        agent_id: ctx.agent_id.as_deref(),
+        worktree: &worktree,
+    };
+    match caller_session(&entries, &caller) {
+        CallerSession::One(id) => Some(id),
+        CallerSession::None | CallerSession::Ambiguous(_) => None,
+    }
+}
+
+/// Stores on a new task which session created it, when that is known.
+pub(super) fn stamp_created_by(
+    extra: &mut std::collections::HashMap<String, Value>,
+    session_id: Option<&str>,
+) {
+    if let Some(id) = session_id {
+        extra.insert(CREATED_BY_SESSION.to_string(), json!(id));
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApprovalChange {
+    Record,
+    Clear,
+}
+
+/// The arguments of `save_context` that change the roadmap record.
+#[derive(Debug, Default)]
+pub(super) struct SaveArgs {
+    scope: Option<Vec<ScopeEntry>>,
+    approval: Option<ApprovalChange>,
+    add: Vec<String>,
+    track: Option<String>,
+}
+
+fn given<'a>(arguments: &'a Value, key: &str) -> Option<&'a Value> {
+    arguments.get(key).filter(|v| !v.is_null())
+}
+
+impl SaveArgs {
+    pub(super) fn parse(arguments: &Value) -> Result<Self> {
+        // A misspelled `items` would widen the entry to the whole plan.
+        for field in ["plan_scope", "plan_approval_add"] {
+            super::arg_check::reject_undeclared("handoff_save_context", field, arguments)?;
+        }
+        let scope = given(arguments, "plan_scope")
+            .map(|value| {
+                Vec::<ScopeEntry>::deserialize(value).map_err(|e| {
+                    anyhow!("'plan_scope' must be a list of {{doc_id, items: []}}: {e}")
+                })
+            })
+            .transpose()?;
+        let approval = match given(arguments, "plan_approval").map(Value::as_str) {
+            None => None,
+            Some(Some("record")) => Some(ApprovalChange::Record),
+            Some(Some("clear")) => Some(ApprovalChange::Clear),
+            Some(_) => bail!("'plan_approval' must be \"record\" or \"clear\""),
+        };
+        let add = given(arguments, "plan_approval_add")
+            .map(|value| {
+                Vec::<String>::deserialize(value)
+                    .map_err(|e| anyhow!("'plan_approval_add' must be a list of task ids: {e}"))
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let track = match given(arguments, "track").map(Value::as_str) {
+            None => None,
+            Some(Some(track)) if TRACKS.contains(&track) => Some(track.to_string()),
+            Some(_) => bail!("'track' must be one of {}", TRACKS.join(", ")),
+        };
+        Ok(Self {
+            scope,
+            approval,
+            add,
+            track,
+        })
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.scope.is_none()
+            && self.approval.is_none()
+            && self.add.is_empty()
+            && self.track.is_none()
+    }
+
+    /// Checks `plan_scope` against the plans and replaces slugs with document
+    /// ids, so that a wrong name is refused before anything is written.
+    pub(super) fn resolve_scope(&mut self, project: &mut LazyProject<'_>) -> Result<()> {
+        if let Some(scope) = self.scope.as_mut().filter(|s| !s.is_empty()) {
+            *scope = project.get()?.scope_entries(scope)?;
+        }
+        Ok(())
+    }
+}
+
+/// What one call reads of the project.
+pub(super) struct Project<'a> {
+    handoff_dir: &'a Path,
+    docs: Vec<DocMetadata>,
+    settings: ConfigSettings,
+    /// Why `config.toml` could not be read, when it exists and cannot be.
+    config_warning: Option<String>,
+    /// The whole tree; empty when there is no plan item.
+    tree: Cow<'a, [TaskIndex]>,
+    roadmap: Roadmap,
+}
+
+/// A [`Project`] read at the first use, and only once.
+pub(super) struct LazyProject<'a> {
+    handoff_dir: &'a Path,
+    project: Option<Project<'a>>,
+}
+
+impl<'a> LazyProject<'a> {
+    pub(super) fn new(handoff_dir: &'a Path) -> Self {
+        Self {
+            handoff_dir,
+            project: None,
+        }
+    }
+
+    fn get(&mut self) -> Result<&Project<'a>> {
+        let project = match self.project.take() {
+            Some(project) => project,
+            None => {
+                let docs = read_all_docs(self.handoff_dir).context("Failed to read documents")?;
+                let (config, warning) = read_config_lenient(self.handoff_dir);
+                Project::build(self.handoff_dir, docs, config.as_ref(), warning, None)?
+            }
+        };
+        Ok(self.project.insert(project))
+    }
+}
+
+impl<'a> Project<'a> {
+    /// `tree` is the whole task tree, when the caller already has it.
+    pub(super) fn build(
+        handoff_dir: &'a Path,
+        docs: Vec<DocMetadata>,
+        config: Option<&Config>,
+        config_warning: Option<String>,
+        tree: Option<&'a [TaskIndex]>,
+    ) -> Result<Self> {
+        let settings = match config {
+            Some(config) => ConfigSettings::of(config),
+            None if config_warning.is_some() => ConfigSettings::unreadable(),
+            None => ConfigSettings::default(),
+        };
+        let no_milestones = Default::default();
+        let milestones = config.map_or(&no_milestones, |c| &c.milestones);
+        let read = std::cell::OnceCell::new();
+        let roadmap = Roadmap::build(&docs, milestones, || match tree {
+            Some(tree) => Ok(tree),
+            None => {
+                let (tree, _) = build_task_index(&handoff_dir.join("tasks"), u32::MAX)?;
+                Ok::<_, anyhow::Error>(read.get_or_init(|| tree).as_slice())
+            }
+        })?;
+        let tree = match tree {
+            Some(tree) => Cow::Borrowed(tree),
+            None => Cow::Owned(read.into_inner().unwrap_or_default()),
+        };
+        Ok(Self {
+            handoff_dir,
+            docs,
+            settings,
+            config_warning,
+            tree,
+            roadmap,
+        })
+    }
+
+    /// The entry of `plan_scope` as stored: document ids, checked items.
+    fn scope_entries(&self, given: &[ScopeEntry]) -> Result<Vec<ScopeEntry>> {
+        let mut out = Vec::with_capacity(given.len());
+        for entry in given {
+            let name = entry.doc_id.as_str();
+            let Some(plan) = self
+                .roadmap
+                .plans
+                .iter()
+                .find(|p| p.doc_id == name || p.slug == name)
+            else {
+                match self.docs.iter().find(|d| d.id == name || d.slug == name) {
+                    Some(doc) if doc.doc_type == PLAN_DOC_TYPE => {
+                        bail!("plan_scope: plan document '{name}' has no plan item")
+                    }
+                    Some(doc) => bail!(
+                        "plan_scope: '{name}' is a {} document, not a plan document",
+                        doc.doc_type
+                    ),
+                    None => bail!("plan_scope: document '{name}' was not found"),
+                }
+            };
+            let known: HashSet<&str> = plan
+                .items
+                .clone()
+                .map(|i| self.roadmap.items[i].id.as_str())
+                .collect();
+            if let Some(unknown) = entry.items.iter().find(|i| !known.contains(i.as_str())) {
+                bail!(
+                    "plan_scope: '{unknown}' is not an item of plan '{}'",
+                    plan.slug
+                );
+            }
+            out.push(ScopeEntry {
+                doc_id: plan.doc_id.clone(),
+                items: entry.items.clone(),
+            });
+        }
+        Ok(union(&out))
+    }
+
+    fn doc(&self, plan: usize) -> Option<&DocMetadata> {
+        let id = &self.roadmap.plans[plan].doc_id;
+        self.docs.iter().find(|d| &d.id == id)
+    }
+
+    /// The settings and guidance of the plans of `parts`. A plan whose text
+    /// cannot be read gets no terms, so no approval holds for it.
+    fn terms(&self, parts: &[ScopePart], warnings: &mut Vec<String>) -> Terms {
+        let mut terms = Terms::new();
+        for doc in parts.iter().filter_map(|p| self.doc(p.plan)) {
+            let read = read_doc_body(self.handoff_dir, &doc.slug)
+                .and_then(|body| body.context("its body file is missing"));
+            let body = match read {
+                Ok(body) => body,
+                Err(e) => {
+                    warnings.push(format!(
+                        "Warning: could not read plan '{}', so no approval of it holds: {e:#}",
+                        doc.slug
+                    ));
+                    continue;
+                }
+            };
+            let item_ids: HashSet<&str> = doc
+                .verification
+                .iter()
+                .flat_map(|v| &v.items)
+                .flat_map(|item| &item.sub_items)
+                .filter_map(|sub| sub.stable_id.as_deref())
+                .collect();
+            let guidance = sections(&body, &item_ids);
+            let resolved = resolve(
+                &doc.slug,
+                &PlanSettings::parse(doc.roadmap.as_ref()),
+                &self.settings,
+                &Assignments::new(),
+            );
+            let plan = PlanTerms::of(
+                &resolved,
+                &joined(&guidance, SectionKind::Rules),
+                &joined(&guidance, SectionKind::Stop),
+            );
+            terms.insert(doc.id.clone(), plan);
+        }
+        terms
+    }
+
+    /// A note naming the plans of `parts` under which an approval does not
+    /// count.
+    fn not_per_plan(&self, parts: &[ScopePart], terms: &Terms) -> Option<String> {
+        let plans: Vec<&str> = parts
+            .iter()
+            .map(|part| &self.roadmap.plans[part.plan])
+            .filter(|plan| terms.get(&plan.doc_id).is_some_and(|t| !t.per_plan))
+            .map(|plan| plan.slug.as_str())
+            .collect();
+        (!plans.is_empty()).then(|| {
+            format!(
+                "Note: this approval does not hold for a run that includes a plan without \
+                 approval=per_plan: {}",
+                plans.join(", ")
+            )
+        })
+    }
+
+    /// Whether the approval of `record` holds for its whole scope.
+    fn approval_holds(
+        &self,
+        record: &SessionRoadmap,
+        parts: &[ScopePart],
+        warnings: &mut Vec<String>,
+    ) -> bool {
+        record.approval.as_ref().is_some_and(|approval| {
+            let terms = self.terms(parts, warnings);
+            is_valid(approval, &self.roadmap, parts, parts, &terms)
+        })
+    }
+
+    /// Whether open work is left in the scope of `record`.
+    fn has_open_work(&self, record: &SessionRoadmap) -> bool {
+        let parts = self.roadmap.recorded_scope(&record.refs());
+        self.roadmap.scope_state(&parts) == PlanState::Active
+    }
+
+    fn scope_line(&self, scope: &[ScopeEntry]) -> String {
+        let named: Vec<String> = scope
+            .iter()
+            .map(|entry| {
+                let slug = self
+                    .roadmap
+                    .plans
+                    .iter()
+                    .find(|p| p.doc_id == entry.doc_id)
+                    .map_or(entry.doc_id.as_str(), |p| p.slug.as_str());
+                if entry.items.is_empty() {
+                    format!("{slug} (all items)")
+                } else {
+                    format!("{slug} ({})", entry.items.join(", "))
+                }
+            })
+            .collect();
+        format!("Plan scope: {}", named.join("; "))
+    }
+}
+
+/// A record after the arguments of one save.
+#[derive(Debug)]
+pub(super) struct Applied {
+    pub record: SessionRoadmap,
+    /// Lines for the response.
+    pub notes: Vec<String>,
+    /// Details of `roadmap.approved` events, to be written after the session.
+    pub events: Vec<Value>,
+}
+
+fn approval_detail(action: &str, scope: &[ScopeEntry], approval: &Approval) -> Value {
+    let mut detail = json!(approval);
+    detail["action"] = json!(action);
+    detail["scope"] = json!(scope);
+    detail
+}
+
+fn dropped_detail(action: &str, scope: &[ScopeEntry], approval: &Approval) -> Value {
+    json!({ "action": action, "scope": scope, "approved_at": approval.approved_at })
+}
+
+/// The record of a session once `args` are applied to `base`.
+pub(super) fn apply(
+    base: SessionRoadmap,
+    args: &SaveArgs,
+    project_dir: &Path,
+    project: &mut LazyProject<'_>,
+    now: &str,
+) -> Result<Applied> {
+    // Kept from the first approval, also when this call widens the scope.
+    let base_branch = base.approval.as_ref().and_then(|a| a.base_branch.clone());
+    let mut out = Applied {
+        record: base,
+        notes: Vec::new(),
+        events: Vec::new(),
+    };
+    let record_now = &mut out.record;
+
+    if let Some(scope) = &args.scope {
+        if let Some(cleared) = record_now.set_scope(scope.clone()) {
+            let why = if record_now.scope.is_empty() {
+                "the plan scope was removed"
+            } else {
+                "the new plan scope is wider than the approved one"
+            };
+            out.notes.push(format!("The approval was cleared: {why}."));
+            out.events
+                .push(dropped_detail("scope_changed", &record_now.scope, &cleared));
+        }
+        out.notes.push(if record_now.scope.is_empty() {
+            "Plan scope cleared".to_string()
+        } else {
+            project.get()?.scope_line(&record_now.scope)
+        });
+    }
+
+    match args.approval {
+        None => {}
+        Some(ApprovalChange::Clear) => {
+            if let Some(cleared) = record_now.approval.take() {
+                out.notes.push("Approval cleared".to_string());
+                out.events
+                    .push(dropped_detail("clear", &record_now.scope, &cleared));
+            }
+        }
+        Some(ApprovalChange::Record) => {
+            let found = if record_now.scope.is_empty() {
+                None
+            } else {
+                let project = project.get()?;
+                let parts = project.roadmap.recorded_scope(&record_now.refs());
+                (!parts.is_empty()).then_some((project, parts))
+            };
+            match found {
+                None => out.notes.push(
+                    "Warning [NO_PLAN_SCOPE]: there is no plan scope to approve, so no approval \
+                     was recorded. Pass plan_scope with plan_approval."
+                        .to_string(),
+                ),
+                Some((project, parts)) => match &project.config_warning {
+                    // The terms in force are unknown, so no approval would hold.
+                    Some(warning) => out.notes.push(format!(
+                        "Warning: no approval was recorded, because it could not hold while the \
+                         configuration cannot be read. {warning}"
+                    )),
+                    None => {
+                        let terms = project.terms(&parts, &mut out.notes);
+                        let approval = record(
+                            &project.roadmap,
+                            &project.tree,
+                            &parts,
+                            &terms,
+                            now,
+                            base_branch.or_else(|| current_branch(project_dir)),
+                        );
+                        out.notes.push(format!(
+                            "Approval recorded: {} task(s), {} item(s) without tasks",
+                            approval.task_ids.len(),
+                            approval.item_ids.len()
+                        ));
+                        out.notes.extend(project.not_per_plan(&parts, &terms));
+                        out.events
+                            .push(approval_detail("record", &record_now.scope, &approval));
+                        record_now.approval = Some(approval);
+                    }
+                },
+            }
+        }
+    }
+
+    if !args.add.is_empty() {
+        add_to_approval(&mut out, &args.add, project)?;
+    }
+    if let Some(track) = &args.track {
+        out.record.track = Some(track.clone());
+    }
+    Ok(out)
+}
+
+/// `plan_approval_add`: tasks the user said to do, added to a valid approval.
+fn add_to_approval(out: &mut Applied, ids: &[String], project: &mut LazyProject<'_>) -> Result<()> {
+    let no_approval = || {
+        "Warning [NO_VALID_APPROVAL]: there is no valid approval of the plan scope, so \
+         plan_approval_add was ignored."
+            .to_string()
+    };
+    if out.record.approval.is_none() {
+        out.notes.push(no_approval());
+        return Ok(());
+    }
+    let project = project.get()?;
+    if let Some(warning) = &project.config_warning {
+        out.notes.push(format!("{} {warning}", no_approval()));
+        return Ok(());
+    }
+    let parts = project.roadmap.recorded_scope(&out.record.refs());
+    if !project.approval_holds(&out.record, &parts, &mut out.notes) {
+        out.notes.push(no_approval());
+        return Ok(());
+    }
+    let in_scope: BTreeSet<usize> = parts
+        .iter()
+        .flat_map(|p| project.roadmap.part_items(p))
+        .collect();
+    let Some(approval) = out.record.approval.as_mut() else {
+        return Ok(());
+    };
+    let mut added = Vec::new();
+    let mut ignored: Vec<&str> = Vec::new();
+    for id in ids {
+        let belongs = project
+            .roadmap
+            .tasks
+            .iter()
+            .find(|t| &t.id == id)
+            .is_some_and(|t| t.items.iter().any(|i| in_scope.contains(i)));
+        if !belongs {
+            ignored.push(id);
+        } else if !approval.task_ids.contains(id) {
+            approval.task_ids.push(id.clone());
+            added.push(id.clone());
+        }
+    }
+    if !ignored.is_empty() {
+        out.notes.push(format!(
+            "Warning [APPROVAL_TASK_IGNORED]: not a task of the plan scope, so not added: {}",
+            ignored.join(", ")
+        ));
+    }
+    if !added.is_empty() {
+        out.notes
+            .push(format!("Added to the approval: {}", added.join(", ")));
+        let mut detail = approval_detail("add", &out.record.scope, approval);
+        detail["added"] = json!(added);
+        out.events.push(detail);
+    }
+    Ok(())
+}
+
+/// The record a new session starts from: that of the sessions it continues,
+/// unless no open work is left in their scope.
+///
+/// `uncertain` says the server only guessed which session is continued; an
+/// approval is the user's word, so it is not taken over on a guess.
+pub(super) fn inherited(
+    sessions_dir: &Path,
+    entries: &[SessionEntry],
+    continues: &[String],
+    uncertain: bool,
+    project: &mut LazyProject<'_>,
+    warnings: &mut Vec<String>,
+) -> SessionRoadmap {
+    let records: Vec<SessionRoadmap> = read_session_roadmaps(sessions_dir, entries, continues)
+        .iter()
+        .filter_map(|stored| match SessionRoadmap::parse(Some(stored)) {
+            Ok(record) => Some(record),
+            Err(e) => {
+                warnings.push(format!(
+                    "Warning: the roadmap record of the previous session cannot be read and was \
+                     not taken over: {e}"
+                ));
+                None
+            }
+        })
+        .collect();
+    let mut record = inherit(&records);
+    if record.scope.is_empty() {
+        return record;
+    }
+    match project.get() {
+        Ok(project) if !project.has_open_work(&record) => return SessionRoadmap::default(),
+        Ok(_) => {}
+        // Whether work is left cannot be told: keep the scope, which every
+        // later use judges again.
+        Err(e) => warnings.push(format!(
+            "Warning: could not check the plan scope taken over from the previous session: {e:#}"
+        )),
+    }
+    if uncertain && record.approval.take().is_some() {
+        warnings.push(
+            "Warning: the approval of the previous session was not taken over, because which \
+             session this one continues is uncertain."
+                .to_string(),
+        );
+    }
+    record
+}
+
+/// Writes the `roadmap.approved` events of a saved session. The session is
+/// written, so a failure is only reported.
+pub(super) fn record_approval_events(
+    ctx: &HandlerContext,
+    session_id: &str,
+    events: &[Value],
+    now: &str,
+) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|detail| {
+            append_event(
+                &ctx.handoff_dir,
+                EventRecord {
+                    ts: now.to_string(),
+                    event: EVENT_ROADMAP_APPROVED.to_string(),
+                    task_id: None,
+                    agent_id: ctx.agent_id.clone(),
+                    session_id: Some(session_id.to_string()),
+                    detail: Some(detail.to_string()),
+                },
+            )
+            .err()
+            .map(|e| format!("Warning: the approval change was saved but not recorded: {e:#}"))
+        })
+        .collect()
+}
+
+/// `roadmap_resume` of `load_context`, and what is wrong with the record.
+#[derive(Debug, Default)]
+pub(super) struct Resume {
+    pub value: Option<Value>,
+    pub warnings: Vec<String>,
+    /// Whether the project has a plan document, when the documents were read.
+    pub has_plan_document: Option<bool>,
+}
+
+/// What `load_context` needs to build [`Resume`].
+pub(super) struct ResumeRequest<'a> {
+    pub handoff_dir: &'a Path,
+    pub config: &'a Config,
+    /// The task tree, when no finished task was left out of it.
+    pub tree: Option<&'a [TaskIndex]>,
+    /// The session whose scope the caller goes on with.
+    pub session: &'a SessionData,
+    /// The session before it, for the track when it has none yet.
+    pub previous: Option<&'a SessionData>,
+    /// The server only guessed `session`, so its approval is not taken over
+    /// (see [`inherited`]).
+    pub guessed: bool,
+}
+
+pub(super) fn resume(request: &ResumeRequest<'_>) -> Resume {
+    let mut out = Resume::default();
+    let session = request.session;
+    let record = match SessionRoadmap::parse(session.roadmap.as_ref()) {
+        Ok(record) if record.scope.is_empty() => return out,
+        Ok(record) => record,
+        Err(e) => {
+            out.warnings.push(format!(
+                "Warning: the roadmap record of session {} cannot be read and is ignored: {e}",
+                session.id.as_deref().unwrap_or_default()
+            ));
+            return out;
+        }
+    };
+    let project = read_all_docs(request.handoff_dir)
+        .context("Failed to read documents")
+        .and_then(|docs| {
+            Project::build(
+                request.handoff_dir,
+                docs,
+                Some(request.config),
+                None,
+                request.tree,
+            )
+        });
+    let project = match project {
+        Ok(project) => project,
+        Err(e) => {
+            out.warnings.push(format!(
+                "Warning: roadmap_resume could not be determined: {e:#}"
+            ));
+            return out;
+        }
+    };
+    out.has_plan_document = Some(project.docs.iter().any(|d| d.doc_type == PLAN_DOC_TYPE));
+    let roadmap = &project.roadmap;
+    let parts = roadmap.recorded_scope(&record.refs());
+    out.warnings.extend(gone(roadmap, &record.scope));
+    if roadmap.scope_state(&parts) != PlanState::Active {
+        return out;
+    }
+
+    let items: Vec<usize> = parts.iter().flat_map(|p| roadmap.part_items(p)).collect();
+    let remaining = roadmap.unfinished_tasks(&items).len();
+    let approval_valid =
+        !request.guessed && project.approval_holds(&record, &parts, &mut out.warnings);
+    let track = record.track.or_else(|| {
+        let previous = request.previous?;
+        SessionRoadmap::parse(previous.roadmap.as_ref()).ok()?.track
+    });
+    let mut tail = Map::new();
+    tail.insert("remaining".to_string(), json!(remaining));
+    if let Some(track) = track {
+        tail.insert("track".to_string(), json!(track));
+    }
+    tail.insert("approval_valid".to_string(), json!(approval_valid));
+    tail.insert("hint".to_string(), json!(RESUME_HINT));
+    out.value = Some(fitted(roadmap, &parts, &tail));
+    out
+}
+
+/// A warning about the plans and items of `scope` that no longer exist.
+fn gone(roadmap: &Roadmap, scope: &[ScopeEntry]) -> Option<String> {
+    let mut missing = Vec::new();
+    for entry in scope {
+        let Some(plan) = roadmap.plans.iter().find(|p| p.doc_id == entry.doc_id) else {
+            missing.push(format!("plan {}", entry.doc_id));
+            continue;
+        };
+        missing.extend(
+            entry
+                .items
+                .iter()
+                .filter(|&id| !plan.items.clone().any(|i| &roadmap.items[i].id == id))
+                .cloned(),
+        );
+    }
+    if missing.is_empty() {
+        return None;
+    }
+    let total = missing.len();
+    missing.truncate(NAMED_MAX);
+    let rest = match total - missing.len() {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    Some(format!(
+        "Warning [PLAN_SCOPE_GONE]: no longer in the plans, so left out of the plan scope: {}{rest}",
+        missing.join(", ")
+    ))
+}
+
+fn cut(text: &str, chars: usize) -> String {
+    match text.char_indices().nth(chars) {
+        Some((at, _)) => format!("{}\u{2026}", &text[..at]),
+        None => text.to_string(),
+    }
+}
+
+/// `roadmap_resume` with as much of the scope as fits [`RESUME_MAX_BYTES`].
+/// What is left out is counted in `scope_total` and `items_total`.
+fn fitted(roadmap: &Roadmap, parts: &[ScopePart], tail: &Map<String, Value>) -> Value {
+    let build = |(plans, items_max, title, with_slug): (usize, usize, usize, bool)| {
+        let scope: Vec<Value> = parts
+            .iter()
+            .take(plans)
+            .map(|part| {
+                let plan = &roadmap.plans[part.plan];
+                let mut entry = json!({ "doc_id": plan.doc_id });
+                if with_slug {
+                    entry["slug"] = json!(plan.slug);
+                }
+                if title > 0 {
+                    entry["title"] = json!(cut(&plan.title, title));
+                }
+                let ids: Vec<&str> = part
+                    .items
+                    .iter()
+                    .flatten()
+                    .map(|&i| roadmap.items[i].id.as_str())
+                    .collect();
+                entry["items"] = json!(ids.iter().take(items_max).collect::<Vec<_>>());
+                if ids.len() > items_max {
+                    entry["items_total"] = json!(ids.len());
+                }
+                entry
+            })
+            .collect();
+        let mut value = tail.clone();
+        if parts.len() > scope.len() {
+            value.insert("scope_total".to_string(), json!(parts.len()));
+        }
+        value.insert("scope".to_string(), Value::Array(scope));
+        Value::Object(value)
+    };
+    let fits = |value: &Value| {
+        // Measured as it stands in the response, indentation included.
+        format!("{:#}", json!({ "roadmap_resume": value })).len() <= RESUME_MAX_BYTES
+    };
+    let [first @ .., last] = RESUME_DETAIL;
+    first
+        .into_iter()
+        .map(build)
+        .find(fits)
+        .unwrap_or_else(|| build(last))
+}

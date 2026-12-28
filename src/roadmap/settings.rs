@@ -141,6 +141,23 @@ impl Setting {
         }
     }
 
+    /// The JSON Schema of the values a caller may give.
+    pub fn schema(self) -> Value {
+        let kind = if self.nullable() {
+            json!(["string", "null"])
+        } else {
+            json!("string")
+        };
+        match self.domain() {
+            Domain::OneOf(values) => {
+                let none = self.nullable().then_some(Value::Null);
+                let allowed: Vec<Value> = values.iter().map(|v| json!(v)).chain(none).collect();
+                json!({ "type": kind, "enum": allowed })
+            }
+            Domain::BranchName => json!({ "type": kind, "description": self.expected() }),
+        }
+    }
+
     /// Accepts `value` or says what would be accepted.
     pub fn check(self, value: Option<&str>) -> Result<(), String> {
         let ok = match (value, self.domain()) {

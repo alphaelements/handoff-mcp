@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime};
 use serde_json::{json, Value};
 
 fn binary_command(project: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_handoff-mcp"));
+    let mut command = crate::support::binary::handoff_mcp();
     command
         .current_dir(project)
         // Set inside Claude Code; would redirect calls to another project.

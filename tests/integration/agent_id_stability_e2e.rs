@@ -7,7 +7,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -30,7 +30,7 @@ impl Server {
     /// Spawn a server whose agent-id env vars are exactly `primary` /
     /// `legacy` (`None` removes the variable from the child's environment).
     fn spawn(primary: Option<&str>, legacy: Option<&str>) -> Self {
-        let mut cmd = Command::new(binary());
+        let mut cmd = crate::support::binary::command(binary());
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());

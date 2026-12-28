@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
 const WALKTHROUGH: &str = "skills/handoff-trace/references/walkthrough.md";
 
@@ -29,7 +29,7 @@ impl Client {
     /// walkthrough's calls run without a `project_dir` argument — exactly as
     /// a plugin user's client would call them.
     fn spawn(project_dir: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_handoff-mcp"))
+        let mut child = crate::support::binary::handoff_mcp()
             .current_dir(project_dir)
             .env("HANDOFF_MCP_REQUEST_TIMEOUT_SECS", "900")
             .stdin(Stdio::piped())

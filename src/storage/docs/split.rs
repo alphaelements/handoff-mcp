@@ -297,10 +297,10 @@ pub fn compute_sections_after_splice(
 /// reuses [`collect_all_heading_bounds`] so both modules share exactly one
 /// fence/block-quote-aware heading scanner (wiki/220-vmodel-integration-design.md
 /// §2.2 "フェンス対応": "見出し検出は split.rs と同じフェンス認識を用いる").
-pub(super) struct HeadingBound {
-    pub(super) start: usize,
-    pub(super) level: u8,
-    pub(super) text: String,
+pub(crate) struct HeadingBound {
+    pub(crate) start: usize,
+    pub(crate) level: u8,
+    pub(crate) text: String,
 }
 
 /// Runs the pulldown-cmark offset-tracking parser and collects the byte
@@ -309,8 +309,9 @@ pub(super) struct HeadingBound {
 /// never appears here. [`split`] filters this down to `level <= split_level`
 /// via [`collect_heading_bounds`]; [`layer_parse::parse_layer_body`](super::layer_parse::parse_layer_body)
 /// consumes the unfiltered list directly, since a layer item heading may be
-/// any level (wiki/220 §2.2).
-pub(super) fn collect_all_heading_bounds(text: &str) -> Vec<HeadingBound> {
+/// any level (wiki/220 §2.2). The roadmap's guidance reader
+/// (`crate::roadmap::guidance`) uses it for the same reason.
+pub(crate) fn collect_all_heading_bounds(text: &str) -> Vec<HeadingBound> {
     let parser = Parser::new_ext(text, Options::all());
     let mut bounds = Vec::new();
     let mut in_heading: Option<(usize, u8)> = None;

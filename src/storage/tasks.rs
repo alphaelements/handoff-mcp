@@ -1350,6 +1350,7 @@ pub fn claim_task(
             from,
             to,
             Some(agent_id),
+            Some(session_id).filter(|id| *id != UNKNOWN_IDENTITY),
         );
 
         // Keep the agent's registration record in sync with what it holds

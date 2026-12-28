@@ -2,6 +2,7 @@ use anyhow::Result;
 use serde_json::{json, Value};
 
 use super::save_context::{ambiguous_message, record_ownership_event};
+use super::session_roadmap::record_approval_events;
 use super::HandlerContext;
 use crate::storage::session_target::{
     effective_owner, resolve_session_target, Caller, Resolution, Target, TargetOp,
@@ -139,6 +140,19 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
                 "Warning: could not look for the claims of {source}: {e:#}"
             )),
         }
+    }
+
+    if let Some(approval) = &result.dropped_approval {
+        claim_lines.push(
+            "The approval of the plan scope was cleared: nobody approved the united scope."
+                .to_string(),
+        );
+        claim_lines.extend(record_approval_events(
+            ctx,
+            &result.merged_session_id,
+            &[json!({ "action": "merge", "approved_at": approval.approved_at })],
+            &chrono::Utc::now().to_rfc3339(),
+        ));
     }
 
     let conflicts_json: Vec<Value> = result

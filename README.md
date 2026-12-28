@@ -784,6 +784,23 @@ The settings are stored in the `roadmap` key of the plan document's frontmatter;
 
 The value in force is the first found in the plan, then `config.toml`, then the built-in default, and every response names its source. `--set profile=null` stores "none", which overrides the config; `--reset profile` removes the setting. Pass `--confirmed` for values the user chose: they are dated, and `approval=per_plan`, `elite`, and `decision_mode=board` over a config that says `ask` apply from a plan only once confirmed. `--questionnaire` records that the user answered the questions about the whole plan. A value that has no effect (`track_mode` without a bugs track, `integration_branch` without `worktree`) is reported as `ROADMAP_SETTING_UNUSED`.
 
+### Plan scope and approval
+
+A session records which plans it works on, so the next one can go on with them. Pass these to `handoff_save_context` (or `handoff-mcp session save`):
+
+| Argument | CLI | Meaning |
+|----------|-----|---------|
+| `plan_scope`: `[{doc_id, items}]` | `--plan-scope '<JSON>'` | The plans, highest priority first; `doc_id` may be a slug, and no `items` means the whole plan. An unknown document or item is an error and nothing is saved. `[]` removes the scope. |
+| `plan_approval`: `record` or `clear` | `--plan-approval` | `record` after the user approved the scope: keeps the time, the open tasks, the git branch and a hash of each plan's settings and `rules`/`stop` sections. Nothing is recorded while `config.toml` cannot be read. |
+| `plan_approval_add`: task ids | `--plan-approval-add t1,t2` | Tasks the user told you to do, added to a valid approval. |
+| `track`: `main`, `bugs` or `both` | `--track` | Which side of the work this session did. |
+
+A new session, one made by `handoff_import_context` included, takes over the scope, the approval and the approval's branch of the session it continues, as long as open work is left in the scope; `track` is not taken over, and neither is an approval when the server can only guess which session is continued or when several continued sessions have a scope. Widening the scope clears the approval and narrowing it does not. A fork copies the scope only, a merge unites the scopes and drops the approval, and adopting or resuming a session changes nothing.
+
+While open work is left, `handoff_load_context` returns `roadmap_resume`: the scope, the number of unfinished tasks, the track and `approval_valid`. When the previous session is `ambiguous`, it describes the best candidate, whose scope the next save takes over, and `approval_valid` is `false`. An approval stops being valid when the settings or the `rules`/`stop` sections of a plan in the scope change, or a plan does not use `approval=per_plan`.
+
+Every change of an approval is logged as a `roadmap.approved` event. A task remembers the session it was created in (`created_by_session`), and `task.status_changed` events name the session that made the change.
+
 ### User Review Board
 
 A plain Markdown file, `.handoff/review_board.md`, where the AI puts questions for the user to answer by ticking a checkbox or writing a memo. Open it in any editor or Markdown preview.

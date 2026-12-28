@@ -4,7 +4,9 @@ use anyhow::Result;
 use chrono::Utc;
 use serde_json::Value;
 
+use super::session_roadmap::{self, LazyProject, SaveArgs};
 use super::{lineage, HandlerContext};
+use crate::roadmap::approval::SessionRoadmap;
 use crate::storage::config::read_config;
 use crate::storage::git::capture_git_state;
 use crate::storage::session_target::{
@@ -55,6 +57,18 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             "force_other_owner requires a non-empty 'reason' (it is recorded in the event log)"
         );
     }
+
+    // Read and checked before anything is written: a wrong plan scope must
+    // not leave half a save behind.
+    let mut roadmap_args = SaveArgs::parse(arguments)?;
+    if !roadmap_args.is_empty() && (is_pause_only || pause_all || pause_id.is_some()) {
+        anyhow::bail!(
+            "plan_scope, plan_approval, plan_approval_add and track cannot be combined with \
+             pause_only, pause_active or pause_session_id: pausing writes no session content"
+        );
+    }
+    let mut project = LazyProject::new(handoff);
+    roadmap_args.resolve_scope(&mut project)?;
 
     // This call's worktree identity. Together with `agent_id` it defines
     // "my" sessions for every implicit choice below (see `session_target`),
@@ -139,6 +153,8 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
 
     let git_state = capture_git_state(project_dir)?;
     let now = Utc::now().to_rfc3339();
+    // Changes of the approval, recorded once the session is written.
+    let mut approval_events: Vec<Value> = Vec::new();
 
     let target_session_id = arguments.get("session_id").and_then(|v| v.as_str());
 
@@ -165,7 +181,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let handoff_updates = SessionData {
         version: 2,
         id: None,
-        ended_at: Some(now),
+        ended_at: Some(now.clone()),
         summary: summary.to_string(),
         branch: Some(git_state.branch),
         commit: Some(git_state.commit),
@@ -208,7 +224,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         .and_then(|v| v.as_array())
         .map(|_| extract_string_array(arguments, "continues"));
     let lineage_token = arguments.get("lineage_token").and_then(|v| v.as_str());
-    let create_new = || -> Result<(std::path::PathBuf, String, lineage::NewContinues)> {
+    let mut create_new = || -> Result<(std::path::PathBuf, String, lineage::NewContinues)> {
         let new_id = generate_session_id();
         let mut data = handoff_updates.clone();
         data.id = Some(new_id.clone());
@@ -222,6 +238,22 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             scope: &detected_scope,
         })?;
         lineage::stamp_new(&mut data, continues.continues.clone(), project_dir);
+        let mut roadmap = session_roadmap::inherited(
+            &sessions_dir,
+            &entries,
+            &continues.continues,
+            continues.uncertain,
+            &mut project,
+            &mut notes,
+        );
+        if !roadmap_args.is_empty() {
+            let applied =
+                session_roadmap::apply(roadmap, &roadmap_args, project_dir, &mut project, &now)?;
+            roadmap = applied.record;
+            notes.extend(applied.notes);
+            approval_events = applied.events;
+        }
+        data.roadmap = roadmap.to_value();
         let target_status = if keep_active { "active" } else { "closed" };
         if !keep_active {
             data.agent_id = ctx.agent_id.clone();
@@ -279,6 +311,36 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
                 // the write re-checks its owner under the sessions lock, so a
                 // session adopted in the meantime is not closed or rewritten.
                 let seen = SeenSession::of(entry);
+                let keeps_content = op != TargetOp::Close && t.foreign_owner.is_some();
+                if !roadmap_args.is_empty() {
+                    if keeps_content {
+                        notes.push(format!(
+                            "Warning [PLAN_SCOPE_NOT_OWNED]: session {} belongs to another \
+                             agent; its plan scope, approval and track were not changed.",
+                            t.id
+                        ));
+                    } else {
+                        let base = SessionRoadmap::parse(entry.data.roadmap.as_ref())
+                            .unwrap_or_else(|e| {
+                                notes.push(format!(
+                                    "Warning: the roadmap record of session {} could not be \
+                                     read and was replaced: {e}",
+                                    t.id
+                                ));
+                                SessionRoadmap::default()
+                            });
+                        let applied = session_roadmap::apply(
+                            base,
+                            &roadmap_args,
+                            project_dir,
+                            &mut project,
+                            &now,
+                        )?;
+                        notes.extend(applied.notes);
+                        approval_events = applied.events;
+                        updates.roadmap = Some(applied.record.to_value().unwrap_or(Value::Null));
+                    }
+                }
                 if op == TargetOp::Close {
                     let closed_path = update_session_at(
                         &sessions_dir,
@@ -381,6 +443,16 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             ),
         }
     };
+
+    // Nothing was written without a session id (a close that found nothing).
+    if let Some(id) = session_id.as_deref() {
+        notes.extend(session_roadmap::record_approval_events(
+            ctx,
+            id,
+            &approval_events,
+            &now,
+        ));
+    }
 
     let prune_lines = prune_sessions_per_config(handoff, ctx.agent_id.as_deref())?;
 

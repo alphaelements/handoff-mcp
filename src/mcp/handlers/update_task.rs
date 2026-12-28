@@ -8,6 +8,7 @@ use super::milestones::{
     frozen_assignment_warning, requested_task_milestone, unknown_milestone_warnings,
 };
 use super::requested_links::{changes_links, requested_links};
+use super::session_roadmap::{caller_session_id, stamp_created_by};
 use super::HandlerContext;
 use crate::mcp::handlers::docs::{
     apply_requirement_diff_and_propagate, plan_link_change, LinkDiff, LinkPlan, TaskScan,
@@ -86,6 +87,8 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         if let Some(new_parent_id) = move_to {
             return handle_move(&tasks_dir, existing_id, new_parent_id);
         }
+        // Only a status change records the session.
+        let session_id = task_val.get("status").and_then(|_| caller_session_id(ctx));
         let update = || {
             check_parent_of_existing(&tasks_dir, existing_id, arguments)?;
             handle_update(
@@ -94,6 +97,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
                 task_val,
                 require_estimate_hours,
                 ctx.agent_id.as_deref(),
+                session_id.as_deref(),
                 handoff,
                 &done_guard,
                 force,
@@ -118,6 +122,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             handoff,
             &done_guard,
             force,
+            caller_session_id(ctx).as_deref(),
         )
         .map(|msg| with_creation_guidance(handoff, existing_id, task_val, msg));
     }
@@ -137,6 +142,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         &done_guard,
         force,
         &mut None,
+        caller_session_id(ctx).as_deref(),
     )
     .map(|(new_id, msg)| with_creation_guidance(handoff, &new_id, task_val, msg))
 }
@@ -898,6 +904,7 @@ pub(super) fn handle_create(
     done_guard: &str,
     force: bool,
     scan: &mut Option<TaskScan>,
+    created_by_session: Option<&str>,
 ) -> Result<(String, String)> {
     let parent_id = arguments.get("parent_id").and_then(|v| v.as_str());
 
@@ -939,7 +946,7 @@ pub(super) fn handle_create(
         validate_dependencies(tasks_dir, &new_id, &dependencies)?
     };
 
-    let data = TaskData {
+    let mut data = TaskData {
         id: new_id.clone(),
         title: title.to_string(),
         notes: task_val
@@ -968,6 +975,7 @@ pub(super) fn handle_create(
         scope_paths: extract_string_array(task_val, "scope_paths"),
         extra: HashMap::new(),
     };
+    stamp_created_by(&mut data.extra, created_by_session);
 
     // A newly created task is always a leaf (no children yet).
     validate_estimate_required(
@@ -1049,6 +1057,7 @@ fn handle_upsert_create(
     handoff_dir: &std::path::Path,
     done_guard: &str,
     force: bool,
+    created_by_session: Option<&str>,
 ) -> Result<String> {
     let title = task_val
         .get("title")
@@ -1085,7 +1094,7 @@ fn handle_upsert_create(
         validate_dependencies(tasks_dir, task_id, &dependencies)?
     };
 
-    let data = TaskData {
+    let mut data = TaskData {
         id: task_id.to_string(),
         title: title.to_string(),
         notes: task_val
@@ -1114,6 +1123,7 @@ fn handle_upsert_create(
         scope_paths: extract_string_array(task_val, "scope_paths"),
         extra: HashMap::new(),
     };
+    stamp_created_by(&mut data.extra, created_by_session);
 
     // Upsert-create: a brand-new task is a leaf.
     validate_estimate_required(
@@ -1224,6 +1234,7 @@ fn handle_update(
     task_val: &Value,
     require_estimate_hours: bool,
     agent_id: Option<&str>,
+    session_id: Option<&str>,
     handoff_dir: &std::path::Path,
     done_guard: &str,
     force: bool,
@@ -1251,6 +1262,7 @@ fn handle_update(
         task_val,
         require_estimate_hours,
         agent_id,
+        session_id,
         handoff_dir,
         done_guard,
         force,
@@ -1738,6 +1750,7 @@ fn handle_update_locked(
     task_val: &Value,
     require_estimate_hours: bool,
     agent_id: Option<&str>,
+    session_id: Option<&str>,
     handoff_dir: &std::path::Path,
     done_guard: &str,
     force: bool,
@@ -1930,6 +1943,7 @@ fn handle_update_locked(
         &current_status,
         new_status,
         agent_id,
+        session_id,
     );
 
     // Requirements-traceability: `handle_update` diffs `existing_task_links`
@@ -2595,6 +2609,7 @@ mod lease_tests {
             &serde_json::json!({ "notes": "still working" }),
             false,
             Some("agent-1"),
+            None,
             tmp.path(),
             "warn",
             false,
@@ -2629,6 +2644,7 @@ mod lease_tests {
             &serde_json::json!({ "notes": "someone else editing" }),
             false,
             Some("agent-2"),
+            None,
             tmp.path(),
             "warn",
             false,
@@ -2657,6 +2673,7 @@ mod lease_tests {
             &serde_json::json!({ "notes": "someone else editing" }),
             false,
             Some("agent-2"),
+            None,
             tmp.path(),
             "warn",
             false,
@@ -2689,6 +2706,7 @@ mod lease_tests {
             &serde_json::json!({ "notes": "still working" }),
             false,
             Some("agent-1"),
+            None,
             tmp.path(),
             "warn",
             false,
@@ -2714,6 +2732,7 @@ mod lease_tests {
             &serde_json::json!({ "notes": "no lock here" }),
             false,
             Some("agent-2"),
+            None,
             tmp.path(),
             "warn",
             false,
@@ -2739,6 +2758,7 @@ mod lease_tests {
             &serde_json::json!({ "status": "done" }),
             false,
             Some("agent-1"),
+            None,
             tmp.path(),
             "warn",
             false,
@@ -2766,6 +2786,7 @@ mod lease_tests {
             &serde_json::json!({ "status": "done" }),
             false,
             Some("agent-1"),
+            None,
             tmp.path(),
             "warn",
             false,
@@ -2826,6 +2847,7 @@ mod lease_tests {
                     &serde_json::json!({ "notes": "concurrent notes update" }),
                     false,
                     Some("agent-updater"),
+                    None,
                     &tmp_path,
                     "warn",
                     false,
@@ -2882,6 +2904,7 @@ mod lease_tests {
             &serde_json::json!({ "dependencies": ["t99"] }),
             false,
             None,
+            None,
             tmp.path(),
             "warn",
             false,
@@ -2910,6 +2933,7 @@ mod lease_tests {
             &serde_json::json!({ "dependencies": ["t2"] }),
             false,
             None,
+            None,
             tmp.path(),
             "warn",
             false,
@@ -2931,6 +2955,7 @@ mod lease_tests {
             &serde_json::json!({ "dependencies": ["t1"] }),
             false,
             None,
+            None,
             tmp.path(),
             "warn",
             false,
@@ -2942,6 +2967,7 @@ mod lease_tests {
             "t1",
             &serde_json::json!({ "dependencies": ["t2"] }),
             false,
+            None,
             None,
             tmp.path(),
             "warn",
@@ -2967,6 +2993,7 @@ mod lease_tests {
             "warn",
             false,
             &mut None,
+            None,
         )
         .unwrap();
 
@@ -2992,6 +3019,7 @@ mod lease_tests {
             tmp.path(),
             "warn",
             false,
+            None,
         )
         .unwrap();
 
@@ -3244,6 +3272,7 @@ mod flock_released_before_propagate_tests {
                 &serde_json::json!({ "status": "in_progress" }),
                 false,
                 None,
+                None,
                 &worker_handoff,
                 "warn",
                 false,
@@ -3452,6 +3481,7 @@ mod concurrent_requirement_ids_tests {
                 &serde_json::json!({ "requirement_ids": ["REQ-0", "REQ-1"] }),
                 false,
                 None,
+                None,
                 &worker_handoff,
                 "warn",
                 false,
@@ -3486,6 +3516,7 @@ mod concurrent_requirement_ids_tests {
                 "t1",
                 &serde_json::json!({ "requirement_ids": [] }),
                 false,
+                None,
                 None,
                 &waiter_handoff,
                 "warn",
@@ -3691,6 +3722,7 @@ mod done_guard_tests {
             &serde_json::json!({ "status": "review" }),
             false,
             None,
+            None,
             &handoff,
             "warn",
             false,
@@ -3717,6 +3749,7 @@ mod done_guard_tests {
             "t1",
             &serde_json::json!({ "status": "review" }),
             false,
+            None,
             None,
             &handoff,
             "warn",
@@ -3745,6 +3778,7 @@ mod done_guard_tests {
             &serde_json::json!({ "status": "review" }),
             false,
             None,
+            None,
             &handoff,
             "block",
             false,
@@ -3770,6 +3804,7 @@ mod done_guard_tests {
             "t1",
             &serde_json::json!({ "status": "review" }),
             false,
+            None,
             None,
             &handoff,
             "off",
@@ -3819,6 +3854,7 @@ mod done_guard_tests {
             &serde_json::json!({ "status": "review" }),
             false,
             None,
+            None,
             &handoff,
             "warn",
             false,
@@ -3840,6 +3876,7 @@ mod done_guard_tests {
             "t1",
             &serde_json::json!({ "status": "review" }),
             false,
+            None,
             None,
             &handoff,
             "block",
@@ -3866,6 +3903,7 @@ mod done_guard_tests {
             &serde_json::json!({ "status": "review" }),
             false,
             None,
+            None,
             &handoff,
             "block",
             true,
@@ -3886,6 +3924,7 @@ mod done_guard_tests {
             "t1",
             &serde_json::json!({ "status": "review" }),
             false,
+            None,
             None,
             &handoff,
             "off",
@@ -3931,6 +3970,7 @@ mod done_guard_tests {
                 "requirement_ids": ["REQ-001", "REQ-002"]
             }),
             false,
+            None,
             None,
             &handoff,
             "warn",
@@ -3985,6 +4025,7 @@ mod done_guard_tests {
             "t1",
             &serde_json::json!({ "status": "review" }),
             false,
+            None,
             None,
             &handoff,
             "block",
@@ -4077,6 +4118,7 @@ mod done_guard_tests {
             }),
             false,
             None,
+            None,
             &handoff,
             "block",
             false,
@@ -4114,6 +4156,7 @@ mod done_guard_tests {
                 "requirement_ids": []
             }),
             false,
+            None,
             None,
             &handoff,
             "block",
@@ -4172,6 +4215,7 @@ mod done_guard_tests {
             "t1",
             &serde_json::json!({ "status": "review" }),
             false,
+            None,
             None,
             &handoff,
             "block",
@@ -4283,6 +4327,7 @@ mod done_guard_tests {
             "t1",
             &serde_json::json!({ "status": "review" }),
             false,
+            None,
             None,
             handoff,
             mode,
@@ -4434,6 +4479,7 @@ mod done_guard_tests {
             &serde_json::json!({ "status": "review" }),
             false,
             None,
+            None,
             &handoff,
             "block",
             false,
@@ -4479,6 +4525,7 @@ mod baseline_schedule_tests {
             id,
             &serde_json::json!({ "schedule": schedule }),
             false,
+            None,
             None,
             tmp,
             "warn",
@@ -4679,6 +4726,7 @@ mod review_board_sync_tests {
             id,
             &serde_json::json!({ "status": status }),
             false,
+            None,
             None,
             tmp,
             "off",

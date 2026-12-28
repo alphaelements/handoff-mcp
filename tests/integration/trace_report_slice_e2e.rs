@@ -7,7 +7,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
@@ -37,7 +37,7 @@ impl Server {
     }
 
     fn spawn_inner(derived_log: Option<&std::path::Path>) -> Self {
-        let mut cmd = Command::new(binary());
+        let mut cmd = crate::support::binary::command(binary());
         if let Some(log_path) = derived_log {
             cmd.env("HANDOFF_MCP_DERIVED_WRITE_LOG", log_path);
         }

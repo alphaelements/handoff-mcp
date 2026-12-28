@@ -29,7 +29,7 @@ use perf_fixture::{generate, FixtureOpts};
 
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
 struct Client {
     child: Child,
@@ -41,7 +41,7 @@ struct Client {
 impl Client {
     fn spawn(derived_log: &std::path::Path) -> Self {
         let bin = env!("CARGO_BIN_EXE_handoff-mcp");
-        let mut child = Command::new(bin)
+        let mut child = crate::support::binary::command(bin)
             .env("HANDOFF_MCP_REQUEST_TIMEOUT_SECS", "900")
             .env("HANDOFF_MCP_DERIVED_WRITE_LOG", derived_log)
             .stdin(Stdio::piped())

@@ -5,6 +5,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::roadmap::approval::{union, Approval, SessionRoadmap};
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionData {
     pub version: u32,
@@ -88,6 +90,12 @@ pub struct SessionData {
     /// and a container.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_key: Option<String>,
+    /// Plan scope, approval and track
+    /// ([`crate::roadmap::approval::SessionRoadmap`]). Kept as raw JSON, so a
+    /// hand-edited value cannot make the session unreadable. Absent when
+    /// there is nothing to record. In an update, `Some(Null)` removes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roadmap: Option<Value>,
 }
 
 impl SessionData {
@@ -688,6 +696,9 @@ fn apply_replacing(data: &mut SessionData, updates: &SessionData, provided_keys:
     }
     if was_provided("related_task_ids") && !updates.related_task_ids.is_empty() {
         data.related_task_ids = updates.related_task_ids.clone();
+    }
+    if let Some(roadmap) = &updates.roadmap {
+        data.roadmap = (!roadmap.is_null()).then(|| roadmap.clone());
     }
 }
 
@@ -1302,6 +1313,14 @@ pub fn fork_session(
         continues: Some(vec![source_id.to_string()]),
         lineage_end: None,
         worktree_key: crate::storage::worktree_key(Path::new(owner.worktree)),
+        // The fork works on the same plans; an approval is not copied.
+        roadmap: stored_roadmap(source).and_then(|source| {
+            SessionRoadmap {
+                scope: source.scope,
+                ..SessionRoadmap::default()
+            }
+            .to_value()
+        }),
     };
 
     for field in inherit {
@@ -1433,6 +1452,8 @@ pub fn merge_sessions(
             .get_or_insert(crate::storage::lineage::LINEAGE_V);
     }
 
+    let dropped_approval = merge_roadmaps(&mut target, &sources);
+
     // The merge target is an existing session, not a new one: its owner is
     // only ever filled in, never replaced (FR-V0473-008 AC3).
     if crate::storage::session_target::effective_owner(&target).is_none() {
@@ -1454,7 +1475,69 @@ pub fn merge_sessions(
         merged_context_pointers,
         conflicts,
         closed_sessions,
+        dropped_approval,
     })
+}
+
+/// The record of a session, when it has a readable one. An unreadable one has
+/// nothing to hand on; `load_context` reports it for the session that holds it.
+fn stored_roadmap(data: &SessionData) -> Option<SessionRoadmap> {
+    let stored = data.roadmap.as_ref()?;
+    SessionRoadmap::parse(Some(stored)).ok()
+}
+
+/// Unites the plan scopes of `sources` into `target`'s. No approval survives
+/// a merge: nobody approved the united scope. Returns the one that was
+/// dropped from the target.
+fn merge_roadmaps(target: &mut SessionData, sources: &[SessionData]) -> Option<Approval> {
+    let target_id = target.id.clone();
+    // An unreadable record of the target is left as it is.
+    let mut merged = match SessionRoadmap::parse(target.roadmap.as_ref()) {
+        Ok(record) => record,
+        Err(_) => return None,
+    };
+    let others: Vec<SessionRoadmap> = sources
+        .iter()
+        .filter(|s| s.id != target_id)
+        .filter_map(stored_roadmap)
+        .collect();
+    merged.scope = union(
+        std::iter::once(&merged.scope)
+            .chain(others.iter().map(|r| &r.scope))
+            .flatten(),
+    );
+    let dropped = merged.approval.take();
+    target.roadmap = merged.to_value();
+    dropped
+}
+
+/// The `roadmap` value of each of the sessions `ids`, whatever their status,
+/// in the order of `ids`. A session without one, or that cannot be found or
+/// read, has no entry: it has nothing to hand on.
+pub fn read_session_roadmaps(
+    sessions_dir: &Path,
+    entries: &[SessionEntry],
+    ids: &[String],
+) -> Vec<Value> {
+    let closed = |id: &str| -> Option<SessionData> {
+        std::fs::read_dir(sessions_dir)
+            .ok()?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".closed.json"))
+            // Parsing every closed session is slow, and only one has the id.
+            .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+            .filter(|content| content.contains(id))
+            .filter_map(|content| serde_json::from_str::<SessionData>(&content).ok())
+            .find(|data| data.id.as_deref() == Some(id))
+    };
+    ids.iter()
+        .filter_map(
+            |id| match entries.iter().find(|e| e.data.id.as_deref() == Some(id)) {
+                Some(entry) => entry.data.roadmap.clone(),
+                None => closed(id)?.roadmap,
+            },
+        )
+        .collect()
 }
 
 fn update_session_in_place(
@@ -1526,6 +1609,8 @@ pub struct MergeResult {
     pub merged_context_pointers: usize,
     pub conflicts: Vec<MergeConflict>,
     pub closed_sessions: Vec<String>,
+    /// The approval the target held before the merge.
+    pub dropped_approval: Option<Approval>,
 }
 
 /// One closed session removed by [`prune_closed_sessions`].

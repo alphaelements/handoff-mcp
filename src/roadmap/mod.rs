@@ -5,6 +5,8 @@
 //! (SPEC-RMAP-001, SPEC-RMAP-002). Pure: callers load the documents, the
 //! milestones and the task tree.
 
+pub mod approval;
+pub mod guidance;
 pub mod selector;
 pub mod settings;
 

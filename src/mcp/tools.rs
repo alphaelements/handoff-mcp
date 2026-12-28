@@ -2,6 +2,7 @@ use serde_json::{json, Value};
 
 use super::types::ToolDefinition;
 use crate::release::check::COMMAND_ITEMS as RELEASE_COMMAND_ITEMS;
+use crate::roadmap::settings::SETTINGS as ROADMAP_SETTINGS;
 use crate::setup::doctor::{
     CHECK_IDS as DOCTOR_CHECK_IDS, COMMAND_CHECKS as DOCTOR_COMMAND_CHECKS,
 };
@@ -38,7 +39,7 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "handoff_load_context".to_string(),
-            description: "Load handoff context for the current project. Call at session start to resume work. Can also resume a paused session by ID. The returned task_tree is compact by default (only the tasks that belong to this session, with scope_reason; task_tree_meta counts the rest); pass task_tree:'full' for every task. The review_board field is {pending_count, answered_count, answered_items:[{id, title, answer_summary, selected (checked choices), memo, item_type, task_id, doc_id}]}, null when there is no review_board.md and no task in review; in the default compact mode answered_items holds at most 3 entries with selected+memo cut to 200 characters (truncated:true when cut) and the field stays under 2KB, while answered_count stays the full count (task_tree:'full' lists every answered item uncut; read one item whole with handoff_review_read). When the project defines milestones but has no `plan` document, the response carries `migration_hint` {message, action} (action: create a plan document with handoff_doc_save); the key is absent otherwise.".to_string(),
+            description: "Load handoff context for the current project. Call at session start to resume work. Can also resume a paused session by ID. When the session to go on with has a plan scope with open work (handoff_save_context plan_scope), the response carries roadmap_resume {scope:[{doc_id, slug, title, items}] (items empty = whole plan; in the saved order), remaining (unfinished tasks), track?, approval_valid, hint}; a large scope is cut to stay under 1 KB, with scope_total / items_total. The returned task_tree is compact by default (only the tasks that belong to this session, with scope_reason; task_tree_meta counts the rest); pass task_tree:'full' for every task. The review_board field is {pending_count, answered_count, answered_items:[{id, title, answer_summary, selected (checked choices), memo, item_type, task_id, doc_id}]}, null when there is no review_board.md and no task in review; in the default compact mode answered_items holds at most 3 entries with selected+memo cut to 200 characters (truncated:true when cut) and the field stays under 2KB, while answered_count stays the full count (task_tree:'full' lists every answered item uncut; read one item whole with handoff_review_read). When the project defines milestones but has no `plan` document, the response carries `migration_hint` {message, action} (action: create a plan document with handoff_doc_save); the key is absent otherwise.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -231,6 +232,33 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                         "type": "array",
                         "description": "Task IDs this session is primarily working on.",
                         "items": { "type": "string" }
+                    },
+                    "plan_scope": {
+                        "type": "array",
+                        "description": "The plans (and plan items) this session works on, highest priority first: [{doc_id, items}]. Stored in the session and returned to the next one by handoff_load_context as roadmap_resume. An unknown document or item is an error and nothing is saved. Omit it to keep the scope (a new session takes over the scope of the session it continues while open work is left in it); [] removes it. Widening the scope clears the approval, narrowing it does not. CLI: --plan-scope '<JSON>'.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "doc_id": { "type": "string", "description": "Id or slug of a plan document (doc_type plan)" },
+                                "items": { "type": "array", "items": { "type": "string" }, "description": "Plan item ids; omit or leave empty for the whole plan, including items added later" }
+                            },
+                            "required": ["doc_id"]
+                        }
+                    },
+                    "plan_approval": {
+                        "type": "string",
+                        "enum": ["record", "clear"],
+                        "description": "record: the user approved the plan scope in this conversation; the time, the open tasks and the plans' settings and rules/stop sections are kept. Pass it only on the user's answer. clear: remove the approval. Omit to keep it."
+                    },
+                    "plan_approval_add": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Task ids the user told you to do, one by one, added to the valid approval. Ignored with Warning [NO_VALID_APPROVAL] when there is none."
+                    },
+                    "track": {
+                        "type": "string",
+                        "enum": ["main", "bugs", "both"],
+                        "description": "Which work of the plan this session did: the plan's own (main), found bugs and improvements (bugs), or both."
                     }
                 },
                 "required": ["summary"]
@@ -2901,7 +2929,7 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "handoff_roadmap".to_string(),
-            description: "Roadmap operations; `action` says which. action=\"configure\": change how the work of one plan document (doc_type \"plan\") is to be done. The settings are stored in the frontmatter key `roadmap` of the document; its body, items and content_hash do not change. Settings and their values (the built-in default first): found_bugs (parallel, first, after, ask), found_improvements (ask, parallel, first, after), track_mode (alternate, agents, worktree), integration_branch (null, or a branch name), approval (per_session, per_plan), decision_mode (board, ask), profile (null, express, standard, full, elite). Only the settings named in `settings` or `reset` change; null is a value of its own and only integration_branch and profile take it, while `reset` removes a setting so that the next source applies. Pass confirmed=true only when the user chose or approved the values in this conversation: they are dated, and changing a value without it removes its date. questionnaire=true (with confirmed=true) records that the user answered the questions about the whole plan. profile=elite needs confirmed=true and may be set only when the user asked for elite by that name. Each effective value comes from the first of: the plan, config.toml ([roadmap.defaults]; [session_loop] for decision_mode and profile), the built-in default. approval=per_plan, decision_mode=board over a config that says ask, and profile=elite apply from a plan only once confirmed; approval=per_plan in the config is not used. An unknown name or value is an error and nothing is changed. A call without settings, reset or questionnaire changes nothing and reports the settings in force. Returns {doc_id, slug, title, changed, before, after, settings: {doc_id, confirmed_at?, <name>: {value, source: plan|config|default, confirmed}}, warnings}; a value that has no effect is warned about (ROADMAP_SETTING_UNUSED). A change is recorded as a roadmap.configured event.".to_string(),
+            description: "Roadmap operations; `action` says which. action=\"configure\": change how the work of one plan document (doc_type \"plan\") is to be done. The settings are stored in the frontmatter key `roadmap` of the document; its body, items and content_hash do not change. Settings and their values (the built-in default first): found_bugs (parallel, first, after, ask), found_improvements (ask, parallel, first, after), track_mode (alternate, agents, worktree), integration_branch (null, or a branch name), approval (per_session, per_plan), decision_mode (board, ask), profile (null, express, standard, full, elite). Only the settings named in `settings` or `reset` change; null is a value of its own and only integration_branch and profile take it, while `reset` removes a setting so that the next source applies. Pass confirmed=true only when the user chose or approved the values in this conversation: they are dated, and changing a value without it removes its date. questionnaire=true (with confirmed=true) records that the user answered the questions about the whole plan. profile=elite needs confirmed=true and may be set only when the user asked for elite by that name. Each effective value comes from the first of: the plan, config.toml ([roadmap.defaults]; [session_loop] for decision_mode and profile), the built-in default. approval=per_plan, decision_mode=board over a config that says ask, and profile=elite apply from a plan only once confirmed; approval=per_plan in the config is not used. An unknown name or value is an error and nothing is changed. A call without settings, reset or questionnaire changes nothing and reports the settings in force. confirmed=true with neither settings nor questionnaire has nothing to date and is warned about (ROADMAP_NOTHING_TO_CONFIRM). Returns {doc_id, slug, title, changed, before, after, settings: {doc_id, confirmed_at?, <name>: {value, source: plan|config|default, confirmed}}, warnings}; a value that has no effect is warned about (ROADMAP_SETTING_UNUSED). A change is recorded as a roadmap.configured event.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -2920,6 +2948,7 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "settings": {
                         "type": "object",
+                        "properties": roadmap_setting_schemas(),
                         "description": "configure: settings to change, as {name: value}, e.g. {\"found_bugs\": \"first\", \"profile\": null}. CLI: --set name=value, repeated (--set profile=null for none)."
                     },
                     "reset": {
@@ -2944,6 +2973,16 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
             }),
         },
     ]
+}
+
+/// One property per roadmap setting, with the values it takes.
+fn roadmap_setting_schemas() -> Value {
+    Value::Object(
+        ROADMAP_SETTINGS
+            .into_iter()
+            .map(|setting| (setting.name().to_string(), setting.schema()))
+            .collect(),
+    )
 }
 
 /// Shared input schema for add/update assignee. `key` is required either way.

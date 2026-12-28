@@ -4,13 +4,13 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Value};
 
 fn run(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_handoff-mcp"))
+    let out = crate::support::binary::handoff_mcp()
         .args(args)
         .arg("--project-dir")
         .arg(dir)
@@ -235,7 +235,7 @@ struct Server {
 
 impl Server {
     fn start(dir: &Path, limits: &[(&str, &str)]) -> Self {
-        let mut process = Command::new(env!("CARGO_BIN_EXE_handoff-mcp"))
+        let mut process = crate::support::binary::handoff_mcp()
             .current_dir(dir)
             .envs(limits.iter().copied())
             .stdin(Stdio::piped())

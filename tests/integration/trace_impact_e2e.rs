@@ -26,7 +26,7 @@ struct Server {
 
 impl Server {
     fn spawn() -> Self {
-        let mut cmd = Command::new(binary());
+        let mut cmd = crate::support::binary::command(binary());
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -645,7 +645,7 @@ fn cli_trace_impact_with_proposed_file() {
     )
     .unwrap();
 
-    let output = Command::new(binary())
+    let output = crate::support::binary::command(binary())
         .args([
             "trace",
             "impact",

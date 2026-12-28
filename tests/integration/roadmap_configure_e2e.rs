@@ -2,6 +2,7 @@
 //! `handoff_roadmap(action: "configure")` / `roadmap configure`, the settings
 //! in a plan document's frontmatter, and the config keys behind them.
 
+use handoff_mcp::roadmap::settings::{Setting, SETTINGS};
 use serde_json::{json, Value};
 
 use crate::support::onboarding_e2e::{Sandbox, Server};
@@ -465,6 +466,106 @@ fn an_unreadable_config_falls_back_to_the_safe_side() {
     assert_eq!(setting(&response, "decision_mode")["value"], "ask");
     assert_eq!(setting(&response, "approval")["value"], "per_session");
     assert!(warnings(&response).contains("config.toml"), "{response}");
+}
+
+/// `configure` reads the document and writes it back: both are done under the
+/// document lock, so another writer cannot get in between.
+#[test]
+fn configure_gives_up_without_writing_while_the_documents_lock_is_held() {
+    let p = Project::new("");
+    let before = p.file("plan-a");
+    let holder = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(p.sandbox.handoff().join("docs.lock"))
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&holder).unwrap();
+    let mut command = p.sandbox.command();
+    command.env("HANDOFF_DOCS_LOCK_TIMEOUT_MS", "200");
+    let mut server = Server::start(command, &p.sandbox.project);
+    let args = json!({ "settings": { "found_bugs": "first" } });
+
+    let error = server.err(TOOL, with_doc(args.clone(), "plan-a"));
+
+    assert!(error.contains("docs.lock"), "{error}");
+    assert_eq!(p.file("plan-a"), before);
+    assert!(p.events().is_empty());
+    drop(holder);
+    server.ok(TOOL, with_doc(args, "plan-a"));
+    assert_ne!(p.file("plan-a"), before);
+}
+
+#[test]
+fn confirmed_with_no_value_to_confirm_is_warned_about() {
+    const CODE: &str = "ROADMAP_NOTHING_TO_CONFIRM";
+    let mut p = Project::new("");
+    let before = p.file("plan-a");
+
+    for args in [
+        json!({ "confirmed": true }),
+        json!({ "confirmed": true, "settings": {} }),
+    ] {
+        let response = p.configure(args.clone());
+        assert!(warnings(&response).contains(CODE), "{args}: {response}");
+        assert_eq!(response["changed"], json!([]), "{args}");
+        assert_eq!(p.file("plan-a"), before, "{args}");
+    }
+    assert!(p.events().is_empty());
+
+    // Something is dated: the plan itself, or a named value.
+    for args in [
+        json!({ "confirmed": true, "questionnaire": true }),
+        json!({ "confirmed": true, "settings": { "found_bugs": "first" } }),
+        json!({}),
+    ] {
+        let response = p.configure(args.clone());
+        assert_eq!(warnings(&response), "", "{args}: {response}");
+    }
+
+    // A reset names no value the user could have confirmed.
+    let response = p.configure(json!({ "confirmed": true, "reset": ["found_bugs"] }));
+    assert_eq!(response["changed"], json!(["found_bugs"]));
+    assert!(warnings(&response).contains(CODE), "{response}");
+}
+
+#[test]
+fn the_tool_schema_lists_every_setting_with_the_values_configure_accepts() {
+    let mut p = Project::new("");
+    let tool = p.server.tool_definition(TOOL);
+    let listed = &tool["inputSchema"]["properties"]["settings"]["properties"];
+    let listed = listed.as_object().expect("properties of `settings`");
+
+    let mut names: Vec<&str> = listed.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    let mut settings = SETTINGS.map(Setting::name);
+    settings.sort_unstable();
+    assert_eq!(names, settings);
+
+    for (name, values) in [
+        ("found_bugs", json!(["parallel", "first", "after", "ask"])),
+        (
+            "found_improvements",
+            json!(["ask", "parallel", "first", "after"]),
+        ),
+        ("track_mode", json!(["alternate", "agents", "worktree"])),
+        ("approval", json!(["per_session", "per_plan"])),
+        ("decision_mode", json!(["board", "ask"])),
+        (
+            "profile",
+            json!(["express", "standard", "full", "elite", null]),
+        ),
+    ] {
+        assert_eq!(listed[name]["enum"], values, "{name}");
+        for value in values.as_array().unwrap() {
+            let response = p.configure(json!({ "settings": { name: value }, "confirmed": true }));
+            assert_setting(&response, name, value.clone(), "plan");
+        }
+    }
+    let branch = &listed["integration_branch"];
+    assert_eq!(branch["type"], json!(["string", "null"]), "{branch}");
+    assert!(branch.get("enum").is_none(), "{branch}");
+    assert!(branch["description"].is_string(), "{branch}");
 }
 
 #[test]

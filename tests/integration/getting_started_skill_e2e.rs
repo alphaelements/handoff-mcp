@@ -604,7 +604,7 @@ fn cargo_package_name() -> String {
 /// directory with an empty `HOME`, so asking for help can touch nothing.
 fn help(args: &[&str]) -> String {
     let nowhere = tempfile::tempdir().expect("tempdir");
-    let output = Command::new(env!("CARGO_BIN_EXE_handoff-mcp"))
+    let output = crate::support::binary::handoff_mcp()
         .args(args)
         .arg("--help")
         .current_dir(nowhere.path())

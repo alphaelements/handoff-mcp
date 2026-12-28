@@ -9,6 +9,7 @@ use super::docs::{
 use super::milestones::{
     frozen_assignment_warning, requested_task_milestone, unknown_milestone_warnings,
 };
+use super::session_roadmap::caller_session_id;
 use super::update_task::{
     done_guard_blocker_message, done_guard_findings, done_task_overwrite_warnings,
     log_direct_actual_hours_change, non_empty, resolve_done_guard,
@@ -94,6 +95,8 @@ struct BulkCall<'a> {
     handoff_dir: &'a std::path::Path,
     require_estimate_hours: bool,
     agent_id: Option<&'a str>,
+    /// The caller's session, recorded on status changes.
+    session_id: Option<String>,
     done_guard: &'a str,
     force: bool,
     /// Loaded by the first done-guard check, reused by the recompute.
@@ -130,6 +133,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         handoff_dir: handoff,
         require_estimate_hours,
         agent_id: ctx.agent_id.as_deref(),
+        session_id: caller_session_id(ctx),
         done_guard: &done_guard,
         force,
         doc_set: None,
@@ -417,6 +421,7 @@ fn apply_single_update(
         &current_status,
         new_status,
         agent_id,
+        call.session_id.as_deref(),
     );
 
     let log_warning = log_direct_actual_hours_change(

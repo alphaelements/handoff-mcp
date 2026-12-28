@@ -8,6 +8,7 @@ use super::milestones::{requested_task_milestone, unknown_milestone_warnings};
 use super::save_context::{
     append_session_event, prune_sessions_per_config, transition_group_member,
 };
+use super::session_roadmap::{self, caller_session_id, stamp_created_by, LazyProject};
 use super::update_task::extract_schedule;
 use super::{lineage, HandlerContext};
 use crate::storage::config::read_config;
@@ -20,24 +21,26 @@ use crate::storage::tasks::*;
 
 /// Write an imported session as `open` and record its `session.created`
 /// event (carrying the caller's `agent_id`). The id is assigned here so the
-/// event can name the session the writer creates.
+/// event can name the session the writer creates. Like every new session it
+/// takes over the roadmap record of the session it continues; returns the
+/// warnings about that and about the choice of that session.
 fn write_imported_session(
     ctx: &HandlerContext,
     sessions_dir: &Path,
     mut data: SessionData,
     closed_active: Option<String>,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let session_id = data.id.get_or_insert_with(generate_session_id).clone();
     // The import replaces the caller's own active session, so it continues
     // that one; with none to replace it decides like any other creation.
-    let continues = match closed_active {
+    let (continues, uncertain, mut warnings) = match closed_active {
         Some(id) => {
             lineage::forget(&ctx.handoff_dir, &ctx.project_dir.to_string_lossy());
-            vec![id]
+            (vec![id], false, Vec::new())
         }
         None => {
             let entries = read_session_entries(sessions_dir)?;
-            lineage::continues_for_new(&lineage::NewSessionLineage {
+            let found = lineage::continues_for_new(&lineage::NewSessionLineage {
                 ctx,
                 sessions_dir,
                 entries: &entries,
@@ -45,10 +48,19 @@ fn write_imported_session(
                 token: None,
                 parent: None,
                 scope: crate::storage::detect_session_scope(&ctx.project_dir),
-            })?
-            .continues
+            })?;
+            (found.continues, found.uncertain, found.warnings)
         }
     };
+    data.roadmap = session_roadmap::inherited(
+        sessions_dir,
+        &read_session_entries(sessions_dir)?,
+        &continues,
+        uncertain,
+        &mut LazyProject::new(&ctx.handoff_dir),
+        &mut warnings,
+    )
+    .to_value();
     lineage::stamp_new(&mut data, continues, &ctx.project_dir);
     write_open_session(sessions_dir, &data)?;
     append_session_event(
@@ -57,7 +69,7 @@ fn write_imported_session(
         Some(&session_id),
         ctx.agent_id.as_deref(),
     );
-    Ok(())
+    Ok(warnings)
 }
 
 /// Close the caller's own active sessions (and ownerless ones) before an
@@ -174,11 +186,19 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         // sibling still unwritten and miss a cycle confined to the payload.
         validate_dependencies_batch(&tasks_dir, &pending_deps)?;
 
+        let created_by_session = caller_session_id(ctx);
         for task_val in tasks {
             let title = task_title(task_val)?;
 
             let task_id = next_top_level_id(&tasks_dir)?;
-            let count = create_task_recursive(&tasks_dir, &task_id, None, title, task_val)?;
+            let count = create_task_recursive(
+                &tasks_dir,
+                &task_id,
+                None,
+                title,
+                task_val,
+                created_by_session.as_deref(),
+            )?;
             tasks_created += count;
             top_level_count += 1;
             nested_count += count - 1;
@@ -262,7 +282,12 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             ..Default::default()
         };
 
-        write_imported_session(ctx, &sessions_dir, data, closed_active)?;
+        close_notes.extend(write_imported_session(
+            ctx,
+            &sessions_dir,
+            data,
+            closed_active,
+        )?);
 
         prune_lines.extend(prune_sessions_per_config(handoff, ctx.agent_id.as_deref())?);
 
@@ -312,7 +337,12 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
                 ..Default::default()
             };
 
-            write_imported_session(ctx, &sessions_dir, data, closed_active)?;
+            close_notes.extend(write_imported_session(
+                ctx,
+                &sessions_dir,
+                data,
+                closed_active,
+            )?);
 
             prune_lines.extend(prune_sessions_per_config(handoff, ctx.agent_id.as_deref())?);
 
@@ -473,6 +503,7 @@ fn create_task_recursive(
     parent_dir: Option<&std::path::Path>,
     title: &str,
     task_val: &Value,
+    created_by_session: Option<&str>,
 ) -> Result<u32> {
     let slug = title_to_slug(title);
     let dir_name = format!("{task_id}-{slug}");
@@ -501,7 +532,7 @@ fn create_task_recursive(
         None
     };
 
-    let data = TaskData {
+    let mut data = TaskData {
         id: task_id.to_string(),
         title: title.to_string(),
         notes: task_val
@@ -530,6 +561,7 @@ fn create_task_recursive(
         scope_paths: extract_string_array_from(task_val, "scope_paths"),
         extra: std::collections::HashMap::new(),
     };
+    stamp_created_by(&mut data.extra, created_by_session);
 
     write_task(&task_dir, status, &data)?;
 
@@ -546,6 +578,7 @@ fn create_task_recursive(
                 Some(&task_dir),
                 child_title,
                 child_val,
+                created_by_session,
             )?;
         }
     }

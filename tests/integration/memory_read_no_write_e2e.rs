@@ -44,10 +44,9 @@ fn run(dir: &Path, args: &[&str]) -> String {
 }
 
 fn run_raw(dir: &Path, args: &[&str]) -> Output {
-    Command::new(BIN)
+    crate::support::binary::command(BIN)
         .args(args)
         .current_dir(dir)
-        .env_remove("CLAUDE_CODE_SESSION_ID")
         .output()
         .expect("spawn handoff-mcp")
 }
