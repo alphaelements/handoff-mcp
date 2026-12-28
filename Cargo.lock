@@ -937,6 +937,7 @@ dependencies = [
  "fs2",
  "handlebars",
  "lexsim",
+ "libc",
  "pulldown-cmark",
  "quick-xml 0.42.0",
  "serde",

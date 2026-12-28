@@ -213,6 +213,46 @@ fn unchanged_sections_of_a_pending_document_stay_available() {
     assert_eq!(all(&handoff).computed, 1);
 }
 
+fn source(handoff: &Path, slug: &str) -> Source {
+    let (doc, body) = read_doc_with_body(handoff, slug).unwrap().unwrap();
+    Source::new(doc, body)
+}
+
+/// A builder that finishes after the wait has given up, but before the answer
+/// is put together: the wait ends with nothing, the index is there.
+#[test]
+fn a_document_whose_build_finishes_after_the_wait_is_complete() {
+    let (_tmp, handoff) = project();
+    let expected = all(&handoff);
+    let project = project_index(&handoff);
+    for expected in &expected.docs {
+        let (doc, pending) = assemble(&project, &source(&handoff, &expected.doc.slug), None);
+        assert!(doc.sections.iter().all(Option::is_some));
+        assert_eq!(doc.doc.content_hash, expected.doc.content_hash);
+        assert_eq!(doc.doc.sections, expected.doc.sections);
+        assert!(!pending);
+    }
+}
+
+/// An index of an older revision that still covers every section of the
+/// current one leaves nothing out, so the document is not pending either.
+#[test]
+fn a_document_whose_sections_are_all_covered_by_an_older_index_is_complete() {
+    let (_tmp, handoff) = project();
+    all(&handoff);
+    let shorter = &RESTART[..RESTART.find("## Logs").unwrap()];
+    write(&handoff, "restart", "Dev Server", shorter);
+    let project = project_index(&handoff);
+    let source = source(&handoff, "restart");
+    assert!(project.ready(&source).is_none(), "the index is behind");
+
+    let (doc, pending) = assemble(&project, &source, None);
+    assert!(doc.sections.iter().all(Option::is_some));
+    let expected = read_doc_hashed(&handoff, "restart").unwrap().unwrap();
+    assert_eq!(doc.doc.content_hash, expected.content_hash);
+    assert!(!pending);
+}
+
 /// What happens to the queue when no thread can be started.
 #[test]
 fn jobs_that_are_dropped_are_no_longer_being_built() {
