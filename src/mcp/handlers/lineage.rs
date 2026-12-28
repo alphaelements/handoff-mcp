@@ -399,6 +399,30 @@ pub struct NewContinues {
 /// checkout's retained value > the server's own decision.
 pub fn continues_for_new(req: &NewSessionLineage<'_>) -> Result<NewContinues> {
     let handoff = &req.ctx.handoff_dir;
+    let worktree = req.ctx.project_dir.to_string_lossy();
+    decide_continues(req, |warnings| {
+        take_retained(handoff, &worktree, req.token, warnings)
+    })
+}
+
+/// What [`continues_for_new`] would answer now, for a caller that only reads:
+/// the retained value stays for the session creation that uses it.
+pub fn continues_preview(req: &NewSessionLineage<'_>) -> Result<NewContinues> {
+    let worktree = req.ctx.project_dir.to_string_lossy();
+    decide_continues(req, |_| {
+        retained_map()
+            .get(&key_of(&req.ctx.handoff_dir, &worktree))
+            .map(|r| r.session_id.clone())
+    })
+}
+
+/// The rules of [`continues_for_new`]; `retained` gives the value held for
+/// this checkout.
+fn decide_continues(
+    req: &NewSessionLineage<'_>,
+    retained: impl FnOnce(&mut Vec<String>) -> Option<String>,
+) -> Result<NewContinues> {
+    let handoff = &req.ctx.handoff_dir;
     let worktree = req.ctx.project_dir.to_string_lossy().to_string();
     let mut out = NewContinues::default();
 
@@ -428,7 +452,7 @@ pub fn continues_for_new(req: &NewSessionLineage<'_>) -> Result<NewContinues> {
         return Ok(out);
     }
 
-    if let Some(id) = take_retained(handoff, &worktree, req.token, &mut out.warnings) {
+    if let Some(id) = retained(&mut out.warnings) {
         out.continues.push(id);
         return Ok(out);
     }

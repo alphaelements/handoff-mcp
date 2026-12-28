@@ -60,9 +60,15 @@ pub fn run(args: &[String]) -> i32 {
     // `trace update` reports a rejected or half-applied batch as a normal
     // response with a `failed` object; the exit code has to say so too.
     let is_trace_update = is_trace && action == Some("update");
+    let is_roadmap_next =
+        args.first().map(String::as_str) == Some("roadmap") && action == Some("next");
     let result = dispatch(args);
     match result {
         Ok(output) if is_trace_lint => print_trace_lint_output(&output),
+        Ok(output) if is_roadmap_next && is_ambiguous(&output) => {
+            println!("{output}");
+            ROADMAP_AMBIGUOUS_EXIT
+        }
         Ok(output) if is_trace_update && trace_update_failed(&output) => {
             println!("{output}");
             1
@@ -84,6 +90,17 @@ pub fn run(args: &[String]) -> i32 {
             }
         }
     }
+}
+
+/// Exit code of `roadmap next` when the user has to choose between scopes.
+const ROADMAP_AMBIGUOUS_EXIT: i32 = 3;
+
+/// Whether a `roadmap next` response lists candidates instead of work.
+fn is_ambiguous(output: &str) -> bool {
+    serde_json::from_str::<Value>(output)
+        .ok()
+        .and_then(|v| v.get("ambiguous").and_then(Value::as_bool))
+        .unwrap_or(false)
 }
 
 /// The `release-check` command (see [`crate::release::cli`]).
@@ -481,7 +498,7 @@ fn resolve_tool_name(group: &str, action: &str) -> anyhow::Result<String> {
         }
 
         // roadmap: like `report`, the action word is the tool's `action`.
-        ("roadmap", "configure") => "handoff_roadmap",
+        ("roadmap", "configure" | "next") => "handoff_roadmap",
 
         _ => {
             if action.is_empty() {
@@ -510,7 +527,7 @@ pub const GROUPS: &[(&str, &str)] = &[
         "Session management (load, save, list, get, update)",
     ),
     ("config", "Configuration (get, update)"),
-    ("roadmap", "Plan settings (configure)"),
+    ("roadmap", "Plan roadmap (next, configure)"),
     (
         "memory",
         "Project memory (save, query, delete, cleanup, strip-usage-stats)",
@@ -619,7 +636,7 @@ fn group_actions(group: &str) -> Option<&'static [(&'static str, &'static str)]>
         "task" => &[
             ("list", "List tasks (--status-filter, --assignee-filter, --milestone-filter, --priority-filter, --label-filter)"),
             ("get", "Get task detail (--task-id <id>)"),
-            ("update", "Create or update a task (--id, --title, --status, --priority, --assignee, ...; --agent-id <id> renews your claim's lease and warns about someone else's claim)"),
+            ("update", "Create or update a task (--id, --title, --status, --priority, --assignee, ...; --origin-task-id <id> on creation puts it on the plan item of that task; --agent-id <id> renews your claim's lease and warns about someone else's claim)"),
             ("check", "Toggle done_criteria item (--task-id, --criterion-index, --checked)"),
             ("bulk-update", "Bulk update tasks (--updates '[{...}]')"),
             ("log-time", "Log hours worked (--task-id, --hours)"),
@@ -635,10 +652,16 @@ fn group_actions(group: &str) -> Option<&'static [(&'static str, &'static str)]>
             ("get", "Get session detail (--session-id)"),
             ("update", "Update active session (--add-decision '{...}', ...)"),
         ],
-        "roadmap" => &[(
-            "configure",
-            "Change the settings of a plan document (--doc-id <id|slug>, --set name=value and --reset name, repeatable, --confirmed, --questionnaire, --session-id); --set profile=null stores none",
-        )],
+        "roadmap" => &[
+            (
+                "next",
+                "What to do next, read-only (--selector <name>, --session-id, --limit 1-20, --override name=value, repeatable); exit 0 decided, 3 ambiguous, 1 error",
+            ),
+            (
+                "configure",
+                "Change the settings of a plan document (--doc-id <id|slug>, --set name=value and --reset name, repeatable, --confirmed, --questionnaire, --session-id); --set profile=null stores none",
+            ),
+        ],
         "config" => &[
             ("get", "Read project config"),
             (

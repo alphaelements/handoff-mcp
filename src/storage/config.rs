@@ -503,9 +503,28 @@ impl RoadmapConfig {
         self.0.is_none()
     }
 
+    /// `[roadmap] auto_place` as written, when it is a string.
+    pub fn auto_place(&self) -> Option<&str> {
+        self.0.as_ref()?.get(ROADMAP_AUTO_PLACE)?.as_str()
+    }
+
     /// `[roadmap.defaults] <name>` as written.
     pub fn default_value(&self, name: &str) -> Option<&toml::Value> {
         self.0.as_ref()?.get(ROADMAP_DEFAULTS)?.get(name)
+    }
+
+    /// Why `auto_place` as written is ignored, when it is.
+    pub fn auto_place_problem(&self) -> Option<String> {
+        let value = self.0.as_ref()?.get(ROADMAP_AUTO_PLACE)?;
+        let known = value
+            .as_str()
+            .is_some_and(|v| AUTO_PLACE_MODES.contains(&v));
+        (!known && !is_unset(value)).then(|| {
+            format!(
+                "invalid roadmap.auto_place {value}: expected one of {}",
+                AUTO_PLACE_MODES.join(", ")
+            )
+        })
     }
 
     /// Everything in the section a reader ignores, one message each.
@@ -519,17 +538,7 @@ impl RoadmapConfig {
         };
         for (key, value) in table.iter().filter(|(_, v)| !is_unset(v)) {
             match key.as_str() {
-                ROADMAP_AUTO_PLACE => {
-                    if !value
-                        .as_str()
-                        .is_some_and(|v| AUTO_PLACE_MODES.contains(&v))
-                    {
-                        problems.push(format!(
-                            "invalid roadmap.auto_place {value}: expected one of {}",
-                            AUTO_PLACE_MODES.join(", ")
-                        ));
-                    }
-                }
+                ROADMAP_AUTO_PLACE => problems.extend(self.auto_place_problem()),
                 ROADMAP_DEFAULTS => match value.as_table() {
                     Some(defaults) => problems.extend(
                         defaults

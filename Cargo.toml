@@ -137,3 +137,9 @@ harness = false
 [[bench]]
 name = "trace_tree"
 harness = false
+
+# Cost of putting a new task on the roadmap (NFR-RMAP-001). Manual only —
+# `cargo bench --bench placement`.
+[[bench]]
+name = "placement"
+harness = false

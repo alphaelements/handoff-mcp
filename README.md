@@ -671,7 +671,7 @@ For a subtask, rename the directory inside its parent's directory the same way.
 |------|---------|
 | `handoff_list_tasks` | List tasks with filters (status, assignee, milestone, priority, label) |
 | `handoff_get_task` | Get full task details (notes, done_criteria, schedule, etc.); `include_orphan: true` adds `orphan` (whether the task has no requirement link, by the `task_orphan` rule) |
-| `handoff_update_task` | Create, update, or move tasks; supports `notes_append` for safe incremental notes, `requirement_ids` for linking to requirement SubItems, and `plan_items` for the plan items it belongs to |
+| `handoff_update_task` | Create, update, or move tasks; supports `notes_append` for safe incremental notes, `requirement_ids` for linking to requirement SubItems, `plan_items` for the plan items it belongs to, and `origin_task_id` on creation; a new task is [put on the roadmap](#putting-new-tasks-on-the-roadmap) |
 | `handoff_check_criterion` | Toggle a single done_criteria item by index |
 | `handoff_log_time` | Log hours worked — adds to `actual_hours`, deducts from `remaining_hours` |
 | `handoff_bulk_update_tasks` | Update multiple tasks in one call (status, schedule, assignee, priority) |
@@ -769,6 +769,7 @@ See [Project Memory](#project-memory-1) below for what it is and how to wire aut
 | Tool | Purpose |
 |------|---------|
 | `handoff_roadmap` | `action="configure"`: change how the work of one plan document is done. CLI: `handoff-mcp roadmap configure --doc-id <id or slug> --set name=value [--reset name] [--confirmed] [--questionnaire]` |
+| `handoff_roadmap` | `action="next"`: what to do next in a plan, [read-only](#continuing-a-plan). CLI: `handoff-mcp roadmap next [--selector <name>] [--session-id <id>] [--limit N] [--override name=value]` |
 
 The settings are stored in the `roadmap` key of the plan document's frontmatter; the body, the plan items and `content_hash` do not change. Only the settings you name change.
 
@@ -800,6 +801,49 @@ A new session, one made by `handoff_import_context` included, takes over the sco
 While open work is left, `handoff_load_context` returns `roadmap_resume`: the scope, the number of unfinished tasks, the track and `approval_valid`. When the previous session is `ambiguous`, it describes the best candidate, whose scope the next save takes over, and `approval_valid` is `false`. An approval stops being valid when the settings or the `rules`/`stop` sections of a plan in the scope change, or a plan does not use `approval=per_plan`.
 
 Every change of an approval is logged as a `roadmap.approved` event. A task remembers the session it was created in (`created_by_session`), and `task.status_changed` events name the session that made the change.
+
+### Continuing a plan
+
+`handoff_roadmap(action="next")` (CLI `handoff-mcp roadmap next`) says where each unfinished task of a plan stands and which to take now. It only reads: nothing is written, and an expired claim is left as it is.
+
+`selector` names the scope, the first of these that matches: a plan's slug or id, a plan item id or a milestone; a word in the title of an active plan; a word in the title of an open item, or its priority (`P0`). Without it, the scope of your session is used, else the one a new session would take over, else the only active plan. When several scopes are meant equally well, the answer is `{"ambiguous": true, "candidates": [...]}` with the remaining tasks and the last progress of each, and the CLI exits with 3 (0 when decided, 1 on error). The CLI has no agent identity, so without `--session-id` it uses only the only active plan.
+
+| Key | What it holds |
+|-----|---------------|
+| `tracks.main.resume` | Tasks in progress to go on with: claimed by your session, or by nobody who is still working on them |
+| `tracks.main.batch` | Tasks to start: at most `limit` (default 5), of the first plan item in order. `queued` counts the other startable ones |
+| `waiting` | `review`, `merge` (in review with the label `awaiting-merge`), `user_action` (label `user-action`), `leased` or `other_session` |
+| `blocked` | A `blocked` status (with the ids of its open review board items), unfinished or missing dependencies, or a task file that cannot be read |
+| `discovered` | Bugs and improvements labelled `triage` whose plan says `ask`, with the plan work they `blocks` |
+| `unlinked_items` | Unfinished plan items without a task; with `before_batch: true`, make their tasks first |
+| `state` | `ready`, `merge_needed`, `approval_needed`, `waiting`, `blocked`, `discovered`, `complete`, `closed` or `no_plan` |
+
+Also returned: `scope`, `resolved_by`, the `settings` of each plan in force (`--override name=value` changes one for this call), the `rules` and `stop` sections of the plan documents as `guidance`, `remaining` by kind, `approval` and `warnings`. While an approval of the session holds, `resume` and `batch` contain only the tasks it covers, and `approval.unapproved_task_ids` names the others that could be started. An override of `approval=per_session` sets the approval aside for that call.
+
+Tasks come in this order: rework (label `rework`), issues placed `first`, the plan's own work (by plan item `order`, task `order`, priority), then issues placed `after`, which wait until the plan's own work is finished. An issue the plan's own work depends on always comes first. There is one track, `main`, for now: bugs and improvements set to `parallel` or `ask` are listed behind the rest of it, and `warnings` says how many.
+
+### Putting new tasks on the roadmap
+
+A task created with `handoff_update_task` (CLI `task update`) in a project with plan items is put on one of them, decided in this order:
+
+| `reason` | Where the task goes |
+|----------|---------------------|
+| `explicit` | The items named in `plan_items` (or in `requirement_ids`), also closed ones (`ROADMAP_CLOSED_ITEM`) |
+| `inherited` | The open items of its parent or a task further up; no link is written |
+| `origin` | An item of the task named by `origin_task_id` (CLI `--origin-task-id`): the task you were working on when you found this one. Among several, the one in your session's plan scope, then an unfinished one, then the first of one plan; with several plans left, nothing is written |
+| `session` | The one open item of the plan scope of your own active session in this worktree, while a plan is active; another agent's session is never used |
+
+`origin` and `session` take no item of a completed, released or cancelled milestone, and an item of a frozen one only for a task labelled `bug` or `rework` (`ROADMAP_FROZEN_SCOPE`). A task without a milestone gets the item's; one with another milestone keeps it (`ROADMAP_MILESTONE_DIFFERS`). `origin_task_id` is stored on the task and cannot be changed later.
+
+The response ends with one line:
+
+```
+roadmap_placement: {"placed":true,"items":["PL-002"],"reason":"origin","milestone":"v1.2.0","candidates":[]}
+```
+
+When nothing decides, `placed` is `false`, `Info [ROADMAP_UNPLACED]` follows, and `candidates` names up to three items as `{id, title, doc_id, reason}`. A task labelled `no-roadmap` (itself or a parent), one that only runs tests (every requirement link `executes`) and one created as `skipped` are left alone, and a project without plan items sees no such line.
+
+`[roadmap] auto_place` in `config.toml` is `auto` (default), `suggest` (`origin` and `session` only name their item first among the candidates) or `off` (only `explicit` and `inherited`, without the notice).
 
 ### User Review Board
 

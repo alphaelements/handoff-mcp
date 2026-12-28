@@ -1,5 +1,6 @@
 pub mod arg_check;
 pub mod assignees;
+mod auto_place;
 pub mod auto_schedule;
 pub mod brainstorm;
 pub mod bulk_update;

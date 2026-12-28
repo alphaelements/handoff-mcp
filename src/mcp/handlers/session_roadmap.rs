@@ -16,7 +16,7 @@ use crate::roadmap::approval::{
     inherit, is_valid, record, union, Approval, PlanTerms, ScopeEntry, SessionRoadmap, Terms,
     TRACKS,
 };
-use crate::roadmap::guidance::{joined, sections, SectionKind};
+use crate::roadmap::guidance::{joined, sections, Section, SectionKind};
 use crate::roadmap::selector::ScopePart;
 use crate::roadmap::settings::{resolve, Assignments, ConfigSettings, PlanSettings};
 use crate::roadmap::{PlanState, Roadmap, PLAN_DOC_TYPE};
@@ -178,6 +178,19 @@ impl<'a> LazyProject<'a> {
         }
     }
 
+    /// One that has already been read.
+    pub(super) fn of(project: Project<'a>) -> Self {
+        Self {
+            handoff_dir: project.handoff_dir,
+            project: Some(project),
+        }
+    }
+
+    /// The project, when it was read.
+    pub(super) fn into_project(self) -> Option<Project<'a>> {
+        self.project
+    }
+
     fn get(&mut self) -> Result<&Project<'a>> {
         let project = match self.project.take() {
             Some(project) => project,
@@ -270,9 +283,51 @@ impl<'a> Project<'a> {
         Ok(union(&out))
     }
 
-    fn doc(&self, plan: usize) -> Option<&DocMetadata> {
+    pub(super) fn roadmap(&self) -> &Roadmap {
+        &self.roadmap
+    }
+
+    pub(super) fn tree(&self) -> &[TaskIndex] {
+        &self.tree
+    }
+
+    pub(super) fn settings(&self) -> &ConfigSettings {
+        &self.settings
+    }
+
+    /// The document of the plan at `plan` in [`Roadmap::plans`].
+    pub(super) fn doc(&self, plan: usize) -> Option<&DocMetadata> {
         let id = &self.roadmap.plans[plan].doc_id;
         self.docs.iter().find(|d| &d.id == id)
+    }
+
+    /// The sections of guidance in the body of a plan document.
+    pub(super) fn guidance(&self, doc: &DocMetadata) -> Result<Vec<Section>> {
+        let body =
+            read_doc_body(self.handoff_dir, &doc.slug)?.context("its body file is missing")?;
+        let item_ids: HashSet<&str> = doc
+            .verification
+            .iter()
+            .flat_map(|v| &v.items)
+            .flat_map(|item| &item.sub_items)
+            .filter_map(|sub| sub.stable_id.as_deref())
+            .collect();
+        Ok(sections(&body, &item_ids))
+    }
+
+    /// What the settings and `guidance` of one plan say about approvals.
+    pub(super) fn plan_terms(&self, doc: &DocMetadata, guidance: &[Section]) -> PlanTerms {
+        let resolved = resolve(
+            &doc.slug,
+            &PlanSettings::parse(doc.roadmap.as_ref()),
+            &self.settings,
+            &Assignments::new(),
+        );
+        PlanTerms::of(
+            &resolved,
+            &joined(guidance, SectionKind::Rules),
+            &joined(guidance, SectionKind::Stop),
+        )
     }
 
     /// The settings and guidance of the plans of `parts`. A plan whose text
@@ -280,38 +335,12 @@ impl<'a> Project<'a> {
     fn terms(&self, parts: &[ScopePart], warnings: &mut Vec<String>) -> Terms {
         let mut terms = Terms::new();
         for doc in parts.iter().filter_map(|p| self.doc(p.plan)) {
-            let read = read_doc_body(self.handoff_dir, &doc.slug)
-                .and_then(|body| body.context("its body file is missing"));
-            let body = match read {
-                Ok(body) => body,
-                Err(e) => {
-                    warnings.push(format!(
-                        "Warning: could not read plan '{}', so no approval of it holds: {e:#}",
-                        doc.slug
-                    ));
-                    continue;
+            match self.guidance(doc) {
+                Ok(guidance) => {
+                    terms.insert(doc.id.clone(), self.plan_terms(doc, &guidance));
                 }
-            };
-            let item_ids: HashSet<&str> = doc
-                .verification
-                .iter()
-                .flat_map(|v| &v.items)
-                .flat_map(|item| &item.sub_items)
-                .filter_map(|sub| sub.stable_id.as_deref())
-                .collect();
-            let guidance = sections(&body, &item_ids);
-            let resolved = resolve(
-                &doc.slug,
-                &PlanSettings::parse(doc.roadmap.as_ref()),
-                &self.settings,
-                &Assignments::new(),
-            );
-            let plan = PlanTerms::of(
-                &resolved,
-                &joined(&guidance, SectionKind::Rules),
-                &joined(&guidance, SectionKind::Stop),
-            );
-            terms.insert(doc.id.clone(), plan);
+                Err(e) => warnings.push(unreadable_plan(&doc.slug, &e)),
+            }
         }
         terms
     }
@@ -372,6 +401,11 @@ impl<'a> Project<'a> {
             .collect();
         format!("Plan scope: {}", named.join("; "))
     }
+}
+
+/// The warning about a plan document whose body cannot be read.
+pub(super) fn unreadable_plan(slug: &str, error: &anyhow::Error) -> String {
+    format!("Warning: could not read plan '{slug}', so no approval of it holds: {error:#}")
 }
 
 /// A record after the arguments of one save.
@@ -716,7 +750,7 @@ pub(super) fn resume(request: &ResumeRequest<'_>) -> Resume {
 }
 
 /// A warning about the plans and items of `scope` that no longer exist.
-fn gone(roadmap: &Roadmap, scope: &[ScopeEntry]) -> Option<String> {
+pub(super) fn gone(roadmap: &Roadmap, scope: &[ScopeEntry]) -> Option<String> {
     let mut missing = Vec::new();
     for entry in scope {
         let Some(plan) = roadmap.plans.iter().find(|p| p.doc_id == entry.doc_id) else {

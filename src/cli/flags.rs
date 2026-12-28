@@ -17,7 +17,10 @@ const ROADMAP: &str = "handoff_roadmap";
 
 /// Flags given as `name=value`, as often as needed, that fill one object
 /// argument: (tool, flag, argument). The value `null` is JSON null.
-const PAIR_FLAGS: &[(&str, &str, &str)] = &[(ROADMAP, "set", "settings")];
+const PAIR_FLAGS: &[(&str, &str, &str)] = &[
+    (ROADMAP, "set", "settings"),
+    (ROADMAP, "override", "overrides"),
+];
 
 /// List flags that may be repeated, each time adding to the list.
 const REPEATABLE_LISTS: &[(&str, &str)] = &[(ROADMAP, "reset")];

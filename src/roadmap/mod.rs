@@ -7,6 +7,8 @@
 
 pub mod approval;
 pub mod guidance;
+pub mod next;
+pub mod placement;
 pub mod selector;
 pub mod settings;
 
@@ -439,6 +441,7 @@ pub(crate) mod fixture {
 
     use super::*;
     use crate::storage::docs::{SubItem, Verification};
+    use crate::storage::tasks::{Schedule, TaskLock};
 
     /// `PL-001 title | order=1 | priority=P0 | milestone=v1 | stage=tested`
     pub fn plan(slug: &str, title: &str, items: &[&str]) -> DocMetadata {
@@ -493,7 +496,8 @@ pub(crate) mod fixture {
     }
 
     /// One task per line, two spaces of indentation per level:
-    /// `t1 todo PL-001 FR-001:executes #label`
+    /// `t1 todo PL-001 FR-001:executes #label after=t2,t3 order=1 pri=high
+    /// est=4 lease=s-1 expired=s-1`
     pub fn tasks(text: &str) -> Vec<TaskIndex> {
         fn below(lines: &mut std::iter::Peekable<std::str::Lines>, depth: usize) -> Vec<TaskIndex> {
             let mut out = Vec::new();
@@ -506,9 +510,30 @@ pub(crate) mod fixture {
                 let mut words = line.split_whitespace();
                 let (id, status) = (words.next().unwrap(), words.next().unwrap());
                 let (mut links, mut labels) = (Vec::new(), Vec::new());
+                let (mut dependencies, mut order, mut priority) = (Vec::new(), None, None);
+                let (mut lock, mut schedule) = (None, None);
                 for word in words {
                     if let Some(label) = word.strip_prefix('#') {
                         labels.push(label.to_string());
+                        continue;
+                    }
+                    if let Some((key, value)) = word.split_once('=') {
+                        match key {
+                            "after" => {
+                                dependencies = value.split(',').map(str::to_string).collect()
+                            }
+                            "order" => order = Some(value.parse().unwrap()),
+                            "pri" => priority = Some(value.to_string()),
+                            "est" => {
+                                schedule = Some(Schedule {
+                                    estimate_hours: Some(value.parse().unwrap()),
+                                    ..Default::default()
+                                })
+                            }
+                            "lease" => lock = Some(lease(value, "2999-01-01T00:00:00Z")),
+                            "expired" => lock = Some(lease(value, "2000-01-01T00:00:00Z")),
+                            _ => panic!("{line}"),
+                        }
                         continue;
                     }
                     let (id, role) = word.split_once(':').unwrap_or((word, "implements"));
@@ -524,12 +549,12 @@ pub(crate) mod fixture {
                     id: id.to_string(),
                     title: id.to_string(),
                     status: status.to_string(),
-                    schedule: None,
-                    dependencies: Vec::new(),
-                    order: None,
+                    schedule,
+                    dependencies,
+                    order,
                     assignee: None,
-                    priority: None,
-                    lock: None,
+                    priority,
+                    lock,
                     task_links: links,
                     labels,
                     children: below(lines, depth + 1),
@@ -538,6 +563,16 @@ pub(crate) mod fixture {
             out
         }
         below(&mut text.trim_matches('\n').lines().peekable(), 0)
+    }
+
+    fn lease(session: &str, expires: &str) -> TaskLock {
+        TaskLock {
+            agent_id: format!("agent-of-{session}"),
+            session_id: session.to_string(),
+            claimed_at: "2000-01-01T00:00:00Z".to_string(),
+            lease_expires_at: expires.to_string(),
+            lease_ttl_seconds: 1,
+        }
     }
 
     pub fn roadmap(docs: &[DocMetadata], milestones: &[(&str, &str)], tree: &str) -> Roadmap {

@@ -291,6 +291,13 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "handoff_trace_tree",
 ];
 
+/// Whether this call is a read although its tool also has writing actions, so
+/// it must not wait behind them: `handoff_roadmap(action="next")`
+/// (SPEC-RMAP-008).
+fn is_read_action(name: &str, arguments: &Value) -> bool {
+    name == "handoff_roadmap" && arguments.get("action").and_then(Value::as_str) == Some("next")
+}
+
 /// `true` for any tool name not in [`READ_ONLY_TOOLS`] — see that constant's
 /// doc comment for the fail-safe-default rationale.
 pub(crate) fn is_write_tool(name: &str) -> bool {
@@ -444,7 +451,9 @@ fn handle_tools_call(params: Option<&Value>) -> JsonRpcResponse {
     // write-classified; `None` (no blocking at all) for a read. See
     // `write_mutex_guard`'s doc comment for why this has to wrap the handler
     // call itself, not just the eventual file write inside it.
-    let _write_guard = write_mutex_guard(name);
+    let _write_guard = (!is_read_action(name, &arguments))
+        .then(|| write_mutex_guard(name))
+        .flatten();
     handle_tool_call(&ctx, name, &arguments)
 }
 
@@ -620,5 +629,33 @@ mod write_mutex_tests {
         b.join().unwrap();
 
         assert_eq!(*order.lock().unwrap(), vec!["a-enter", "a-exit", "b-enter"]);
+    }
+
+    /// SPEC-RMAP-008: `roadmap next` only reads, so it answers while a
+    /// writer holds the lock that serialises the other roadmap actions.
+    #[test]
+    fn roadmap_next_does_not_wait_behind_a_writer() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir(project.path().join(".handoff")).unwrap();
+        let params = json!({
+            "name": "handoff_roadmap",
+            "arguments": { "action": "next", "project_dir": project.path() },
+        });
+        let held = acquire_write_lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let call = std::thread::spawn(move || {
+            tx.send(handle_request("tools/call", Some(&params)))
+                .unwrap();
+        });
+        let answered = rx.recv_timeout(std::time::Duration::from_secs(10));
+        drop(held);
+        call.join().unwrap();
+        let response = answered.expect("next waited for the writer");
+        let text = response.result.expect("result")["content"][0]["text"].to_string();
+        assert!(text.contains("no_plan"), "{text}");
+        assert!(!is_read_action(
+            "handoff_roadmap",
+            &json!({ "action": "configure" })
+        ));
     }
 }

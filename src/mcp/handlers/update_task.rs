@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use serde_json::Value;
 
+use super::auto_place::{self, check_origin_argument, reject_origin_on_update, stamp_origin};
 use super::milestones::{
     frozen_assignment_warning, requested_task_milestone, unknown_milestone_warnings,
 };
@@ -56,6 +57,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         anyhow::bail!("'task' must be an object (got {task_val})");
     }
     check_list_arguments(task_val)?;
+    check_origin_argument(task_val)?;
     for field in ["task", "parent_id", "move_to", "force"] {
         super::arg_check::reject_undeclared("handoff_update_task", field, arguments)?;
     }
@@ -90,6 +92,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         // Only a status change records the session.
         let session_id = task_val.get("status").and_then(|_| caller_session_id(ctx));
         let update = || {
+            reject_origin_on_update(task_val)?;
             check_parent_of_existing(&tasks_dir, existing_id, arguments)?;
             handle_update(
                 &tasks_dir,
@@ -124,7 +127,8 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             force,
             caller_session_id(ctx).as_deref(),
         )
-        .map(|msg| with_creation_guidance(handoff, existing_id, task_val, msg));
+        .map(|msg| with_creation_guidance(handoff, existing_id, task_val, msg))
+        .map(|msg| with_roadmap_placement(ctx, existing_id, msg));
     }
 
     let title = task_val
@@ -144,7 +148,10 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         &mut None,
         caller_session_id(ctx).as_deref(),
     )
-    .map(|(new_id, msg)| with_creation_guidance(handoff, &new_id, task_val, msg))
+    .map(|(new_id, msg)| {
+        let msg = with_creation_guidance(handoff, &new_id, task_val, msg);
+        with_roadmap_placement(ctx, &new_id, msg)
+    })
 }
 
 /// Rejects a list field of another shape. Each of these replaces the stored
@@ -276,6 +283,18 @@ fn with_creation_guidance(
         },
     );
     for line in lines {
+        msg.push('\n');
+        msg.push_str(&line);
+    }
+    msg
+}
+
+/// Puts the task `handoff_update_task` has created on the roadmap and appends
+/// what came of it (SPEC-RMAP-005). Like [`with_creation_guidance`], applied at
+/// the tool's own entry point: the other creating tools place their tasks in
+/// bulk.
+fn with_roadmap_placement(ctx: &HandlerContext, task_id: &str, mut msg: String) -> String {
+    for line in auto_place::lines_for_created_task(ctx, task_id) {
         msg.push('\n');
         msg.push_str(&line);
     }
@@ -976,6 +995,7 @@ pub(super) fn handle_create(
         extra: HashMap::new(),
     };
     stamp_created_by(&mut data.extra, created_by_session);
+    let origin_warning = stamp_origin(tasks_dir, task_val, &mut data.extra)?;
 
     // A newly created task is always a leaf (no children yet).
     validate_estimate_required(
@@ -1026,6 +1046,7 @@ pub(super) fn handle_create(
     // `link_requirements_to_task` resolves and reverse-links it.
     let mut msg = format!("Created task {new_id}: {title} [{status}]");
     append_dangling_dependency_warnings(&dangling_dependencies, &mut msg);
+    append_origin_warning(origin_warning, &mut msg);
     append_requirement_link_warnings(handoff_dir, &new_id, links, scan, &mut msg)?;
     append_milestone_warnings(
         handoff_dir,
@@ -1039,6 +1060,13 @@ pub(super) fn handle_create(
     }
 
     Ok((new_id, msg))
+}
+
+fn append_origin_warning(warning: Option<String>, msg: &mut String) {
+    if let Some(warning) = warning {
+        msg.push('\n');
+        msg.push_str(&warning);
+    }
 }
 
 /// A task created straight as `done` was completed when it was created.
@@ -1124,6 +1152,7 @@ fn handle_upsert_create(
         extra: HashMap::new(),
     };
     stamp_created_by(&mut data.extra, created_by_session);
+    let origin_warning = stamp_origin(tasks_dir, task_val, &mut data.extra)?;
 
     // Upsert-create: a brand-new task is a leaf.
     validate_estimate_required(
@@ -1168,6 +1197,7 @@ fn handle_upsert_create(
     // honor `requirement_ids` in the same call.
     let mut msg = format!("Created task {task_id}: {title} [{status}]");
     append_dangling_dependency_warnings(&dangling_dependencies, &mut msg);
+    append_origin_warning(origin_warning, &mut msg);
     append_requirement_link_warnings(handoff_dir, task_id, links, &mut None, &mut msg)?;
     append_milestone_warnings(
         handoff_dir,
