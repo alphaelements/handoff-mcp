@@ -67,7 +67,8 @@ the user, and how answers on the Review Board are reflected at the start.
 4. If scope, acceptance criteria, required tooling, or file ownership is
    unclear, leave the task `todo` or set it to `review` and ask the user for
    direction. Do not invent requirements.
-5. Form small batches. Concurrent developer work is permitted only when the
+5. Form small batches, and tell the user the batch with the decision block of
+   `references/decisions.md`. Concurrent developer work is permitted only when the
    selected tasks do not share files or generated outputs. Keep one available
    collaboration slot for the Manager; otherwise run work sequentially.
 6. Before delegating a leaf task, update it to `in_progress` with

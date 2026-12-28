@@ -34,12 +34,28 @@ An absent key or an empty string is not set. A value other than `board` or `ask`
 configuration or plan document that cannot be read, means `ask`: say why. When a batch holds tasks
 of several plans and one of them says `ask`, the session runs as `ask`.
 
-**In the session plan**, state the mode, its source and how to get the other one, for example
-`Design decisions: board (default). To be asked before each one: decision_mode: ask for this run,
-or [session_loop] decision_mode = "ask" for the project.` For the project:
-`handoff_update_config(updates={"session_loop": {"decision_mode": "ask"}})`, which keeps the other
-keys of the section. For one plan: `handoff_roadmap(action="configure", ...)`, only on the user's
-word.
+**In the session plan**, state the mode, its source and how to get the other one, with the
+**decision block** below. Every plan and Gate that a loop presents shows it, in the response
+language: the session plan of a task run and of a plan run (also one that runs under a recorded
+approval) and the Gate of `/bugfix-loop`. Write all four lines, every time, also when the count is
+0.
+
+```text
+Design decisions: <board|ask> - <goes on with the recommendation, you confirm later | asks you first>
+Set by: <this run's argument | the plan "<title>" | config.toml | the default>
+To change: this run, `decision_mode: <the other mode>`; for good, <how>
+Open provisional decisions: <count> - <R-nnn title; ... | none>
+```
+
+- **Set by** is the source found above; `overrides` in a `next` answer is this run's argument. When
+  the mode is `ask` because something could not be read, say what.
+- **For good**, when the plan sets it: the plan's setting, which you change only on the user's word
+  (`handoff_roadmap(action="configure", doc_id="<plan>", settings={decision_mode: "<mode>"},
+  confirmed=true)`). Otherwise `[session_loop] decision_mode = "<mode>"` in `.handoff/config.toml`
+  (`handoff_update_config(updates={"session_loop": {"decision_mode": "<mode>"}})`, which keeps the
+  other keys of the section); a plan's own setting still wins over it.
+- **Open provisional decisions** are the items of `handoff_review_list(status_filter="pending")`
+  with `provisional: true`, read when you present the plan, so that items filed a moment ago count.
 
 ## 2. Who files
 
@@ -67,7 +83,8 @@ section of the plan document marked `- section: stop`).
 When a task reaches one:
 
 1. File it as in section 4, but without `provisional`, and with `task_id`. Every choice is a
-   checkbox, including the one that says not to do it, so that a tick answers it.
+   checkbox, including the one that says not to do it, so that a tick answers it. The
+   `review_item` of a developer's entry is already in this form.
 2. Set the task `blocked` and add `waiting for R-nnn` to its notes:
    `handoff_update_task(task={id, status: "blocked", notes_append: "waiting for R-nnn"})`.
    `next` then lists it under `blocked` with that id.
@@ -78,8 +95,10 @@ A tick on such an item is the user's answer for exactly that operation and nothi
 
 ## 4. board
 
-**Decisions found while planning** are filed before implementation starts, one item each. Then put
-the recommended option and its `R-nnn` into the task's `instructions`.
+**Decisions found while planning** are filed before implementation starts, one item each, in the
+same shape as the others (below): write down the choices with the good and bad of each, the one you
+recommend and what switching takes. Then put the recommended option and its `R-nnn` into the task's
+`instructions`.
 
 **Decisions a developer met** come back in `design_decisions`. Only the manager files them, and
 nothing the spec already settles, no internal name and no small detail. For each entry:
@@ -96,35 +115,60 @@ and `handoff_review_read` for the items with the same `task_id`, plus the `R-nnn
 notes (an id that is no longer on the board was answered: follow that answer). The same decision is
 recognised by its title and choices: do not file it a second time.
 
-**The item** (in the response language):
+**The item** (in the response language). A workflow result carries it ready to file: pass the
+entry's `review_item` to `handoff_review_add` as it is, changing only `category` when the board
+names its design decision category differently. A server that rejects them as unknown arguments
+(v0.51.x) takes the item without `recommended` and `provisional`: the choice itself carries the
+mark. When
+`review_item` is null for an entry that has to be filed, `review_item_missing` names what the report
+lacks: complete it from the report and the code, then file it in the shape below.
+
+A developer started with the Agent tool (`/bugfix-loop`) has no workflow result. Save its report as
+it is to a file outside the work tree, and get the same `design_decisions` and `warnings` from it:
+
+```bash
+node "${CLAUDE_PLUGIN_ROOT}/scripts/design-decision-items.mjs" --mode <board|ask> --task <task id> --language <response language> < <file with the report>
+```
+
+When the script cannot be run (no Node, for one), write the items by hand in the shape below. The
+same shape is for a decision found while planning or read from a report by hand:
 
 ```
 handoff_review_add(
   title="<what is decided>",
-  category="<the design decision category of the board; 設計判断 on a default board>",
+  category="設計判断",
   item_type="decision", task_id="<task>",
-  recommended="<the recommended choice, in full or as its unique start>", provisional=true,
-  body="""<what has to be decided, and why the spec does not settle it>
+  recommended="<option A> (recommended; the work goes on with this)", provisional=true,
+  body="""To decide: <what has to be decided, and why the spec does not settle it>
 
 - [ ] <option A> (recommended; the work goes on with this)
 - [ ] <option B>
 
 **<option A>**: good: <...> / bad: <...>
+
 **<option B>**: good: <...> / bad: <...>
 
-To switch: <what to change to take another option (files, behaviour) and about how long>.""")
+To switch: <what to change to take another option (files, behaviour) and about how long>
+
+Changes of this decision: <file: the functions or tests that are this decision's own>""")
 ```
 
-The recommended option first, every checkbox unticked, no `##` or `###` headings. A decision that
-changes what something looks like gets comparison images (`image_paths`).
+The recommended option first, two options or more and each with its good and bad, every checkbox
+unticked, no `##` or `###` headings. A decision that changes what something looks like gets
+comparison images (`image_paths`). In Japanese the fixed words are 決めること,
+推奨。この案で進めています, 良い点, 困る点, 別の案にする場合 and この判断の変更箇所. An item that is
+not provisional (section 3) marks its choice `recommended` (推奨) only, and ends with `Files`
+(対象ファイル).
 
 **After filing**:
 
 - `handoff_update_task(task={id, notes_append: "Design decision R-nnn: <title>: <option> (provisional)"})`.
-- Commit: one commit per decision when its changes can be separated by file, with `R-nnn` in the
-  commit message. When one file holds several decisions, commit once, name all the ids in the
-  message, and make sure each item's "To switch" text says which lines or functions are its own
-  (so file the items before the commit).
+- Commit with `R-nnn` in the commit message: one commit per decision when its changes can be
+  separated by file. Only the files that hold more than one decision are committed together, in one
+  commit that names all the ids; a file of a single decision stays in that decision's commit. Check
+  that every item of a shared commit names its own functions or tests before the commit, and add
+  what is missing with `handoff_review_update` (`expected_hash` from `handoff_review_read`). So file
+  the items before the commit.
 
 ## 5. ask
 
@@ -174,7 +218,7 @@ recommendation, and the session plan says how many are waiting.
 The unanswered provisional items are the ones of `handoff_review_list(status_filter="pending")`
 with `provisional: true`. Show their count and titles:
 
-- in the session plan,
+- in the session plan (the decision block of section 1),
 - before asking the user to approve a push or publishing (`handoff_release_check` lists them in
   `pending_decisions`),
 - when the loop reports that it is complete.

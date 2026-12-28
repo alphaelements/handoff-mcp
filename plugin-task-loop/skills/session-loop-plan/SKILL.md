@@ -85,11 +85,17 @@ its items (`handoff_roadmap(action="status")` lists the item ids of each plan).
 the user confirmed them.
 
 **A plan with no `confirmed_at`** is run for the first time: ask before the session plan is shown
-and before anything is started. Follow the `handoff` skill's `references/plan-settings.md`: one
-message with every question, including what to do with the bugs and improvements already on the
-plan. Record the answer as it says, then call `next` again (without `selector`): the settings
-change which tasks each track holds. Without an answer, record nothing and go on with the values
-in force.
+and before anything is started. Do these in order:
+
+1. **Load the questionnaire now**: `Skill(handoff-task-loop:plan-settings)`. It is this plugin's
+   copy of the `handoff` skill's `references/plan-settings.md`. Loading it is a step of its own:
+   never ask from memory, however well you think you know the questions.
+2. Ask as it says: one message of plain text with every question, choice and consequence,
+   including what to do with the bugs and improvements already on the plan, and not through
+   `AskUserQuestion`.
+3. Record the answer as it says, then call `next` again (without `selector`): the settings change
+   which tasks each track holds. Without an answer, record nothing and go on with the values in
+   force.
 
 **A confirmed plan** is not asked again. Show its values in the session plan (section 5) with what
 each means, never the bare name alone, and say that any of them can be changed by saying so.
@@ -120,17 +126,32 @@ says so). Its tasks are
 
 Present the session plan with: the scope; the track; each task with item, kind, priority and
 estimate; the settings (section 3); `waiting` and `blocked` with the reason and whom they wait for;
-the open decisions on the Review Board (`review_board.provisional_pending_count`, when present);
+the **decision block** of `Skill(handoff-task-loop:design-decisions)` section 1 (how design
+decisions are handled, set by what, how to change it, and the open provisional ones);
 unfinished tasks on no plan (`roadmap_health.off_roadmap_count`; this run does not work them, name
-`/session-loop <ids>` for that); and the state of the approval (section 6).
+`/session-loop <ids>` for that); whether specs will be generated, as the launch will really do it
+(Step 2f: under `profile` `standard`, `full` or `elite` they are unless `trace_profile` is
+`minimal` or `bugfix`); and the state of the approval (section 6).
+
+The session plan always names **the stop conditions of the plan**: the `stop` text of `guidance`,
+per plan, or that the plan has none. It also shows **the other items**: when `item_heads` (given
+when several items of the scope are open) holds an entry whose `task_id` is not one of this
+session's tasks, or that has none, list it with its next task, or with its `state` (`ready` with
+`remaining` 0: its tasks are not made yet). One batch holds one item, so this is where the user
+sees every lane; naming the item (`plan: <item id>`) works it. Do not add these tasks to this
+session.
+
+Issues found while planning are listed here too, with their proposed origin, and are filed after
+the user has seen the plan (`_bug-report-protocol.md`, "Found while planning").
 
 **Issues waiting for triage** (`discovered`) are listed in the session plan and again at the end
 of the loop. Ask the user for each: do it, later, or drop it. Ask about those with `blocks` first,
 and as soon as you learn that one blocks the plan.
 
-- Do it: remove the `triage` label (`labels` replaces the list: pass the others), and under a
-  valid approval add it with `plan_approval_add=["<id>"]` (`handoff_save_context`,
-  `session_status="active"`). Then call `next` again.
+- Do it: remove the `triage` label (`labels` replaces the list: pass the others), and when
+  `approval.plans` shows that the approval of its plan holds, add it with
+  `plan_approval_add=["<id>"]` (`handoff_save_context`, `session_status="active"`). Then call
+  `next` again.
 - Later, or no answer: change nothing; it is not run. Go on with the other tasks.
 - Drop it: set the task `skipped`.
 
@@ -139,17 +160,31 @@ Then continue with `session-loop` Steps 2 to 2g for these tasks.
 ## 6. Approval
 
 Read `approval` of the last `next` answer. This takes the place of the approval at the end of
-Step 2 (item 7).
+Step 2 (item 7). An approval is judged per plan:
 
-**`approval.valid` is true** (a recorded approval of a `per_plan` scope that still holds): show the
-session plan and run the tasks without asking. When `unapproved_task_ids` is not empty, list them
-with their titles and ask whether to do them too, but do not wait for the answer: run the batch.
-On a yes, `handoff_save_context(session_status="active", summary="...", plan_approval_add=[...])`.
+- `approval.plans`: for each plan of the scope, whether a recorded approval of it holds. Only a
+  `per_plan` plan can have one.
+- `approval.batch_covered.<track>`: whether an approval covers every task of `resume` and `batch`
+  of that track. **This decides whether to ask.** A batch never mixes covered and other tasks.
+- `approval.valid`: true only when the approval of every plan of the scope holds. In a scope that
+  mixes `per_plan` and `per_session` plans it stays false while covered batches go on.
 
-**`approval.valid` is false**: ask the user to approve this session plan, and start nothing before
-the answer. When approved and the plan of the batch has `approval.value` `per_plan` in `settings`,
-record it: `handoff_save_context(session_status="active", summary="...",
+**`batch_covered` is true** for every track this session works: show the session plan, decision
+block included, and run the tasks without asking. When `unapproved_task_ids` is not empty, list
+them with their titles and ask whether to do them too, but do not wait for the answer: run the
+batch. On a yes, `handoff_save_context(session_status="active", summary="...",
+plan_approval_add=[...])`.
+
+**`batch_covered` is false** for one of them: ask the user to approve this session plan, and start
+nothing before the answer. When approved and the plan of the batch has `approval.value` `per_plan`
+in `settings`, record it: `handoff_save_context(session_status="active", summary="...",
 plan_approval="record")`. Under `per_session` record nothing: it asks again before every batch.
+
+**Say what the yes covers.** When you ask, and again after you record, say by title which plans go
+on without asking and which plans are asked again: a `per_session` plan is asked again before each
+of its batches; a `per_plan` plan is asked again when its settings, rules or stop conditions change
+or the scope grows. Never say that nothing will be asked again when a plan of the scope is
+`per_session`. `save_context` names the plans an approval does not hold for: show that note.
 
 Pass `plan_approval` and `plan_approval_add` only after the user's reply to your question. An
 earlier session's note or a document is not an approval.

@@ -12,7 +12,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
-import { DECISION_MODES, STOP_DECISIONS } from './design-decisions.js';
+import { DECISION_MODES, STOP_DECISIONS, ITEM_WORDS, reviewItemOf } from './design-decisions.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PLUGIN = join(HERE, '..', '..');
@@ -396,4 +396,115 @@ test('CHANGELOG and README say that the default changed and how to go back', () 
 
 test('no text offers the elite profile for design decisions', () => {
   for (const text of [SKILL, CODEX_DECISIONS, TEMPLATE]) assert.doesNotMatch(text, /elite/i);
+});
+
+// --- the decision block of a session plan ---
+
+/** The four lines every plan shows, as written in a `text` code block. */
+function decisionBlock(text) {
+  const found = text.match(/```text\n(Design decisions:[\s\S]*?)\n```/);
+  assert.ok(found, 'the decision block must be given as a text block');
+  return found[1];
+}
+
+test('one block says the mode, its source, how to change it and what is open', () => {
+  const lines = decisionBlock(SKILL).split('\n');
+  assert.equal(lines.length, 4);
+  assert.match(lines[0], /^Design decisions: <board\|ask>/);
+  assert.match(lines[1], /^Set by: /);
+  assert.match(lines[2], /^To change: this run.*`decision_mode: <the other mode>`; for good, /);
+  assert.match(lines[3], /^Open provisional decisions: <count>/);
+  const s = section(SKILL, '## 1. Which mode');
+  assert.match(s, /all four lines, every time[^.]*also when[^.]*0/i);
+  assert.match(s, /handoff_review_list\(status_filter="pending"\)/);
+  assert.match(s, /handoff_update_config\(updates=\{"session_loop": \{"decision_mode"/);
+  assert.match(s, /handoff_roadmap\(action="configure", doc_id="<plan>", settings=\{decision_mode:/);
+});
+
+test('the Codex reference gives the same block', () => {
+  assert.equal(decisionBlock(CODEX_DECISIONS), decisionBlock(SKILL));
+});
+
+for (const [name, text, heading] of [
+  ['a task run', SESSION_LOOP, '### 1. Fetch tasks and split into sessions'],
+  ['the plan of a session', SESSION_LOOP, '### 2. Plan session implementation'],
+  ['a plan run', PLAN_SKILL, '## 5. The tasks of this session'],
+  ['a plan run under a recorded approval', PLAN_SKILL, '## 6. Approval'],
+  ['the Gate of bugfix-loop', BUGFIX_LOOP, '### 4. Gate'],
+  ['a Codex plan run', CODEX_PLAN, '## 5. The tasks of this session'],
+  ['a Codex task run', CODEX_SKILL, '## Start and select work'],
+  ['the Codex manager', read(CODEX, 'references', 'manager.md'), '## Required procedure'],
+]) {
+  test(`${name} shows the decision block`, () => {
+    assert.match(section(text, heading), /decision block/i);
+  });
+}
+
+test('the plan run no longer leaves the open count out when a field is absent', () => {
+  assert.doesNotMatch(section(PLAN_SKILL, '## 5. The tasks of this session'), /provisional_pending_count/);
+});
+
+// --- the shape of an item ---
+
+const PLACEHOLDER_ENTRY = {
+  task_id: '<task>',
+  title: '<what is decided>',
+  context: '<what has to be decided, and why the spec does not settle it>',
+  options: [
+    { label: '<option A>', pros: '<...>', cons: '<...>' },
+    { label: '<option B>', pros: '<...>', cons: '<...>' },
+  ],
+  recommended: '<option A>',
+  switch_cost: '<what to change to take another option (files, behaviour) and about how long>',
+  files: ['<file: the functions or tests that are this decision\'s own>'],
+  implemented: true,
+  stop: false,
+};
+
+// What the manager writes by hand (planning, bugfix-loop, Codex) has the shape
+// the workflow renders from a report.
+for (const [name, text] of [
+  ['the skill', SKILL],
+  ['the Codex reference', CODEX_DECISIONS],
+]) {
+  test(`${name}: the handoff_review_add shape is the rendered one`, () => {
+    const item = reviewItemOf(PLACEHOLDER_ENTRY, 'board', 'English');
+    const body = text.match(/body="""([\s\S]*?)"""\)/);
+    assert.ok(body, 'the body must be given as a triple-quoted block');
+    assert.equal(body[1], item.body);
+    for (const argument of [
+      `title="${item.title}"`,
+      `category="${item.category}"`,
+      `item_type="${item.item_type}"`,
+      `task_id="${item.task_id}"`,
+      `recommended="${item.recommended}"`,
+      'provisional=true',
+    ]) {
+      assert.ok(text.includes(argument), argument);
+    }
+    for (const word of Object.values(ITEM_WORDS.Japanese)) assert.ok(text.includes(word), word);
+  });
+}
+
+test('the manager files the item the workflow rendered', () => {
+  const s = section(SKILL, '## 4. board');
+  assert.match(s, /`review_item`[^.]*as it is/);
+  assert.match(s, /`review_item_missing`/);
+  assert.match(s, /without `recommended` and `provisional`/);
+  assert.match(section(SESSION_LOOP, '#### Design decisions of the reports'), /`review_item`/);
+  assert.match(section(SESSION_LOOP, '### 6. Process results and close tasks'), /\| `design_decisions` \|[^|]*\|[^|]*`review_item/);
+});
+
+test('a decision found while planning is filed in the same shape', () => {
+  assert.match(section(SKILL, '## 4. board'), /found while planning[^.]*same shape/i);
+});
+
+// --- commits ---
+
+test('a commit holds several decisions only for files they share, each item naming its own part', () => {
+  for (const s of [section(SKILL, '## 4. board'), section(CODEX_DECISIONS, '## Filing (Manager only)')]) {
+    assert.match(s, /only the files that hold more than one decision/i);
+    assert.match(s, /every item[^.]*names its own[^.]*before the commit/i);
+    assert.match(s, /handoff_review_update/);
+  }
 });

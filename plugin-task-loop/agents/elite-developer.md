@@ -149,6 +149,11 @@ A task with a part left undone has status `blocked`, and the done_criteria that 
 so never call `handoff_review_add`. Report the decisions of each task under `### Design decisions`
 of its block (see "Return format"), or write `- None` there.
 
+The manager files your words as they are. Name two options or more and give every option its
+`pros` and `cons`, with `recommended` as the label of one of them. Always fill `switch_cost` and
+`files` (name your own functions or tests, so that decisions sharing a file can be told apart).
+For a `stop` entry, one option is not to carry it out.
+
 ## Multiple tasks
 
 When you are given more than one task, process them sequentially, never in parallel.
@@ -343,8 +348,10 @@ logs each block's figure against its task, so the blocks add up to your total.
 ### Design decisions
 (this heading exactly as written; a JSON array in a `json` code block, texts in the response
 language, or `- None` and nothing else)
-[{"task_id", "title", "options": [{"label", "pros", "cons"}], "recommended", "switch_cost",
-  "files": [], "implemented": true|false, "stop": true|false}]
+[{"task_id", "title", "context": "<why the spec does not settle it>",
+  "options": [{"label", "pros", "cons"}], "recommended", "switch_cost",
+  "files": ["<path: the functions or tests that are this decision's own>"],
+  "implemented": true|false, "stop": true|false}]
 
 ### Handoff to tester
 - (No tester runs after you. Write this for the manager.)

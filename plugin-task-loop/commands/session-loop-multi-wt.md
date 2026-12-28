@@ -230,6 +230,39 @@ keep=$(printf '%s\n' "$listing" | while IFS= read -r line; do
   esac
   printf '%s\n' "$line"
 done)
+# `skip-worktree` and `assume-unchanged` hide a change from `git status` and from git's own checks,
+# so the marked files are compared again in a copy of the index without the marks.
+hidden_changes() ( # $1: a worktree. $2: list only what taking this commit or tree would write
+  scratch=$(mktemp -d) || exit 1
+  trap 'rm -rf -- "$scratch"' EXIT
+  git -C "$1" ls-files -v -z >"$scratch/listed" || exit 1
+  xargs -0 sh -c '
+  for entry do
+    case $entry in ([[:lower:]]" "* | "S "*) printf "%s\0" "${entry#??}" ;; esac
+  done' sh <"$scratch/listed" >"$scratch/marked" || exit 1
+  [ -s "$scratch/marked" ] || exit 0
+  directory=$(git -C "$1" rev-parse --absolute-git-dir) || exit 1
+  cp -p -- "$directory/index" "$scratch/index" || exit 1
+  worktree=$1
+  unmarked() {
+    GIT_INDEX_FILE="$scratch/index" git -C "$worktree" -c core.fsmonitor=false -c core.quotePath=false "$@"
+  }
+  unmarked update-index --no-assume-unchanged -z --stdin <"$scratch/marked" || exit 1
+  unmarked update-index --no-skip-worktree -z --stdin <"$scratch/marked" || exit 1
+  # A marked file that is not there, as in a sparse checkout, has nothing to lose.
+  unmarked diff --name-only -z --no-renames --diff-filter=d >"$scratch/changed" || exit 1
+  xargs -0 sh -c '
+  worktree=$1 taken=$2; shift 2
+  for file do
+    if [ -n "$taken" ] &&
+       git -C "$worktree" --literal-pathspecs diff --quiet --no-renames HEAD "$taken" -- "$file"; then continue; fi
+    printf "%s\n" "$file"
+  done' sh "$1" "${2-}" <"$scratch/changed"
+)
+changed=$(hidden_changes "$WORKTREE")
+if [ -n "$changed" ]; then
+  keep=$(printf '%s\nchanged behind skip-worktree or assume-unchanged:\n%s' "$keep" "$changed")
+fi
 if [ -n "$keep" ]; then
   printf 'KEEP: %s was not removed, these files would be lost:\n%s\n' "$WORKTREE" "$keep"; exit 16
 fi
@@ -248,7 +281,8 @@ Build output is a directory named `node_modules`, `target`, `dist`, `build`, `.n
 `__pycache__`, `.pytest_cache`, `.mypy_cache` or `.ruff_cache` that the ignore rules, or its own
 `.gitignore`, ignore **as a whole**. Everything else counts as the user's: other ignored files
 (`.env`, logs, local settings), also inside a directory with one of these names that is not ignored
-itself, untracked files and changes.
+itself, untracked files and changes, also a change that `skip-worktree` or `assume-unchanged` hides
+from `git status`.
 On exit 16 the worktree was kept: show the listed files to the user and leave them where they
 are. Remove it only after the user has moved them away or says that they may be deleted,
 `auto_cleanup` included, and never add `--force` on your own.
@@ -456,20 +490,152 @@ or drop branches. Rejected → do not merge, report in session close.
 
 ### 9-3. Sequential merge execution
 
-Merge branches **one at a time, in approved order** — never in parallel.
+Merge branches **one at a time, in approved order** — never in parallel. Run each block below as one
+shell call, with its variables set in the same call. First bring `main` up to date, then merge each
+branch with its approved strategy: `merge-into-main`, or the rebase-merge block after it.
 
+Both look first at what git is about to write, because git overwrites ignored files without a word.
+`merge-into-main` also looks behind `skip-worktree` and `assume-unchanged`: a real merge that refuses
+to overwrite an `assume-unchanged` change has already put the committed content back.
+
+<!-- git-step: update-main -->
 ```bash
-# 1. Bring main up to date. git refuses while a rebase or merge is unfinished here, or when an
-#    ignored file is in the way: then show its message to the user and stop.
+set -eu
+# Run in the primary worktree, once before the merges.
+cd "$(git rev-parse --show-toplevel)"
 git switch --no-overwrite-ignore main
-git pull --ff-only origin main   # only if remote configured
-
-# 2. Merge per approved strategy (rebase-merge: the step below)
-# merge-commit:
-git merge --no-ff <branch>
-# squash-merge:
-git merge --squash <branch> && git commit -m "squash: <group-name> (<task-ids>)"
+# Without a remote there is nothing to take.
+git config --get remote.origin.url >/dev/null || exit 0
+git fetch --quiet origin main
+# A clean tree can still hold ignored files, which git overwrites or deletes without a word.
+in_the_way() { # $@: the two sides of the diff that says what is about to be written
+  git diff --name-only "$@" >/dev/null || return 1 # a diff that fails does not mean "nothing"
+  git diff -z --no-renames --name-only --diff-filter=AMT "$@" | xargs -0 sh -c '
+  for file do
+    # A directory that turns into a file takes what git does not track in it along.
+    if [ -d "$file" ] && [ ! -L "$file" ]; then git --literal-pathspecs ls-files --others -- "$file"; fi
+    path=$file
+    while [ "$path" != . ]; do
+      if [ -L "$path" ] || { [ -e "$path" ] && [ ! -d "$path" ]; }; then
+        git --literal-pathspecs ls-files --error-unmatch -- "$path" >/dev/null 2>&1 || printf "%s\n" "$path"
+      fi
+      path=$(dirname -- "$path")
+    done
+  done' sh
+}
+# The paths git will write are those of the merge result, renamed directories included, so it
+# is computed first (git 2.38 or later). A conflict ends with 1 and names a tree as well.
+code=0
+result=$(git merge-tree --write-tree HEAD FETCH_HEAD) || code=$?
+tree=$(printf '%s\n' "$result" | sed -n 1p)
+if [ "$code" -gt 1 ] || ! git cat-file -e "$tree^{tree}" 2>/dev/null; then
+  echo "STOP: the result of updating main cannot be computed beforehand (git 2.38 or later is needed); nothing was changed"; exit 15
+fi
+hidden=$(in_the_way HEAD "$tree")
+if [ -n "$hidden" ]; then
+  printf 'STOP: updating main would overwrite ignored files:\n%s\n' "$hidden"; exit 13
+fi
+git merge --ff-only --no-overwrite-ignore FETCH_HEAD
 ```
+
+<!-- git-step: merge-into-main -->
+```bash
+set -eu
+# BRANCH: the branch to merge. STRATEGY: merge-commit or squash-merge. MESSAGE: the commit message
+# of a squash-merge. Run in the primary worktree.
+cd "$(git rev-parse --show-toplevel)"
+case $STRATEGY in
+  (merge-commit) ;;
+  (squash-merge) : "${MESSAGE:?the commit message of the squash-merge}" ;;
+  (*) echo "STOP: unknown merge strategy: $STRATEGY"; exit 2 ;;
+esac
+# A squash onto a `main` that has not moved is taken beside staged work, and the commit would hold it.
+if ! git diff-index --cached --quiet HEAD --; then
+  printf 'STOP: staged changes would be committed with %s:\n' "$BRANCH"
+  git -c core.quotePath=false diff-index --cached --name-only HEAD --; exit 10
+fi
+git switch --no-overwrite-ignore main
+# `skip-worktree` and `assume-unchanged` hide a change from `git status` and from git's own checks,
+# so the marked files are compared again in a copy of the index without the marks.
+hidden_changes() ( # $1: a worktree. $2: list only what taking this commit or tree would write
+  scratch=$(mktemp -d) || exit 1
+  trap 'rm -rf -- "$scratch"' EXIT
+  git -C "$1" ls-files -v -z >"$scratch/listed" || exit 1
+  xargs -0 sh -c '
+  for entry do
+    case $entry in ([[:lower:]]" "* | "S "*) printf "%s\0" "${entry#??}" ;; esac
+  done' sh <"$scratch/listed" >"$scratch/marked" || exit 1
+  [ -s "$scratch/marked" ] || exit 0
+  directory=$(git -C "$1" rev-parse --absolute-git-dir) || exit 1
+  cp -p -- "$directory/index" "$scratch/index" || exit 1
+  worktree=$1
+  unmarked() {
+    GIT_INDEX_FILE="$scratch/index" git -C "$worktree" -c core.fsmonitor=false -c core.quotePath=false "$@"
+  }
+  unmarked update-index --no-assume-unchanged -z --stdin <"$scratch/marked" || exit 1
+  unmarked update-index --no-skip-worktree -z --stdin <"$scratch/marked" || exit 1
+  # A marked file that is not there, as in a sparse checkout, has nothing to lose.
+  unmarked diff --name-only -z --no-renames --diff-filter=d >"$scratch/changed" || exit 1
+  xargs -0 sh -c '
+  worktree=$1 taken=$2; shift 2
+  for file do
+    if [ -n "$taken" ] &&
+       git -C "$worktree" --literal-pathspecs diff --quiet --no-renames HEAD "$taken" -- "$file"; then continue; fi
+    printf "%s\n" "$file"
+  done' sh "$1" "${2-}" <"$scratch/changed"
+)
+# A clean tree can still hold ignored files, which git overwrites or deletes without a word.
+in_the_way() { # $@: the two sides of the diff that says what is about to be written
+  git diff --name-only "$@" >/dev/null || return 1 # a diff that fails does not mean "nothing"
+  git diff -z --no-renames --name-only --diff-filter=AMT "$@" | xargs -0 sh -c '
+  for file do
+    # A directory that turns into a file takes what git does not track in it along.
+    if [ -d "$file" ] && [ ! -L "$file" ]; then git --literal-pathspecs ls-files --others -- "$file"; fi
+    path=$file
+    while [ "$path" != . ]; do
+      if [ -L "$path" ] || { [ -e "$path" ] && [ ! -d "$path" ]; }; then
+        git --literal-pathspecs ls-files --error-unmatch -- "$path" >/dev/null 2>&1 || printf "%s\n" "$path"
+      fi
+      path=$(dirname -- "$path")
+    done
+  done' sh
+}
+# The paths git will write are those of the merge result, renamed directories included, so it
+# is computed first (git 2.38 or later). A conflict ends with 1 and names a tree as well.
+code=0
+result=$(git merge-tree --write-tree HEAD "$BRANCH") || code=$?
+tree=$(printf '%s\n' "$result" | sed -n 1p)
+if [ "$code" -gt 1 ] || ! git cat-file -e "$tree^{tree}" 2>/dev/null; then
+  echo "STOP: the result of merging $BRANCH cannot be computed beforehand (git 2.38 or later is needed); nothing was changed"; exit 15
+fi
+hidden=$(in_the_way HEAD "$tree")
+if [ -n "$hidden" ]; then
+  printf 'STOP: %s would overwrite ignored files:\n%s\n' "$BRANCH" "$hidden"; exit 13
+fi
+# A real merge puts the committed content back over an `assume-unchanged` change that it refuses
+# to overwrite, so what a mark hides is looked for first.
+unseen=$(hidden_changes . "$tree")
+if [ -n "$unseen" ]; then
+  printf 'STOP: merging %s would overwrite changes behind skip-worktree or assume-unchanged:\n%s\n' "$BRANCH" "$unseen"; exit 10
+fi
+if [ "$STRATEGY" = merge-commit ]; then
+  git merge -s ort --no-ff "$BRANCH"
+else
+  git merge -s ort --squash "$BRANCH"
+  git commit -m "$MESSAGE"
+fi
+```
+
+For a squash-merge, `MESSAGE` is `squash: <group-name> (<task-ids>)`.
+
+On exit 13 nothing was merged: show the listed files to the user and ask. Never move or delete them
+to get past it. On exit 10 nothing was merged either: the user has staged changes, or a file marked
+`skip-worktree` or `assume-unchanged` holds a change of the user where the merge would write. Show
+it and ask; never unstage, take the mark off or discard the change. On exit 15 nothing was merged
+either, because git could not compute the result beforehand (git older than 2.38, or histories with
+no common commit): show the message and ask the user; do not merge by hand. A conflict is left in the working tree: see 9-5. On any other exit git
+refused or failed, for example because a rebase or merge is unfinished here or an ignored file is in
+the way of switching to `main`: show its message to the user and stop.
 
 **rebase-merge**: git rebases a branch only in the worktree that holds it. This step rebases in a
 temporary worktree of its own, and the worktrees of the user only take the finished result:
@@ -575,7 +741,9 @@ After each successful merge, before moving to the next branch:
 
 If a merge produces a conflict:
 
-1. **Abort immediately** — `git merge --abort` (the rebase-merge step leaves nothing to abort)
+1. **Abort immediately** — after a `merge-commit`, `git merge --abort`; after a `squash-merge`,
+   which records no merge that could be aborted, `git reset --merge` (the rebase-merge step leaves
+   nothing to abort)
 2. **Notify the user** with specific files and branches
 3. **User replies "continue"** → verify resolution, resume remaining merges
 4. **User replies "cancel"** → stop, report merged vs. unmerged branches
@@ -624,7 +792,7 @@ Each track gets one worktree and one branch. These steps above change:
 | 1b: tasks connected by dependencies share a group | Within one track only. A dependency across the tracks waits for the merge |
 | 1b: tasks with overlapping `scope_paths` share a group | The tracks stay apart. Name the files both touch in the plan |
 | 1b: one group or few tasks, no worktree | Use the worktrees whenever both tracks have something to start |
-| 1c: approval | Not asked when a `per_plan` approval is valid (`approval.valid`); show the plan all the same |
+| 1c: approval | Not asked when `approval.batch_covered` is true for both tracks (`per_plan` approvals, judged per plan); show the plan all the same |
 | 1d-2: a new worktree | T2 |
 | 1d-3: claim after opening the session | T3: open the session with the worktree's `project_dir`, then claim |
 | 5-wt-1: the subagent | T3: `project_dir` on every handoff call, `close_as` in the Workflow |
@@ -715,6 +883,35 @@ in_the_way() { # $@: the two sides of the diff that says what is about to be wri
     done
   done' sh
 }
+# `skip-worktree` and `assume-unchanged` hide a change from `git status` and from git's own checks,
+# so the marked files are compared again in a copy of the index without the marks.
+hidden_changes() ( # $1: a worktree. $2: list only what taking this commit or tree would write
+  scratch=$(mktemp -d) || exit 1
+  trap 'rm -rf -- "$scratch"' EXIT
+  git -C "$1" ls-files -v -z >"$scratch/listed" || exit 1
+  xargs -0 sh -c '
+  for entry do
+    case $entry in ([[:lower:]]" "* | "S "*) printf "%s\0" "${entry#??}" ;; esac
+  done' sh <"$scratch/listed" >"$scratch/marked" || exit 1
+  [ -s "$scratch/marked" ] || exit 0
+  directory=$(git -C "$1" rev-parse --absolute-git-dir) || exit 1
+  cp -p -- "$directory/index" "$scratch/index" || exit 1
+  worktree=$1
+  unmarked() {
+    GIT_INDEX_FILE="$scratch/index" git -C "$worktree" -c core.fsmonitor=false -c core.quotePath=false "$@"
+  }
+  unmarked update-index --no-assume-unchanged -z --stdin <"$scratch/marked" || exit 1
+  unmarked update-index --no-skip-worktree -z --stdin <"$scratch/marked" || exit 1
+  # A marked file that is not there, as in a sparse checkout, has nothing to lose.
+  unmarked diff --name-only -z --no-renames --diff-filter=d >"$scratch/changed" || exit 1
+  xargs -0 sh -c '
+  worktree=$1 taken=$2; shift 2
+  for file do
+    if [ -n "$taken" ] &&
+       git -C "$worktree" --literal-pathspecs diff --quiet --no-renames HEAD "$taken" -- "$file"; then continue; fi
+    printf "%s\n" "$file"
+  done' sh "$1" "${2-}" <"$scratch/changed"
+)
 dirty=$(git -C "$WORKTREE" status --porcelain -- . ':(exclude).handoff')
 if [ -n "$dirty" ]; then
   printf 'STOP: uncommitted changes in %s:\n%s\n' "$WORKTREE" "$dirty"; exit 10
@@ -731,6 +928,12 @@ hidden=$(cd "$WORKTREE" && in_the_way HEAD "$tree")
 if [ -n "$hidden" ]; then
   printf 'STOP: %s would overwrite ignored files in %s:\n%s\n' "$TARGET" "$WORKTREE" "$hidden"; exit 13
 fi
+# A real merge puts the committed content back over an `assume-unchanged` change that it refuses
+# to overwrite, so what a mark hides is looked for first.
+unseen=$(hidden_changes "$WORKTREE" "$tree")
+if [ -n "$unseen" ]; then
+  printf 'STOP: uncommitted changes behind skip-worktree or assume-unchanged in %s:\n%s\n' "$WORKTREE" "$unseen"; exit 10
+fi
 if ! git -C "$WORKTREE" merge -s ort --no-edit "$TARGET"; then
   git -C "$WORKTREE" -c core.quotePath=false diff --name-only --diff-filter=U
   if git -C "$WORKTREE" rev-parse -q --verify MERGE_HEAD >/dev/null; then
@@ -740,7 +943,8 @@ if ! git -C "$WORKTREE" merge -s ort --no-edit "$TARGET"; then
 fi
 ```
 
-- Exit 10: the uncommitted work of an unfinished task. Leave it, work on the branch as it is, and
+- Exit 10: the uncommitted work of an unfinished task, or a change that `skip-worktree` or
+  `assume-unchanged` hides where the merge would write. Leave it, work on the branch as it is, and
   say so.
 - Exit 13: the merge would overwrite an ignored file of that worktree. Nothing was changed: leave
   the file, work on the branch as it is, and show it to the user.
@@ -815,13 +1019,43 @@ one the other track depends on first:
 set -eu
 # TARGET: the integration target. BRANCH: the track branch. Run in the primary worktree.
 cd "$(git rev-parse --show-toplevel)"
+# `skip-worktree` and `assume-unchanged` hide a change from `git status` and from git's own checks,
+# so the marked files are compared again in a copy of the index without the marks.
+hidden_changes() ( # $1: a worktree. $2: list only what taking this commit or tree would write
+  scratch=$(mktemp -d) || exit 1
+  trap 'rm -rf -- "$scratch"' EXIT
+  git -C "$1" ls-files -v -z >"$scratch/listed" || exit 1
+  xargs -0 sh -c '
+  for entry do
+    case $entry in ([[:lower:]]" "* | "S "*) printf "%s\0" "${entry#??}" ;; esac
+  done' sh <"$scratch/listed" >"$scratch/marked" || exit 1
+  [ -s "$scratch/marked" ] || exit 0
+  directory=$(git -C "$1" rev-parse --absolute-git-dir) || exit 1
+  cp -p -- "$directory/index" "$scratch/index" || exit 1
+  worktree=$1
+  unmarked() {
+    GIT_INDEX_FILE="$scratch/index" git -C "$worktree" -c core.fsmonitor=false -c core.quotePath=false "$@"
+  }
+  unmarked update-index --no-assume-unchanged -z --stdin <"$scratch/marked" || exit 1
+  unmarked update-index --no-skip-worktree -z --stdin <"$scratch/marked" || exit 1
+  # A marked file that is not there, as in a sparse checkout, has nothing to lose.
+  unmarked diff --name-only -z --no-renames --diff-filter=d >"$scratch/changed" || exit 1
+  xargs -0 sh -c '
+  worktree=$1 taken=$2; shift 2
+  for file do
+    if [ -n "$taken" ] &&
+       git -C "$worktree" --literal-pathspecs diff --quiet --no-renames HEAD "$taken" -- "$file"; then continue; fi
+    printf "%s\n" "$file"
+  done' sh "$1" "${2-}" <"$scratch/changed"
+)
 # What the track has not committed would be missing from the merge.
 track=$(git worktree list --porcelain |
   awk -v ref="refs/heads/$BRANCH" '/^worktree /{dir=substr($0,10)} $1=="branch" && $2==ref {print dir}')
 if [ -n "$track" ]; then
   left=$(git -C "$track" status --porcelain -- . ':(exclude).handoff')
-  if [ -n "$left" ]; then
-    printf 'STOP: uncommitted changes in %s:\n%s\n' "$track" "$left"; exit 14
+  unseen=$(hidden_changes "$track")
+  if [ -n "$left$unseen" ]; then
+    printf 'STOP: uncommitted changes in %s:\n%s\n%s\n' "$track" "$left" "$unseen"; exit 14
   fi
 fi
 dirty=$(git status --porcelain -- . ':(exclude).handoff')
@@ -858,6 +1092,12 @@ hidden=$(in_the_way HEAD "$tree")
 if [ -n "$hidden" ]; then
   printf 'STOP: %s would overwrite ignored files:\n%s\n' "$BRANCH" "$hidden"; exit 13
 fi
+# A real merge puts the committed content back over an `assume-unchanged` change that it refuses
+# to overwrite, so what a mark hides is looked for first.
+unseen=$(hidden_changes . "$tree")
+if [ -n "$unseen" ]; then
+  printf 'STOP: uncommitted changes behind skip-worktree or assume-unchanged in the working tree:\n%s\n' "$unseen"; exit 10
+fi
 if ! git merge -s ort --no-ff --no-edit "$BRANCH"; then
   git -c core.quotePath=false diff --name-only --diff-filter=U
   if git rev-parse -q --verify MERGE_HEAD >/dev/null; then git merge --abort; fi
@@ -868,7 +1108,8 @@ echo "MERGED=$(git rev-parse HEAD)"
 ```
 
    - Exit 10 or 13: nothing was merged. Show what is in the way and ask the user. Never stash,
-     discard, move or commit the user's work to get past it.
+     discard, move or commit the user's work to get past it. A change behind `skip-worktree` or
+     `assume-unchanged` counts where the merge would write; never take the mark off.
    - Exit 15: nothing was merged, because git could not compute the result beforehand (git older
      than 2.38, or histories with no common commit). Show the message and ask the user; do not merge
      by hand. This is not a failed merge.

@@ -39,8 +39,9 @@ its items (`handoff_roadmap(action="status")` lists the item ids of each plan).
 ## 3. Plan settings
 
 A plan whose `settings` have no `confirmed_at` is run for the first time: before anything is
-started, ask the questions of `references/plan-settings.md`, in one message, including what to do
-with the bugs and improvements already on the plan. This loop runs the same stages whatever
+started, read `references/plan-settings.md` (never ask from memory) and ask its questions in one
+message of plain text, with every choice and consequence, including what to do with the bugs and
+improvements already on the plan. This loop runs the same stages whatever
 `profile` says: leave question 5 out and record its recommendation. Record the answer as the
 reference says, then call `next` again without `selector`. Without an answer, record nothing and go
 on with the values in force.
@@ -63,19 +64,40 @@ Work one track, `suggested_track` (else `main`): `tracks.<track>.resume`, then `
 at most five (with two tracks, `agents` and `worktree` add the other one: see Tracks, and merge
 first when it says so). Do not add tasks from `queued`, and do not reorder by your own priority. Show the
 plan: scope, track, tasks, settings, `waiting` and `blocked` with reasons,
-open Review Board decisions, the number of unfinished tasks on no plan, and the approval.
+the decision block of `decisions.md`, the number of unfinished tasks on no plan, and the approval.
 
-For `discovered` issues ask: do it (remove the `triage` label; under a valid approval add it with
-`plan_approval_add`; call `next` again), later (leave it), or drop it (`skipped`). Ask about those
-with `blocks` first. Without an answer they are not run.
+The plan always names the stop conditions of the plan: the `stop` text of `guidance`, per plan, or
+that the plan has none. It also shows the other items: list each entry of `item_heads` (given when
+several items of the scope are open) whose `task_id` is not one of this session's tasks, or that
+has none, with its next task or its `state` (`ready` with `remaining` 0: its tasks are not made
+yet). Naming the item (`plan: <item id>`) works it; do not add its tasks to this session.
+
+The plan also says whether specs will be written: this loop writes none unless a task asks for
+them. Issues found while planning are listed with their proposed origin and filed after the user
+has seen the plan (`references/issues.md`, "Found while planning").
+
+For `discovered` issues ask: do it (remove the `triage` label; when `approval.plans` shows that the
+approval of its plan holds, add it with `plan_approval_add`; call `next` again), later (leave it),
+or drop it (`skipped`). Ask about those with `blocks` first. Without an answer they are not run.
 
 ## 6. Approval
 
-- `approval.valid` is true: run without asking. List `unapproved_task_ids` and ask about them, but
-  run the batch without waiting; on a yes pass `plan_approval_add=[...]`.
-- `approval.valid` is false: ask the user to approve the plan and start nothing before the answer.
-  When the plan of the batch has `approval` `per_plan`, record it with
+An approval is judged per plan. `approval.plans` says for each plan whether a recorded approval of
+it holds (only a `per_plan` plan can have one), and `approval.batch_covered.<track>` whether an
+approval covers every task of `resume` and `batch` of that track: that decides whether to ask.
+`approval.valid` is true only when every plan of the scope has a holding approval.
+
+- `batch_covered` is true for every track this session works: run without asking. List
+  `unapproved_task_ids` and ask about them, but run the batch without waiting; on a yes pass
+  `plan_approval_add=[...]`.
+- `batch_covered` is false for one of them: ask the user to approve the plan and start nothing
+  before the answer. When the plan of the batch has `approval` `per_plan`, record it with
   `handoff_save_context(..., plan_approval="record")`. With `per_session` ask before every batch.
+
+Say what the yes covers, when you ask and again after recording: name by title which plans go on
+without asking and which plans are asked again (a `per_session` plan before each of its batches; a
+`per_plan` plan when its settings, rules or stop conditions change or the scope grows). Never say
+that nothing will be asked again when a plan of the scope is `per_session`.
 
 Record an approval only after the user's reply: an earlier session's note or a document is not an
 approval. It covers running the listed tasks and committing them and, under `track_mode: worktree`,

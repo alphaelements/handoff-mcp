@@ -255,9 +255,33 @@ pub fn record(
     }
 }
 
-/// Whether `approval`, given for `saved`, holds for a run over `current`: the
-/// run stays inside it, and every plan of the run is approved per plan and
-/// unchanged since.
+/// The plans of `current` whose approval holds for this run, as indexes into
+/// [`Roadmap::plans`] (SPEC-RMAP-012). Each plan is judged on its own: its part
+/// of the run stays inside what was approved in `saved`, it is approved per
+/// plan, and it is unchanged since. Another plan of the run takes nothing from
+/// it.
+pub fn valid_plans(
+    approval: &Approval,
+    roadmap: &Roadmap,
+    saved: &[ScopePart],
+    current: &[ScopePart],
+    terms: &Terms,
+) -> BTreeSet<usize> {
+    let approved = items_of(roadmap, saved);
+    current
+        .iter()
+        .filter(|part| {
+            let doc = &roadmap.plans[part.plan].doc_id;
+            roadmap.part_items(part).is_subset(&approved)
+                && terms
+                    .get(doc)
+                    .is_some_and(|t| t.per_plan && approval.hashes.get(doc) == Some(&t.hash))
+        })
+        .map(|part| part.plan)
+        .collect()
+}
+
+/// Whether the approval holds for every plan of a run over `current`.
 pub fn is_valid(
     approval: &Approval,
     roadmap: &Roadmap,
@@ -265,20 +289,39 @@ pub fn is_valid(
     current: &[ScopePart],
     terms: &Terms,
 ) -> bool {
-    !current.is_empty()
-        && items_of(roadmap, current).is_subset(&items_of(roadmap, saved))
-        && current.iter().all(|part| {
-            let doc = &roadmap.plans[part.plan].doc_id;
-            terms
-                .get(doc)
-                .is_some_and(|t| t.per_plan && approval.hashes.get(doc) == Some(&t.hash))
-        })
+    let valid = valid_plans(approval, roadmap, saved, current, terms);
+    !current.is_empty() && current.iter().all(|part| valid.contains(&part.plan))
+}
+
+/// The plan a task follows: of its items in the run and the approved scope,
+/// that of the plan that comes first in the run, else in the approved scope.
+/// `None` for a task with no item there.
+pub fn deciding_plan<'a>(
+    roadmap: &'a Roadmap,
+    saved: &[ScopePart],
+    current: &[ScopePart],
+) -> impl Fn(usize) -> Option<usize> + 'a {
+    let mut rank: HashMap<usize, usize> = HashMap::new();
+    let mut scope = BTreeSet::new();
+    for part in current.iter().chain(saved) {
+        let next = rank.len();
+        rank.entry(part.plan).or_insert(next);
+        scope.extend(roadmap.part_items(part));
+    }
+    move |task| {
+        roadmap.tasks[task]
+            .items
+            .iter()
+            .filter(|i| scope.contains(i))
+            .map(|&i| roadmap.items[i].plan)
+            .min_by_key(|plan| rank.get(plan))
+    }
 }
 
 /// The unfinished tasks of `saved` that `approval` covers, as indexes into
-/// [`Roadmap::tasks`]. It says nothing about whether the approval holds (see
-/// [`is_valid`]). `current` orders the plans; `has_origin` says whether a task
-/// was found while working on another (`origin_task_id`).
+/// [`Roadmap::tasks`]: only tasks of a plan whose approval holds (see
+/// [`valid_plans`]). `current` orders the plans; `has_origin` says whether a
+/// task was found while working on another (`origin_task_id`).
 pub fn covered_tasks(
     approval: &Approval,
     roadmap: &Roadmap,
@@ -288,6 +331,8 @@ pub fn covered_tasks(
     terms: &Terms,
     has_origin: impl Fn(&str) -> bool,
 ) -> BTreeSet<usize> {
+    let valid = valid_plans(approval, roadmap, saved, current, terms);
+    let plan_of = deciding_plan(roadmap, saved, current);
     let approved: HashSet<&str> = approval.task_ids.iter().map(String::as_str).collect();
     // Tasks approved by name, and everything split from them.
     let mut below_approved: HashSet<&str> = HashSet::new();
@@ -296,12 +341,6 @@ pub fn covered_tasks(
             below_approved.insert(&task.id);
         }
     });
-    // A task of several plans follows the one that comes first.
-    let mut rank: HashMap<usize, usize> = HashMap::new();
-    for part in current.iter().chain(saved) {
-        let next = rank.len();
-        rank.entry(part.plan).or_insert(next);
-    }
     let scope = items_of(roadmap, saved);
     let items: Vec<usize> = scope.iter().copied().collect();
 
@@ -311,29 +350,47 @@ pub fn covered_tasks(
         .filter(|&t| {
             let task = &roadmap.tasks[t];
             let id = task.id.as_str();
+            let Some(plan) = plan_of(t).filter(|plan| valid.contains(plan)) else {
+                return false;
+            };
             if approved.contains(id) {
                 return true;
             }
-            let own = task.items.iter().filter(|i| scope.contains(i));
-            let first_terms = || {
-                own.clone()
-                    .map(|&i| roadmap.items[i].plan)
-                    .min_by_key(|plan| rank.get(plan))
-                    .and_then(|plan| terms.get(&roadmap.plans[plan].doc_id))
-            };
+            let plan_terms = || terms.get(&roadmap.plans[plan].doc_id);
             match task.kind {
                 TaskKind::Rework => true,
                 TaskKind::Mainline => {
                     !has_origin(id)
                         && (below_approved.contains(id)
-                            || own
-                                .clone()
-                                .any(|&i| approval.item_ids.contains(&roadmap.items[i].id)))
+                            || task.items.iter().any(|&i| {
+                                scope.contains(&i)
+                                    && approval.item_ids.contains(&roadmap.items[i].id)
+                            }))
                 }
-                TaskKind::Bug => first_terms().is_some_and(|t| t.bugs_covered),
-                TaskKind::Improvement => first_terms().is_some_and(|t| t.improvements_covered),
+                TaskKind::Bug => plan_terms().is_some_and(|t| t.bugs_covered),
+                TaskKind::Improvement => plan_terms().is_some_and(|t| t.improvements_covered),
             }
         })
+        .collect()
+}
+
+/// The unfinished tasks of `current` whose plan has no approval that holds for
+/// this run. The approval says nothing about them: they are asked about with
+/// the batch that holds them, not one by one.
+pub fn unjudged_tasks(
+    approval: &Approval,
+    roadmap: &Roadmap,
+    saved: &[ScopePart],
+    current: &[ScopePart],
+    terms: &Terms,
+) -> BTreeSet<usize> {
+    let valid = valid_plans(approval, roadmap, saved, current, terms);
+    let plan_of = deciding_plan(roadmap, saved, current);
+    let items: Vec<usize> = items_of(roadmap, current).into_iter().collect();
+    roadmap
+        .unfinished_tasks(&items)
+        .into_iter()
+        .filter(|&t| plan_of(t).is_some_and(|plan| !valid.contains(&plan)))
         .collect()
 }
 
@@ -656,6 +713,96 @@ t5 todo PL-101";
         let approval = approve(&p, "a");
         let both = p.scope("a b");
         assert!(!is_valid(&approval, &p.roadmap, &both, &p.scope("b"), &now));
+    }
+
+    /// Plan A runs on an approval given once, plan B asks every time.
+    fn only_a_per_plan() -> Terms {
+        let mut terms = terms(true, true);
+        terms.get_mut("d-b").unwrap().per_plan = false;
+        terms
+    }
+
+    /// SPEC-RMAP-012 (R-086): each plan of a run is judged on its own.
+    #[test]
+    fn each_plan_of_a_run_is_judged_on_its_own() {
+        let p = project(AT_APPROVAL);
+        let now = only_a_per_plan();
+        let approval = record(&p.roadmap, &p.scope("a b"), &now, DATE, None);
+        let saved = p.scope("a b");
+        let valid = |current: &str, terms: &Terms| {
+            let found = valid_plans(&approval, &p.roadmap, &saved, &p.scope(current), terms);
+            found
+                .iter()
+                .map(|&plan| p.roadmap.plans[plan].doc_id.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(valid("a b", &now), ["d-a"]);
+        assert_eq!(valid("b a", &now), ["d-a"]);
+        assert_eq!(valid("b", &now), Vec::<&str>::new());
+        assert!(!is_valid(
+            &approval,
+            &p.roadmap,
+            &saved,
+            &p.scope("a b"),
+            &now
+        ));
+        assert!(is_valid(&approval, &p.roadmap, &saved, &p.scope("a"), &now));
+
+        // A change of one plan ends the approval of that plan only.
+        let mut changed = terms(true, true);
+        changed.get_mut("d-b").unwrap().hash.push('!');
+        assert_eq!(valid("a b", &changed), ["d-a"]);
+
+        // Nor does a plan the run stretches beyond take the others with it.
+        let approval = record(&p.roadmap, &p.scope("a:PL-001 b"), &now, DATE, None);
+        let saved = p.scope("a:PL-001 b");
+        let both = terms(true, true);
+        let approval_b = record(&p.roadmap, &saved, &both, DATE, None);
+        let found = valid_plans(&approval_b, &p.roadmap, &saved, &p.scope("a b"), &both);
+        assert_eq!(found, BTreeSet::from([p.scope("b")[0].plan]));
+        assert!(valid_plans(&approval, &p.roadmap, &saved, &p.scope(""), &now).is_empty());
+    }
+
+    #[test]
+    fn work_of_a_plan_without_an_approval_is_neither_covered_nor_held_by_it() {
+        let p = project(AT_APPROVAL);
+        let now = only_a_per_plan();
+        let approval = record(&p.roadmap, &p.scope("a b"), &now, DATE, None);
+        assert!(approval.task_ids.contains(&"t5".to_string()));
+        let saved = p.scope("a b");
+        let covered = covered_tasks(&approval, &p.roadmap, &p.tree, &saved, &saved, &now, |_| {
+            false
+        });
+        // t5 is work of plan B: approved by name once, but B asks every time.
+        assert_eq!(p.ids(&covered), ["t1.1", "t4"]);
+        let unjudged = unjudged_tasks(&approval, &p.roadmap, &saved, &saved, &now);
+        assert_eq!(p.ids(&unjudged), ["t5"]);
+        // What plan A's approval holds back stays with plan A: t2 is neither.
+        assert!(!p.ids(&unjudged).contains(&"t2"));
+    }
+
+    #[test]
+    fn a_task_of_two_plans_is_approved_by_the_plan_that_comes_first() {
+        let p = project("t1 todo PL-001 PL-101");
+        let now = only_a_per_plan();
+        let mut approval = record(&p.roadmap, &p.scope("a b"), &now, DATE, None);
+        approval.task_ids = vec!["t1".to_string()];
+        for (current, covered, unjudged) in [("a b", 1, 0), ("b a", 0, 1), ("b", 0, 1)] {
+            let saved = p.scope("a b");
+            let current_parts = p.scope(current);
+            let found = covered_tasks(
+                &approval,
+                &p.roadmap,
+                &p.tree,
+                &saved,
+                &current_parts,
+                &now,
+                |_| false,
+            );
+            assert_eq!(found.len(), covered, "{current}");
+            let found = unjudged_tasks(&approval, &p.roadmap, &saved, &current_parts, &now);
+            assert_eq!(found.len(), unjudged, "{current}");
+        }
     }
 
     /// The tasks of `tree` covered by an approval of plan A given at

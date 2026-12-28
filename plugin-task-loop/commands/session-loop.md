@@ -359,7 +359,8 @@ handoff_list_tasks(status_filter="todo")
 - **1 session = 1-5 tasks** (adjust based on scale)
   - Group tasks in the same functional area (avoid file conflicts between developers)
   - Tasks with dependencies go to earlier sessions
-- **Present the full session plan to the user for approval**
+- **Present the full session plan to the user for approval**, with the decision block of
+  `Skill(handoff-task-loop:design-decisions)` section 1
 
 ### 2. Plan session implementation
 
@@ -390,7 +391,8 @@ For each task in the session:
      file it on the Review Board before the Workflow (Step 5) starts.
    - `ask`: batch those choices and confirm with the user, with the other uncertainties.
    In both modes, batch what no recommendation can answer and confirm with the user. The session
-   plan states the mode, its source and how to change it, and the decisions still waiting.
+   plan states the mode, its source and how to change it, and the decisions still waiting: write the
+   **decision block** of section 1 of that skill, all four lines, every time.
 7. Start execution only after user approval
 
 #### Milestone and GUI (VRT) checks during planning
@@ -589,8 +591,11 @@ Projects on a `standard`/`full` trace profile need `basic_spec`/`system_test` (a
 the workflow's Stage 0 (Spec-Prep, `session-spec-writer`) has anything to generate.
 
 1. `handoff_get_config` -> read `[trace] profile`.
-2. **`minimal` / `bugfix` / unset -> skip this step entirely** (no `trace_profile` in `args`,
-   Stage 0 has nothing to derive; passing `minimal`/`bugfix` explicitly also switches Stage 0 off).
+2. **`minimal` / `bugfix`** -> skip item 3: there is nothing to derive. Pass it as `trace_profile`
+   in the `args`, which switches Stage 0 off. **Unset** -> skip item 3 as well: there is no tier
+   to pass, and leaving `trace_profile` out does not switch Stage 0 off, so under pipeline
+   `profile` `standard`/`full`/`elite` it still runs and may write specs (pass
+   `trace_profile: 'minimal'` to run without it).
 3. **`standard` / `full`** -> `trace_lint(action="lint", rules=["missing_profile_layer"])`
    and look for findings on the requirements of this session's tasks.
    - Findings present -> set `trace_profile: '<standard|full>'` in the `session-execute` `args`
@@ -601,8 +606,10 @@ the workflow's Stage 0 (Spec-Prep, `session-spec-writer`) has anything to genera
      returns a `warnings` entry saying Stage 0 was not run).
    - No findings -> still pass `trace_profile` (so the workflow and the spec-writer know the
      project's tier); Stage 0 skips requirements that already have specs, so it is a cheap no-op.
-4. Mention the result in the session plan ("Spec gate: N requirements missing
-   basic_spec/system_test -> Stage 0 will generate them", or "Spec gate: skipped (minimal)").
+4. Mention the result in the session plan, matching what the launch will do ("Spec gate: N
+   requirements missing basic_spec/system_test -> Stage 0 will generate them", "Spec gate: no
+   trace profile, Stage 0 runs and may write specs", or "Spec gate: off (minimal)"). Never say that
+   no specs are generated while the launch leaves Stage 0 on.
 
 ### 2g. Check pending Review Board items
 
@@ -759,7 +766,7 @@ The workflow returns:
 | `stages_run` | object | `{ specPrep, implement, test, integrate, review, reconcile }` |
 | `decision_mode` | string | `board` or `ask`, the mode the agents worked under |
 | `close_as` | string | `awaiting_merge`, present only when it was passed (a track worktree): see "Tasks of a track worktree" |
-| `design_decisions` | object[] | Every design decision the developer reports carry: `{ task_id, title, options[{label, pros, cons}], recommended, switch_cost, files[], implemented, stop }`. File them: see "Design decisions of the reports" |
+| `design_decisions` | object[] | Every design decision the developer reports carry: `{ task_id, title, context?, options[{label, pros, cons}], recommended, switch_cost, files[], implemented, stop, review_item, review_item_missing? }`; `review_item` holds the arguments of `handoff_review_add`, ready to file. File them: see "Design decisions of the reports" |
 | `dev_reports` | (string\|null)[] | One per `dev_assignments` entry; `null` = developer crashed. Under `elite`: one per **task**, in `tasks` order — that task's `## dev result` block cut from the elite-developer's report; `null` = the report has no block for it |
 | `integration_report` | object\|null | `{ verdict, findings[], report }`. `null` under `express` or crash. Under `elite` it is derived from each block's `#### full_suite` (PASS only if every task's suite passed) and also carries `derived_from: 'elite-developer'` and `missing_sections[]` |
 | `review_report` | object\|null | `{ verdict, findings[], report }`. `null` unless `full` ran. Under `elite` it is derived from each block's `#### review`, `#### fix_loop` and `### pendingFollowups`: APPROVE only if nothing is left open, with one finding per open item; same two extra fields |
@@ -813,7 +820,9 @@ workflow returned none, read the `### Design decisions` sections of `dev_reports
 5 of `Skill(handoff-task-loop:design-decisions)` say:
 
 - File each on the Review Board (under `ask` only the stop-list ones: the others are asked, not
-  filed); no second item for a decision already filed.
+  filed); no second item for a decision already filed. Pass the entry's `review_item` to
+  `handoff_review_add` as it is; when it is null for an entry that has to be filed, complete what
+  `review_item_missing` names and write the item in the shape of section 4.
 - Write its `R-nnn` into the task notes and the commit message, one commit per decision where the
   files allow it.
 - A task with a decision that waits for the user (`"implemented": false`) is not `done`: set it
@@ -1149,7 +1158,8 @@ If target tasks remain, continue. If zero, run completion procedure.
 ## Rules
 
 - **Do not start implementation without user approval** (session plan + uncertainties first).
-  In a plan run a recorded approval that still holds (`approval.valid`) is that approval.
+  In a plan run a recorded approval that covers the batch (`approval.batch_covered`, the
+  `session-loop-plan` skill) is that approval.
 - **Never launch the Workflow after a failed preflight (Step 0b) or smoke check (Step 0c).**
   A failed check ends the session; it is not a warning to plan around.
 - **Never fake a completion report.** If the reviewer says FAIL, don't close the task.

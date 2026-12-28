@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Sync skills/ -> plugin/skills/ for plugin distribution, and the references
-# the Codex task loop shares with them.
+# the task loop plugins (Claude Code and Codex) share with them.
 #
 # plugin/skills/ is generated, but it is COMMITTED: the marketplace serves the
 # plugin straight from the repository, so a skill that is not committed there
@@ -19,7 +19,36 @@ ROOT="$(dirname "$SCRIPT_DIR")"
 CODEX_REFS="plugins/handoff-task-loop-codex/skills/handoff-session-loop/references"
 CODEX_SHARED=("skills/handoff/references/plan-settings.md")
 
-if [ "${1:-}" = "--check" ]; then
+# The task loop plugin of Claude Code is installed apart from the plugin that
+# holds these skills, so a path into another plugin cannot be relied on: it
+# ships the questions about a plan as a skill of its own, loaded by name.
+QUESTIONS_SOURCE="skills/handoff/references/plan-settings.md"
+QUESTIONS_SKILL="plugin-task-loop/skills/plan-settings/SKILL.md"
+
+# That skill: the reference below a frontmatter. A link to a file beside the
+# reference becomes its name, since only the reference itself is copied.
+questions_skill() {
+  printf '%s\n' \
+    '---' \
+    'name: plan-settings' \
+    'description: The questions about how a plan is to be carried out, and what each answer records. Loaded by /requirement-loop and /session-loop before they ask them; not started on its own.' \
+    '---' \
+    '' \
+    "<!-- Generated from $QUESTIONS_SOURCE by scripts/sync-plugin-skills.sh: edit that file. -->" \
+    ''
+  sed 's/\[\([a-z-]*\.md\)\](\1)/`\1` of the `handoff` skill/g' "$ROOT/$QUESTIONS_SOURCE"
+}
+
+# Running without an argument writes, so anything unknown is refused.
+CHECK_MODE=0
+if [ $# -eq 1 ] && [ "$1" = "--check" ]; then
+  CHECK_MODE=1
+elif [ $# -gt 0 ]; then
+  echo "usage: $0 [--check]" >&2
+  exit 2
+fi
+
+if [ "$CHECK_MODE" -eq 1 ]; then
   if [ ! -d "$ROOT/plugin/skills" ]; then
     echo "ERROR: plugin/skills/ is missing. Run './scripts/sync-plugin-skills.sh'." >&2
     exit 1
@@ -37,6 +66,11 @@ if [ "${1:-}" = "--check" ]; then
       exit 1
     fi
   done
+  if ! cmp -s <(questions_skill) "$ROOT/$QUESTIONS_SKILL"; then
+    echo "ERROR: $QUESTIONS_SKILL differs from $QUESTIONS_SOURCE." >&2
+    echo "Run './scripts/sync-plugin-skills.sh' and commit the result." >&2
+    exit 1
+  fi
   echo "OK: plugin/skills/ is in sync with skills/."
   exit 0
 fi
@@ -46,6 +80,8 @@ cp -a "$ROOT/skills" "$ROOT/plugin/skills"
 for shared in "${CODEX_SHARED[@]}"; do
   cp "$ROOT/$shared" "$ROOT/$CODEX_REFS/$(basename "$shared")"
 done
+mkdir -p "$(dirname "$ROOT/$QUESTIONS_SKILL")"
+questions_skill >"$ROOT/$QUESTIONS_SKILL"
 
 echo "Synced skills/ -> plugin/skills/"
 diff -rq "$ROOT/skills/" "$ROOT/plugin/skills/" && echo "No differences." || echo "WARNING: differences remain after sync."

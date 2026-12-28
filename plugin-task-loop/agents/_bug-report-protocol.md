@@ -51,10 +51,13 @@ with `handoff_update_task` (omit id for auto-assignment):
 - `status`: `todo` (backlog only — don't start working on it)
 - `priority`: Match the sub-agent's severity (high/medium/low)
 - `origin_task_id`: the task that was being worked on when it was found (for a bundled `t1+t2`,
-  the one whose files it is in). It is set at creation and cannot be changed later
+  the one whose files it is in; while planning, see "Found while planning"). It is set at creation
+  and cannot be changed later
 - `labels`: `found-during-loop` and the kind of the issue, `bug` for a defect, else
   `improvement` or `spec`. Add `triage` and `no-trace` as described below
-- `scope_paths`: the files of its Location, relative to the project root, without line numbers
+- `scope_paths`: the files of its Location, relative to the project root, without line numbers.
+  Every issue whose place is known gets `scope_paths`, whatever its kind (for a `spec` issue, the
+  spec document or the code it is about)
 - `requirement_ids` or `no-trace`: see "Requirement link"
 - `links`: File paths (`file:line`) + spec document paths/URLs
 - `notes`: Description, reproduction steps, `current -> proposed -> benefit` proposal,
@@ -67,7 +70,7 @@ with `handoff_update_task` (omit id for auto-assignment):
 The plan's settings say when an issue is done: `found_bugs` for `bug`, `found_improvements` for
 `improvement` and `spec`. Add the label `triage` only when the value for its kind is `ask`: the
 task then waits for the user. Take the values from the `settings` of the plan that holds the
-origin task: from the last `handoff_roadmap(action="next")` answer, or read them with
+origin task (without one, of the plan of this run): from the last `handoff_roadmap(action="next")` answer, or read them with
 `handoff_roadmap(action="configure", doc_id="<plan>")` with no `settings`, which changes nothing.
 Without an active plan there is no `triage`.
 
@@ -78,9 +81,12 @@ Candidates are the requirements of the origin task (the requirement links of
 belongs to the requirement it violates.
 
 - One applies: pass it in `requirement_ids` when you create the task.
-- The issue needs no requirement: add the label `no-trace`.
+- The issue needs no requirement: add the label `no-trace`. Use `no-trace` only when no
+  requirement is needed (tooling, a refactoring, test setup, the wording of a document).
 - It needs a requirement that does not exist yet: do not invent one and do not add `no-trace`;
   write `needs a requirement: <what>` in the notes and put the question in your report to the user.
+  A bug or an improvement in how the product behaves that no requirement describes is this case,
+  not the one above. In doubt, it needs one: ask.
 - A project with no requirement documents: there is nothing to link and nothing to mark.
 
 ### Place on the roadmap
@@ -120,8 +126,27 @@ handoff_update_task(task={id: "<origin id>", status: "todo", dependencies: ["<ex
 - Inform the user in the session summary: "Filed N issues as tXX", each with its plan item (or
   why it has none) and whether it waits for triage.
 
+## Found while planning
+
+An issue found while planning (reading code for the session plan, checking the plan, setting up a
+first run) has no task under way.
+
+- **Origin:** when what it touches belongs to the scope of exactly one task of the plan, that task
+  is its `origin_task_id`. Otherwise give it no `origin_task_id` and say why in the notes (it
+  touches no task, or several).
+- **The plan first:** file nothing and change nothing (no task, dependency, label, status or plan
+  document) before the user has seen the plan, except what the user asked for. List each issue in
+  the plan with its title, its place, the origin you propose and, when it blocks a task, the
+  dependency you propose. Before presenting, note them in the session with
+  `handoff_update_session`, so that a run that ends there does not lose them.
+- **Then file:** after the user's answer, or right after showing a plan that runs without asking.
+- A run that stops before it has a plan (a failed preflight or smoke check) files what that step
+  says.
+
 ## Rules
 
+- **Every issue you named to the user, in a plan, a report or a closing message, is filed before
+  the session closes.** One the user says to drop is filed and set `skipped`, with the reason.
 - **Never swallow findings.** "Noticed but didn't report" is a quality incident waiting to happen.
 - **No duplicates.** Check `handoff_list_tasks` before creating.
 - Report tasks go to **backlog (todo) only**. In a plan run, do not start one in the session that

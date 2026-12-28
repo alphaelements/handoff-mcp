@@ -35,7 +35,9 @@ Report exactly:
 5. Remaining risks, blockers, or follow-up work; for each problem outside this
    task: kind (bug, improvement or spec), location (file:line), and whether the
    task cannot be finished without it
-6. Design decisions, or "none": for each, what is decided, the options with
-   their good and bad, the one you recommend, what switching later would take,
-   the files, and whether it is implemented or waits for the user
+6. Design decisions, or "none": for each, what is decided and why the spec does
+   not settle it, two options or more with the good and bad of each, the one you
+   recommend, what switching later would take, the files with the functions or
+   tests that are this decision's own, and whether it is implemented or waits for
+   the user (then one option is not to carry it out)
 ```

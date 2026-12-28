@@ -895,12 +895,18 @@ Phase 3 applies unchanged: independently verify the trees and lint counts yourse
    A bug fix planned from the start gets the label `mainline` (beside `bug`; `labels` replaces the
    list), so that it is worked in the order of the plan and not as a newly found issue.
 
-6. **Plan settings** - before asking for the approval, ask the user how this plan is to be worked,
-   following the `handoff` skill's `references/plan-settings.md`: one message with every question,
-   the recommendation and what each choice does, then
-   `handoff_roadmap(action="configure", ..., confirmed=true, questionnaire=true)` after the reply.
-   A plan that is already confirmed (a resumed flow) is not asked again. Without a reply, record
-   nothing and leave the question open for the first `/session-loop` run.
+6. **Plan settings** - before asking for the approval, ask the user how this plan is to be worked.
+   A plan that is already confirmed (a resumed flow) is not asked again. Do these in order:
+   1. **Load the questionnaire now**: `Skill(handoff-task-loop:plan-settings)`. It is this plugin's
+      copy of the `handoff` skill's `references/plan-settings.md`. Loading it is a step of its own:
+      never ask from memory, however well you think you know the questions.
+   2. Read what its section 2 lists and work out each recommendation as it says.
+   3. Send the questionnaire of its section 3 as a message of its own, in plain text, with every
+      question, choice and consequence: not through `AskUserQuestion`, and not folded into the
+      Gate #5 question. Wait for the reply.
+   4. Record the reply as its section 6 says (`handoff_roadmap(action="configure", ...,
+      confirmed=true, questionnaire=true)`). Without a reply, record nothing and leave the question
+      open for the first `/session-loop` run.
 
 **Gate #5 — preflight "Gate 5"** except the baseline row (taken in Phase 6): plan document
 exists, every requirement that needs implementation has a task, schedule computed after the

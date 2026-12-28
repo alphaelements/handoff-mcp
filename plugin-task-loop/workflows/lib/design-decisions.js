@@ -69,10 +69,11 @@ function buildDecisionSection(mode, reported) {
   const example = JSON.stringify({
     task_id: '<task id>',
     title: '<what is decided>',
+    context: '<why the spec does not settle it>',
     options: [{ label: '<option>', pros: '<good>', cons: '<bad>' }],
     recommended: '<the label of one option>',
     switch_cost: '<what to change to take another option, and about how long>',
-    files: ['<files the decision touches>'],
+    files: ['<path: the functions or tests that are this decision\'s own>'],
     implemented: true,
     stop: false,
   });
@@ -96,6 +97,10 @@ function buildDecisionSection(mode, reported) {
     '```json',
     `[${example}]`,
     '```',
+    `The manager files your words as they are. Name two options or more and give every option its`,
+    `\`pros\` and \`cons\`, with \`recommended\` as the label of one of them. Always fill \`switch_cost\``,
+    `and \`files\` (name your own functions or tests, so that decisions sharing a file can be told apart).`,
+    `For a \`stop\` entry, one option is not to carry it out.`,
   ];
   if (Array.isArray(reported) && reported.length > 0) {
     lines.push(
@@ -244,6 +249,7 @@ function extractDesignDecisions(reports, owners) {
         const decision = {
           task_id: decisionTaskId(e.task_id, section.blockTask, owned),
           title: e.title.trim(),
+          ...(typeof e.context === 'string' ? { context: e.context } : {}),
           options: Array.isArray(e.options) ? e.options : [],
           recommended: typeof e.recommended === 'string' ? e.recommended : null,
           switch_cost: typeof e.switch_cost === 'string' ? e.switch_cost : null,
@@ -289,6 +295,155 @@ function designDecisionWarnings(decisions, mode) {
     }
   }
   return warnings;
+}
+
+/** The Review Board category of a design decision on a default board. */
+const DECISION_ITEM_CATEGORY = '設計判断';
+
+/** The fixed words of an item, by the language of the reports; any other language gets English. */
+const ITEM_WORDS = Object.freeze({
+  English: Object.freeze({
+    decide: 'To decide',
+    inUse: 'recommended; the work goes on with this',
+    advised: 'recommended',
+    good: 'good',
+    bad: 'bad',
+    switching: 'To switch',
+    changed: 'Changes of this decision',
+    touched: 'Files',
+  }),
+  Japanese: Object.freeze({
+    decide: '決めること',
+    inUse: '推奨。この案で進めています',
+    advised: '推奨',
+    good: '良い点',
+    bad: '困る点',
+    switching: '別の案にする場合',
+    changed: 'この判断の変更箇所',
+    touched: '対象ファイル',
+  }),
+});
+
+/** Report text as one line that cannot open a heading, a code block or a comment on the board. */
+function oneLine(value) {
+  if (typeof value !== 'string') return '';
+  return value.replace(/<!--/g, '<! --').replace(/-->/g, '-- >').replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * How the manager files a decision: `provisional` (the work goes on with the
+ * recommendation), `waiting` (a stop-list operation that was not carried out),
+ * or null when there is nothing to file.
+ */
+function filingKind(decision, mode) {
+  if (decision.stop) return decision.implemented === false ? 'waiting' : null;
+  return mode === 'board' && decision.implemented === true ? 'provisional' : null;
+}
+
+/** A recommendation mark at the end of a label; the item sets its own. */
+const WRITTEN_MARK = /\s*[(（]\s*(?:recommended(?:; the work goes on with this)?|推奨(?:。[^()（）]*)?)\s*[)）]$/i;
+
+/** The name of an option, as a label or a recommendation gives it. */
+const optionName = (value) => oneLine(value).replace(WRITTEN_MARK, '');
+
+function itemOptions(decision) {
+  return decision.options.map((o) => ({ label: optionName(o?.label), pros: oneLine(o?.pros), cons: oneLine(o?.cons) }));
+}
+
+const itemFiles = (decision) => decision.files.map(oneLine).filter(Boolean);
+
+/** The option `recommended` names: the equal one, else the only one starting with it; else -1. */
+function recommendedIndex(options, recommended) {
+  const wanted = optionName(recommended);
+  if (wanted === '') return -1;
+  const equal = options.findIndex((o) => o.label === wanted);
+  if (equal !== -1) return equal;
+  const starting = options.flatMap((o, i) => (o.label.startsWith(wanted) ? [i] : []));
+  return starting.length === 1 ? starting[0] : -1;
+}
+
+/** What an entry that has to be filed still lacks. */
+function missingItemParts(decision, mode) {
+  const kind = filingKind(decision, mode);
+  if (kind === null) return [];
+  const missing = [];
+  if (!decision.task_id) missing.push('task_id');
+  const options = itemOptions(decision);
+  if (options.length < 2) missing.push('two or more options');
+  options.forEach((o, i) => {
+    if (o.label === '') {
+      missing.push(`label of option ${i + 1}`);
+      return;
+    }
+    if (o.pros === '') missing.push(`pros of "${o.label}"`);
+    if (o.cons === '') missing.push(`cons of "${o.label}"`);
+  });
+  const labels = options.map((o) => o.label).filter(Boolean);
+  if (new Set(labels).size < labels.length) missing.push('a different label for each option');
+  if (recommendedIndex(options, decision.recommended) === -1) missing.push('recommended (the label of one option)');
+  if (oneLine(decision.switch_cost) === '') missing.push('switch_cost');
+  // Only work that was done has changes to tell apart from those of other decisions.
+  if (kind === 'provisional' && itemFiles(decision).length === 0) missing.push('files');
+  return missing;
+}
+
+/**
+ * The arguments of `handoff_review_add` for a decision, or null when there is
+ * nothing to file or a part is missing. The recommended option comes first and
+ * is marked in the choice itself, so the body stays complete on a server that
+ * knows neither `recommended` nor `provisional`.
+ */
+function reviewItemOf(decision, mode, language) {
+  const kind = filingKind(decision, mode);
+  if (kind === null || missingItemParts(decision, mode).length > 0) return null;
+  const words = ITEM_WORDS[language] || ITEM_WORDS.English;
+  const provisional = kind === 'provisional';
+  const options = itemOptions(decision);
+  const first = recommendedIndex(options, decision.recommended);
+  const ordered = [options[first], ...options.filter((_, i) => i !== first)];
+  const marked = `${ordered[0].label} (${provisional ? words.inUse : words.advised})`;
+  const files = itemFiles(decision);
+  const paragraphs = [
+    `${words.decide}: ${oneLine(decision.context) || oneLine(decision.title)}`,
+    [marked, ...ordered.slice(1).map((o) => o.label)].map((choice) => `- [ ] ${choice}`).join('\n'),
+    ...ordered.map((o) => `**${o.label}**: ${words.good}: ${o.pros} / ${words.bad}: ${o.cons}`),
+    `${words.switching}: ${oneLine(decision.switch_cost)}`,
+  ];
+  if (files.length > 0) paragraphs.push(`${provisional ? words.changed : words.touched}: ${files.join(', ')}`);
+  return {
+    title: oneLine(decision.title),
+    category: DECISION_ITEM_CATEGORY,
+    item_type: 'decision',
+    task_id: decision.task_id,
+    recommended: marked,
+    ...(provisional ? { provisional: true } : {}),
+    body: paragraphs.join('\n\n'),
+  };
+}
+
+/** Each decision with the item to file (`review_item`), and what it lacks when that is why there is none. */
+function withReviewItems(decisions, mode, language) {
+  return decisions.map((d) => {
+    const missing = missingItemParts(d, mode);
+    return {
+      ...d,
+      review_item: reviewItemOf(d, mode, language),
+      ...(missing.length > 0 ? { review_item_missing: missing } : {}),
+    };
+  });
+}
+
+/** One warning per decision that has to be filed and cannot be as it was reported. */
+function reviewItemWarnings(decisions, mode) {
+  return decisions.flatMap((d) => {
+    const missing = missingItemParts(d, mode);
+    if (missing.length === 0) return [];
+    return [
+      `design_decisions: ${d.task_id || '(task not named)'} "${d.title}" has no item ready to file, the ` +
+        `report lacks: ${missing.join(', ')}; complete them from the report and the code, then file it in ` +
+        `the shape of section 4 of the design-decisions skill`,
+    ];
+  });
 }
 
 /** The task ids of the session (bundled ids included) that wait for an answer. */
@@ -338,4 +493,10 @@ export {
   waitingTaskIds,
   renderDecisionsForVerifiers,
   renderWaitingForCloser,
+  DECISION_ITEM_CATEGORY,
+  ITEM_WORDS,
+  missingItemParts,
+  reviewItemOf,
+  withReviewItems,
+  reviewItemWarnings,
 };

@@ -1708,3 +1708,653 @@ fn the_advised_ignore_rule_covers_the_directory_and_the_link() {
         }
     }
 }
+
+// Without tracks, step 9-3 merges the group branches into `main`.
+
+const SECRET: &str = "the user's secret\n";
+const STRATEGIES: [&str; 2] = ["merge-commit", "squash-merge"];
+
+/// [`Repo::new`] with the primary worktree on `main`, as step 9-3 leaves it.
+fn repo_on_main() -> Repo {
+    let repo = Repo::new();
+    git(repo.dir(), &["switch", "--quiet", "main"]);
+    repo
+}
+
+fn merge_group(repo: &Repo, strategy: &str, shim: Option<&Path>) -> Run {
+    step_with_git(
+        repo.dir(),
+        "merge-into-main",
+        &[
+            ("BRANCH", BUGS_TRACK),
+            ("STRATEGY", strategy),
+            ("MESSAGE", "squash: bugs (t1)"),
+        ],
+        shim,
+    )
+}
+
+/// A remote `origin` whose `main` has one commit more than the local one,
+/// which adds `file`.
+fn origin_ahead(repo: &Repo, file: &str) {
+    let server = repo
+        .sandbox
+        .project
+        .parent()
+        .expect("parent")
+        .join("server");
+    let server = server.to_string_lossy().into_owned();
+    git(repo.dir(), &["init", "--quiet", "--bare", &server]);
+    git(repo.dir(), &["remote", "add", "origin", &server]);
+    Repo::commit(repo.dir(), file, "from the remote\n");
+    git(repo.dir(), &["push", "--quiet", "origin", "main"]);
+    git(repo.dir(), &["reset", "--quiet", "--hard", "HEAD~1"]);
+}
+
+#[test]
+fn a_merge_into_main_keeps_an_ignored_file() {
+    for strategy in STRATEGIES {
+        let repo = repo_on_main();
+        let bugs = repo.worktree(BUGS_TRACK);
+        Repo::commit(&bugs, "secret.env", "from the branch\n");
+        repo.sandbox.write("secret.env", SECRET);
+        let before = repo.head("main");
+
+        let refused = merge_group(&repo, strategy, None);
+        assert_eq!(
+            read(&repo.dir().join("secret.env")),
+            SECRET,
+            "{strategy}: {}",
+            refused.out
+        );
+        assert_eq!(
+            refused.code, IGNORED_FILE_IN_THE_WAY,
+            "{strategy}: {}",
+            refused.out
+        );
+        assert!(refused.out.contains("secret.env"), "{}", refused.out);
+        assert_eq!(repo.head("main"), before, "{strategy}");
+        assert_eq!(repo.uncommitted(), "", "{strategy}");
+    }
+}
+
+#[test]
+fn a_merge_into_main_keeps_an_ignored_file_where_a_renamed_directory_takes_the_branch_file() {
+    for strategy in STRATEGIES {
+        for renames in ["conflict", "true"] {
+            let repo = Repo::new();
+            renamed_directory(&repo);
+            git(repo.dir(), &["switch", "--quiet", "main"]);
+            git(repo.dir(), &["merge", "--quiet", "--ff-only", BASE]);
+            git(repo.dir(), &["config", "merge.directoryRenames", renames]);
+            repo.sandbox.write("new/secret.env", SECRET);
+            let before = repo.head("main");
+
+            let refused = merge_group(&repo, strategy, None);
+            assert_eq!(
+                read(&repo.dir().join("new/secret.env")),
+                SECRET,
+                "{strategy} {renames}: {}",
+                refused.out
+            );
+            assert_eq!(refused.code, IGNORED_FILE_IN_THE_WAY, "{}", refused.out);
+            assert_eq!(repo.head("main"), before);
+        }
+    }
+}
+
+#[test]
+fn bringing_main_up_to_date_keeps_an_ignored_file_from_the_remote() {
+    let repo = repo_on_main();
+    origin_ahead(&repo, "secret.env");
+    repo.sandbox.write("secret.env", SECRET);
+    let before = repo.head("main");
+
+    let refused = step(repo.dir(), "update-main", &[]);
+    assert_eq!(
+        read(&repo.dir().join("secret.env")),
+        SECRET,
+        "{}",
+        refused.out
+    );
+    assert_eq!(refused.code, IGNORED_FILE_IN_THE_WAY, "{}", refused.out);
+    assert!(refused.out.contains("secret.env"), "{}", refused.out);
+    assert_eq!(repo.head("main"), before);
+}
+
+/// The switch to `main` writes the files of `main`: an ignored one stays.
+#[test]
+fn switching_to_main_keeps_an_ignored_file() {
+    let repo = repo_on_main();
+    Repo::commit(repo.dir(), "secret.env", "tracked on main\n");
+    git(repo.dir(), &["switch", "--quiet", BASE]);
+    repo.sandbox.write("secret.env", SECRET);
+
+    let refused = step(repo.dir(), "update-main", &[]);
+    assert_ne!(refused.code, 0, "{}", refused.out);
+    assert_eq!(read(&repo.dir().join("secret.env")), SECRET);
+    assert_eq!(git(repo.dir(), &["branch", "--show-current"]), BASE);
+}
+
+/// With nothing in the way the steps do what the plain commands do: with a
+/// remote that moved `main` on, and without one, where the branch is ahead.
+#[test]
+fn main_is_brought_up_to_date_and_takes_a_group() {
+    for strategy in STRATEGIES {
+        for remote in [true, false] {
+            let repo = repo_on_main();
+            let bugs = repo.worktree(BUGS_TRACK);
+            Repo::commit(&bugs, "fix.txt", "fixed\n");
+            if remote {
+                origin_ahead(&repo, "remote.txt");
+            }
+
+            let updated = step(repo.dir(), "update-main", &[]);
+            assert_eq!(updated.code, 0, "{}", updated.out);
+            if remote {
+                assert_eq!(repo.head("main"), repo.head("origin/main"));
+                assert_eq!(read(&repo.dir().join("remote.txt")), "from the remote\n");
+            }
+            let merged = merge_group(&repo, strategy, None);
+            assert_eq!(merged.code, 0, "{strategy}: {}", merged.out);
+            assert_eq!(read(&repo.dir().join("fix.txt")), "fixed\n");
+            assert_eq!(repo.uncommitted(), "", "{strategy}");
+            let parents = git(repo.dir(), &["rev-list", "--parents", "-1", "HEAD"]);
+            if strategy == "merge-commit" {
+                assert_eq!(parents.split(' ').count(), 3, "{parents}");
+            } else {
+                assert_eq!(parents.split(' ').count(), 2, "{parents}");
+                let subject = git(repo.dir(), &["log", "-1", "--format=%s"]);
+                assert_eq!(subject, "squash: bugs (t1)");
+            }
+        }
+    }
+}
+
+/// `main` ahead of the remote takes nothing from it, so a file that only the
+/// remote still tracks is not written and is no reason to stop.
+#[test]
+fn a_main_ahead_of_the_remote_is_up_to_date() {
+    let repo = repo_on_main();
+    Repo::commit(repo.dir(), "secret.env", "tracked\n");
+    origin_ahead(&repo, "remote.txt");
+    git(
+        repo.dir(),
+        &["pull", "--quiet", "--ff-only", "origin", "main"],
+    );
+    git(repo.dir(), &["rm", "--quiet", "secret.env"]);
+    git(repo.dir(), &["commit", "--quiet", "-m", "remove"]);
+    repo.sandbox.write("secret.env", SECRET);
+    let before = repo.head("main");
+
+    let updated = step(repo.dir(), "update-main", &[]);
+    assert_eq!(updated.code, 0, "{}", updated.out);
+    assert_eq!(repo.head("main"), before);
+    assert_eq!(read(&repo.dir().join("secret.env")), SECRET);
+}
+
+/// A conflict is left in the tree for 9-5, whose commands take it back: a
+/// squash-merge records no merge that `git merge --abort` could abort.
+#[test]
+fn a_conflicting_merge_into_main_is_left_to_be_aborted() {
+    let text = document(PROCEDURE);
+    let start = text.find("### 9-5. Conflict handling").expect("9-5");
+    let end = start + text[start..].find("### 9-6.").expect("9-6");
+    let section = &text[start..end];
+    for (strategy, take_back) in [
+        ("merge-commit", "git merge --abort"),
+        ("squash-merge", "git reset --merge"),
+    ] {
+        assert!(section.contains(take_back), "{strategy}: {section}");
+        let repo = repo_on_main();
+        Repo::commit(repo.dir(), "notes.txt", "as committed\n");
+        let bugs = repo.worktree(BUGS_TRACK);
+        Repo::commit(&bugs, "app.txt", "bugs track\n");
+        Repo::commit(&bugs, "new.txt", "added by the branch\n");
+        Repo::commit(repo.dir(), "app.txt", "main moved on\n");
+        repo.sandbox.write("notes.txt", "the user's work\n");
+        let before = repo.head("main");
+
+        let refused = merge_group(&repo, strategy, None);
+        assert_eq!(refused.code, 1, "{strategy}: {}", refused.out);
+        let args: Vec<&str> = take_back.split(' ').skip(1).collect();
+        git(repo.dir(), &args);
+        assert_eq!(repo.uncommitted(), " M notes.txt", "{strategy}");
+        assert_eq!(read(&repo.dir().join("app.txt")), "main moved on\n");
+        assert_eq!(read(&repo.dir().join("notes.txt")), "the user's work\n");
+        assert_eq!(repo.head("main"), before, "{strategy}");
+    }
+}
+
+/// Where `main` has not moved, git takes a squash beside staged work and the
+/// commit after it would hold both.
+#[test]
+fn a_merge_into_main_does_not_commit_what_the_user_staged() {
+    for strategy in STRATEGIES {
+        let repo = repo_on_main();
+        Repo::commit(repo.dir(), "notes.txt", "as committed\n");
+        git(repo.dir(), &["branch", "--quiet", "-f", BASE, "main"]);
+        let bugs = repo.worktree(BUGS_TRACK);
+        Repo::commit(&bugs, "fix.txt", "fixed\n");
+        repo.sandbox.write("notes.txt", "the user's work\n");
+        git(repo.dir(), &["add", "notes.txt"]);
+        let before = repo.head("main");
+
+        let refused = merge_group(&repo, strategy, None);
+        assert_eq!(refused.code, UNCOMMITTED, "{strategy}: {}", refused.out);
+        assert!(refused.out.contains("notes.txt"), "{}", refused.out);
+        assert_eq!(repo.head("main"), before, "{strategy}");
+        assert_eq!(repo.uncommitted(), "M  notes.txt", "{strategy}");
+    }
+}
+
+#[test]
+fn main_takes_nothing_when_the_result_cannot_be_worked_out() {
+    for strategy in STRATEGIES {
+        let repo = repo_on_main();
+        let bugs = repo.worktree(BUGS_TRACK);
+        Repo::commit(&bugs, "fix.txt", "fixed\n");
+        origin_ahead(&repo, "remote.txt");
+        let before = repo.head("main");
+        let shim = git_that(&repo, "merge-tree", "exit 128");
+
+        let refused = merge_group(&repo, strategy, Some(&shim));
+        assert_eq!(refused.code, RESULT_UNKNOWN, "{}", refused.out);
+        assert!(refused.out.contains("2.38"), "{}", refused.out);
+        let refused = step_with_git(repo.dir(), "update-main", &[], Some(&shim));
+        assert_eq!(refused.code, RESULT_UNKNOWN, "{}", refused.out);
+        assert!(refused.out.contains("2.38"), "{}", refused.out);
+
+        let shim = git_that(&repo, "diff", "exit 128");
+        let refused = merge_group(&repo, strategy, Some(&shim));
+        assert_ne!(refused.code, 0, "{}", refused.out);
+        let refused = step_with_git(repo.dir(), "update-main", &[], Some(&shim));
+        assert_ne!(refused.code, 0, "{}", refused.out);
+        assert_eq!(repo.head("main"), before);
+        assert_eq!(repo.uncommitted(), "");
+    }
+}
+
+#[test]
+fn an_unknown_merge_strategy_merges_nothing() {
+    let repo = repo_on_main();
+    let bugs = repo.worktree(BUGS_TRACK);
+    Repo::commit(&bugs, "fix.txt", "fixed\n");
+    let before = repo.head("main");
+
+    let refused = merge_group(&repo, "octopus", None);
+    assert_ne!(refused.code, 0, "{}", refused.out);
+    assert_eq!(repo.head("main"), before);
+}
+
+#[test]
+fn the_merge_into_main_runs_in_the_shells_of_the_users() {
+    for shell in shells() {
+        for strategy in STRATEGIES {
+            let repo = repo_on_main();
+            let bugs = repo.worktree(BUGS_TRACK);
+            Repo::commit(&bugs, "fix.txt", "fixed\n");
+            origin_ahead(&repo, "remote.txt");
+            let variables = [
+                ("BRANCH", BUGS_TRACK),
+                ("STRATEGY", strategy),
+                ("MESSAGE", "squash: bugs (t1)"),
+            ];
+            for (name, variables) in [
+                ("update-main", &[][..]),
+                ("merge-into-main", &variables[..]),
+            ] {
+                let run = step_in(shell, repo.dir(), name, variables, None);
+                assert_eq!(run.code, 0, "{shell} {name}: {}", run.out);
+            }
+            assert_eq!(read(&repo.dir().join("fix.txt")), "fixed\n", "{shell}");
+        }
+    }
+}
+
+// `skip-worktree` and `assume-unchanged` hide a change from `git status`.
+
+const MARKS: [&str; 2] = ["--assume-unchanged", "--skip-worktree"];
+
+fn remove_worktree(shell: &str, repo: &Repo, worktree: &Path) -> Run {
+    step_in(
+        shell,
+        repo.dir(),
+        "remove-worktree",
+        &[("WORKTREE", &worktree.to_string_lossy())],
+        None,
+    )
+}
+
+#[test]
+fn a_worktree_with_a_hidden_change_is_kept() {
+    for shell in shells() {
+        for mark in MARKS {
+            let mut repo = Repo::new();
+            // Names that a shell or a git pathspec could take apart.
+            let file = "local set[1] é.conf";
+            Repo::commit(repo.dir(), file, "as committed\n");
+            let bugs = linked_worktree(&mut repo);
+            git(&bugs, &["update-index", mark, "--", file]);
+            write_in(&bugs, file, "the user's work\n");
+            assert_eq!(git(&bugs, &["status", "--porcelain", "--", file]), "");
+
+            let kept = remove_worktree(shell, &repo, &bugs);
+            assert_eq!(kept.code, WORKTREE_KEPT, "{shell} {mark}: {}", kept.out);
+            assert!(kept.out.contains(file), "{shell} {mark}: {}", kept.out);
+            assert_eq!(read(&bugs.join(file)), "the user's work\n");
+            assert!(bugs.join(".handoff").symlink_metadata().is_ok());
+            // The mark is the user's: looking behind it does not take it off.
+            let listed = git(&bugs, &["ls-files", "-v", "--", "local*"]);
+            assert!(!listed.starts_with("H "), "{shell} {mark}: {listed}");
+        }
+    }
+}
+
+/// git marks every file of its own accord with `core.ignorestat`.
+#[test]
+fn a_worktree_with_a_change_that_core_ignorestat_hides_is_kept() {
+    let mut repo = Repo::new();
+    git(repo.dir(), &["config", "core.ignorestat", "true"]);
+    let bugs = linked_worktree(&mut repo);
+    write_in(&bugs, "app.txt", "the user's work\n");
+    assert_eq!(git(&bugs, &["status", "--porcelain", "--", "app.txt"]), "");
+
+    let kept = remove_worktree("sh", &repo, &bugs);
+    assert_eq!(kept.code, WORKTREE_KEPT, "{}", kept.out);
+    assert_eq!(read(&bugs.join("app.txt")), "the user's work\n");
+}
+
+/// A mark alone hides nothing, and a marked file that is not there, as in a
+/// sparse checkout, has nothing to lose.
+#[test]
+fn a_worktree_with_marks_and_no_hidden_change_is_removed() {
+    for shell in shells() {
+        for mark in MARKS {
+            let mut repo = Repo::new();
+            Repo::commit(repo.dir(), "other.txt", "two\n");
+            let bugs = linked_worktree(&mut repo);
+            git(&bugs, &["update-index", mark, "app.txt", "other.txt"]);
+            std::fs::remove_file(bugs.join("other.txt")).expect("remove");
+
+            let removed = remove_worktree(shell, &repo, &bugs);
+            assert_eq!(removed.code, 0, "{shell} {mark}: {}", removed.out);
+            assert!(!bugs.exists(), "{shell} {mark}: {}", removed.out);
+        }
+        let mut repo = Repo::new();
+        std::fs::create_dir(repo.dir().join("docs")).expect("dir");
+        Repo::commit(repo.dir(), "docs/a", "a\n");
+        let bugs = linked_worktree(&mut repo);
+        git(&bugs, &["sparse-checkout", "set", "nothing-else"]);
+        assert!(!bugs.join("docs/a").exists());
+
+        let removed = remove_worktree(shell, &repo, &bugs);
+        assert_eq!(removed.code, 0, "{shell} sparse: {}", removed.out);
+        assert!(!bugs.exists(), "{shell} sparse: {}", removed.out);
+    }
+}
+
+/// The link to the shared state in a worktree of this repository is not a
+/// directory, so the rule has no trailing slash.
+#[test]
+fn the_ignore_rules_of_this_repository_cover_the_link_to_the_shared_state() {
+    let mut repo = Repo::new();
+    repo.sandbox.write(".gitignore", &document(".gitignore"));
+    git(repo.dir(), &["commit", "--quiet", "-am", "these rules"]);
+    let bugs = linked_worktree(&mut repo);
+
+    for dir in [repo.dir(), bugs.as_path()] {
+        git(dir, &["check-ignore", "--quiet", ".handoff"]);
+    }
+}
+
+// A real merge that refuses to overwrite an `assume-unchanged` file has already
+// put the committed content back, so the steps that merge look behind the marks.
+
+/// A name that a shell or a git pathspec could take apart.
+const MARKED_FILE: &str = "local set[1] é.conf";
+
+/// The merges of the procedure: the step, and the strategy of `merge-into-main`.
+const MERGES: [(&str, &str); 4] = [
+    ("merge", ""),
+    ("update-track", ""),
+    ("merge-into-main", "merge-commit"),
+    ("merge-into-main", "squash-merge"),
+];
+
+/// Two branches that both moved on, ready for one step that merges, where the
+/// branch taken in either changes [`MARKED_FILE`], deletes it or leaves it.
+struct Diverged {
+    repo: Repo,
+    bugs: PathBuf,
+    name: &'static str,
+    strategy: &'static str,
+}
+
+impl Diverged {
+    fn new(name: &'static str, strategy: &'static str, taken: Option<&str>) -> Self {
+        let repo = Repo::new();
+        Repo::commit(repo.dir(), MARKED_FILE, "as committed\n");
+        git(repo.dir(), &["branch", "--quiet", "-f", "main", BASE]);
+        if name == "merge-into-main" {
+            git(repo.dir(), &["switch", "--quiet", "main"]);
+        }
+        let bugs = repo.worktree(BUGS_TRACK);
+        let (source, target) = if name == "update-track" {
+            (repo.dir().to_path_buf(), bugs.clone())
+        } else {
+            (bugs.clone(), repo.dir().to_path_buf())
+        };
+        Repo::commit(&target, "own.txt", "moved on\n");
+        match taken {
+            Some("delete") => {
+                git(&source, &["rm", "--quiet", "--", MARKED_FILE]);
+                git(&source, &["commit", "--quiet", "-m", "delete"]);
+            }
+            Some(content) => Repo::commit(&source, MARKED_FILE, content),
+            None => Repo::commit(&source, "other.txt", "from the other side\n"),
+        }
+        Self {
+            repo,
+            bugs,
+            name,
+            strategy,
+        }
+    }
+
+    /// The worktree the step writes into.
+    fn target(&self) -> &Path {
+        if self.name == "update-track" {
+            &self.bugs
+        } else {
+            self.repo.dir()
+        }
+    }
+
+    fn run(&self, shell: &str, variables: &[(&str, &str)], shim: Option<&Path>) -> Run {
+        let worktree = self.bugs.to_string_lossy().into_owned();
+        let mut all = vec![
+            ("TARGET", BASE),
+            ("BRANCH", BUGS_TRACK),
+            ("WORKTREE", worktree.as_str()),
+            ("STRATEGY", self.strategy),
+            ("MESSAGE", "squash: bugs (t1)"),
+        ];
+        all.extend_from_slice(variables);
+        step_in(shell, self.repo.dir(), self.name, &all, shim)
+    }
+}
+
+/// Marks [`MARKED_FILE`] in `worktree` and changes it.
+fn hide_a_change(worktree: &Path, mark: &str) {
+    git(worktree, &["update-index", mark, "--", MARKED_FILE]);
+    write_in(worktree, MARKED_FILE, "the user's work\n");
+}
+
+fn is_marked(worktree: &Path) -> bool {
+    !git(worktree, &["ls-files", "-v", "--", "local*"]).starts_with("H ")
+}
+
+/// Every shell for one mark, which takes the steps down both of their paths;
+/// the other mark differs in git only, so one shell is enough there.
+fn shells_for(mark: &str) -> Vec<&'static str> {
+    if mark == "--assume-unchanged" {
+        shells()
+    } else {
+        vec!["sh"]
+    }
+}
+
+#[test]
+fn a_merge_keeps_a_change_that_a_mark_hides() {
+    for (name, strategy) in MERGES {
+        for (mark, taken) in [
+            ("--assume-unchanged", "from the branch\n"),
+            ("--assume-unchanged", "delete"),
+            ("--skip-worktree", "from the branch\n"),
+        ] {
+            for shell in shells_for(mark) {
+                let case = format!("{shell} {name} {strategy} {mark} {taken}");
+                let diverged = Diverged::new(name, strategy, Some(taken));
+                let target = diverged.target();
+                hide_a_change(target, mark);
+                let before = git(target, &["rev-parse", "HEAD"]);
+
+                let refused = diverged.run(shell, &[], None);
+                assert_eq!(
+                    read(&target.join(MARKED_FILE)),
+                    "the user's work\n",
+                    "{case}: {}",
+                    refused.out
+                );
+                assert_eq!(refused.code, UNCOMMITTED, "{case}: {}", refused.out);
+                assert!(refused.out.contains(MARKED_FILE), "{case}: {}", refused.out);
+                assert_eq!(git(target, &["rev-parse", "HEAD"]), before, "{case}");
+                assert!(is_marked(target), "{case}");
+            }
+        }
+    }
+}
+
+/// A file that the merge does not write loses nothing, so a local setting kept
+/// behind a mark does not stop the loop, and no temporary file is left.
+#[test]
+fn a_hidden_change_that_the_merge_does_not_write_does_not_stop_it() {
+    for (name, strategy) in MERGES {
+        for mark in MARKS {
+            for shell in shells_for(mark) {
+                let case = format!("{shell} {name} {strategy} {mark}");
+                let diverged = Diverged::new(name, strategy, None);
+                let target = diverged.target();
+                hide_a_change(target, mark);
+                let scratch = diverged.repo.dir().with_file_name("scratch");
+                std::fs::create_dir(&scratch).expect("dir");
+
+                let merged = diverged.run(shell, &[("TMPDIR", &scratch.to_string_lossy())], None);
+                assert_eq!(merged.code, 0, "{case}: {}", merged.out);
+                assert_eq!(read(&target.join("other.txt")), "from the other side\n");
+                assert_eq!(
+                    read(&target.join(MARKED_FILE)),
+                    "the user's work\n",
+                    "{case}"
+                );
+                assert!(is_marked(target), "{case}");
+                let left = std::fs::read_dir(&scratch).expect("dir").count();
+                assert_eq!(left, 0, "{case}: {}", merged.out);
+            }
+        }
+    }
+}
+
+/// A change of the track that a mark hides would be missing from the merge like
+/// any other uncommitted work, whether the branch touches the file or not.
+#[test]
+fn a_merge_waits_for_a_change_of_the_track_that_a_mark_hides() {
+    for mark in MARKS {
+        let diverged = Diverged::new("merge", "", None);
+        hide_a_change(&diverged.bugs, mark);
+        let before = diverged.repo.head(BASE);
+
+        let refused = diverged.run("sh", &[], None);
+        assert_eq!(
+            refused.code, UNCOMMITTED_ON_THE_TRACK,
+            "{mark}: {}",
+            refused.out
+        );
+        assert!(refused.out.contains(MARKED_FILE), "{mark}: {}", refused.out);
+        assert_eq!(diverged.repo.head(BASE), before);
+        assert_eq!(read(&diverged.bugs.join(MARKED_FILE)), "the user's work\n");
+    }
+}
+
+/// An index that cannot be listed says nothing about hidden changes: it is not
+/// read as "there are none".
+#[test]
+fn nothing_is_done_when_the_marked_files_cannot_be_listed() {
+    for shell in shells() {
+        for (name, strategy) in MERGES {
+            let diverged = Diverged::new(name, strategy, Some("from the branch\n"));
+            let target = diverged.target();
+            hide_a_change(target, "--assume-unchanged");
+            let before = git(target, &["rev-parse", "HEAD"]);
+            let shim = git_that(&diverged.repo, "ls-files", "exit 128");
+
+            let refused = diverged.run(shell, &[], Some(&shim));
+            assert_ne!(refused.code, 0, "{shell} {name}: {}", refused.out);
+            assert_eq!(read(&target.join(MARKED_FILE)), "the user's work\n");
+            assert_eq!(
+                git(target, &["rev-parse", "HEAD"]),
+                before,
+                "{shell} {name}"
+            );
+        }
+        let mut repo = Repo::new();
+        let bugs = linked_worktree(&mut repo);
+        hide_app_change(&bugs);
+        let shim = git_that(&repo, "ls-files", "exit 128");
+        let worktree = bugs.to_string_lossy().into_owned();
+
+        let refused = step_in(
+            shell,
+            repo.dir(),
+            "remove-worktree",
+            &[("WORKTREE", &worktree)],
+            Some(&shim),
+        );
+        assert_ne!(refused.code, 0, "{shell}: {}", refused.out);
+        assert_eq!(read(&bugs.join("app.txt")), "the user's work\n");
+    }
+}
+
+fn hide_app_change(worktree: &Path) {
+    git(worktree, &["update-index", "--assume-unchanged", "app.txt"]);
+    write_in(worktree, "app.txt", "the user's work\n");
+}
+
+/// Each block runs on its own, so it carries the functions it uses. The copies
+/// are one text, so that what is proven for one holds for the others.
+#[test]
+fn every_copy_of_a_function_of_the_steps_is_the_same() {
+    for (opening, closing, copies) in [("in_the_way() {", "}", 9), ("hidden_changes() (", ")", 7)] {
+        let mut found: Vec<String> = Vec::new();
+        for file in [PROCEDURE, CODEX_PROCEDURE] {
+            let text = document(file);
+            let mut lines = text.lines();
+            while let Some(first) = lines.find(|line| line.starts_with(opening)) {
+                let mut function = format!("{first}\n");
+                for line in lines.by_ref() {
+                    function.push_str(line);
+                    function.push('\n');
+                    if line == closing {
+                        break;
+                    }
+                }
+                found.push(function);
+            }
+        }
+        assert_eq!(found.len(), copies, "{opening}");
+        for copy in &found {
+            assert_eq!(copy, &found[0], "{opening}");
+        }
+    }
+}

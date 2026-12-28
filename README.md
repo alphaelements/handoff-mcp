@@ -165,7 +165,9 @@ undone.
 
 `/session-loop` and `/bugfix-loop` do not stop to ask about a design decision the
 spec leaves open: they take the option they recommend and file it on the User
-Review Board for you to confirm or change later. Pushing, publishing,
+Review Board for you to confirm or change later. Each session plan says which of
+the two is in use, what set it, how to change it and how many of those decisions
+are still open. Pushing, publishing,
 irreversible deletion or data migration, costs, contracts, rewriting a baseline
 you approved, merging into the default branch and the `stop` conditions of a plan
 always wait for your answer. To be asked before each decision instead, as before,
@@ -826,12 +828,12 @@ A session records which plans it works on, so the next one can go on with them. 
 |----------|-----|---------|
 | `plan_scope`: `[{doc_id, items}]` | `--plan-scope '<JSON>'` | The plans, highest priority first; `doc_id` may be a slug, and no `items` means the whole plan. An unknown document or item is an error and nothing is saved. `[]` removes the scope. |
 | `plan_approval`: `record` or `clear` | `--plan-approval` | `record` after the user approved the scope: keeps the time, the open tasks, the git branch and a hash of each plan's settings and `rules`/`stop` sections. Nothing is recorded while `config.toml` cannot be read. |
-| `plan_approval_add`: task ids | `--plan-approval-add t1,t2` | Tasks the user told you to do, added to a valid approval. |
+| `plan_approval_add`: task ids | `--plan-approval-add t1,t2` | Tasks the user told you to do, added to the approval of their plan while it holds. |
 | `track`: `main`, `bugs` or `both` | `--track` | Which side of the work this session did. |
 
 A new session, one made by `handoff_import_context` included, takes over the scope, the approval and the approval's branch of the session it continues, as long as open work is left in the scope; `track` is not taken over, and neither is an approval when the server can only guess which session is continued or when several continued sessions have a scope. Widening the scope clears the approval and narrowing it does not. A fork copies the scope only, a merge unites the scopes and drops the approval, and adopting or resuming a session changes nothing. An import with `skip_session_close` adds its session beside your active one and takes the scope of that one, without its approval.
 
-While open work is left, `handoff_load_context` returns `roadmap_resume`: the scope, the number of unfinished tasks, the track and `approval_valid`. When the previous session is `ambiguous`, it describes the best candidate, whose scope the next save takes over, and `approval_valid` is `false`. An approval stops being valid when the settings or the `rules`/`stop` sections of a plan in the scope change, or a plan does not use `approval=per_plan`.
+While open work is left, `handoff_load_context` returns `roadmap_resume`: the scope, the number of unfinished tasks, the track and `approval_valid`. When the previous session is `ambiguous`, it describes the best candidate, whose scope the next save takes over, and `approval_valid` is `false`. An approval is judged per plan: that of a plan stops holding when its settings or `rules`/`stop` sections change, and a plan without `approval=per_plan` has none, whatever the other plans of the scope have. `approval_valid` is `true` only when every plan of the scope has a holding approval.
 
 Every change of an approval is logged as a `roadmap.approved` event. A task remembers the session it was created in (`created_by_session`), and `task.status_changed` events name the session that made the change.
 
@@ -852,9 +854,10 @@ Every change of an approval is logged as a `roadmap.approved` event. A task reme
 | `blocked` | A `blocked` status (with the ids of its open review board items), unfinished or missing dependencies, or a task file that cannot be read |
 | `discovered` | Bugs and improvements labelled `triage`, whatever the plan's setting for their kind, with the plan work they `blocks` |
 | `unlinked_items` | Unfinished plan items without a task; with `before_batch: true`, make their tasks first |
+| `item_heads` | With two or more open plan items in the scope: per item, in order, `{doc_id, item, title, task_id, task_title, state, remaining}`, where the task is what `next` offers first for that item alone (of `main`, else of `bugs`; left out when there is none, and `state` says why). A batch holds one item, so this is how the other lanes of a plan show. 10 entries (`item_heads_total` beyond) |
 | `state` | `ready`, `merge_needed`, `approval_needed`, `waiting`, `blocked`, `discovered`, `complete`, `closed` or `no_plan` |
 
-Also returned: `scope`, `resolved_by`, the `settings` of each plan in force (`--override name=value` changes one for this call), the [sections of guidance](#sections-of-guidance) of each plan document as `guidance`, `remaining` by kind, `approval` and `warnings`. While an approval of the session holds, `resume` and `batch` contain only the tasks it covers, and `approval.unapproved_task_ids` names the others that could be started. An override of `approval=per_session` sets the approval aside for that call.
+Also returned: `scope`, `resolved_by`, the `settings` of each plan in force (`--override name=value` changes one for this call), the [sections of guidance](#sections-of-guidance) of each plan document as `guidance`, `remaining` by kind, `approval` and `warnings`. `approval.plans` says for each plan of the scope whether its approval holds (`approval.valid`: for all of them), and `approval.batch_covered` says per track whether an approval covers all of its `resume` and `batch`, which is what decides whether to ask. A batch never mixes covered tasks with tasks of a plan that has no holding approval: it follows its first task. Tasks that the approval of their plan does not cover are left out of `resume` and `batch`, and `approval.unapproved_task_ids` names those that could be started. An override of `approval=per_session` sets the approval aside for that call.
 
 Tasks on `main` come in this order: rework (label `rework`), issues placed `first`, the plan's own work (by plan item `order`, task `order`, priority), then issues placed `after`, which wait until the plan's own work is finished. An issue placed `after` that the plan's own work depends on is treated as `first`. A task is a bug with the label `bug`, an improvement with `found-during-loop` or `review-followup`; the labels `rework` and `mainline` keep it on `main` whatever else it carries.
 

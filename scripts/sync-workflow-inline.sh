@@ -38,7 +38,7 @@ TARGET="plugin-task-loop/workflows/session-execute.js"
 MODULES=(verdict-logic profile context-injection budget gate-ledger task-graph closer-verify elite-report design-decisions)
 
 CHECK_MODE=0
-if [ "${1:-}" = "--check" ]; then
+if [ $# -eq 1 ] && [ "$1" = "--check" ]; then
   CHECK_MODE=1
 elif [ $# -gt 0 ]; then
   echo "usage: $0 [--check]" >&2

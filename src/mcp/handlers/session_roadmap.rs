@@ -4,7 +4,7 @@
 //! [`crate::roadmap`], which judges.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -15,8 +15,8 @@ use super::auto_place::{may_be_plan, unreadable_plans_warning};
 use super::task_reader::CREATED_BY_SESSION;
 use super::HandlerContext;
 use crate::roadmap::approval::{
-    inherit, is_valid, record, union, Approval, PlanTerms, ScopeEntry, SessionRoadmap, Terms,
-    TRACKS,
+    deciding_plan, inherit, is_valid, record, union, valid_plans, Approval, PlanTerms, ScopeEntry,
+    SessionRoadmap, Terms, TRACKS,
 };
 use crate::roadmap::guidance::{item_ids, joined, sections, Section, SectionKind};
 use crate::roadmap::selector::ScopePart;
@@ -418,7 +418,7 @@ impl<'a> Project<'a> {
     }
 
     /// A note naming the plans of `parts` under which an approval does not
-    /// count.
+    /// count. Each plan is judged on its own, so the others keep theirs.
     fn not_per_plan(&self, parts: &[ScopePart], terms: &Terms) -> Option<String> {
         let plans: Vec<&str> = parts
             .iter()
@@ -428,8 +428,8 @@ impl<'a> Project<'a> {
             .collect();
         (!plans.is_empty()).then(|| {
             format!(
-                "Note: this approval does not hold for a run that includes a plan without \
-                 approval=per_plan: {}",
+                "Note: batches of these plans are still asked about every time, because they are \
+                 without approval=per_plan: {}",
                 plans.join(", ")
             )
         })
@@ -623,38 +623,41 @@ fn add_to_approval(out: &mut Applied, ids: &[String], project: &mut LazyProject<
         return Ok(());
     }
     let parts = project.roadmap.recorded_scope(&out.record.refs());
-    if !project.approval_holds(&out.record, &parts, &mut out.notes) {
-        out.notes.push(no_approval());
-        return Ok(());
-    }
-    let in_scope: BTreeSet<usize> = parts
-        .iter()
-        .flat_map(|p| project.roadmap.part_items(p))
-        .collect();
     let Some(approval) = out.record.approval.as_mut() else {
         return Ok(());
     };
+    let terms = project.terms(&parts, &mut out.notes);
+    let valid = valid_plans(approval, &project.roadmap, &parts, &parts, &terms);
+    if valid.is_empty() {
+        out.notes.push(no_approval());
+        return Ok(());
+    }
+    let plan_of = deciding_plan(&project.roadmap, &parts, &parts);
     let mut added = Vec::new();
-    let mut ignored: Vec<&str> = Vec::new();
+    let mut outside: Vec<&str> = Vec::new();
+    let mut unapproved: Vec<&str> = Vec::new();
     for id in ids {
-        let belongs = project
-            .roadmap
-            .tasks
-            .iter()
-            .find(|t| &t.id == id)
-            .is_some_and(|t| t.items.iter().any(|i| in_scope.contains(i)));
-        if !belongs {
-            ignored.push(id);
-        } else if !approval.task_ids.contains(id) {
-            approval.task_ids.push(id.clone());
-            added.push(id.clone());
+        let task = project.roadmap.tasks.iter().position(|t| &t.id == id);
+        match task.and_then(&plan_of) {
+            None => outside.push(id),
+            Some(plan) if !valid.contains(&plan) => unapproved.push(id),
+            Some(_) if !approval.task_ids.contains(id) => {
+                approval.task_ids.push(id.clone());
+                added.push(id.clone());
+            }
+            Some(_) => {}
         }
     }
-    if !ignored.is_empty() {
-        out.notes.push(format!(
-            "Warning [APPROVAL_TASK_IGNORED]: not a task of the plan scope, so not added: {}",
-            ignored.join(", ")
-        ));
+    for (why, ignored) in [
+        ("not a task of the plan scope", outside),
+        ("the approval of their plan does not hold", unapproved),
+    ] {
+        if !ignored.is_empty() {
+            out.notes.push(format!(
+                "Warning [APPROVAL_TASK_IGNORED]: {why}, so not added: {}",
+                ignored.join(", ")
+            ));
+        }
     }
     if !added.is_empty() {
         out.notes

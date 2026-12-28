@@ -967,3 +967,147 @@ fn a_lease_of_another_worktree_waits_and_a_needed_bug_is_discovered() {
     assert_eq!(listed(&got, "discovered", "t2")["blocks"], json!(["t3"]));
     assert_eq!(listed(&got, "blocked", "t3")["reason"], "dependency");
 }
+
+/// A plan with one item per parallel lane.
+const LANES_BODY: &str = "# Lanes\n\n## PL-L-1 Lane A\n\n- order: 1\n\n\
+                          ## PL-L-2 Lane B\n\n- order: 2\n\n## PL-L-3 Lane C\n\n- order: 3\n";
+
+const LANES: [&str; 3] = ["PL-L-1", "PL-L-2", "PL-L-3"];
+
+fn save_lanes(server: &mut Server) {
+    server.ok(
+        "handoff_doc_save",
+        json!({ "slug": "lanes", "title": "Lanes", "doc_type": "plan",
+                "layer": "requirement", "body": LANES_BODY }),
+    );
+}
+
+/// The entry `next` offers first: of `main`, else of the bugs track.
+fn first_offered(response: &Value) -> Option<&Value> {
+    ["main", "bugs"].iter().find_map(|track| {
+        ["resume", "batch"]
+            .iter()
+            .find_map(|list| response["tracks"][track][list].get(0))
+    })
+}
+
+/// Every head of `all` is what `next` answers for its item alone.
+fn assert_heads_match_each_item(server: &mut Server, all: &Value) {
+    for head in all["item_heads"].as_array().expect("item_heads") {
+        let item = head["item"].as_str().expect("item");
+        let alone = next(server, json!({ "selector": item }));
+        let offered = first_offered(&alone);
+        assert_eq!(
+            head.get("task_id"),
+            offered.map(|e| &e["id"]),
+            "{item}: {all} {alone}"
+        );
+        assert_eq!(
+            head.get("task_title"),
+            offered.map(|e| &e["title"]),
+            "{item}"
+        );
+        assert_eq!(head["state"], alone["state"], "{item}: {alone}");
+        assert_eq!(head["remaining"], alone["remaining"]["total"], "{item}");
+        assert!(alone.get("item_heads").is_none(), "one item: {alone}");
+    }
+}
+
+fn head_tasks(response: &Value) -> Vec<(&str, &str)> {
+    response["item_heads"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no item_heads: {response}"))
+        .iter()
+        .map(|h| {
+            (
+                h["item"].as_str().expect("item"),
+                h["task_id"].as_str().unwrap_or("-"),
+            )
+        })
+        .collect()
+}
+
+/// SPEC-RMAP-008 AC16: asked only to go on, with one item per lane, the next
+/// work of every lane is named, though the batch holds one lane alone.
+#[test]
+fn every_lane_of_a_plan_names_its_next_work() {
+    let sandbox = Sandbox::initialized("");
+    let mut server = sandbox.server();
+    save_lanes(&mut server);
+    task(&mut server, "a1", &[LANES[0]], json!({ "order": 1 }));
+    task(&mut server, "a2", &[LANES[0]], json!({ "order": 2 }));
+    task(&mut server, "b1", &[LANES[1]], json!({ "order": 2 }));
+    task(&mut server, "b2", &[LANES[1]], json!({ "order": 1 }));
+    task(&mut server, "c1", &[LANES[2]], json!({ "labels": ["bug"] }));
+    start(
+        &mut server,
+        json!({ "plan_scope": [{ "doc_id": "lanes" }] }),
+    );
+
+    let all = next(&mut server, json!({}));
+    assert_eq!(batch(&all), ["a1", "a2"], "{all}");
+    assert_eq!(queued(&all), ["b2", "b1"], "{all}");
+    assert_eq!(
+        head_tasks(&all),
+        [(LANES[0], "a1"), (LANES[1], "b2"), (LANES[2], "c1")],
+        "{all}"
+    );
+    assert_eq!(all["item_heads"][1]["title"], "Lane B");
+    assert_eq!(all["item_heads"][1]["doc_id"], all["scope"][0]["doc_id"]);
+    assert!(all.get("item_heads_total").is_none(), "{all}");
+    assert_heads_match_each_item(&mut server, &all);
+
+    // A lane that cannot go on says why instead of naming a task.
+    set(&mut server, "c1", "blocked");
+    let all = next(&mut server, json!({}));
+    assert!(all["item_heads"][2].get("task_id").is_none(), "{all}");
+    assert_eq!(all["item_heads"][2]["state"], "blocked", "{all}");
+    assert_heads_match_each_item(&mut server, &all);
+
+    // With one lane left open there is nothing a batch would hide.
+    for id in ["a1", "a2", "b1", "b2"] {
+        set(&mut server, id, "done");
+    }
+    let all = next(&mut server, json!({}));
+    assert!(all.get("item_heads").is_none(), "{all}");
+}
+
+/// SPEC-RMAP-008: the head of an item is judged with the approval that holds
+/// for that item alone, also beside a plan that is asked about every time.
+#[test]
+fn the_head_of_an_item_keeps_to_the_approval_of_its_plan() {
+    let sandbox = Sandbox::initialized("");
+    let mut server = sandbox.server();
+    save_lanes(&mut server);
+    save_plan(&mut server, "beta", "B", "Small steps.");
+    configure(&mut server, "lanes", json!({ "approval": "per_plan" }));
+    task(&mut server, "a1", &[LANES[0]], json!({}));
+    task(&mut server, "b1", &[LANES[1]], json!({}));
+    task(&mut server, "x1", &["PL-B-1"], json!({}));
+    start(
+        &mut server,
+        json!({ "plan_scope": [{ "doc_id": "lanes" }, { "doc_id": "beta" }],
+                "plan_approval": "record" }),
+    );
+    // Asked about and found after the approval: not covered.
+    task(
+        &mut server,
+        "a2",
+        &[LANES[0]],
+        json!({ "labels": ["found-during-loop", "mainline"], "origin_task_id": "a1",
+                "order": 1 }),
+    );
+    task(
+        &mut server,
+        "c1",
+        &[LANES[2]],
+        json!({ "labels": ["review-followup"] }),
+    );
+
+    let all = next(&mut server, json!({}));
+    let heads = head_tasks(&all);
+    assert_eq!(heads[0], (LANES[0], "a1"), "{all}");
+    assert_eq!(heads[2], (LANES[2], "-"), "{all}");
+    assert_eq!(all["item_heads"][2]["state"], "approval_needed", "{all}");
+    assert_heads_match_each_item(&mut server, &all);
+}

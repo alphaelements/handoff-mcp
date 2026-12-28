@@ -28,6 +28,8 @@ pub const MAX_LIMIT: usize = 20;
 const LIST_MAX: usize = 20;
 /// Ids of queued tasks in a response.
 const QUEUED_IDS_MAX: usize = 5;
+/// Entries of `item_heads` in a response.
+const ITEM_HEADS_MAX: usize = 10;
 /// A session not updated for this long no longer holds the tasks it names.
 const SESSION_LIVE_HOURS: i64 = 24;
 
@@ -120,6 +122,7 @@ pub fn has_bugs_track(scope: &[ScopePart], settings: &BTreeMap<usize, IssueSetti
 }
 
 /// What [`next`] judges.
+#[derive(Clone, Copy)]
 pub struct Inputs<'a> {
     pub roadmap: &'a Roadmap,
     /// The tree `roadmap` was built from.
@@ -129,8 +132,12 @@ pub struct Inputs<'a> {
     /// Per plan index; a plan without an entry has the built-in values.
     pub settings: &'a BTreeMap<usize, IssueSettings>,
     /// The tasks a valid approval covers, as indexes into
-    /// [`Roadmap::tasks`]; `None` when no approval holds.
+    /// [`Roadmap::tasks`]; `None` when no plan of the run has one.
     pub covered: Option<&'a BTreeSet<usize>>,
+    /// While `covered` is given, the tasks of the plans whose approval does
+    /// not hold: they are asked about with their batch. A task in neither is
+    /// held back by the approval of its plan until the user says to do it.
+    pub unjudged: &'a BTreeSet<usize>,
     /// Every active session, the caller's included.
     pub sessions: &'a [ActiveSession],
     /// The caller's session id, when it can be told.
@@ -193,6 +200,8 @@ pub struct Track {
     pub batch: Vec<Entry>,
     /// Every queued task, in order.
     pub queued: Vec<String>,
+    /// An approval covers every task of `resume` and `batch`.
+    pub covered: bool,
 }
 
 impl Track {
@@ -313,6 +322,45 @@ pub struct Remaining {
     pub improvement: usize,
 }
 
+/// The next work of one open item of a scope that holds several: what [`next`]
+/// offers first for that item alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ItemHead {
+    pub doc_id: String,
+    pub item: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_title: Option<String>,
+    /// Says why there is no task.
+    pub state: State,
+    /// Unfinished tasks of the item.
+    pub remaining: usize,
+}
+
+/// The `item_heads` of a response.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ItemHeads {
+    /// The first [`ITEM_HEADS_MAX`] of them, in the order of the plans and items.
+    pub list: Vec<ItemHead>,
+    /// How many open items there are.
+    pub total: usize,
+}
+
+impl ItemHeads {
+    /// Adds nothing for a scope without several open items.
+    pub fn insert_into(&self, out: &mut Map<String, Value>) {
+        if self.list.is_empty() {
+            return;
+        }
+        out.insert("item_heads".to_string(), json!(self.list));
+        if self.total > self.list.len() {
+            out.insert("item_heads_total".to_string(), json!(self.total));
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Next {
     pub state: State,
@@ -370,6 +418,23 @@ impl Next {
         limited(&mut out, "discovered", &self.discovered);
         out.insert("unlinked_items".to_string(), json!(self.unlinked_items));
         out.insert("remaining".to_string(), json!(self.remaining));
+        out
+    }
+
+    /// The task to take up first: of `main`, else of the bugs track.
+    fn head(&self) -> Option<&Entry> {
+        std::iter::once(&self.main)
+            .chain(&self.bugs)
+            .find_map(|track| track.resume.first().or_else(|| track.batch.first()))
+    }
+
+    /// `approval.batch_covered` of a response: per track, whether an approval
+    /// covers all of its `resume` and `batch`.
+    pub fn batch_covered(&self) -> Value {
+        let mut out = json!({ "main": self.main.covered });
+        if let Some(bugs) = &self.bugs {
+            out["bugs"] = json!(bugs.covered);
+        }
         out
     }
 
@@ -709,6 +774,66 @@ fn place(c: &Candidate<'_>, inputs: &Inputs<'_>, nodes: &HashMap<&str, &TaskInde
     Place::Ready
 }
 
+/// The open items of `scope`, each with its place in the order of the work. A
+/// closed item gives its tasks no place in it.
+fn item_keys(roadmap: &Roadmap, scope: &[ScopePart]) -> HashMap<usize, ItemKey> {
+    let mut keys = HashMap::new();
+    for (rank, part) in scope.iter().enumerate() {
+        let items = roadmap.part_items(part).into_iter();
+        for i in items.filter(|&i| roadmap.items[i].open) {
+            let order = roadmap.items[i].order.unwrap_or(u32::MAX);
+            keys.entry(i).or_insert((rank, order, i));
+        }
+    }
+    keys
+}
+
+/// How an approval stands to a task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// An approval that holds covers it.
+    Covered,
+    /// No approval speaks of it: it is asked about with its batch.
+    Asked,
+    /// The approval of its plan holds and does not cover it: it is not taken
+    /// up before the user says so.
+    Held,
+}
+
+fn standing(inputs: &Inputs<'_>, task: usize) -> Standing {
+    match inputs.covered {
+        None => Standing::Asked,
+        Some(covered) if covered.contains(&task) => Standing::Covered,
+        Some(_) if inputs.unjudged.contains(&task) => Standing::Asked,
+        Some(_) => Standing::Held,
+    }
+}
+
+/// How the task one side of the work would take up first stands: of those to
+/// go on with, else of those to start. `resume` and `batch` of that side hold
+/// only tasks that stand the same way, so that one answer about approval fits
+/// all of them.
+fn lead(
+    inputs: &Inputs<'_>,
+    judged: &[(Candidate<'_>, Place)],
+    beside: bool,
+    gated: bool,
+) -> Option<Standing> {
+    let first = |resumed: bool| {
+        judged
+            .iter()
+            .filter(|(c, _)| (c.group == Group::Bugs) == beside)
+            .filter(|(c, place)| match place {
+                Place::Resume(_) => resumed,
+                Place::Ready => !resumed && !(c.group == Group::After && gated),
+                _ => false,
+            })
+            .map(|(c, _)| standing(inputs, c.index))
+            .find(|&found| found != Standing::Held)
+    };
+    first(true).or_else(|| first(false))
+}
+
 /// Where every unfinished task of the scope stands and what comes next. Each
 /// of them is in exactly one of the resume, batch and queued of one track,
 /// discovered, waiting and blocked.
@@ -717,15 +842,7 @@ pub fn next(inputs: &Inputs<'_>) -> Next {
     let mut nodes = HashMap::new();
     index_tree(inputs.tree, &mut nodes);
 
-    let mut keys: HashMap<usize, ItemKey> = HashMap::new();
-    for (rank, part) in inputs.scope.iter().enumerate() {
-        // A closed item gives its tasks no place in the order.
-        let items = roadmap.part_items(part).into_iter();
-        for i in items.filter(|&i| roadmap.items[i].open) {
-            let order = roadmap.items[i].order.unwrap_or(u32::MAX);
-            keys.entry(i).or_insert((rank, order, i));
-        }
-    }
+    let keys = item_keys(roadmap, inputs.scope);
     let items: Vec<usize> = keys.keys().copied().collect();
     let tasks = roadmap.unfinished_tasks(&items);
     let work = tasks
@@ -748,19 +865,30 @@ pub fn next(inputs: &Inputs<'_>) -> Next {
     // The front item of the work of `main` that can be started.
     let mut batch_key: Option<ItemKey> = None;
     let mut batch_head: Option<(Group, usize)> = None;
-    for c in candidates(inputs, &nodes, &needed, &keys, &tasks) {
+    let judged: Vec<(Candidate<'_>, Place)> = candidates(inputs, &nodes, &needed, &keys, &tasks)
+        .into_iter()
+        .map(|c| {
+            let place = place(&c, inputs, &nodes);
+            (c, place)
+        })
+        .collect();
+    let main_lead = lead(inputs, &judged, false, gated);
+    let bugs_lead = lead(inputs, &judged, true, gated);
+    for (c, place) in judged {
         out.remaining.total += 1;
         match c.task.kind {
             TaskKind::Mainline | TaskKind::Rework => out.remaining.mainline += 1,
             TaskKind::Bug => out.remaining.bug += 1,
             TaskKind::Improvement => out.remaining.improvement += 1,
         }
-        let covered = inputs.covered.is_none_or(|set| set.contains(&c.index));
         let id = c.task.id.clone();
         let title = c.task.title.clone();
         let beside = c.group == Group::Bugs;
         let track = if beside { &mut bugs } else { &mut out.main };
-        match place(&c, inputs, &nodes) {
+        let standing = standing(inputs, c.index);
+        // Held tasks are never the lead, so they are never offered.
+        let offered = Some(standing) == if beside { bugs_lead } else { main_lead };
+        match place {
             Place::Waiting(reason) => out.waiting.push(Waiting { id, title, reason }),
             Place::Blocked(reason) => {
                 if let BlockReason::Dependency { dependencies } = &reason {
@@ -774,9 +902,9 @@ pub fn next(inputs: &Inputs<'_>) -> Next {
                 id,
                 title,
             }),
-            Place::Resume(previous) if covered => track.resume.push(c.entry(roadmap, previous)),
+            Place::Resume(previous) if offered => track.resume.push(c.entry(roadmap, previous)),
             Place::Ready if c.group == Group::After && gated => track.queued.push(id),
-            Place::Ready if covered => {
+            Place::Ready if offered => {
                 // The bugs track is bounded by the limit alone. On `main` only
                 // the tasks of the head's group are taken, and for the plan's
                 // own work only those of its item.
@@ -796,11 +924,18 @@ pub fn next(inputs: &Inputs<'_>) -> Next {
                 }
             }
             Place::Resume(_) | Place::Ready => {
-                out.unapproved.push(id.clone());
+                if standing == Standing::Held {
+                    out.unapproved.push(id.clone());
+                }
                 track.queued.push(id);
             }
         }
     }
+    let approved = inputs.covered.is_some();
+    let all_covered =
+        |lead: Option<Standing>| approved && lead.is_none_or(|found| found == Standing::Covered);
+    out.main.covered = all_covered(main_lead);
+    bugs.covered = all_covered(bugs_lead);
     if has_bugs_track(inputs.scope, inputs.settings) {
         out.suggested_track = Some(suggested(inputs.last_track, &out.main, &bugs));
         out.bugs = Some(bugs);
@@ -839,6 +974,60 @@ pub fn next(inputs: &Inputs<'_>) -> Next {
 
     out.state = state(inputs, &out);
     out
+}
+
+/// The next work of each open unfinished item of the scope, when it has two or
+/// more: a batch holds the work of one item only, so the others would not show.
+/// `covered` gives [`Inputs::covered`] for a run over one of the items. Such a
+/// run has one plan, so nothing in it is [`Inputs::unjudged`]: its approval
+/// either holds or covers nothing.
+pub fn item_heads(
+    inputs: &Inputs<'_>,
+    covered: impl Fn(&[ScopePart]) -> Option<BTreeSet<usize>>,
+) -> ItemHeads {
+    let roadmap = inputs.roadmap;
+    let mut open: Vec<(ItemKey, usize)> = item_keys(roadmap, inputs.scope)
+        .into_iter()
+        .filter(|&(i, _)| !roadmap.items[i].complete)
+        .map(|(i, key)| (key, i))
+        .collect();
+    if open.len() < 2 {
+        return ItemHeads::default();
+    }
+    open.sort_unstable();
+    let unjudged = BTreeSet::new();
+    let list = open
+        .iter()
+        .take(ITEM_HEADS_MAX)
+        .map(|&(_, i)| {
+            let item = &roadmap.items[i];
+            let scope = [ScopePart {
+                plan: item.plan,
+                items: Some([i].into()),
+            }];
+            let covered = covered(&scope);
+            let alone = next(&Inputs {
+                scope: &scope,
+                covered: covered.as_ref(),
+                unjudged: &unjudged,
+                ..*inputs
+            });
+            let head = alone.head();
+            ItemHead {
+                doc_id: roadmap.plans[item.plan].doc_id.clone(),
+                item: item.id.clone(),
+                title: item.title.clone(),
+                task_id: head.map(|e| e.id.clone()),
+                task_title: head.map(|e| e.title.clone()),
+                state: alone.state,
+                remaining: alone.remaining.total,
+            }
+        })
+        .collect();
+    ItemHeads {
+        list,
+        total: open.len(),
+    }
 }
 
 /// The other track than the last one taken, unless only the last one has
@@ -918,6 +1107,8 @@ mod tests {
         tree: String,
         settings: IssueSettings,
         covered: Option<Vec<&'static str>>,
+        /// Tasks of plans the approval says nothing about.
+        unjudged: Vec<&'static str>,
         sessions: Vec<ActiveSession>,
         caller: Option<&'static str>,
         ended: Vec<&'static str>,
@@ -932,6 +1123,7 @@ mod tests {
             tree: tree.to_string(),
             settings: IssueSettings::default(),
             covered: None,
+            unjudged: Vec::new(),
             sessions: Vec::new(),
             caller: Some("me"),
             ended: Vec::new(),
@@ -953,20 +1145,36 @@ mod tests {
 
     impl World {
         fn run(&self) -> Next {
+            self.judge(None, next)
+        }
+
+        /// Judges the whole plans, or the item `only` alone, with `with`.
+        fn judge<T>(&self, only: Option<&str>, with: impl FnOnce(&Inputs<'_>) -> T) -> T {
             let tree = fixture::tasks(&self.tree);
             let roadmap =
                 Roadmap::build(&self.docs, &milestones(), || Ok::<_, ()>(&tree[..])).unwrap();
-            let scope: Vec<ScopePart> = (0..roadmap.plans.len())
-                .map(|plan| ScopePart { plan, items: None })
-                .collect();
+            let scope: Vec<ScopePart> = match only {
+                Some(id) => {
+                    let item = roadmap.items.iter().position(|i| i.id == id).unwrap();
+                    vec![ScopePart {
+                        plan: roadmap.items[item].plan,
+                        items: Some([item].into()),
+                    }]
+                }
+                None => (0..roadmap.plans.len())
+                    .map(|plan| ScopePart { plan, items: None })
+                    .collect(),
+            };
             let settings: BTreeMap<usize, IssueSettings> = (0..roadmap.plans.len())
                 .map(|plan| (plan, self.settings))
                 .collect();
-            let covered: Option<BTreeSet<usize>> = self.covered.as_ref().map(|ids| {
+            let indexes = |ids: &[&str]| -> BTreeSet<usize> {
                 (0..roadmap.tasks.len())
                     .filter(|&t| ids.contains(&roadmap.tasks[t].id.as_str()))
                     .collect()
-            });
+            };
+            let covered = self.covered.as_ref().map(|ids| indexes(ids));
+            let unjudged = indexes(&self.unjudged);
             let ended: HashSet<String> = self.ended.iter().map(|s| s.to_string()).collect();
             let mut review_items: HashMap<String, Vec<String>> = HashMap::new();
             for (task, id) in &self.reviews {
@@ -975,12 +1183,13 @@ mod tests {
                     .or_default()
                     .push(id.to_string());
             }
-            next(&Inputs {
+            with(&Inputs {
                 roadmap: &roadmap,
                 tree: &tree,
                 scope: &scope,
                 settings: &settings,
                 covered: covered.as_ref(),
+                unjudged: &unjudged,
                 sessions: &self.sessions,
                 caller: self.caller,
                 ended_sessions: &ended,
@@ -1501,6 +1710,85 @@ t6 todo PL-3 #bug order=1",
         assert_eq!(w.run().suggested_track, Some(TrackName::Bugs));
     }
 
+    /// SPEC-RMAP-008: with plans an approval speaks of and plans it does not,
+    /// a batch holds only tasks that stand as its first one does.
+    #[test]
+    fn a_batch_never_mixes_covered_tasks_with_tasks_still_to_be_asked_about() {
+        let tree = "t1 todo PL-1 order=1\nt2 todo PL-1 order=2\nt3 todo PL-1 order=3";
+        let mut w = world(&TWO, tree);
+        for (covered, unjudged, batch, queued, batch_covered) in [
+            (
+                &["t2", "t3"][..],
+                &["t1"][..],
+                &["t1"][..],
+                &["t2", "t3"][..],
+                false,
+            ),
+            (&["t1", "t3"], &["t2"], &["t1", "t3"], &["t2"], true),
+        ] {
+            w.covered = Some(covered.to_vec());
+            w.unjudged = unjudged.to_vec();
+            let got = w.run();
+            assert_eq!(ids(&got.main.batch), batch);
+            assert_eq!(got.main.queued, queued);
+            assert_eq!(got.batch_covered()["main"], batch_covered);
+            // They are asked about with their batch, not one by one.
+            assert!(got.unapproved.is_empty(), "{got:?}");
+            assert_eq!(got.state, State::Ready);
+        }
+    }
+
+    #[test]
+    fn a_task_the_approval_of_its_plan_holds_back_never_leads_a_batch() {
+        let mut w = world(&TWO, "t1 todo PL-1\nt2 todo PL-1\nt3 todo PL-1");
+        w.covered = Some(vec!["t3"]);
+        w.unjudged = vec!["t2"];
+        let got = w.run();
+        assert_eq!(ids(&got.main.batch), ["t2"]);
+        assert_eq!(got.main.queued, ["t1", "t3"]);
+        assert_eq!(got.unapproved, ["t1"]);
+    }
+
+    #[test]
+    fn work_in_progress_decides_what_a_batch_holds() {
+        let tree = "t1 todo PL-1 order=1\nt2 in_progress PL-1 order=2";
+        let mut w = world(&TWO, tree);
+        for (covered, unjudged, batch_covered) in [("t1", "t2", false), ("t2", "t1", true)] {
+            w.covered = Some(vec![covered]);
+            w.unjudged = vec![unjudged];
+            let got = w.run();
+            assert_eq!(ids(&got.main.resume), ["t2"]);
+            assert!(got.main.batch.is_empty());
+            assert_eq!(got.main.queued, ["t1"]);
+            assert_eq!(got.batch_covered()["main"], batch_covered);
+        }
+    }
+
+    #[test]
+    fn each_track_says_whether_the_approval_covers_what_it_offers() {
+        let mut w = world(&TWO, "t1 todo PL-1\nt2 todo PL-1 #bug");
+        // Without an approval nothing is covered.
+        assert_eq!(
+            w.run().batch_covered(),
+            json!({"main": false, "bugs": false})
+        );
+        w.covered = Some(vec!["t1"]);
+        w.unjudged = vec!["t2"];
+        assert_eq!(
+            w.run().batch_covered(),
+            json!({"main": true, "bugs": false})
+        );
+        // A track with nothing to offer has nothing to ask about.
+        let mut w = world(&TWO, "t1 todo PL-1");
+        w.covered = Some(vec!["t1"]);
+        assert_eq!(w.run().batch_covered(), json!({"main": true, "bugs": true}));
+        w.settings = IssueSettings {
+            bugs: Placement::First,
+            improvements: Placement::First,
+        };
+        assert_eq!(w.run().batch_covered(), json!({"main": true}));
+    }
+
     #[test]
     fn an_approval_picks_from_each_track_apart() {
         let mut w = world(
@@ -1616,6 +1904,7 @@ t6 todo PL-3 #bug order=1",
             scope: &scope,
             settings: &BTreeMap::new(),
             covered: None,
+            unjudged: &BTreeSet::new(),
             sessions: &[],
             caller: None,
             ended_sessions: &HashSet::new(),
@@ -1650,6 +1939,7 @@ t6 todo PL-3 #bug order=1",
             scope: &scope,
             settings: &BTreeMap::new(),
             covered: None,
+            unjudged: &BTreeSet::new(),
             sessions: &[],
             caller: None,
             ended_sessions: &HashSet::new(),
@@ -1802,6 +2092,11 @@ t6 todo PL-3 #bug order=1",
                         .filter(|_| random.chance(50))
                         .collect(),
                 );
+                w.unjudged = ["t1", "t2", "t3", "t4", "t5", "t6", "t7"]
+                    .into_iter()
+                    .filter(|t| !w.covered.as_ref().unwrap().contains(t))
+                    .filter(|_| random.chance(40))
+                    .collect();
             }
             let held: Vec<&str> = ["t1", "t2", "t3"]
                 .into_iter()
@@ -1887,6 +2182,23 @@ t6 todo PL-3 #bug order=1",
                 assert!(held_for_triage(&found.id), "{context}");
             }
 
+            // A track offers tasks the approval covers or tasks still to be
+            // asked about, never both, and never one that is held back.
+            let approved = |id: &str| w.covered.as_ref().is_some_and(|c| c.contains(&id));
+            let held = |id: &str| w.covered.is_some() && !approved(id) && !w.unjudged.contains(&id);
+            for (name, track) in ["main", "bugs"].iter().zip(&tracks) {
+                let entries: Vec<&Entry> = track.resume.iter().chain(&track.batch).collect();
+                assert!(entries.iter().all(|e| !held(&e.id)), "{context}");
+                let covered = entries.iter().filter(|e| approved(&e.id)).count();
+                assert!(covered == 0 || covered == entries.len(), "{context}");
+                assert_eq!(
+                    got.batch_covered()[name],
+                    w.covered.is_some() && covered == entries.len(),
+                    "{context}"
+                );
+            }
+            assert!(got.unapproved.iter().all(|id| held(id)), "{context}");
+
             let has_work = !offered.is_empty() || !got.unlinked_items.is_empty();
             assert_eq!(
                 got.suggested_track.is_some(),
@@ -1945,6 +2257,7 @@ t6 todo PL-3 #bug order=1",
             scope: &parts,
             settings: &BTreeMap::new(),
             covered: None,
+            unjudged: &BTreeSet::new(),
             sessions: &[],
             caller: None,
             ended_sessions: &HashSet::new(),
@@ -1956,5 +2269,198 @@ t6 todo PL-3 #bug order=1",
         });
         assert_eq!(ids(&got.main.batch), ["t2"]);
         assert_eq!(got.remaining.total, 1);
+    }
+
+    fn item_heads_of(w: &World) -> ItemHeads {
+        w.judge(None, |inputs| {
+            item_heads(inputs, |_| inputs.covered.cloned())
+        })
+    }
+
+    /// `PL-1:t1:ready:2 PL-2:-:waiting:1`
+    fn heads(found: &ItemHeads) -> String {
+        found
+            .list
+            .iter()
+            .map(|h| {
+                let state = serde_json::to_value(h.state).unwrap();
+                format!(
+                    "{}:{}:{}:{}",
+                    h.item,
+                    h.task_id.as_deref().unwrap_or("-"),
+                    state.as_str().unwrap(),
+                    h.remaining
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    const LANES: [&str; 3] = [
+        "PL-1 Lane A | order=1",
+        "PL-2 Lane B | order=2",
+        "PL-3 Lane C | order=3",
+    ];
+
+    #[test]
+    fn item_heads_name_the_next_work_of_every_lane() {
+        let w = world(
+            &LANES,
+            "
+a1 todo PL-1 order=1
+a2 todo PL-1 order=2
+b1 todo PL-2 order=2
+b2 in_progress PL-2 order=3
+c1 todo PL-3 #bug",
+        );
+        // The batch holds the first lane only.
+        assert_eq!(ids(&w.run().main.batch), ["a1", "a2"]);
+        let got = item_heads_of(&w);
+        // What is in progress comes before what could be started, and a lane
+        // with nothing on `main` names the head of its bugs track.
+        assert_eq!(
+            heads(&got),
+            "PL-1:a1:ready:2 PL-2:b2:ready:2 PL-3:c1:ready:1"
+        );
+        assert_eq!(got.total, 3);
+        let first = &got.list[0];
+        assert_eq!(first.doc_id, "d-a");
+        assert_eq!(first.title, "Lane A");
+        assert_eq!(first.task_title.as_deref(), Some("a1"));
+    }
+
+    #[test]
+    fn item_heads_without_a_task_say_why() {
+        let items = [
+            "PL-1 One | order=1",
+            "PL-2 Two | order=2",
+            "PL-3 Three | order=3",
+            "PL-4 Four | order=4",
+        ];
+        let w = world(
+            &items,
+            "t1 review PL-1\nt2 todo PL-2 after=t1\nt3 blocked PL-3",
+        );
+        assert_eq!(
+            heads(&item_heads_of(&w)),
+            "PL-1:-:waiting:1 PL-2:-:blocked:1 PL-3:-:blocked:1 PL-4:-:ready:0"
+        );
+        let mut out = Map::new();
+        item_heads_of(&w).insert_into(&mut out);
+        assert!(out["item_heads"][0].get("task_id").is_none());
+        assert!(out["item_heads"][0].get("task_title").is_none());
+        assert!(out.get("item_heads_total").is_none());
+    }
+
+    #[test]
+    fn item_heads_are_only_given_for_several_open_unfinished_items() {
+        // The other items are finished or closed.
+        let items = [
+            "PL-1 One | order=1",
+            "PL-2 Two | order=2",
+            "PL-3 Shipped | order=3 | milestone=old",
+        ];
+        let w = world(&items, "t1 done PL-1\nt2 todo PL-2\nt3 todo PL-3");
+        assert_eq!(item_heads_of(&w), ItemHeads::default());
+        let mut out = Map::new();
+        item_heads_of(&w).insert_into(&mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn item_heads_are_cut_at_their_limit_and_counted() {
+        let items: Vec<String> = (1..=12)
+            .map(|i| format!("PL-{i} Lane | order={}", 13 - i))
+            .collect();
+        let items: Vec<&str> = items.iter().map(String::as_str).collect();
+        let got = item_heads_of(&world(&items, "t1 todo PL-1"));
+        let listed: Vec<&str> = got.list.iter().map(|h| h.item.as_str()).collect();
+        // By the order of the items, not by their place in the document.
+        assert_eq!(listed.first(), Some(&"PL-12"));
+        assert_eq!(listed.last(), Some(&"PL-3"));
+        assert_eq!((got.list.len(), got.total), (ITEM_HEADS_MAX, 12));
+        let mut out = Map::new();
+        got.insert_into(&mut out);
+        assert_eq!(out["item_heads_total"], 12);
+    }
+
+    #[test]
+    fn item_heads_follow_the_approval_given_for_each_item() {
+        let mut w = world(&TWO, "t1 todo PL-1\nt2 todo PL-1\nt3 todo PL-2");
+        w.covered = Some(vec!["t2"]);
+        assert_eq!(
+            heads(&item_heads_of(&w)),
+            "PL-1:t2:ready:2 PL-2:-:approval_needed:1"
+        );
+    }
+
+    #[test]
+    fn a_run_over_one_item_has_nothing_of_plans_the_approval_says_nothing_about() {
+        let mut w = world(&TWO, "t1 todo PL-1\nt2 todo PL-1\nt3 todo PL-2");
+        w.covered = Some(vec!["t2", "t3"]);
+        // Said of the whole run, where another plan may come first for t1.
+        w.unjudged = vec!["t1"];
+        assert_eq!(heads(&item_heads_of(&w)), "PL-1:t2:ready:2 PL-2:t3:ready:1");
+    }
+
+    /// SPEC-RMAP-008 AC16: whatever the tasks of the lanes are, the head of an
+    /// item is what `next` offers first for that item alone.
+    #[test]
+    fn every_item_head_is_the_head_of_next_for_that_item_alone() {
+        let mut random = Random(0x2545_f491_4f6c_dd1d);
+        let mut compared = 0;
+        for round in 0..1500 {
+            let count = random.below(9) + 1;
+            let mut lines = String::new();
+            for i in 1..=count {
+                lines.push_str(&format!("t{i} {}", random.pick(&STATUSES)));
+                lines.push_str(random.pick(&[" PL-1", " PL-2", " PL-3", " PL-1 PL-3", ""]));
+                for label in LABELS {
+                    if random.chance(10) {
+                        lines.push_str(&format!(" #{label}"));
+                    }
+                }
+                if random.chance(25) {
+                    lines.push_str(&format!(" {}", random.pick(&LEASES)));
+                }
+                if random.chance(30) {
+                    let other = random.below(count + 2) + 1;
+                    lines.push_str(&format!(" after=t{other}"));
+                }
+                lines.push('\n');
+            }
+            let mut w = world(&LANES, &lines);
+            w.limit = random.below(3) as usize + 1;
+            let placements = [
+                Placement::Parallel,
+                Placement::First,
+                Placement::After,
+                Placement::Ask,
+            ];
+            w.settings = IssueSettings {
+                bugs: placements[random.below(4) as usize],
+                improvements: placements[random.below(4) as usize],
+            };
+            if random.chance(30) {
+                w.covered = Some(vec!["t1", "t3", "t5", "t7"]);
+            }
+            let got = item_heads_of(&w);
+            for head in &got.list {
+                let context = format!("round {round} {}:\n{lines}{head:#?}", head.item);
+                let alone = w.judge(Some(&head.item), next);
+                let first = |t: &Track| t.resume.first().or(t.batch.first()).cloned();
+                let offered = first(&alone.main).or_else(|| alone.bugs.as_ref().and_then(first));
+                assert_eq!(
+                    head.task_id,
+                    offered.as_ref().map(|e| e.id.clone()),
+                    "{context}"
+                );
+                assert_eq!(head.task_title, offered.map(|e| e.title), "{context}");
+                assert_eq!(head.state, alone.state, "{context}");
+                assert_eq!(head.remaining, alone.remaining.total, "{context}");
+                compared += 1;
+            }
+        }
+        assert!(compared > 1500, "only {compared} heads were compared");
     }
 }

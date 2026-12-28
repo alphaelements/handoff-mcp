@@ -24,10 +24,11 @@ use super::roadmap_status::sessions_of;
 use super::session_roadmap::{self, LazyProject, Project};
 use super::task_reader::Tasks;
 use super::HandlerContext;
-use crate::roadmap::approval::{covered_tasks, is_valid, SessionRoadmap, Terms};
+use crate::roadmap::approval::{covered_tasks, unjudged_tasks, valid_plans, SessionRoadmap, Terms};
 use crate::roadmap::guidance::{self, PlanSections, Section};
 use crate::roadmap::next::{
-    has_bugs_track, ActiveSession, Inputs, IssueSettings, Next, State, DEFAULT_LIMIT, MAX_LIMIT,
+    has_bugs_track, item_heads, ActiveSession, Inputs, IssueSettings, Next, State, DEFAULT_LIMIT,
+    MAX_LIMIT,
 };
 use crate::roadmap::selector::{NoMatch, Recorded, Resolution, ScopePart};
 use crate::roadmap::settings::{
@@ -514,6 +515,13 @@ struct Plans {
 }
 
 impl Plans {
+    /// `approval` of the plan is `per_plan` for this call.
+    fn asks_once(&self, plan: usize) -> bool {
+        self.resolved
+            .get(&plan)
+            .is_some_and(|r| r.get(Setting::Approval).value.as_deref() == Some(PER_PLAN))
+    }
+
     fn read(
         project: &Project<'_>,
         parts: impl Iterator<Item = usize>,
@@ -551,6 +559,34 @@ impl Plans {
         }
         plans
     }
+}
+
+/// `approval` of a response: whether the approval of each plan of `parts`
+/// holds (`valid` names those that do, `valid` of the response says all), and
+/// whether it covers what each track offers.
+fn approval_json(
+    roadmap: &Roadmap,
+    parts: &[ScopePart],
+    valid: &BTreeSet<usize>,
+    judged: &Next,
+) -> Value {
+    let mut seen = BTreeSet::new();
+    let plans: Vec<Value> = parts
+        .iter()
+        .filter(|part| seen.insert(part.plan))
+        .map(|part| {
+            json!({
+                "doc_id": roadmap.plans[part.plan].doc_id,
+                "valid": valid.contains(&part.plan),
+            })
+        })
+        .collect();
+    json!({
+        "valid": !parts.is_empty() && parts.iter().all(|part| valid.contains(&part.plan)),
+        "plans": plans,
+        "batch_covered": judged.batch_covered(),
+        "unapproved_task_ids": judged.unapproved_head(),
+    })
 }
 
 /// The `guidance` of the plans of `parts`, in their order.
@@ -718,7 +754,7 @@ fn next(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             response.insert("guidance".to_string(), json!([]));
             response.insert(
                 "approval".to_string(),
-                json!({ "valid": false, "unapproved_task_ids": [] }),
+                approval_json(roadmap, &[], &BTreeSet::new(), &Next::empty(State::NoPlan)),
             );
             response.insert("warnings".to_string(), json!(warnings));
             return Ok(serde_json::to_string_pretty(&response)?);
@@ -733,28 +769,36 @@ fn next(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         &args.overrides,
         &mut warnings,
     );
-    // An override that asks every time also sets a recorded approval aside.
-    let per_plan = parts.iter().all(|part| {
-        plans
-            .resolved
-            .get(&part.plan)
-            .is_some_and(|r| r.get(Setting::Approval).value.as_deref() == Some(PER_PLAN))
-    });
-    let approval = source
-        .approval
-        .as_ref()
-        .filter(|a| per_plan && is_valid(a, roadmap, &saved, &parts, &plans.terms));
-    let covered = approval.map(|approval| {
-        covered_tasks(
-            approval,
-            roadmap,
-            project.tree(),
-            &saved,
-            &parts,
-            &plans.terms,
-            |id| tasks.with_origin.contains(id),
-        )
-    });
+    // The plans of a run over `run` whose approval holds, each on its own. An
+    // override that asks every time also sets a recorded approval aside.
+    let valid_in = |run: &[ScopePart]| {
+        let mut valid = source.approval.as_ref().map_or_else(BTreeSet::new, |a| {
+            valid_plans(a, roadmap, &saved, run, &plans.terms)
+        });
+        valid.retain(|&plan| plans.asks_once(plan));
+        valid
+    };
+    // What the approval covers in such a run; `None` when no plan of it has one.
+    let covered_in = |run: &[ScopePart]| {
+        let approval = source.approval.as_ref()?;
+        (!valid_in(run).is_empty()).then(|| {
+            covered_tasks(
+                approval,
+                roadmap,
+                project.tree(),
+                &saved,
+                run,
+                &plans.terms,
+                |id| tasks.with_origin.contains(id),
+            )
+        })
+    };
+    let valid = valid_in(&parts);
+    let covered = covered_in(&parts);
+    let unjudged = match &source.approval {
+        Some(a) if covered.is_some() => unjudged_tasks(a, roadmap, &saved, &parts, &plans.terms),
+        _ => BTreeSet::new(),
+    };
     let issue_settings: BTreeMap<usize, IssueSettings> = plans
         .resolved
         .iter()
@@ -771,12 +815,13 @@ fn next(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     } else {
         Vec::new()
     };
-    let judged = crate::roadmap::next::next(&Inputs {
+    let inputs = Inputs {
         roadmap,
         tree: project.tree(),
         scope: &parts,
         settings: &issue_settings,
         covered: covered.as_ref(),
+        unjudged: &unjudged,
         sessions: &active_sessions(&entries),
         caller: caller.as_deref(),
         ended_sessions: &ended_sessions(&sessions_dir, project.tree()),
@@ -785,7 +830,8 @@ fn next(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         now: Utc::now(),
         limit: args.limit,
         last_track: last_track(roadmap, &parts, &history),
-    });
+    };
+    let judged = crate::roadmap::next::next(&inputs);
 
     let settings: Vec<Value> = parts
         .iter()
@@ -797,15 +843,13 @@ fn next(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         })
         .collect();
     let guidance = guidance_of(&project, &plans, &parts);
-    let mut approval_json = json!({
-        "valid": approval.is_some(),
-        "unapproved_task_ids": judged.unapproved_head(),
-    });
+    let mut approval_json = approval_json(roadmap, &parts, &valid, &judged);
     if let Some(recorded) = &source.approval {
         approval_json["approved_at"] = json!(recorded.approved_at);
     }
 
     let mut response = judged.to_json();
+    item_heads(&inputs, covered_in).insert_into(&mut response);
     let scope: Vec<Value> = parts.iter().map(|p| part_json(roadmap, p)).collect();
     response.insert("scope".to_string(), Value::Array(scope));
     response.insert("resolved_by".to_string(), json!(resolved_by.as_str()));

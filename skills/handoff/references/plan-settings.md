@@ -48,6 +48,12 @@ For each setting, recommend the first that exists, and give the reason with it:
 | `decision_mode` | `board` |
 | `profile` | none |
 
+A recommendation that differs from the default in the table names its source with it: which of 1
+to 4 it is, in plain words ("your other plan X is set this way"). Without such a source, recommend
+the default. The size or kind of the work, how long it would take and your own judgement are not
+sources. In particular never recommend `per_plan` (3b) without one: it is the answer that lets
+later sessions start without asking.
+
 The `elite` profile is never offered or recommended. When the plan or `config.toml` already says
 `elite`, the user chose it: leave question 5 out, do not name it, and leave `profile` out of the
 call of section 6. Take nothing about it from another plan.
@@ -55,10 +61,11 @@ call of section 6. Take nothing about it from another plan.
 ## 3. The questionnaire
 
 Send it as one message of plain text, in the user's language, and wait for the reply. A question
-tool that holds only a few fixed choices cannot carry it. Move "(recommended)" to the choice that
-section 2 gave, with its reason, and keep the setting names out of the message. Beside a
-recommended "at the same time", name the recommended way of section 4 (and, for a worktree, the
-branch), since "all recommended" takes it.
+tool that holds only a few fixed choices cannot carry it. Keep every question, every choice and
+what each choice does: do not shorten them to a table or a list of values. Move "(recommended)" to
+the choice that section 2 gave, with its reason, and keep the setting names out of the message.
+Beside a recommended "at the same time", name the recommended way of section 4 (and, for a
+worktree, the branch), since "all recommended" takes it.
 
 ```text
 Before the work starts: how should I carry out this plan? Reply "all recommended", or name the

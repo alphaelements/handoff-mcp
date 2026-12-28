@@ -39,8 +39,13 @@ The loop does the rest: it shows the plan, asks for the approval, and goes on or
 4. Show what `tracks.<suggested_track or main>` holds in `resume` and `batch`, what waits or is
    blocked, and the issues in `discovered` (ask: do it, later, or drop it). Items in
    `unlinked_items` marked `before_batch` are split into tasks first, then ask `next` again.
-5. Unless `approval.valid` is true, ask the user to approve before starting. When the plan's
-   `approval` is `per_plan`, record the yes with `plan_approval="record"`. Pushing, publishing,
+   Name the stop conditions of the plan too (`guidance`, `stop`). A batch holds one item, so list
+   each entry of `item_heads` (given when several items are open) whose task is not among these,
+   with its next task or its `state`: with one item per lane, this shows every lane.
+5. Unless `approval.batch_covered.<track>` is true (an approval covers all of that `resume` and
+   `batch`; approvals are judged per plan, see `approval.plans`), ask the user to approve before
+   starting. When the plan's `approval` is `per_plan`, record the yes with
+   `plan_approval="record"`, and say which plans are still asked about every time. Pushing, publishing,
    deploying and destructive operations are approved separately, as always.
 6. `handoff_claim_task(task_id=..., lease_ttl=7200)`, do the work, and file what you find with
    `origin_task_id` (kind label `bug`, `improvement` or `spec`, plus `found-during-loop`).

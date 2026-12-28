@@ -499,3 +499,73 @@ fn ac11_board_of_a_plan_loosens_a_config_ask_only_once_confirmed() {
     configure(&mut p, true);
     assert_eq!(mode(&mut p, Value::Null), expect("board", "plan"));
 }
+
+// ===========================================================================
+// The items design-decisions.js renders from a developer's report
+// ===========================================================================
+
+/// The cases `plugin-task-loop/workflows/lib/design-decisions.test.js` holds the
+/// renderer to: `args` is what it gives for `handoff_review_add`.
+const RENDERED_ITEMS: &str = include_str!("../fixtures/design_decisions/review_items.json");
+
+fn rendered_items() -> Vec<Value> {
+    let cases: Value = serde_json::from_str(RENDERED_ITEMS).expect("fixture JSON");
+    cases.as_array().expect("array of cases").clone()
+}
+
+#[test]
+fn a_rendered_item_is_accepted_and_its_marked_choice_is_the_recommendation() {
+    for case in rendered_items() {
+        let name = case["name"].as_str().expect("name");
+        let args = case["args"].clone();
+        let recommended = args["recommended"].as_str().expect("recommended");
+        let provisional = args["provisional"].as_bool().unwrap_or(false);
+        let mut p = Project::new("");
+
+        let id = p.server.call(ADD, args.clone())["id"]
+            .as_str()
+            .expect("id")
+            .to_string();
+
+        let item = p.read(&id);
+        assert_recommendation(&item, json!(recommended), provisional, Value::Null);
+        assert_eq!(item["status"], "pending", "{name}: {item}");
+        assert_eq!(item["task_id"], args["task_id"], "{name}: {item}");
+        let body = args["body"].as_str().expect("body");
+        assert!(
+            item["body"].as_str().expect("body").contains(body),
+            "{name}: {item}"
+        );
+        let listed = p.server.call(LIST, json!({}));
+        assert_eq!(listed["summary"]["total"], 1, "{name}: {listed}");
+
+        p.tick(recommended);
+        assert_eq!(p.read(&id)["recommended_selected"], json!(true), "{name}");
+    }
+}
+
+#[test]
+fn a_rendered_item_is_accepted_without_recommended_and_provisional() {
+    // What a manager sends to a server that knows neither argument.
+    for case in rendered_items() {
+        let name = case["name"].as_str().expect("name");
+        let mut args = case["args"].clone();
+        let recommended = args["recommended"]
+            .as_str()
+            .expect("recommended")
+            .to_string();
+        let fields = args.as_object_mut().expect("object");
+        fields.remove("recommended");
+        fields.remove("provisional");
+        let mut p = Project::new("");
+
+        let id = p.server.call(ADD, args)["id"]
+            .as_str()
+            .expect("id")
+            .to_string();
+
+        assert_recommendation(&p.read(&id), Value::Null, false, Value::Null);
+        p.tick(&recommended);
+        assert_eq!(p.read(&id)["status"], "answered", "{name}");
+    }
+}

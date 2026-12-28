@@ -22,8 +22,24 @@ source that gives a value wins:
 4. Else `board`.
 
 An empty string is not set. Any other value, or a configuration or plan that cannot be read, means
-`ask`. State the mode, its source and how to change it before starting (`[session_loop]
-decision_mode = "ask"` in `.handoff/config.toml`, or `decision_mode: ask` for one run).
+`ask`.
+
+**Decision block.** State the mode, its source and how to change it before starting. Every plan
+you present, for a task run and for a plan run (also under a recorded approval), has these four
+lines in the response language, every time, also when the count is 0:
+
+```text
+Design decisions: <board|ask> - <goes on with the recommendation, you confirm later | asks you first>
+Set by: <this run's argument | the plan "<title>" | config.toml | the default>
+To change: this run, `decision_mode: <the other mode>`; for good, <how>
+Open provisional decisions: <count> - <R-nnn title; ... | none>
+```
+
+For good: the plan's setting when the plan sets it (change it on the user's word with
+`handoff_roadmap(action="configure", doc_id="<plan>", settings={decision_mode: "<other>"},
+confirmed=true)`), else `[session_loop] decision_mode = "<other>"` in `.handoff/config.toml`. The
+open decisions are the items of `handoff_review_list(status_filter="pending")` with
+`provisional: true`, read when you present the plan.
 
 ## Never with the recommendation
 
@@ -44,17 +60,41 @@ answer.
 Do not file the same decision twice: look at `handoff_review_list(status_filter="pending")` and
 `handoff_review_read` for the same `task_id`, and at the `R-nnn` ids in the task's notes.
 
+Every item has this shape, also one for a decision found while planning. When a developer's report
+lacks a part of it (an option, its good or bad, the recommendation, what switching takes), complete
+it from the report and the code before filing:
+
 ```
-handoff_review_add(title="<what is decided>",
-  category="<the board's design decision category; 設計判断 on a default board>",
-  item_type="decision", task_id="<task>", recommended="<option>", provisional=true,
-  body="<what to decide>\n\n- [ ] <option A> (recommended; the work goes on with this)\n- [ ] <option B>\n\n<good and bad of each>\n\nTo switch: <what to change and about how long>.")
+handoff_review_add(
+  title="<what is decided>",
+  category="設計判断",
+  item_type="decision", task_id="<task>",
+  recommended="<option A> (recommended; the work goes on with this)", provisional=true,
+  body="""To decide: <what has to be decided, and why the spec does not settle it>
+
+- [ ] <option A> (recommended; the work goes on with this)
+- [ ] <option B>
+
+**<option A>**: good: <...> / bad: <...>
+
+**<option B>**: good: <...> / bad: <...>
+
+To switch: <what to change to take another option (files, behaviour) and about how long>
+
+Changes of this decision: <file: the functions or tests that are this decision's own>""")
 ```
 
-Recommended option first, no box ticked, no `##` or `###` headings, comparison images for visual
-changes. Then add the `R-nnn` to the task notes and to the commit message: one commit per decision
-where the files allow it, else one commit naming all of them, with each item saying which changes
-are its own.
+`category` is the board's design decision category (設計判断 on a default board). Recommended option
+first, two options or more, no box ticked, no `##` or `###` headings, comparison images for visual
+changes. In Japanese the fixed words are 決めること, 推奨。この案で進めています, 良い点, 困る点,
+別の案にする場合 and この判断の変更箇所. An item that is not provisional marks its choice
+`recommended` (推奨) only, and ends with `Files` (対象ファイル). A server that rejects them as
+unknown arguments (v0.51.x) takes the item without `recommended` and `provisional`.
+
+Then add the `R-nnn` to the task notes and to the commit message: one commit per decision where the
+files allow it. Only the files that hold more than one decision are committed together, in one
+commit that names all the ids. Check that every item of a shared commit names its own functions or
+tests before the commit, and add what is missing with `handoff_review_update`.
 
 ## Reflect the answers (at the start)
 

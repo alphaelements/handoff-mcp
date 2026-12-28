@@ -443,3 +443,157 @@ fn the_trace_config_reference_tells_plans_to_name_their_layer() {
         "section 6 does not say which layer a plan document takes"
     );
 }
+
+const CONTINUE: &str = "skills/handoff/references/continue-plan.md";
+const PLAN_SKILL: &str = "plugin-task-loop/skills/session-loop-plan/SKILL.md";
+const CODEX_PLAN_RUN: &str =
+    "plugins/handoff-task-loop-codex/skills/handoff-session-loop/references/plan-run.md";
+
+/// The text from `start` up to `end`, on one line.
+fn between(text: &str, start: &str, end: &str) -> String {
+    let from = text
+        .find(start)
+        .unwrap_or_else(|| panic!("`{start}` is missing"));
+    let len = text[from..]
+        .find(end)
+        .unwrap_or_else(|| panic!("`{end}` is missing after `{start}`"));
+    text[from..from + len]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn assert_says(where_: &str, text: &str, needles: &[&str]) {
+    for needle in needles {
+        assert!(
+            text.contains(needle),
+            "{where_} does not say `{needle}`: {text}"
+        );
+    }
+}
+
+/// The sessions of a moved project went back to the old file: both the rules
+/// they are given and the file itself must tell them not to.
+#[test]
+fn fr_rmap_013_the_move_says_that_the_old_file_need_not_be_read() {
+    let procedure = progress_procedure();
+    let rules = between(&procedure, "   - section: rules", "- section: decisions");
+    assert_says("the rules of the skeleton", &rules, &["need not be read"]);
+
+    // The last step of the procedure.
+    let step = &procedure[procedure
+        .find("**Point the old file at the plan**")
+        .expect("step")..];
+    assert_says(
+        "the last step",
+        step,
+        &[
+            "Do not read this file to go on",
+            "the order of the work and the rules are in the plan",
+        ],
+    );
+}
+
+/// What `next` resumes first is whatever is in progress, so the move has to
+/// sort out what cannot be gone on with.
+#[test]
+fn fr_rmap_013_the_move_sorts_out_tasks_in_progress_that_cannot_go_on() {
+    let procedure = progress_procedure();
+    let under_way = between(&procedure, "**Under way**", "**Bugs and improvements**");
+    assert_says(
+        "the tasks under way",
+        &under_way,
+        &[
+            "waits for an answer from outside",
+            "`user-action`",
+            "`blocked`",
+            "bit by bit",
+            "confirm",
+        ],
+    );
+    assert!(
+        !procedure.contains("changes no task status."),
+        "the procedure still says it changes no status"
+    );
+}
+
+#[test]
+fn fr_rmap_013_the_move_keeps_old_items_and_has_groups_confirmed() {
+    let procedure = progress_procedure();
+    let step = between(&procedure, "**Give each unfinished task", "**Sequence**");
+    assert_says(
+        "step 6",
+        &step,
+        &[
+            "with or without completion criteria",
+            "only sorts work",
+            "before you change any task of the group",
+        ],
+    );
+    let prerequisites = between(&procedure, "**Prerequisites**", "**Under way**");
+    assert_says(
+        "the prerequisites",
+        &prerequisites,
+        &["can stop", "`order` does not hold it back"],
+    );
+}
+
+/// What the procedure says about `next`, with the built binary: a task in
+/// progress that waits for the user leaves `resume`, a follower that only has a
+/// later `order` is offered, and one that depends on it is not.
+#[test]
+fn fr_rmap_013_only_a_dependency_holds_a_follower_of_a_stopped_task() {
+    let sandbox = Sandbox::initialized("");
+    let mut server = sandbox.server();
+    server.ok(
+        "handoff_doc_save",
+        json!({ "slug": "acme-lanes", "title": "Acme lanes", "doc_type": "plan",
+                "layer": "requirement",
+                "body": "# Acme lanes\n\n## PL-001 Lane A\n\n- order: 1\n" }),
+    );
+    for (id, order, dependencies) in [
+        ("t1", 1, json!([])),
+        ("t2", 2, json!([])),
+        ("t3", 3, json!(["t1"])),
+    ] {
+        server.ok(
+            "handoff_update_task",
+            json!({ "task": { "id": id, "title": id, "plan_items": ["PL-001"],
+                              "order": order, "dependencies": dependencies } }),
+        );
+    }
+    server.ok(
+        "handoff_update_task",
+        json!({ "task": { "id": "t1", "status": "in_progress", "labels": ["user-action"],
+                          "schedule": { "estimate_hours": 1 } } }),
+    );
+    let next = server.call("handoff_roadmap", json!({ "action": "next" }));
+    let main = &next["tracks"]["main"];
+    assert_eq!(main["resume"], json!([]), "{next}");
+    assert_eq!(main["batch"].as_array().map(Vec::len), Some(1), "{next}");
+    assert_eq!(main["batch"][0]["id"], "t2", "{next}");
+    assert_eq!(next["waiting"][0]["reason"], "user_action", "{next}");
+    assert_eq!(next["blocked"][0]["id"], "t3", "{next}");
+}
+
+/// The session plan names the next work of the lanes a batch leaves out and
+/// when the plan says to stop, in every loop that shows one.
+#[test]
+fn spec_rmap_016_the_session_plan_shows_every_lane_and_the_stop_conditions() {
+    for (path, start, end) in [
+        (PLAN_SKILL, "## 5. The tasks of this session", "## 6."),
+        (CODEX_PLAN_RUN, "## 5. The tasks of this session", "## 6."),
+    ] {
+        let section = between(&read(path), start, end);
+        assert_says(
+            path,
+            &section,
+            &["`item_heads`", "the stop conditions of the plan"],
+        );
+    }
+    assert_says(
+        CONTINUE,
+        &read(CONTINUE),
+        &["`item_heads`", "stop conditions"],
+    );
+}

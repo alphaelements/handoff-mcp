@@ -183,13 +183,13 @@ test('the three places that later procedures fill are marked by their headings',
 
 // --- approval ---
 
-test('approval follows approval.valid and is recorded only on an answer', () => {
+test('approval follows approval.batch_covered and is recorded only on an answer', () => {
   const s = section(SKILL, '## 6. Approval');
-  assert.match(s, /`approval\.valid` is true/);
+  assert.match(s, /`batch_covered` is true/);
   assert.match(s, /without asking/);
   assert.match(s, /`unapproved_task_ids`/);
   assert.match(s, /do not wait/i);
-  assert.match(s, /`approval\.valid` is false/);
+  assert.match(s, /`batch_covered` is false/);
   assert.match(s, /`per_session`[^.]*every batch/);
   assert.match(s, /plan_approval="record"/);
   assert.match(s, /`per_plan`/);

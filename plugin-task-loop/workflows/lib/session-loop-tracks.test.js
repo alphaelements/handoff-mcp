@@ -187,9 +187,14 @@ function gitSteps(text) {
 test('the Codex tracks reference runs the very same git steps', () => {
   const claude = gitSteps(MULTI_WT);
   const codex = gitSteps(read(CODEX, 'references', 'tracks.md'));
-  // Making a worktree and rebasing belong to the multi-WT run without tracks, which Codex lacks.
-  const { 'add-worktree': add, 'rebase-merge': rebase, ...shared } = claude;
-  assert.ok(add && rebase, Object.keys(claude).join(', '));
+  // Making a worktree, rebasing and merging into `main` belong to the multi-WT run without
+  // tracks, which Codex lacks.
+  const {
+    'add-worktree': add, 'rebase-merge': rebase,
+    'update-main': updateMain, 'merge-into-main': mergeIntoMain,
+    ...shared
+  } = claude;
+  assert.ok(add && rebase && updateMain && mergeIntoMain, Object.keys(claude).join(', '));
   assert.deepEqual(Object.keys(shared).sort(), [
     'default-branch', 'merge', 'remove-worktree', 'undo', 'update-track',
   ]);

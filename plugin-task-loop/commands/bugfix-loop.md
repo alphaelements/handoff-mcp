@@ -52,7 +52,8 @@ A fix can need a choice that no requirement or spec settles. Call
 the Review Board, and how to file new ones. `board` (default): a choice seen in the diagnosis is
 filed before Stage 5 and the fix goes on with the recommendation. `ask`: it is asked at the Gate
 (with `delegate`, ask it on its own). `delegate` skips the Gate only: a stop-list operation of the
-skill always waits for the user. State the mode and its source with the Gate presentation.
+skill always waits for the user. The Gate presentation states the mode, its source and how to
+change it, as the decision block of section 1 of the skill.
 
 ## How commands are run and recorded
 
@@ -247,7 +248,7 @@ Before the Gate, find out what else the fix touches.
 
 ### 4. Gate
 
-Present all five, in this order:
+Present all six, in this order:
 
 1. **Reproduction steps** — how to trigger the bug (`REQ-BUG-<nnn>`).
 2. **Failing test** — its command, its exit code and the lines that show the symptom.
@@ -255,6 +256,8 @@ Present all five, in this order:
 4. **Files expected to change** — the product files of Stage 3.
 5. **Impact scope** — the requirement ids, the verification item ids and the related
    tests of Stage 3, or the sentence that none was found.
+6. **Design decisions** — the decision block of `Skill(handoff-task-loop:design-decisions)`
+   section 1: the mode, what set it, how to change it, and the open provisional decisions.
 
 Then:
 
@@ -295,7 +298,18 @@ brief:
   operation; report every design decision under `### Design decisions`.";
 - what to report: every file changed, why, and the decisions.
 
-File the reported decisions as the `design-decisions` skill says, and put their `R-nnn` into the
+No workflow reads this report, so build the items with the script of the plugin, for every developer
+report of this run that names a decision: save the report as it is to a file outside the work tree
+and run
+
+```bash
+node "${CLAUDE_PLUGIN_ROOT}/scripts/design-decision-items.mjs" --mode <board|ask> --task <task id> --language <response language> < <file with the report>
+```
+
+Act on its `warnings`, and file as section 4 of the `design-decisions` skill says: pass each entry's
+`review_item` as it is to `handoff_review_add`. For a null one that has to be filed,
+`review_item_missing` names what to complete first (section 4 also has the shape, and what to do
+when the script cannot be run). Put the `R-nnn` into the
 task notes and the commit message of Stage 7. A fix that needs a stop-list operation waits: set the
 task `blocked` with `waiting for R-nnn` and go to "Close the session".
 
