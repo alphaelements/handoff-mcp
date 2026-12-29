@@ -5,7 +5,6 @@
 //! output formatting.
 
 use std::path::PathBuf;
-use std::process::Command;
 
 fn binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_handoff-mcp"))
@@ -963,7 +962,7 @@ fn commands_do_not_depend_on_the_main_thread_stack() {
         &["trace", "lint", "--project-dir", dir],
         &["metrics", "--project-dir", dir],
     ] {
-        let output = Command::new("sh")
+        let output = std::process::Command::new("sh")
             .args(["-c", r#"ulimit -s 512 && exec "$@""#, "sh"])
             .arg(binary())
             .args(args)

@@ -434,8 +434,8 @@ mod tests {
             .to_string();
         for part in [
             "'actual_image'".to_string(),
-            project.join("out/x.png").display().to_string(),
-            handoff.join("out/x.png").display().to_string(),
+            project.join("out").join("x.png").display().to_string(),
+            handoff.join("out").join("x.png").display().to_string(),
             "handoff_review_update".to_string(),
         ] {
             assert!(err.contains(&part), "{part}: {err}");
