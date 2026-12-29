@@ -189,7 +189,12 @@ impl Project {
         std::fs::read_dir(dir)
             .expect("task dir")
             .map(|e| e.expect("entry").path())
-            .find(|p| p.is_file())
+            // A claim leaves an empty lock file beside it, and the order in which
+            // a directory is read differs between file systems.
+            .find(|p| {
+                let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                name.starts_with("_task.") && name.ends_with(".json")
+            })
             .expect("task file")
     }
 
