@@ -1093,6 +1093,17 @@ mod tests {
         assert_eq!(flags["dry_run"], Value::Bool(true));
         assert_eq!(flags["action"], "list");
     }
+    #[test]
+    fn the_readme_lists_every_group() {
+        let readme = include_str!("../README.md");
+        let start = readme.find("**Available groups:**").unwrap();
+        let list = readme[start..].split("\n\n").next().unwrap();
+        for (group, _) in GROUPS {
+            assert!(list.contains(&format!("`{group}`")), "{group}: {list}");
+        }
+        assert_eq!(list.matches('`').count(), 2 * GROUPS.len(), "{list}");
+    }
+
     /// Every flag the help names must be one the command accepts, now that an
     /// unknown flag is an error.
     #[test]

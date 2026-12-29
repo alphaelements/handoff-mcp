@@ -3353,7 +3353,7 @@ function buildCloserPrompt() {
 // The trace tier (when given) sets the spec scope; otherwise the pipeline profile does.
 // Shared by Stage 0 (spec-writer) and Stage 3.5 (spec-reconciler) so the layers a
 // session generates are exactly the layers it reconciles. `full` adds detailed_spec +
-// unit_test; standard stays at basic_spec + system_test (wiki/430 section 4).
+// unit_test; standard stays at basic_spec + system_test.
 function specScopeIsFull() {
   return (TRACE_PROFILE || PROFILE) === 'full';
 }

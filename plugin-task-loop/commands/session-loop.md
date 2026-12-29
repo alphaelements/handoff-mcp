@@ -867,12 +867,12 @@ handoff_trace_update(task_id="<task_id>", ops: [
   doesn't silently eat the rest of the task's valid updates.
 - **Partial-failure retry**: if `failed` is present, retry **only** the ops not in
   `applied` on the next call — resending the whole array double-records `record`/
-  `clear_suspect` audit entries (§4.8 of wiki/260). Retry at most once per session round;
+  `clear_suspect` audit entries. Retry at most once per session round;
   if it still fails, leave it for the next round's rework notes rather than looping.
 - **Never add a `waive-verify`/`waive-refine`/`derived` op yourself.** If `applied`
   contains a `waiver_added` warning triggered by a developer's own `upsert_item`, surface
   it to the user for confirmation before relying on it — do not pre-approve one in the
-  manager's own `ops` array (E4 of wiki/260).
+  manager's own `ops` array.
 
 **Per session, once — `handoff_trace_ingest`:**
 

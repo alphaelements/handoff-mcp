@@ -1993,7 +1993,7 @@ All under `[settings]` in `.handoff/config.toml`, all with safe defaults
 
 ## CLI API
 
-Since v0.15.0, every MCP tool is also callable directly from the shell:
+Most MCP tools can also be called from the shell:
 
 ```bash
 handoff-mcp <group> <action> [--key value ...]
@@ -2042,10 +2042,13 @@ handoff-mcp dashboard
   both. `--task-id` is the same as `--id`, and `--milestone ""`,
   `--start-date ""` and `--due-date ""` clear the value.
 
-**Available groups:** `init`, `task`, `session`, `config`, `memory`,
-`referral`, `assignee`, `milestone`, `release-check`, `calendar`, `labels`,
-`project`, `metrics`, `capacity`, `schedule`, `dashboard`, `next-step`,
-`timer`, `doc`, `trace`.
+**Available groups:** `init`, `task`, `session`, `config`, `roadmap`,
+`worktree`, `memory`, `referral`, `assignee`, `milestone`, `release-check`,
+`calendar`, `labels`, `project`, `metrics`, `capacity`, `schedule`, `dashboard`,
+`next-step`, `timer`, `doc`, `report`, `review`, `trace`.
+
+There is no command for the items of the User Review Board (`handoff_review_*`),
+`handoff_doctor`, `handoff_events`, `handoff_overview` or the brainstorm tools.
 
 `task claim`, `task release` and `task reclaim` are the CLI forms of
 `handoff_claim_task`, `handoff_release_task` and `handoff_reclaim_task`.
