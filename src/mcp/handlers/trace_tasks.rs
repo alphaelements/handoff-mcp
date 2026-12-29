@@ -56,6 +56,7 @@ use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
 use super::auto_place::{self, Created};
+use super::requested_links::link_argument;
 use super::session_roadmap::caller_session_id;
 use super::trace_readonly::{load_trace_input_over, HiddenTasks};
 use super::update_task::CallReads;
@@ -735,14 +736,16 @@ pub fn handle_trace_tasks(ctx: &HandlerContext, arguments: &Value) -> Result<Str
                 "done_criteria": vrt_done_criteria_json(),
             })
         } else {
-            json!({
+            let mut linked = json!({
                 "title": title,
                 "labels": [format!("layer:{}", target.layer)],
                 "scope_paths": target.scope_paths,
-                "requirement_ids": [target.stable_id],
                 "requirement_roles": { target.stable_id.clone(): target.role },
                 "done_criteria": done_criteria_json(&target.acceptance_texts, &title),
-            })
+            });
+            // A named plan item goes into `plan_items`.
+            linked[link_argument(docs, &target.stable_id)] = json!([target.stable_id]);
+            linked
         };
         let mut schedule = serde_json::Map::new();
         if let Some(h) = estimate_hours {

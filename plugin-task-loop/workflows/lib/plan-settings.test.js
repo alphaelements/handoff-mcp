@@ -124,7 +124,7 @@ test('how to run at the same time and where to merge are asked only then', () =>
 
 test('the recommendation is derived from the plan, the project and earlier plans', () => {
   const s = flat(section(REFERENCE, '## 2. Work out the recommendation'));
-  for (const source of ['roadmap.defaults', 'session_loop', 'git worktree list', 'auto_assign', 'confirmed_at']) {
+  for (const source of ['roadmap.defaults', 'session_loop', 'git worktree list', 'confirmed_at']) {
     assert.ok(s.includes(source), source);
   }
 });
@@ -237,8 +237,14 @@ test('the Codex loop does not ask about a setting it does not use', () => {
 test('the shipped copies of the reference are the reference', () => {
   assert.notEqual(REFERENCE, '');
   assert.equal(read(REPO, 'plugin', 'skills', 'handoff', 'references', 'plan-settings.md'), REFERENCE);
-  // The Codex plugin is installed on its own, so it carries a copy.
-  assert.equal(read(CODEX, 'references', 'plan-settings.md'), REFERENCE);
+  // The Codex plugin is installed on its own, so it carries a copy. A file that
+  // is not copied with it is named instead of linked.
+  const codex = read(CODEX, 'references', 'plan-settings.md');
+  assert.equal(
+    codex,
+    REFERENCE.replace(/\[([a-z-]*\.md)\]\(\1\)/g, '`$1` of the `handoff` skill'),
+  );
+  assert.doesNotMatch(codex, /\]\([a-z-]*\.md\)/);
   assert.doesNotMatch(REFERENCE, /AskUserQuestion|Skill\(|session-execute/);
   assert.match(read(REPO, 'scripts', 'sync-plugin-skills.sh'), /plan-settings\.md/);
 });

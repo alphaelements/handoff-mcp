@@ -27,12 +27,12 @@ Read, without changing anything:
 - `handoff_get_config`: `roadmap.defaults`, `session_loop.decision_mode` and
   `session_loop.profile` (a key is absent when nothing is set).
 - `handoff_roadmap(action="status", all=true)`: the settings of the other plans.
-- `git worktree list`, and `worktree.session_loop.auto_assign` in the configuration.
+- `git worktree list`: worktrees of the user, outside `.claude/worktrees/`.
 
 For each setting, recommend the first that exists, and give the reason with it:
 
 1. the value the plan already holds (`source: plan`);
-2. what the progress file being moved to this plan already says ([plan-migration.md](plan-migration.md));
+2. what the progress file being moved to this plan already says (`plan-migration.md` of the `handoff` skill);
 3. the value in `config.toml`: `roadmap.defaults`, or `session_loop` for `decision_mode` and
    `profile`;
 4. the value that the other plan with the newest `confirmed_at` holds itself (`source: plan`);
@@ -42,7 +42,7 @@ For each setting, recommend the first that exists, and give the reason with it:
 |---|---|
 | `found_bugs` | `parallel` |
 | `found_improvements` | `ask` |
-| `track_mode` | `worktree` when `git worktree list` shows more than one or `auto_assign` is true, else `alternate` |
+| `track_mode` | `worktree` when `git worktree list` shows a worktree of the user besides the primary one, else `alternate` |
 | `integration_branch` | none (the branch the work starts from) |
 | `approval` | `per_session` |
 | `decision_mode` | `board` |
@@ -119,7 +119,7 @@ any other answer needs no follow-up: record the recommendation.
 How should that work run beside the planned work?
    a. Take turns: one session for the plan, the next for the fixes (recommended)
    b. In the same session, with separate agents, for work that touches different files
-   c. In a separate worktree and branch, merged later
+   c. Each in a separate git worktree, merged when the developers finish
 ```
 
 For c, ask in the same message:
@@ -162,7 +162,9 @@ labels too.
 - b: add `triage` to those of a kind (bug or improvement) whose setting is `ask`, and remove it
   from the others, where it would still hold them back. Change nothing else.
 - c: add `triage`. It holds a bug or an improvement back whatever the setting of its kind, so that
-  it is listed for the user to decide. When the user says to do it, remove the label.
+  it is listed for the user to decide. When the user says to do it, remove the label. The task
+  keeps an open plan item (set `plan_items` when it has none) and never gets `no-roadmap`: put off
+  and on no plan, it would be forgotten.
 
 ## 6. Record the answer
 

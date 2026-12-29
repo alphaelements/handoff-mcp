@@ -3,7 +3,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use anyhow::Result;
 use chrono::{Duration, NaiveDate, Utc};
 use serde_json::{json, Value};
-use toml_edit::DocumentMut;
 
 use super::HandlerContext;
 use crate::scheduling::calendar::{
@@ -273,22 +272,17 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     }
 
     // Agent capacity: how many tasks each registered agent currently holds
-    // vs. how many it may claim concurrently (t250.6, FR-2.6). `max_concurrent`
-    // is read from `[worktree.session_loop].max_concurrent_wts`, defaulting to
-    // 4 to match the documented default (wiki/200 §3.6) when unset or on a
-    // config parse failure (fail-closed to the conservative default rather
-    // than reporting unlimited capacity).
-    let max_concurrent = parse_max_concurrent_wts(&config_path);
+    // vs. how many it may claim concurrently (t250.6, FR-2.6).
     let agent_records = list_agents(handoff).unwrap_or_default();
     let agent_capacity: Vec<Value> = agent_records
         .iter()
         .map(|a| {
             let claimed = a.claimed_tasks.len();
-            let available = max_concurrent.saturating_sub(claimed as u32);
+            let available = CLAIMABLE_TASKS_PER_AGENT.saturating_sub(claimed as u32);
             json!({
                 "agent_id": a.agent_id,
                 "claimed": claimed,
-                "max_concurrent": max_concurrent,
+                "max_concurrent": CLAIMABLE_TASKS_PER_AGENT,
                 "available": available,
             })
         })
@@ -522,32 +516,8 @@ fn pack_start(next_slot: Slot, task_start_work: NaiveDate, hours: f64, cal: &Cal
     }
 }
 
-/// Default `[worktree.session_loop].max_concurrent_wts` when unset (wiki/200
-/// §3.6 documents 4 as the default).
-const DEFAULT_MAX_CONCURRENT_WTS: u32 = 4;
-
-/// Read `[worktree.session_loop].max_concurrent_wts` from config.toml.
-/// Falls back to [`DEFAULT_MAX_CONCURRENT_WTS`] if the file is absent, the
-/// table/key is missing, or the value fails to parse — the same fail-closed
-/// posture as `parse_project_calendar` uses for calendar fields.
-fn parse_max_concurrent_wts(config_path: &std::path::Path) -> u32 {
-    let raw = match std::fs::read_to_string(config_path) {
-        Ok(s) => s,
-        Err(_) => return DEFAULT_MAX_CONCURRENT_WTS,
-    };
-    let doc: DocumentMut = match raw.parse() {
-        Ok(d) => d,
-        Err(_) => return DEFAULT_MAX_CONCURRENT_WTS,
-    };
-    doc.get("worktree")
-        .and_then(|v| v.as_table())
-        .and_then(|t| t.get("session_loop"))
-        .and_then(|v| v.as_table())
-        .and_then(|t| t.get("max_concurrent_wts"))
-        .and_then(|v| v.as_integer())
-        .and_then(|i| u32::try_from(i).ok())
-        .unwrap_or(DEFAULT_MAX_CONCURRENT_WTS)
-}
+/// How many tasks one agent may claim at a time, as `agent_capacity` reports it.
+const CLAIMABLE_TASKS_PER_AGENT: u32 = 4;
 
 /// Priority rank for `ready_tasks` sorting: lower sorts first. Unrecognized
 /// or absent priority values sort last, alongside `None`.
@@ -1345,13 +1315,12 @@ mod tests {
         let capacity = &parsed["agent_capacity"][0];
         assert_eq!(capacity["agent_id"], "agent-1");
         assert_eq!(capacity["claimed"], 2);
-        // No config.toml [worktree.session_loop] max_concurrent_wts set -> default 4.
         assert_eq!(capacity["max_concurrent"], 4);
         assert_eq!(capacity["available"], 2);
     }
 
     #[test]
-    fn agent_capacity_respects_configured_max_concurrent_wts() {
+    fn agent_capacity_ignores_the_retired_max_concurrent_wts() {
         let tmp = tempfile::tempdir().unwrap();
         let handoff_dir = tmp.path().join(".handoff");
         std::fs::create_dir_all(&handoff_dir).unwrap();
@@ -1369,9 +1338,9 @@ mod tests {
         let parsed: Value = serde_json::from_str(&result).unwrap();
 
         let capacity = &parsed["agent_capacity"][0];
-        assert_eq!(capacity["max_concurrent"], 2);
+        assert_eq!(capacity["max_concurrent"], 4);
         assert_eq!(capacity["claimed"], 1);
-        assert_eq!(capacity["available"], 1);
+        assert_eq!(capacity["available"], 3);
     }
 
     #[test]

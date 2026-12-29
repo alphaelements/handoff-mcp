@@ -37,7 +37,8 @@ The loop does the rest: it shows the plan, asks for the approval, and goes on or
    `confirmed_at` in `settings`, ask the questions of [plan-settings.md](plan-settings.md), record
    the answer and call `next` again. A confirmed plan is not asked again.
 4. Show what `tracks.<suggested_track or main>` holds in `resume` and `batch`, what waits or is
-   blocked, and the issues in `discovered` (ask: do it, later, or drop it). Items in
+   blocked, and the issues in `discovered` (ask: do it, later, or drop it; one that is put off
+   and has `off_roadmap` goes on an open plan item, never under `no-roadmap`). Items in
    `unlinked_items` marked `before_batch` are split into tasks first, then ask `next` again.
    Name the stop conditions of the plan too (`guidance`, `stop`). A batch holds one item, so list
    each entry of `item_heads` (given when several items are open) whose task is not among these,

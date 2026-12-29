@@ -77,8 +77,10 @@ them. Issues found while planning are listed with their proposed origin and file
 has seen the plan (`references/issues.md`, "Found while planning").
 
 For `discovered` issues ask: do it (remove the `triage` label; when `approval.plans` shows that the
-approval of its plan holds, add it with `plan_approval_add`; call `next` again), later (leave it),
-or drop it (`skipped`). Ask about those with `blocks` first. Without an answer they are not run.
+approval of its plan holds, add it with `plan_approval_add`; call `next` again), later, or drop it
+(`skipped`). Ask about those with `blocks` first. Later, or without an answer, they are not run but
+stay on the plan: one with `off_roadmap` is put on an open plan item now with `plan_items` (that of
+the work it was found in, else the last open one). Put-off work never gets `no-roadmap`.
 
 ## 6. Approval
 
@@ -142,7 +144,9 @@ Go on only when `state` is `ready`: open a new session and start again at sectio
 
 Stop as well when `next` gives the same `resume` and `batch` as before and no task changed status,
 or when a `stop` condition of the plan applies. Finish with `handoff_roadmap(action="status")`,
-the filed tasks with their plan items, the issues waiting for triage and the open decisions.
+the filed tasks with their plan items, every put-off issue with its plan item, and the open
+decisions. When `discovered_total` is larger than the list, get the rest with
+`handoff_list_tasks(label_filter="triage")`.
 
 ## Tracks
 
@@ -154,7 +158,7 @@ session plan.
 |---|---|
 | `alternate` (default) | `resume` and `batch` of `suggested_track` only, so the tracks take turns |
 | `agents` | Both tracks in this working tree, as far as their files are apart |
-| `worktree` | Both tracks, each in a worktree and branch of its own |
+| `worktree` | Both tracks, one after the other: Codex makes no worktrees |
 
 **Merge first.** When `merge_recommended` is true, merge before the next batch; merge too on
 `merge_needed`, and when a track has nothing left to start while its tasks wait for the merge.
@@ -167,8 +171,9 @@ tasks of the other track whose `scope_paths` are not empty and overlap none of t
 most five in all, and keep one place for the other track when a task of it fits. Give the tracks to
 different developers. Record `track="both"` when both ran, else the one that ran.
 
-**worktree.** Only when both tracks have something to start. Otherwise run that one track in the
-current working tree and close its tasks `done` as usual. With both, follow `references/tracks.md`.
+**worktree.** Only when both tracks have something to start: follow `references/tracks.md`,
+which runs them one after the other in the current working tree. Otherwise run that one track.
+Either way close the tasks `done` as usual.
 
 Design decisions follow `references/decisions.md`: the mode of a batch is the `decision_mode` of
 the plan that holds its items. A valid approval (section 6) does not answer a design decision.

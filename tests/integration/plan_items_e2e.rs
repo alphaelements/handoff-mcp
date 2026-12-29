@@ -77,7 +77,30 @@ fn each_argument_replaces_its_own_kind_of_link() {
         ),
         (json!({ "plan_items": ["PL-002"] }), &["PL-002", "FR-001"]),
         (json!({ "plan_items": [] }), &["FR-001"]),
-        (json!({ "requirement_ids": ["PL-002"] }), &["PL-002"]),
+        // SPEC-RMAP-021: plan items only leave the requirements alone.
+        (
+            json!({ "requirement_ids": ["PL-002"] }),
+            &["PL-002", "FR-001"],
+        ),
+        (
+            json!({ "requirement_ids": ["PL-002", "PL-003"] }),
+            &["PL-002", "PL-003", "FR-001"],
+        ),
+        // SPEC-RMAP-021: a mixed list replaces each kind with its own ids,
+        // and a part that cannot be linked costs that kind nothing.
+        (
+            json!({ "requirement_ids": ["PL-002", "FR-999"] }),
+            &["PL-002", "FR-001"],
+        ),
+        (
+            json!({ "requirement_ids": ["PL-002", "PL-999"] }),
+            &["PL-002", "FR-001"],
+        ),
+        // SPEC-RMAP-022
+        (
+            json!({ "plan_items": ["PL-002"], "requirement_ids": ["PL-003"] }),
+            &["PL-002", "FR-001"],
+        ),
         (json!({ "requirement_ids": [] }), &["PL-001"]),
         (
             json!({ "requirement_ids": ["PL-002", "FR-002"] }),
@@ -163,6 +186,153 @@ fn the_answer_says_what_was_kept_ignored_or_not_linked() {
     }
 }
 
+/// SPEC-RMAP-021 AC1, AC3; SPEC-RMAP-022
+#[test]
+fn the_answer_says_how_plan_ids_in_requirement_ids_were_handled() {
+    let kept = "Info [REQUIREMENT_LINKS_KEPT]:";
+    let split = "Info [REQUIREMENT_IDS_SPLIT]:";
+    for (update, expected, absent) in [
+        (
+            json!({ "requirement_ids": ["PL-002"] }),
+            &[kept, "PL-002", "FR-001", "plan_items"][..],
+            &[split, "PLAN_LINKS_KEPT", "Warning"][..],
+        ),
+        (
+            json!({ "requirement_ids": ["PL-002", "FR-002"] }),
+            &[split, "PL-002 as plan items", "FR-002 as requirements"],
+            &[kept, "PLAN_LINKS_KEPT", "Warning"],
+        ),
+        (
+            json!({ "plan_items": ["PL-002"], "requirement_ids": ["PL-003"] }),
+            &[kept, "PL-003 in requirement_ids ignored"],
+            &[split, "PLAN_LINKS_KEPT"],
+        ),
+        // Neither line when no plan item is named in requirement_ids.
+        (
+            json!({ "requirement_ids": ["FR-002"] }),
+            &["PLAN_LINKS_KEPT"],
+            &[kept, split],
+        ),
+        (
+            json!({ "requirement_ids": [] }),
+            &["PLAN_LINKS_KEPT"],
+            &[kept, split],
+        ),
+    ] {
+        let mut p = Project::new(&["PL-001", "FR-001"]);
+        let text = p.update(update.clone());
+        for part in expected {
+            assert!(text.contains(part), "{update}: no {part:?} in {text}");
+        }
+        for part in absent {
+            assert!(!text.contains(part), "{update}: {part:?} in {text}");
+        }
+    }
+}
+
+/// SPEC-RMAP-021 AC1: the same on the other ways of writing a task.
+#[test]
+fn plan_ids_only_cost_no_requirement_on_any_way_of_writing() {
+    let mut p = Project::new(&["FR-001"]);
+    // Together with a status change, which takes another path.
+    let text = p.update(json!({ "requirement_ids": ["PL-001"], "status": "review",
+                                "schedule": { "estimate_hours": 1.0 } }));
+    assert_eq!(p.links(), ["PL-001", "FR-001"], "{text}");
+    assert_eq!(p.stage("FR-001"), "implemented");
+    assert_eq!(p.stage("PL-001"), "implemented");
+
+    let run = p.sandbox.cli(&[
+        "task",
+        "update",
+        "--id",
+        "t1",
+        "--requirement-ids",
+        "PL-002",
+    ]);
+    assert_eq!(run.code, 0);
+    assert_eq!(p.links(), ["PL-002", "FR-001"]);
+
+    // A new task, with no id and with one.
+    for id in [None, Some("t7")] {
+        let mut task = json!({ "title": "New", "requirement_ids": ["PL-001"] });
+        if let Some(id) = id {
+            task["id"] = json!(id);
+        }
+        let text = p.server.ok("handoff_update_task", json!({ "task": task }));
+        assert!(text.contains("Info [REQUIREMENT_LINKS_KEPT]:"), "{text}");
+    }
+
+    // A bulk update takes no links, and an import only those of new tasks:
+    // neither costs a stored task its requirement.
+    let bulk = p.server.call_text(
+        "handoff_bulk_update_tasks",
+        json!({ "updates": [{ "task_id": "t1", "requirement_ids": ["PL-001"] }] }),
+    );
+    // Refused for that update, or as a whole call by the argument check.
+    let refusal = bulk.unwrap_or_else(|e| e);
+    assert!(refusal.contains("requirement_ids"), "{refusal}");
+    let error = p.server.err(
+        "handoff_import_context",
+        json!({ "source": { "description": "d" },
+                "tasks": [{ "title": "In", "requirement_ids": ["PL-001"] }] }),
+    );
+    assert!(error.contains("requirement_ids"), "{error}");
+    p.server.ok(
+        "handoff_import_context",
+        json!({ "source": { "description": "d" },
+                "tasks": [{ "title": "In", "plan_items": ["PL-001"],
+                            "schedule": { "estimate_hours": 1.0 } }] }),
+    );
+    assert_eq!(p.links(), ["PL-002", "FR-001"]);
+}
+
+/// `handoff_trace_tasks` links a plan item it is asked for by name, and has
+/// nothing to say about an argument its caller did not write.
+#[test]
+fn a_task_generated_for_a_plan_item_gets_no_note_about_requirement_ids() {
+    let mut p = Project::new(&[]);
+    let made = p.server.call(
+        "handoff_trace_tasks",
+        json!({ "mode": "apply", "items": ["PL-002", "FR-001"], "estimate_hours": 1 }),
+    );
+    let text = made.to_string();
+    assert!(!text.contains("REQUIREMENT_LINKS_KEPT"), "{text}");
+    for created in made["created"].as_array().unwrap() {
+        let task = p
+            .server
+            .call("handoff_get_task", json!({ "task_id": created["task_id"] }));
+        let links = task["task_links"].as_array().unwrap();
+        let labels: Vec<_> = links.iter().map(|l| l["label"].clone()).collect();
+        assert_eq!(labels, [created["item"].clone()], "{made}");
+    }
+    assert_eq!(made["created"].as_array().unwrap().len(), 2, "{made}");
+}
+
+/// SPEC-RMAP-021 AC5
+#[test]
+fn the_hint_for_a_new_item_names_the_argument_of_its_kind() {
+    let mut p = Project::new(&[]);
+    for (kind, id, argument, other) in [
+        ("plan", "PL-005", "plan_items", "requirement_ids"),
+        ("spec", "FR-005", "requirement_ids", "plan_items"),
+    ] {
+        let saved = p.server.call(
+            "handoff_doc_save",
+            json!({ "slug": format!("new-{kind}"), "title": id, "doc_type": kind,
+                    "layer": "requirement",
+                    "body": format!("# New\n\n## {id} Item\n\nBody.\n") }),
+        );
+        let warnings = saved["warnings"].as_array().unwrap();
+        let hint = warnings
+            .iter()
+            .find(|w| w["code"] == "NEW_REQUIREMENT_DETECTED")
+            .and_then(|w| w["fix_hint"].as_str())
+            .unwrap_or_else(|| panic!("no hint: {saved}"));
+        assert!(hint.contains(&format!("{argument}: [\"{id}\"]")), "{hint}");
+        assert!(!hint.contains(other), "{hint}");
+    }
+}
+
 /// FR-RMAP-001 AC5
 #[test]
 fn moving_a_task_to_another_plan_item_recomputes_both() {
@@ -202,6 +372,8 @@ fn a_link_to_a_plan_item_that_is_gone_can_be_removed() {
     assert_eq!(p.links(), ["PL-001", "FR-001"]);
 
     p.update(json!({ "requirement_ids": ["FR-002"] }));
+    assert_eq!(p.links(), ["PL-001", "FR-002"]);
+    p.update(json!({ "requirement_ids": ["PL-001"] }));
     assert_eq!(p.links(), ["PL-001", "FR-002"]);
     p.update(json!({ "plan_items": [] }));
     assert_eq!(p.links(), ["FR-002"]);

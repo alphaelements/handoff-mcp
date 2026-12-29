@@ -382,13 +382,11 @@ fn resolve_handoff_dir_recreates_broken_symlink() {
     );
 }
 
-/// Split-brain guard (spec §3.1.4): if the primary's `.handoff/config.toml`
-/// names a *different* project than the one `resolve_handoff_dir` is being
-/// asked to resolve for, this is a warning, not a hard error — resolution
-/// still succeeds and returns the primary's path.
+/// A worktree whose directory is named differently from the project shares the
+/// primary's `.handoff/`: resolution succeeds and returns the primary's path.
 #[cfg(unix)]
 #[test]
-fn resolve_handoff_dir_detects_split_brain_by_project_name() {
+fn resolve_handoff_dir_shares_the_state_whatever_the_worktree_is_named() {
     let primary = tempfile::tempdir().unwrap();
     init_repo(primary.path());
     let primary_handoff = primary.path().join(".handoff");
@@ -418,6 +416,73 @@ fn resolve_handoff_dir_detects_split_brain_by_project_name() {
         std::fs::canonicalize(&primary_handoff).unwrap()
     );
     assert!(wt_path.join(".handoff").symlink_metadata().is_ok());
+}
+
+/// What the real binary writes to stderr on its first call from a new linked
+/// worktree of `primary`, named `worktree-agent`.
+#[cfg(unix)]
+fn warnings_of_a_first_call_in_a_worktree(primary: &Path) -> String {
+    let wt_parent = tempfile::tempdir().unwrap();
+    let wt_path = wt_parent.path().join("worktree-agent");
+    run(
+        primary,
+        &["worktree", "add", "-b", "agent", wt_path.to_str().unwrap()],
+    );
+    let output = crate::support::binary::handoff_mcp()
+        .args(["task", "list", "--project-dir", wt_path.to_str().unwrap()])
+        .env("HOME", wt_parent.path())
+        .env_remove("CLAUDE_PROJECT_DIR")
+        .output()
+        .expect("handoff-mcp");
+    assert!(output.status.success(), "{output:?}");
+    assert!(wt_path.join(".handoff").symlink_metadata().is_ok());
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[cfg(unix)]
+fn write_project(handoff: &Path, name: &str, handoff_root: Option<&Path>) {
+    std::fs::create_dir_all(handoff).unwrap();
+    let mut config = handoff_mcp::storage::config::Config::new(name, "");
+    config.worktree.handoff_root = handoff_root.map(|p| p.to_string_lossy().into_owned());
+    handoff_mcp::storage::config::write_config(&handoff.join("config.toml"), &config).unwrap();
+}
+
+/// SPEC-RMAP-017 AC12: a worktree of the same repository is not another
+/// project because its directory has another name.
+#[cfg(unix)]
+#[test]
+fn a_worktree_of_the_same_repository_gets_no_split_brain_warning() {
+    let primary = tempfile::tempdir().unwrap();
+    init_repo(primary.path());
+    write_project(&primary.path().join(".handoff"), "primary-project", None);
+
+    let stderr = warnings_of_a_first_call_in_a_worktree(primary.path());
+    assert!(!stderr.contains("split-brain"), "{stderr}");
+}
+
+/// A `handoff_root` that redirects the repository to the state of another
+/// project is still reported; one that holds the same project is not.
+#[cfg(unix)]
+#[test]
+fn a_shared_state_of_another_project_is_still_reported() {
+    for (shared_name, warned) in [("other-project", true), ("primary-project", false)] {
+        let primary = tempfile::tempdir().unwrap();
+        init_repo(primary.path());
+        let shared = tempfile::tempdir().unwrap();
+        write_project(shared.path(), shared_name, None);
+        write_project(
+            &primary.path().join(".handoff"),
+            "primary-project",
+            Some(shared.path()),
+        );
+
+        let stderr = warnings_of_a_first_call_in_a_worktree(primary.path());
+        assert_eq!(
+            stderr.contains("split-brain"),
+            warned,
+            "{shared_name}: {stderr}"
+        );
+    }
 }
 
 /// `auto_link = false` in the *primary's* config.toml disables automatic

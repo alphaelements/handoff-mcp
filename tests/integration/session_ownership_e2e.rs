@@ -316,8 +316,8 @@ fn foreign_keep_active_write_appends_and_never_erases_the_owners_content() {
             "summary": "A v2",
             "session_status": "active",
             "decisions": [
-                { "decision": "A1", "reason": "r", "confidence": "high" },
-                { "decision": "A2", "reason": "r", "confidence": "high" }
+                { "decision": "A1", "reason": "r", "confidence": "confirmed" },
+                { "decision": "A2", "reason": "r", "confidence": "confirmed" }
             ],
             "checklist": [{ "item": "A task", "checked": true, "owner": "ai" }],
             "handoff_notes": [{ "note": "A note", "category": "context" }],
@@ -331,7 +331,7 @@ fn foreign_keep_active_write_appends_and_never_erases_the_owners_content() {
             "summary": "B overwrites",
             "session_status": "active",
             "session_id": a_sid,
-            "decisions": [{ "decision": "B1", "reason": "r", "confidence": "high" }],
+            "decisions": [{ "decision": "B1", "reason": "r", "confidence": "confirmed" }],
             "checklist": [{ "item": "B task", "checked": false, "owner": "ai" }],
             "handoff_notes": [{ "note": "B note", "category": "context" }],
             "context_pointers": [{ "path": "src/b.rs", "reason": "B" }]

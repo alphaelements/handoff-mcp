@@ -1037,10 +1037,11 @@ pub struct WorktreeConfig {
     /// `true`.
     #[serde(default = "default_auto_link")]
     pub auto_link: bool,
-    /// Multi-WT session-loop settings. Mirrors spec §3.6. `serde(default)`
-    /// keeps every config.toml written before this sub-section existed
-    /// parsing cleanly, with `auto_assign` defaulting to `false`.
-    #[serde(default)]
+    /// The retired multi-worktree settings of the session loop. Still parsed,
+    /// so that an old config is no error; nothing reads them, and values that
+    /// differ from the defaults are reported (see
+    /// [`Config::retired_settings_warning`]).
+    #[serde(default, skip_serializing_if = "WorktreeSessionLoopConfig::is_default")]
     pub session_loop: WorktreeSessionLoopConfig,
 }
 
@@ -1058,9 +1059,10 @@ fn default_auto_link() -> bool {
     true
 }
 
-/// Multi-WT session-loop settings, nested under `[worktree.session_loop]`.
-/// Mirrors spec §3.6.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// The retired `[worktree.session_loop]` section: worktrees are now the ones the
+/// agent runtime makes itself, and how a plan runs its tracks is the roadmap
+/// setting `track_mode`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorktreeSessionLoopConfig {
     /// Whether the manager should automatically assign tasks to worktrees.
     /// Default `false` (backward compatible with single-WT flow).
@@ -1088,6 +1090,34 @@ impl Default for WorktreeSessionLoopConfig {
             max_concurrent_wts: default_max_concurrent_wts(),
             auto_cleanup: false,
         }
+    }
+}
+
+impl WorktreeSessionLoopConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The keys a project set to something else than the default. Earlier
+    /// versions of `init` wrote the defaults into every config.toml, so a key
+    /// at its default says nothing about what the project wants.
+    fn changed_keys(&self) -> Vec<&'static str> {
+        let default = Self::default();
+        [
+            ("auto_assign", self.auto_assign != default.auto_assign),
+            (
+                "merge_strategy",
+                self.merge_strategy != default.merge_strategy,
+            ),
+            (
+                "max_concurrent_wts",
+                self.max_concurrent_wts != default.max_concurrent_wts,
+            ),
+            ("auto_cleanup", self.auto_cleanup != default.auto_cleanup),
+        ]
+        .into_iter()
+        .filter_map(|(key, changed)| changed.then_some(key))
+        .collect()
     }
 }
 
@@ -1718,6 +1748,21 @@ impl Config {
         let mut problems = self.roadmap.problems();
         problems.extend(self.session_loop.validate().err());
         problems
+    }
+
+    /// What to say about settings that are written but no longer used.
+    pub fn retired_settings_warning(&self) -> Option<String> {
+        let keys = self.worktree.session_loop.changed_keys();
+        (!keys.is_empty()).then(|| {
+            format!(
+                "config.toml [worktree.session_loop] ({}) is no longer used: parallel work runs \
+                 in the agent runtime's own worktrees, and the roadmap setting track_mode says \
+                 how the tracks of a plan run (handoff_roadmap action=configure, or \
+                 [roadmap.defaults] track_mode). Remove the section; [worktree] handoff_root and \
+                 auto_link still apply.",
+                keys.join(", ")
+            )
+        })
     }
 }
 

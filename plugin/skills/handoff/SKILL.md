@@ -373,7 +373,7 @@ working on it so two agents don't pick the same one:
 | `handoff_events(since?, task_id?, agent_id?, event_type?, limit?)` | lifecycle log: `task.claimed` / `released` / `expired` / `reclaimed`, `agent.registered`, `session.created` / `closed` |
 
 Shell or hook (no MCP): `handoff-mcp task claim|release|reclaim --task-id <id>`;
-`claim` / `release` require `--agent-id <id>` (one per worker; only it can release; `task update` takes it to renew the lease).
+`claim` / `release` require `--agent-id <id>` (one per worker; only it can release; `task update` takes it to renew the lease). `handoff_worktree_merge(branch, into, dry_run?)` merges the branch of a worktree without overwriting files git does not track; never merge or remove worktrees by hand.
 
 `handoff_dashboard(scan_dirs?, max_depth?, exclude_patterns?, include_completed?)`
 summarizes every handoff project under the configured scan directories
@@ -385,7 +385,7 @@ Use `handoff_bulk_update_tasks` for:
 - Applying auto-schedule results to multiple tasks.
 - Batch status changes (e.g., closing all review tasks).
 - Batch assignee changes (e.g., reassigning a team member's tasks).
-- Each task update is independent — failures on one task don't roll back others.
+- Each task update is independent — failures on one task don't roll back others (an unknown field refuses the whole call).
 - The `estimate_hours` rule applies here too: an update leaving a leaf task in
   `in_progress`/`review`/`done` without `schedule.estimate_hours` is rejected and
   reported in `errors[]`. Supply the estimate in the same update when moving a
@@ -418,7 +418,7 @@ link: the document gains a `task_ids` entry and each linked task gains a
 whole set; use `add_task_ids` / `remove_task_ids` to change single links without
 dropping one that another process added. Look it up from either side with
 `handoff_doc_list(task_id: ...)` (docs linked to a task) or
-`handoff_get_task(id: ...)` (inspect `task_links` on the task record).
+`handoff_get_task(task_id: ...)` (inspect `task_links` on the task record).
 Note: this is a **document-level** link. To link tasks to individual requirements or plan items, use `requirement_ids` / `plan_items` on
 `handoff_update_task` (each replaces only its own kind of link; see the `handoff-docs` skill). For V-model layer documents
 (requirements → specs → tests) see the `handoff-trace` skill; to move

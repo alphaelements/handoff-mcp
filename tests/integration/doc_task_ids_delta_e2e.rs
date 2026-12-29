@@ -249,8 +249,14 @@ fn contradicting_or_malformed_arguments_are_rejected_and_write_nothing() {
             json!({ "add_task_ids": ["t2"], "remove_task_ids": ["t2"], "title": "No" }),
             "both",
         ),
-        (json!({ "add_task_ids": "t2" }), "array of task id strings"),
-        (json!({ "add_task_ids": [2] }), "array of task id strings"),
+        (
+            json!({ "add_task_ids": "t2" }),
+            "must be an array of strings",
+        ),
+        (
+            json!({ "add_task_ids": [2] }),
+            "must be an array of strings",
+        ),
         (json!({ "add_task_ids": [""] }), "array of task id strings"),
         (
             json!({ "remove_task_ids": null }),

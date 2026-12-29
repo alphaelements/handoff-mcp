@@ -42,7 +42,9 @@ An issue found while planning has no task under way.
 Every issue goes on the roadmap. Settle the `roadmap_placement` line of the creation yourself; do
 not ask the user to add it to the plan. When it is not placed (or closing the session warns
 `ROADMAP_UNPLACED_IN_SESSION`), set `plan_items` to the fitting candidate, or note why it belongs
-to no plan and add the label `no-roadmap` (`labels` replaces the list, so pass the others).
+to no plan and add the label `no-roadmap` (`labels` replaces the list, so pass the others). An issue
+with `triage` always gets a plan item, never `no-roadmap`: that of the work it was found in, else
+the last open one.
 
 `plan_items` replaces the place on the plan only. `requirement_ids` replaces the requirement links
 and keeps the plan items. The `link` op of `handoff_trace_update` only adds.

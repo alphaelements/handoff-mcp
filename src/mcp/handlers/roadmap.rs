@@ -30,6 +30,7 @@ use crate::roadmap::next::{
     has_bugs_track, item_heads, ActiveSession, Inputs, IssueSettings, Next, State, DEFAULT_LIMIT,
     MAX_LIMIT,
 };
+use crate::roadmap::no_plan;
 use crate::roadmap::selector::{NoMatch, Recorded, Resolution, ScopePart};
 use crate::roadmap::settings::{
     apply, parse_assignments, resolve, Assignments, Change, ConfigSettings, PlanSettings, Resolved,
@@ -757,6 +758,9 @@ fn next(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
                 approval_json(roadmap, &[], &BTreeSet::new(), &Next::empty(State::NoPlan)),
             );
             response.insert("warnings".to_string(), json!(warnings));
+            let taken = list_doc_slugs(handoff)?;
+            let step = no_plan::next_step(roadmap, project.docs(), &taken);
+            response.insert("next_step".to_string(), json!(step));
             return Ok(serde_json::to_string_pretty(&response)?);
         }
     };

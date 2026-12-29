@@ -120,6 +120,6 @@ relying on suspect tracking.
 
 | removed | use instead |
 |---|---|
-| `handoff_doc_verify(action: "link_task")` | `handoff_update_task(task: {id, requirement_ids: [...]})` |
-| `handoff_task_checklist(action: "generate")` | `handoff_trace_scaffold` |
+| `handoff_doc_verify` with action `link_task` | `handoff_update_task(task: {id, requirement_ids: [...]})` |
+| `handoff_task_checklist` with action `generate` | `handoff_trace_scaffold` |
 | `handoff_doc_req_test_sync` | `handoff_trace_ingest(format: "cargo_json")` |

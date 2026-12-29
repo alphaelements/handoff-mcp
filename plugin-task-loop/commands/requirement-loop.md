@@ -805,10 +805,12 @@ Phase 3 applies unchanged: independently verify the trees and lint counts yourse
    did this when `registered: true`):
    - Read the trace profile: `handoff_get_config` → `[trace] profile`.
    - **`minimal`/`bugfix`**: skip scaffolding entirely (AC items are the verification items).
-   - **`standard`/`full`**: for each approved requirement document, scaffold into both layers:
+   - **`standard`/`full`**: for each approved requirement document, scaffold into both layers
+     (`target_doc` is an existing document of that layer: save one with `handoff_doc_save` and
+     `layer` first when there is none):
      ```
-     handoff_trace_scaffold(doc=<doc_id>, target_layer="acceptance", mode="apply")
-     handoff_trace_scaffold(doc=<doc_id>, target_layer="system_test", mode="apply")
+     handoff_trace_scaffold(doc=<doc_id>, target_doc=<acceptance document>, mode="apply")
+     handoff_trace_scaffold(doc=<doc_id>, target_doc=<system_test document>, mode="apply")
      ```
    - Run the test-spec-worker pattern: for each scaffolded document, complete `(TBD)`
      placeholders in the generated items (preconditions, steps, environment) — or file a
@@ -885,7 +887,7 @@ Phase 3 applies unchanged: independently verify the trees and lint counts yourse
    not body attributes. Pass `layer="requirement"` so the Roadmap can read the `PL-` items (a
    layer inferred from `plan_default_layer` is `detailed_spec`); a `DIAG-D004` warning in the response
    names items still missing `order` or a milestone — fix them before Gate #5.
-   **Never hard-code the task count.** Fetch it with `handoff_list_tasks(parent_id=<parent_task_id>)` and
+   **Never hard-code the task count.** Fetch it with `handoff_list_tasks(ids=["<parent_task_id>"], include_descendants=true)` and
    write it into the plan document as `Auto-computed: N tasks total (X todo, Y done)`. A hand-typed
    number drifts from the real task list and causes inconsistencies.
 

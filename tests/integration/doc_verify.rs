@@ -203,13 +203,12 @@ fn doc_verify_link_task_action_falls_into_unknown_action_catch_all() {
             "doc_id": doc_id,
             "action": "link_task",
             "sub_item_id": &stable_id,
-            "task_ids": [],
         }),
     );
     assert!(is_error(&resp));
     let text = payload_text(&resp);
     assert!(
-        text.contains("Unknown action 'link_task'") && !text.contains("link_task,"),
+        text.contains("'action' must be one of ") && text.contains("(got \"link_task\")"),
         "{text}"
     );
 }
@@ -3759,7 +3758,7 @@ fn update_task_requirement_ids_diff_removes_unlinked_sub_item_task_ids() {
     let list_resp = payload(&call(
         &dir,
         "handoff_doc_req_list",
-        json!({ "doc_id": &doc_id, "task_id": &task_id }),
+        json!({ "task_id": &task_id }),
     ));
     let filtered = list_resp["items"].as_array().unwrap();
     assert_eq!(
@@ -3785,7 +3784,7 @@ fn update_task_requirement_ids_diff_removes_unlinked_sub_item_task_ids() {
     let list_resp2 = payload(&call(
         &dir,
         "handoff_doc_req_list",
-        json!({ "doc_id": &doc_id, "task_id": &task_id }),
+        json!({ "task_id": &task_id }),
     ));
     let filtered2 = list_resp2["items"].as_array().unwrap();
     assert_eq!(
@@ -3877,7 +3876,7 @@ fn update_task_requirement_ids_empty_removes_all_links() {
     let list_resp = payload(&call(
         &dir,
         "handoff_doc_req_list",
-        json!({ "doc_id": &doc_id, "task_id": &task_id }),
+        json!({ "task_id": &task_id }),
     ));
     let filtered = list_resp["items"].as_array().unwrap();
     assert_eq!(
@@ -4005,7 +4004,7 @@ fn update_task_requirement_ids_combined_add_and_remove_in_one_call() {
     let list_new = payload(&call(
         &dir,
         "handoff_doc_req_list",
-        json!({ "doc_id": &doc_id, "task_id": &task_id }),
+        json!({ "task_id": &task_id }),
     ));
     let linked_now: Vec<&str> = list_new["items"]
         .as_array()

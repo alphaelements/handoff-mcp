@@ -10,9 +10,10 @@ use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
+use super::health::stranded_issues;
 use super::selector::ScopePart;
 use super::settings::{Resolved, Setting};
-use super::{PlanState, Roadmap, RoadmapTask, TaskKind};
+use super::{OffRoadmap, PlanState, Roadmap, RoadmapTask, TaskKind};
 use crate::context::next_step::natural_order;
 use crate::storage::review_autosync::AWAITING_MERGE_LABEL;
 use crate::storage::tasks::{is_terminal_status, TaskIndex, TaskLock, UNKNOWN_IDENTITY};
@@ -300,6 +301,11 @@ pub struct Discovered {
     /// Unfinished work of the plan that depends on it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub blocks: Vec<String>,
+    /// Why no run over the open items reaches it
+    /// ([`super::OffRoadmap::as_str`]); absent for one that an item of the
+    /// scope holds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub off_roadmap: Option<&'static str>,
 }
 
 /// An unfinished plan item without any task.
@@ -836,8 +842,15 @@ fn lead(
 
 /// Where every unfinished task of the scope stands and what comes next. Each
 /// of them is in exactly one of the resume, batch and queued of one track,
-/// discovered, waiting and blocked.
+/// discovered, waiting and blocked. `discovered` also lists the put-off issues
+/// that no scope holds ([`stranded_issues`]), so that a plan is not reported
+/// finished while one is left.
 pub fn next(inputs: &Inputs<'_>) -> Next {
+    judge(inputs, stranded_issues(inputs.roadmap))
+}
+
+/// [`next`] with `stranded` as the put-off issues from outside the open items.
+fn judge(inputs: &Inputs<'_>, stranded: Vec<(&RoadmapTask, OffRoadmap)>) -> Next {
     let roadmap = inputs.roadmap;
     let mut nodes = HashMap::new();
     index_tree(inputs.tree, &mut nodes);
@@ -901,6 +914,7 @@ pub fn next(inputs: &Inputs<'_>) -> Next {
                 kind: kind_name(c.task.kind),
                 id,
                 title,
+                off_roadmap: None,
             }),
             Place::Resume(previous) if offered => track.resume.push(c.entry(roadmap, previous)),
             Place::Ready if c.group == Group::After && gated => track.queued.push(id),
@@ -931,6 +945,14 @@ pub fn next(inputs: &Inputs<'_>) -> Next {
             }
         }
     }
+    out.discovered
+        .extend(stranded.into_iter().map(|(task, why)| Discovered {
+            id: task.id.clone(),
+            title: task.title.clone(),
+            kind: kind_name(task.kind),
+            blocks: needed.get(task.id.as_str()).cloned().unwrap_or_default(),
+            off_roadmap: Some(why.as_str()),
+        }));
     let approved = inputs.covered.is_some();
     let all_covered =
         |lead: Option<Standing>| approved && lead.is_none_or(|found| found == Standing::Covered);
@@ -1006,12 +1028,15 @@ pub fn item_heads(
                 items: Some([i].into()),
             }];
             let covered = covered(&scope);
-            let alone = next(&Inputs {
-                scope: &scope,
-                covered: covered.as_ref(),
-                unjudged: &unjudged,
-                ..*inputs
-            });
+            let alone = judge(
+                &Inputs {
+                    scope: &scope,
+                    covered: covered.as_ref(),
+                    unjudged: &unjudged,
+                    ..*inputs
+                },
+                Vec::new(),
+            );
             let head = alone.head();
             ItemHead {
                 doc_id: roadmap.plans[item.plan].doc_id.clone(),
@@ -1548,6 +1573,89 @@ t5 todo PL-1 #triage";
     fn only_issues_to_sort_out_give_discovered() {
         let got = world(&TWO, "t1 todo PL-1 #review-followup #triage\nt2 done PL-2").run();
         assert_eq!(got.state, State::Discovered);
+    }
+
+    /// `t1 t2:closed_item`: what `discovered` lists and why an entry is on
+    /// no open item.
+    fn found(next: &Next) -> String {
+        let entry = |d: &Discovered| match d.off_roadmap {
+            Some(why) => format!("{}:{why}", d.id),
+            None => d.id.clone(),
+        };
+        next.discovered
+            .iter()
+            .map(entry)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    const SHIPPED_THEN_TWO: [&str; 3] = [
+        "PL-0 Shipped | order=0 | milestone=old",
+        "PL-1 One | order=1",
+        "PL-2 Two | order=2",
+    ];
+
+    /// FR-RMAP-011: the plan is not finished while a put-off issue is left,
+    /// even when all else is done.
+    #[test]
+    fn a_put_off_issue_keeps_the_scope_from_being_complete() {
+        let got = world(&TWO, "t1 done PL-1\nt2 todo PL-2 #bug #triage").run();
+        assert_eq!(found(&got), "t2");
+        assert_eq!(got.state, State::Discovered);
+    }
+
+    /// A put-off issue on an item whose milestone takes no more work is listed,
+    /// by a run over the whole plan and by one over another item of it.
+    #[test]
+    fn a_put_off_issue_left_on_a_closed_item_is_discovered() {
+        let w = world(
+            &SHIPPED_THEN_TWO,
+            "t1 todo PL-0 #bug #triage\nt2 done PL-1\nt3 done PL-2\nt4 todo PL-0 #bug",
+        );
+        for got in [w.run(), w.judge(Some("PL-1"), next)] {
+            assert_eq!(found(&got), "t1:closed_item");
+            assert_eq!(got.state, State::Discovered);
+            // It is not work of the open items.
+            assert_eq!(got.remaining.total, 0);
+        }
+    }
+
+    #[test]
+    fn a_put_off_issue_left_on_a_closed_plan_is_discovered() {
+        let got = world(
+            &["PL-0 Shipped | milestone=old"],
+            "t1 blocked PL-0 #review-followup #triage",
+        )
+        .run();
+        assert_eq!(found(&got), "t1:closed_item");
+        assert_eq!(got.state, State::Discovered);
+    }
+
+    #[test]
+    fn a_put_off_issue_on_no_item_or_kept_off_is_discovered_after_the_others() {
+        let got = world(
+            &TWO,
+            "t1 todo #bug #triage\nt2 todo PL-1 #bug #triage #no-roadmap\n\
+             t3 todo PL-1 #bug #triage\nt4 todo PL-1 after=t1\nt5 done #bug #triage",
+        )
+        .run();
+        assert_eq!(found(&got), "t3 t1:unlinked t2:no_roadmap");
+        // What the plan's own work waits for says so, wherever it is.
+        let t1 = got.discovered.iter().find(|d| d.id == "t1").expect("t1");
+        assert_eq!(t1.blocks, ["t4"]);
+    }
+
+    /// The head of an item says what its own work waits for, not what is left
+    /// elsewhere.
+    #[test]
+    fn an_item_head_does_not_take_over_stranded_issues() {
+        let w = world(
+            &TWO,
+            "t1 todo #bug #triage\nt2 todo PL-1\nt3 todo PL-2 after=t2",
+        );
+        let heads = w.judge(None, |inputs| item_heads(inputs, |_| None));
+        assert_eq!(heads.list[1].state, State::Blocked);
+        assert_eq!(heads.list[1].remaining, 1);
     }
 
     #[test]
@@ -2126,7 +2234,22 @@ t6 todo PL-3 #bug order=1",
             }
             placed.extend(got.waiting.iter().map(|e| e.id.as_str()));
             placed.extend(got.blocked.iter().map(|e| e.id.as_str()));
-            placed.extend(got.discovered.iter().map(|e| e.id.as_str()));
+            let stranded: BTreeSet<&str> = crate::roadmap::health::stranded_issues(&roadmap)
+                .into_iter()
+                .map(|(task, _)| task.id.as_str())
+                .collect();
+            placed.extend(
+                got.discovered
+                    .iter()
+                    .filter(|e| e.off_roadmap.is_none())
+                    .map(|e| e.id.as_str()),
+            );
+            let elsewhere: BTreeSet<&str> = got
+                .discovered
+                .iter()
+                .filter(|e| e.off_roadmap.is_some())
+                .map(|e| e.id.as_str())
+                .collect();
             let context = format!("round {round}:\n{lines}{got:#?}");
             assert_eq!(placed.len(), expected.len(), "{context}");
             assert_eq!(
@@ -2134,6 +2257,7 @@ t6 todo PL-3 #bug order=1",
                 expected,
                 "{context}"
             );
+            assert_eq!(elsewhere, stranded, "{context}");
             let offered: Vec<&Entry> = tracks
                 .iter()
                 .flat_map(|t| t.resume.iter().chain(&t.batch))
@@ -2206,12 +2330,13 @@ t6 todo PL-3 #bug order=1",
                 "{context}"
             );
             assert_eq!(got.state == State::Ready, has_work, "{context}");
-            let finished = expected.is_empty() && got.unlinked_items.is_empty();
+            let finished =
+                expected.is_empty() && got.unlinked_items.is_empty() && stranded.is_empty();
             // Unfinished work of the closed item alone leaves the scope closed.
             let over = matches!(got.state, State::Complete | State::Closed);
             assert_eq!(over, finished, "{context}");
             // Gated or uncovered work alone would leave no reason to give.
-            if !has_work && !expected.is_empty() {
+            if !has_work && !(expected.is_empty() && stranded.is_empty()) {
                 assert!(
                     !got.waiting.is_empty()
                         || !got.blocked.is_empty()

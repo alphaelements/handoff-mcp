@@ -10,6 +10,7 @@ pub mod check_criterion;
 pub mod claim_release;
 pub mod config;
 pub mod config_crud;
+mod config_keys;
 mod creation_guidance;
 pub mod dashboard;
 pub mod doc_export;
@@ -79,6 +80,7 @@ pub mod trace_update;
 pub(crate) mod tree_guard;
 pub mod update_session;
 pub mod update_task;
+pub mod worktree_merge;
 
 use std::path::PathBuf;
 
@@ -189,7 +191,7 @@ pub struct HandlerContext {
 }
 
 pub fn handle_tool_call(ctx: &HandlerContext, name: &str, arguments: &Value) -> JsonRpcResponse {
-    let result = match arg_check::reject_unknown_arguments(name, arguments) {
+    let result = match arg_check::check_arguments(name, arguments) {
         Ok(()) => dispatch_tool(ctx, name, arguments),
         Err(e) => Err(e),
     };
@@ -349,6 +351,7 @@ fn dispatch_tool(ctx: &HandlerContext, name: &str, arguments: &Value) -> Result<
         "handoff_review_update" => review_section::handle_update(ctx, arguments),
         "handoff_review_resolve" => review_resolve::handle(ctx, arguments),
         "handoff_roadmap" => roadmap::handle(ctx, arguments),
+        "handoff_worktree_merge" => worktree_merge::handle(ctx, arguments),
         _ => Err(anyhow::anyhow!("Tool not implemented: {name}")),
     }
 }

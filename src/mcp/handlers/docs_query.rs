@@ -3012,7 +3012,7 @@ pub fn handle_doc_req_import(ctx: &HandlerContext, arguments: &Value) -> Result<
         // `fragment_seq: None` item and was therefore unresolvable by
         // `resolve_stable_ids` (see wiki/220 §4.1's repro) — placing new
         // SubItems in a real section from the start keeps them addressable
-        // by stable_id immediately (`handoff_update_task(requirement_ids)`
+        // by stable_id immediately (`handoff_update_task(task.requirement_ids)`
         // etc.).
         let items: Vec<crate::storage::docs::VerificationItem> = doc
             .sections
@@ -4864,7 +4864,7 @@ Some preamble text.
     // FR-806 (§4.1, wiki/220): first-time import on a matrix-less document
     // used to bootstrap a single `fragment_seq: None` freeform bucket for
     // every new SubItem — which `resolve_stable_ids` (pre-fix) skipped
-    // entirely, so `handoff_update_task(requirement_ids=[...])` could never
+    // entirely, so `handoff_update_task(task.requirement_ids)` could never
     // resolve them ("Could not resolve requirement stable_id(s)" for every
     // id). This test asserts the fixed behavior: the full section-based
     // matrix is auto-generated (one item per `doc.sections` entry, like

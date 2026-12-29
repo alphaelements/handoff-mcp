@@ -24,7 +24,7 @@ fn find_doc_id(server: &mut Server, slug: &str) -> Option<String> {
     let text = server
         .call_text(
             "handoff_doc_get",
-            json!({ "doc_id": slug, "format": "toc" }),
+            json!({ "doc_id": slug, "format": "meta" }),
         )
         .ok()?;
     let doc: Value = serde_json::from_str(&text).expect("document JSON");
@@ -789,7 +789,7 @@ fn task_changes_record_the_session_of_the_caller() {
     assert_eq!(created_by(&mut p, "t5"), id.as_str(), "{made}");
     p.server.ok(
         "handoff_import_context",
-        json!({ "source": {"description": "d", "format": "f"}, "skip_session_close": true,
+        json!({ "source": {"description": "d", "format": "text"}, "skip_session_close": true,
                 "tasks": [{ "title": "Imported", "children": [{ "title": "Child" }] }] }),
     );
     for task in ["t6", "t6.1"] {

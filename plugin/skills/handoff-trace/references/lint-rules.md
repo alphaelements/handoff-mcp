@@ -24,7 +24,7 @@ Every rule can be re-leveled or switched off in `[trace.lint.rules]`.
 | rule | default | fires when | how to fix |
 |---|---|---|---|
 | `unverified` | warning | a left-side item's pair layer is in use, but the item has no valid verifier and is not inline-verified (`test:`/`method:` on itself). A composite tree node without its own acceptance criterion or verifier is judged by its children and fires only when none of them is covered | write a verifying item (`verifies:`), add an acceptance block under a profile with implicit acceptance, or `- waive-verify: <reason>` |
-| `unrefined` | warning | a left-side, non-composite item has no refining child and no implementing task | add an item on the next layer with `refines:`, link a task (`handoff_update_task(requirement_ids=[...])`), or `- waive-refine: <reason>` |
+| `unrefined` | warning | a left-side, non-composite item has no refining child and no implementing task | add an item on the next layer with `refines:`, link a task (`handoff_update_task(task={id, requirement_ids: [...]})`), or `- waive-refine: <reason>` |
 | `orphan` | warning | a left-side item has no `refines:` even though an upper left-side layer is in use, or a right-side item has no `verifies:` | add the missing upstream link, or mark it intentional with `- derived: <reason>` |
 | `task_unlinked` | warning | a task links a layer document but none of its items (`task` = the task id) | link the specific items with `requirement_ids`, or drop the document link |
 | `dangling` | error | a `refines:`/`verifies:` target does not exist | fix the ID or create the target item |

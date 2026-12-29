@@ -441,7 +441,8 @@ fn closing_a_session_names_the_missing_tasks_it_created() {
 }
 
 /// SPEC-RMAP-006: the three reports need an active plan; `alpha` has only a
-/// closed item here, then no plan exists at all.
+/// closed item here, then no plan exists at all. What was put off is told of
+/// while there is any plan (FR-RMAP-011).
 #[test]
 fn nothing_is_reported_without_an_active_plan() {
     for plan in [Some(body(&[CLOSED_ITEM])), None] {
@@ -453,10 +454,17 @@ fn nothing_is_reported_without_an_active_plan() {
         p.task("t1", json!({}));
         p.task("t2", json!({ "labels": ["review-followup", "triage"] }));
 
-        assert_eq!(p.findings(), Vec::<Value>::new(), "{plan:?}");
-        assert_eq!(p.load().get("roadmap_health"), None, "{plan:?}");
+        if plan.is_some() {
+            assert_eq!(p.off(), pairs(&[("t2", "unlinked")]));
+            assert_eq!(p.load()["roadmap_health"]["off_roadmap_count"], 1);
+        } else {
+            assert_eq!(p.findings(), Vec::<Value>::new());
+            assert_eq!(p.load().get("roadmap_health"), None);
+        }
         let text = close(&mut p.server, &session);
-        assert_eq!(line(&text, IN_SESSION), None, "{text}");
+        let named = line(&text, IN_SESSION).unwrap_or_default();
+        assert_eq!(named.contains("t2"), plan.is_some(), "{text}");
+        assert!(!named.contains("t1"), "{text}");
     }
 }
 
@@ -606,4 +614,139 @@ fn changing_links_off_the_plan_warns_unless_plan_items_is_emptied() {
     let text = p.update(json!({ "id": "t1", "plan_items": [] }));
     assert_eq!(line(&text, DETACHED), None, "{text}");
     assert_eq!(p.off(), pairs(&[("t1.1", "unlinked")]));
+}
+
+// ---- put-off issues (FR-RMAP-011) ----
+
+const PUT_OFF: &str = "Warning [ROADMAP_PUT_OFF_OFF_PLAN]";
+/// What no put-off task is advised to do.
+const DROP_ADVICE: &str = "label it \"no-roadmap\"";
+
+/// Creates the put-off bug `id`, on `item` when one is given.
+fn put_off(p: &mut Project, id: &str, item: Option<&str>, more_labels: &[&str]) {
+    let mut labels = vec!["bug", "triage"];
+    labels.extend(more_labels);
+    let mut task = json!({ "labels": labels });
+    if let Some(item) = item {
+        task["plan_items"] = json!([item]);
+    }
+    p.task(id, task);
+}
+
+fn finish(p: &mut Project, id: &str, item: &str) {
+    p.on(id, item);
+    p.update(json!({ "id": id, "status": "done", "schedule": { "estimate_hours": 1 } }));
+}
+
+fn next_of(p: &mut Project, selector: &str) -> Value {
+    p.server.call(
+        "handoff_roadmap",
+        json!({ "action": "next", "selector": selector }),
+    )
+}
+
+/// `(task id, off_roadmap)` of the `discovered` of a `next` answer.
+fn discovered(next: &Value) -> Vec<(String, String)> {
+    next["discovered"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no discovered in {next}"))
+        .iter()
+        .map(|d| {
+            let text = |key: &str| d[key].as_str().unwrap_or_default().to_string();
+            (text("id"), text("off_roadmap"))
+        })
+        .collect()
+}
+
+#[test]
+fn a_put_off_task_on_no_plan_item_is_told_of_by_lint_load_and_every_close() {
+    let mut p = Project::new();
+    put_off(&mut p, "t1", None, &[]);
+    put_off(&mut p, "t2", Some("PL-A-1"), &["no-roadmap"]);
+    p.task("t3", json!({}));
+
+    assert_eq!(
+        p.off(),
+        pairs(&[("t1", "unlinked"), ("t2", "no_roadmap"), ("t3", "unlinked"),])
+    );
+    for finding in &p.findings()[..2] {
+        let action = finding["suggested_action"].as_str().expect("action");
+        assert!(!action.contains(DROP_ADVICE), "{finding}");
+        assert!(action.contains("skipped"), "{finding}");
+    }
+    let loaded = p.load();
+    assert_eq!(loaded["roadmap_health"]["off_roadmap_count"], 3, "{loaded}");
+    assert_eq!(loaded["roadmap_health"]["triage_count"], 2, "{loaded}");
+
+    // A session that created none of them names the put-off ones all the same.
+    let session = start(&mut p.server);
+    let closed = close(&mut p.server, &session);
+    let warning = line(&closed, PUT_OFF).unwrap_or_else(|| panic!("no warning: {closed}"));
+    assert!(warning.contains("t1, t2"), "{warning}");
+    assert!(!warning.contains("t3"), "{warning}");
+    assert!(line(&closed, IN_SESSION).is_none(), "{closed}");
+}
+
+#[test]
+fn a_put_off_task_the_closed_session_created_is_named_once() {
+    let mut p = Project::new();
+    let session = start(&mut p.server);
+    put_off(&mut p, "t1", None, &[]);
+    put_off(&mut p, "t2", Some("PL-A-1"), &["no-roadmap"]);
+    let closed = close(&mut p.server, &session);
+
+    let in_session = line(&closed, IN_SESSION).unwrap_or_else(|| panic!("no warning: {closed}"));
+    assert!(in_session.contains("t1"), "{in_session}");
+    // What `no-roadmap` keeps off is not told to take `no-roadmap`.
+    assert!(!in_session.contains("t2"), "{in_session}");
+    let put_off_line = line(&closed, PUT_OFF).unwrap_or_else(|| panic!("no warning: {closed}"));
+    assert!(put_off_line.contains("t2"), "{put_off_line}");
+    assert!(!put_off_line.contains("t1"), "{put_off_line}");
+}
+
+#[test]
+fn finishing_the_last_plan_does_not_silence_a_put_off_task() {
+    let mut p = Project::without_plan(CONFIG);
+    p.plan("alpha", &body(&[ITEM_1]));
+    finish(&mut p, "t1", "PL-A-1");
+    put_off(&mut p, "t2", None, &[]);
+    p.task("t3", json!({}));
+
+    assert_eq!(p.off(), pairs(&[("t2", "unlinked")]));
+    let loaded = p.load();
+    assert_eq!(loaded["roadmap_health"]["off_roadmap_count"], 1, "{loaded}");
+    assert_eq!(loaded["roadmap_health"]["triage_count"], 1, "{loaded}");
+    let next = next_of(&mut p, "alpha");
+    assert_eq!(next["state"], "discovered", "{next}");
+    assert_eq!(discovered(&next), pairs(&[("t2", "unlinked")]), "{next}");
+}
+
+#[test]
+fn next_discovers_the_put_off_issues_of_closed_items_and_closed_plans() {
+    let mut p = Project::new();
+    p.plan(
+        "beta",
+        "# Beta\n\n## PL-B-1 Old\n\n- order: 1\n- milestone: old\n\nBody.\n",
+    );
+    finish(&mut p, "t1", "PL-A-1");
+    finish(&mut p, "t2", "PL-A-2");
+    put_off(&mut p, "t3", Some("PL-A-3"), &[]);
+    put_off(&mut p, "t4", Some("PL-B-1"), &[]);
+
+    for selector in ["alpha", "beta", "PL-A-1"] {
+        let next = next_of(&mut p, selector);
+        assert_eq!(next["state"], "discovered", "{selector}: {next}");
+        assert_eq!(
+            discovered(&next),
+            pairs(&[("t3", "closed_item"), ("t4", "closed_item")]),
+            "{selector}: {next}"
+        );
+    }
+    // Dropping is the only way out without doing them.
+    for id in ["t3", "t4"] {
+        p.update(json!({ "id": id, "status": "skipped" }));
+    }
+    let next = next_of(&mut p, "alpha");
+    assert_eq!(next["state"], "complete", "{next}");
+    assert_eq!(discovered(&next), pairs(&[]), "{next}");
 }

@@ -394,7 +394,7 @@ fn doc_save_under_minimal_profile_materializes_implicit_acceptance_item_over_rea
 /// `implicit_of`/`reserved_attrs`/`link_baselines` arguments must be
 /// silently ignored rather than persisted.
 #[test]
-fn add_item_over_real_stdio_ignores_m2_body_derived_field_arguments() {
+fn add_item_over_real_stdio_refuses_m2_body_derived_field_arguments() {
     let tmp = tempfile::tempdir().expect("temp dir");
     let dir = tmp.path().join("proj");
     std::fs::create_dir_all(&dir).unwrap();
@@ -453,6 +453,19 @@ fn add_item_over_real_stdio_ignores_m2_body_derived_field_arguments() {
             "implicit_of": "REQ-999",
             "reserved_attrs": { "assignee": "mallory" },
             "link_baselines": { "REQ-999": "forged-hash" },
+        }),
+    );
+    let refusal = added["error"].to_string();
+    assert!(refusal.contains("unknown argument(s): "), "{added}");
+
+    let added = server.call(
+        "handoff_doc_verify",
+        json!({
+            "project_dir": dir.to_string_lossy(),
+            "doc_id": doc_id,
+            "action": "add_item",
+            "fragment_seq": fragment_seq,
+            "description": "hand-added via existing API",
         }),
     );
     assert!(added.get("error").is_none(), "add_item failed: {added}");
@@ -677,7 +690,7 @@ fn acceptance_layer_ac_prefixed_headings_are_extracted_over_real_stdio() {
 
     let listed = server.call(
         "handoff_doc_req_list",
-        json!({ "project_dir": dir.to_string_lossy(), "slug": slug }),
+        json!({ "project_dir": dir.to_string_lossy() }),
     );
     assert!(
         listed.to_string().contains("AC-PCBMFG-001"),

@@ -495,12 +495,12 @@ fn bulk_update_rejects_list_fields_instead_of_overwriting_them() {
     let (_sandbox, mut server) = project();
     task_with_lists_in(&mut server, "done");
 
-    let result = bulk(
-        &mut server,
-        json!([{ "task_id": "t1", "labels": ["z"], "done_criteria": [{ "item": "x" }] }]),
-        false,
+    let error = server.err(
+        "handoff_bulk_update_tasks",
+        json!({ "updates": [
+            { "task_id": "t1", "labels": ["z"], "done_criteria": [{ "item": "x" }] },
+        ] }),
     );
-    assert_eq!(result["applied"], 0, "{result}");
-    assert_eq!(result["errors"].as_array().unwrap().len(), 1, "{result}");
+    assert!(error.contains("updates[0].labels"), "{error}");
     assert_eq!(stored(&mut server)["labels"], json!(["a", "b"]));
 }

@@ -7,6 +7,7 @@ export const meta = {
   phases: [
     { title: 'Spec-Prep', detail: 'Generate missing basic_spec/system_test (standard/full only)' },
     { title: 'Implement', detail: 'Parallel developers implement tasks via TDD (every profile)' },
+    { title: 'Merge', detail: 'A merger merges the developers\' branches (dev_isolation: worktree only)' },
     { title: 'Test', detail: 'Single tester verifies entire scope: adversarial per-task + integration + E2E (standard, full)' },
     { title: 'Review', detail: 'Reviewer audits design and test quality (full only)' },
     { title: 'Elite', detail: 'One elite-developer implements, tests, reviews, and fixes every task in a single context (elite only; replaces Implement, Test, and Review)' },
@@ -88,11 +89,17 @@ export const meta = {
 //   // --- Design decisions (skills/design-decisions/SKILL.md) ---
 //   decision_mode?: 'board' | 'ask',   // default 'board'; an unknown value is an error
 //
-//   // --- Track worktree (commands/session-loop-multi-wt.md, "Tracks") ---
-//   close_as?: 'awaiting_merge',       // the branch is not merged yet: the Close stage
-//                                      // leaves finished tasks in `review` with the label
-//                                      // awaiting-merge instead of `done`. Omit otherwise;
+//   // --- Developers in git worktrees of their own (session-loop-plan, "Tracks") ---
+//   dev_isolation?: 'worktree',        // each developer works in a git worktree of
+//                                      // its own (Agent isolation); a merge stage
+//                                      // merges their branches, then test and review
+//                                      // run on the merged tree. Ignored under elite;
 //                                      // any other value is an error
+//   base_sha?: string,                 // required with dev_isolation: `git rev-parse
+//                                      // HEAD` of the integration branch at the start
+//   integration_branch?: string,       // merge target; default context.branch
+//   allow_default_branch?: boolean,    // the user approved merging into a default
+//                                      // branch for this session
 //
 //   // --- Session context (fetched ONCE by the manager, injected into every agent) ---
 //   context: {
@@ -493,6 +500,9 @@ const ELITE_DEFAULT_MODEL = 'fable';
 const ELITE_MODEL = elite_model || ELITE_DEFAULT_MODEL;
 // The closer only transcribes reports into handoff state — no deep reasoning.
 const CLOSER_MODEL = 'sonnet';
+// The merger only calls handoff_worktree_merge and passes its answers on.
+const MERGER_MODEL = 'sonnet';
+const MERGER_EFFORT = 'low';
 const CLOSER_EFFORT = 'medium';
 // The closer-verifier only reads tasks back (`handoff_get_task`) and transcribes
 // status + checked criteria; the comparison itself is deterministic JS.
@@ -839,7 +849,7 @@ const CLOSER_SCHEMA = {
           // verifier confirms it on disk and the task goes to `warnings`,
           // not to closer_failed_tasks.
           requirement_link_missing: { type: 'boolean' },
-          // close_as awaiting_merge only: the closer set `review` and the label
+          // dev_isolation only: the closer set `review` and the label
           // awaiting-merge in one call instead of `done`.
           awaiting_merge: { type: 'boolean' },
           // Plan SubItem dev_stage updates applied from update_task's
@@ -908,7 +918,7 @@ const CLOSER_VERIFIER_SCHEMA = {
           status: { type: 'string' },
           checked_indices: { type: 'array', items: { type: 'integer' } },
           orphan: { type: 'boolean' },
-          // close_as awaiting_merge only: whether the labels hold awaiting-merge.
+          // dev_isolation only: whether the labels hold awaiting-merge.
           awaiting_merge: { type: 'boolean' },
           error: { type: 'string' },
         },
@@ -1825,50 +1835,31 @@ function buildWorkGroups(devAssignments, testAssignments) {
 // Source: plugin-task-loop/workflows/lib/closer-verify.js
 // Regenerate: ./scripts/sync-workflow-inline.sh
 
-/** The only value of `args.close_as`: the session ran on a branch that is not merged yet. */
-const CLOSE_AS_AWAITING_MERGE = 'awaiting_merge';
-
 /**
- * Normalize `args.close_as` (SPEC-RMAP-017). Omitted means the Close stage works
- * as always (`null`). With `awaiting_merge` a task that meets the conditions of
- * `done` is left in `review` with the label `awaiting-merge`. Any other value
- * throws: a typo must not let the closer mark unmerged work `done`.
+ * What is wrong with the merge state of one claim when the developers worked in
+ * worktrees of their own (SPEC-RMAP-017), or `null`. A task whose branch is not
+ * merged must not be `done` and, in `review`, carries the label
+ * `awaiting-merge`; a merged task carries no such label.
  */
-function resolveCloseAs(value) {
-  if (value === undefined || value === null || value === '') return null;
-  if (value === CLOSE_AS_AWAITING_MERGE) return value;
-  throw new Error(
-    `session-execute: unknown close_as ${JSON.stringify(value)}. Expected ${CLOSE_AS_AWAITING_MERGE}, or omit it.`,
-  );
-}
-
-/**
- * What is wrong with one claim under `close_as: awaiting_merge`, or `null`.
- * The task must not be `done`; `awaiting_merge: true` must be a `review` task
- * that carries the label on disk and is not missing its requirement link; a
- * `review` task claimed without it must not carry the label.
- */
-function mergeWaitMismatch(claim, claimedStatus, observed) {
+function mergeWaitMismatch(claim, claimedStatus, observed, unmerged) {
   const wrong = (message) => ({ kind: 'awaiting_merge', message });
+  const claimed = claim.awaiting_merge === true;
+  if (!unmerged) {
+    if (claimed) return wrong('label awaiting-merge claimed for a task whose branch is merged');
+    return observed.awaiting_merge === true ? wrong('the branch is merged but the task still carries the label awaiting-merge') : null;
+  }
   if (claimedStatus === 'done') {
     return wrong('status done: a task of an unmerged branch must not be done before the merge');
   }
-  const claimed = claim.awaiting_merge === true;
   if (claimed && claimedStatus !== 'review') {
     return wrong(`label awaiting-merge claimed but status_set is ${claimedStatus === null ? 'not set' : claimedStatus} (expected review)`);
   }
-  if (claimed && claim.requirement_link_missing === true) {
-    return wrong('a task missing its requirement link is left in plain review, without the label awaiting-merge');
-  }
   if (claimedStatus !== 'review') return null;
+  if (!claimed) return wrong('the branch is not merged, so a task left in review needs the label awaiting-merge');
   if (typeof observed.awaiting_merge !== 'boolean') {
     return { kind: 'unverified', message: 'the label awaiting-merge could not be read back from disk (no awaiting_merge value)' };
   }
-  if (claimed && !observed.awaiting_merge) return wrong('label awaiting-merge claimed but not on disk');
-  if (!claimed && observed.awaiting_merge) {
-    return wrong('left in plain review, but the task carries the label awaiting-merge on disk');
-  }
-  return null;
+  return observed.awaiting_merge ? null : wrong('label awaiting-merge claimed but not on disk');
 }
 
 /**
@@ -1899,7 +1890,8 @@ function mergeWaitMismatch(claim, claimedStatus, observed) {
  * `error`, or no `status`) is 'unverified' — the check fails closed instead of
  * passing silently.
  *
- * With `options.closeAs` `awaiting_merge` the claims are also judged by
+ * With `options.unmerged` (the task ids whose branch is not merged, when the
+ * developers worked in their own worktrees) the claims are also judged by
  * `mergeWaitMismatch`; without it nothing about the label is compared.
  *
  * @param {Array<{task_id: string, status_set?: string, criteria_checked?: number[],
@@ -1908,12 +1900,12 @@ function mergeWaitMismatch(claim, claimedStatus, observed) {
  * @param {Array<{task_id: string, status?: string, checked_indices?: number[], orphan?: boolean,
  *   awaiting_merge?: boolean, error?: string}>|null} observed
  *   what the verifier read back from disk
- * @param {{closeAs?: string|null}} [options]
+ * @param {{unmerged?: string[]|null}} [options]
  * @returns {Array<{task_id: string, kind: 'status'|'criterion'|'requirement_link'|'awaiting_merge'|'unverified',
  *   message: string, expected?: string, actual?: string, index?: number}>}
  */
 function compareCloserClaimsWithDisk(claims, observed, options) {
-  const mergeWait = Boolean(options) && options.closeAs === CLOSE_AS_AWAITING_MERGE;
+  const unmergedIds = options && Array.isArray(options.unmerged) ? options.unmerged : null;
   const byTask = new Map();
   if (Array.isArray(observed)) {
     for (const o of observed) {
@@ -1960,8 +1952,8 @@ function compareCloserClaimsWithDisk(claims, observed, options) {
         message: `criterion index ${index} claimed checked but unchecked on disk`,
       });
     }
-    if (mergeWait) {
-      const problem = mergeWaitMismatch(claim, claimedStatus, o);
+    if (unmergedIds) {
+      const problem = mergeWaitMismatch(claim, claimedStatus, o, unmergedIds.includes(id));
       if (problem) mismatches.push({ task_id: id, ...problem });
     }
     // The requirement-link rule: at most one finding per task.
@@ -1997,6 +1989,270 @@ function compareCloserClaimsWithDisk(claims, observed, options) {
 }
 
 // --- END GENERATED: closer-verify ---
+
+// --- BEGIN GENERATED: merge-stage (source: lib/merge-stage.js) ---
+// AUTO-GENERATED — DO NOT EDIT BY HAND.
+// Source: plugin-task-loop/workflows/lib/merge-stage.js
+// Regenerate: ./scripts/sync-workflow-inline.sh
+
+/** The only value of `args.dev_isolation`. */
+const DEV_ISOLATION_WORKTREE = 'worktree';
+
+/** Refusals of `handoff_worktree_merge` that the developer of the branch can fix. */
+const DEVELOPER_REFUSALS = ['conflict', 'branch_uncommitted'];
+
+const MERGE_SCHEMA = {
+  type: 'object',
+  properties: {
+    results: {
+      type: 'array',
+      description: 'One entry per branch, in the order they were merged',
+      items: {
+        type: 'object',
+        properties: {
+          branch: { type: 'string' },
+          status: { type: 'string', enum: ['merged', 'already_merged', 'refused', 'error'] },
+          reason: { type: 'string' },
+          files: { type: 'array', items: { type: 'string' } },
+          message: { type: 'string' },
+          before: { type: 'string' },
+          after: { type: 'string' },
+          worktree_removed: { type: 'boolean' },
+          kept_files: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['branch', 'status'],
+      },
+    },
+    error: { type: 'string', description: 'Set when the branches could not be tried at all' },
+  },
+  required: ['results'],
+};
+
+const isCommit = (value) => typeof value === 'string' && /^[0-9a-f]{7,64}$/i.test(value);
+
+/** A branch name that cannot be read as an option or split into two words. */
+const isBranchName = (value) => typeof value === 'string' && /^[^\s-][^\s]*$/.test(value);
+
+/**
+ * Read the isolation arguments (SPEC-RMAP-017): `null` without `dev_isolation`
+ * (nothing changes then), else `{ baseSha, into, allowDefaultBranch }`. Any
+ * unknown or incomplete value throws before an agent is launched.
+ */
+function resolveIsolation(args, sessionBranch) {
+  const value = args.dev_isolation;
+  if (value === undefined || value === null || value === '') return null;
+  const fail = (message) => {
+    throw new Error(`session-execute: ${message}`);
+  };
+  if (value !== DEV_ISOLATION_WORKTREE) {
+    fail(`unknown dev_isolation ${JSON.stringify(value)}. Expected ${DEV_ISOLATION_WORKTREE}, or omit it.`);
+  }
+  if (!isCommit(args.base_sha)) {
+    fail(`dev_isolation needs base_sha, the commit of the integration branch at the start (\`git rev-parse HEAD\`); got ${JSON.stringify(args.base_sha)}.`);
+  }
+  const into = args.integration_branch || sessionBranch;
+  if (!isBranchName(into)) {
+    fail(`dev_isolation needs the branch to merge into: integration_branch or context.branch; got ${JSON.stringify(into)}.`);
+  }
+  const allow = args.allow_default_branch;
+  if (allow !== undefined && allow !== null && typeof allow !== 'boolean') {
+    fail(`allow_default_branch must be true or false, got ${JSON.stringify(allow)}.`);
+  }
+  return { baseSha: args.base_sha, into, allowDefaultBranch: allow === true };
+}
+
+/**
+ * The `### Worktree` section of a developer report: `{ branch, commit }`, with
+ * `branch: null` for `none`, or `undefined` when there is no usable section.
+ */
+function parseWorktreeSection(report) {
+  if (typeof report !== 'string') return undefined;
+  const lines = report.split('\n');
+  const start = lines.findIndex((line) => /^#{2,4}\s+Worktree\s*$/.test(line));
+  if (start < 0) return undefined;
+  const values = {};
+  for (const line of lines.slice(start + 1)) {
+    if (/^#{1,6}\s/.test(line)) break;
+    const match = line.match(/^\s*-\s*(branch|commit)\s*:\s*(.*?)\s*$/);
+    if (match) values[match[1]] = match[2].replace(/^`(.*)`$/, '$1');
+  }
+  if (values.branch === 'none') return { branch: null, commit: null };
+  if (!isBranchName(values.branch)) return undefined;
+  return { branch: values.branch, commit: isCommit(values.commit) ? values.commit : null };
+}
+
+/**
+ * What the merge stage knows over the rounds: the commit the next developers
+ * start from, and per developer the branches not merged yet (oldest first).
+ */
+function createMergeState(developers, baseSha) {
+  return {
+    head: baseSha,
+    devs: Array.from({ length: developers }, () => ({ pending: [], unreported: false })),
+  };
+}
+
+/**
+ * Take over the branches the developers `devIndexes` reported; `reports[i]` is
+ * the report of developer `i`. Returns a failure per developer that reported
+ * none.
+ */
+function recordBranches(state, devIndexes, reports) {
+  const failures = [];
+  for (const dev of devIndexes) {
+    const section = parseWorktreeSection(reports[dev]);
+    const entry = state.devs[dev];
+    entry.unreported = section === undefined;
+    if (section === undefined) {
+      failures.push({ dev, branch: null, reason: 'no_branch_reported', files: [], message: '', developer: true });
+    } else if (section.branch !== null && !entry.pending.some((p) => p.branch === section.branch)) {
+      entry.pending.push({ branch: section.branch, reason: null, files: [] });
+    }
+  }
+  return failures;
+}
+
+/** The branches to merge, the newest of each developer first: it holds the older ones it took over. */
+function pendingBranches(state) {
+  return state.devs.flatMap((d, dev) => d.pending.map((p) => ({ dev, branch: p.branch })).reverse());
+}
+
+/**
+ * Apply the merger's answers. Returns the failures, one per branch that is
+ * still unmerged; `developer` says whether its developer can fix it.
+ */
+function foldMergeResult(state, result) {
+  const answers = result && Array.isArray(result.results) ? result.results.filter(Boolean) : [];
+  const failures = [];
+  for (const { dev, branch } of pendingBranches(state)) {
+    const answer = answers.find((a) => a.branch === branch);
+    const entry = state.devs[dev];
+    if (answer && (answer.status === 'merged' || answer.status === 'already_merged')) {
+      entry.pending = entry.pending.filter((p) => p.branch !== branch);
+      continue;
+    }
+    let reason = 'not_reported';
+    if (answer) reason = answer.status === 'refused' ? answer.reason || 'refused' : 'merge_error';
+    const files = answer && Array.isArray(answer.files) ? answer.files : [];
+    Object.assign(entry.pending.find((p) => p.branch === branch), { reason, files });
+    failures.push({
+      dev,
+      branch,
+      reason,
+      files,
+      message: (answer && answer.message) || '',
+      developer: reason === 'merge_error' || DEVELOPER_REFUSALS.includes(reason),
+    });
+  }
+  const head = [...answers].reverse().find((a) => isCommit(a.after));
+  if (head) state.head = head.after;
+  return failures;
+}
+
+/** The tasks whose work is not (all) in the integration branch. */
+function unmergedTasks(state, assignments) {
+  return state.devs.flatMap((d, dev) => {
+    if (!d.unreported && d.pending.length === 0) return [];
+    const last = d.pending[d.pending.length - 1];
+    const reason = d.unreported ? 'no_branch_reported' : last.reason || 'not_merged';
+    const files = d.unreported ? [] : last.files;
+    const branches = d.pending.map((p) => p.branch);
+    return assignments[dev].tasks.map((task_id) => ({ task_id, branches, reason, files }));
+  });
+}
+
+/** Rework notes per task id for the failures a developer can fix. */
+function unmergedReworkNotes(failures, assignments, round) {
+  const notes = new Map();
+  for (const failure of failures) {
+    if (!failure.developer) continue;
+    let text;
+    if (failure.reason === 'no_branch_reported') {
+      text =
+        'Your report had no readable `### Worktree` section, so your work could not be merged. ' +
+        'Commit it and report your branch and commit under `### Worktree`.';
+    } else {
+      const files = failure.files.length > 0 ? `\nFiles: ${failure.files.join(', ')}` : '';
+      text = `Your branch ${failure.branch} was not merged (${failure.reason}). ${failure.message}${files}`;
+    }
+    const note = `[Merge feedback, round ${round}]\n${text}`;
+    for (const taskId of assignments[failure.dev].tasks) {
+      notes.set(taskId, notes.has(taskId) ? `${notes.get(taskId)}\n${note}` : note);
+    }
+  }
+  return notes;
+}
+
+/** The part of the developer prompt for a worktree of its own. */
+function buildIsolationSection({ baseSha, into, previous }) {
+  const steps = [
+    `Before any change, check your starting point: \`git merge-base --is-ancestor ${baseSha} HEAD\`. When it fails (your worktree started from another base), go over to the right one with \`git switch --no-overwrite-ignore -c "$(git branch --show-current)-at-base" ${baseSha}\` and work there.`,
+    ...(previous.length > 0
+      ? [
+          `Take your earlier work that is not merged yet into your branch: ${previous.map((b) => `\`git merge --no-ff ${b}\``).join(', ')}. Resolve the conflicts, keeping what both sides intend, and commit. When the feedback says uncommitted files are left in the worktree of an earlier branch, first commit there what belongs to it (\`git -C <that worktree> add <files>\`, then \`git -C <that worktree> commit\`).`,
+        ]
+      : []),
+    `Commit your work on your own branch once your tests pass (this replaces "Do not commit"). Add your files by name, never \`.handoff\`; hooks run, never bypass them.`,
+    `Never push, never merge into ${into}, and never run \`git worktree remove\`, \`git reset --hard\` or \`git stash\`: after all developers finished, the workflow merges your branch.`,
+    `End your report with this section (\`- branch: none\` when you changed no file):\n### Worktree\n- branch: <output of \`git branch --show-current\`>\n- commit: <output of \`git rev-parse HEAD\`>`,
+  ];
+  return [
+    `## Your own git worktree (dev_isolation: worktree)`,
+    `Other developers work in worktrees of their own at the same time. Only committed files are here (and what \`.worktreeinclude\` names): install or build what you need inside your worktree.`,
+    ...steps.map((step, i) => `${i + 1}. ${step}`),
+  ].join('\n');
+}
+
+/** The prompt of the session-merger. */
+function buildMergePrompt({ into, allowDefaultBranch, branches }) {
+  const allow = allowDefaultBranch ? ', allow_default_branch=true' : '';
+  return [
+    `You are a session-merger. Merge the branches of the developers into \`${into}\`, one at a time, in this order, and call the tool for every one of them also when an earlier one was refused:`,
+    ...branches.map((branch, i) => `${i + 1}. handoff_worktree_merge(branch="${branch}", into="${into}"${allow})`),
+    ``,
+    `Without the MCP tool use the CLI: \`handoff-mcp worktree merge --branch <branch> --into ${into}${allowDefaultBranch ? ' --allow-default-branch' : ''} --project-dir .\`.`,
+    allowDefaultBranch
+      ? `The user approved merging into this default branch for this session.`
+      : `Do not pass allow_default_branch: the user has not approved a merge into a default branch.`,
+    `This tool is your only write operation: never run git merge, git worktree remove, git branch -d, git reset, git stash, git checkout or git push, and never edit, move or delete a file. A refusal is an answer to report, not something to work around.`,
+    `Report one result per branch from the tool's answer: branch, status, reason, files, message, before, after, worktree_removed (cleanup.removed) and kept_files (cleanup.kept_files). When a call fails, report status "error" with the error text as message.`,
+  ].join('\n');
+}
+
+/** What the tester and the reviewer are told about the merged tree. */
+function buildMergedWorkSection({ into, head, mergedIds, unmerged }) {
+  return [
+    `## Merged developer work (dev_isolation: worktree)`,
+    `The developers' branches were merged into ${into} (HEAD ${head}); the primary working tree holds the merged result. Verify that tree.`,
+    `Merged tasks: ${mergedIds.join(', ') || 'none'}.`,
+    ...(unmerged.length > 0
+      ? [
+          `Not merged, so not in this tree: do not verify these or report findings for them.`,
+          ...unmerged.map((u) => `- ${u.task_id} (${u.reason}${u.files.length > 0 ? `: ${u.files.join(', ')}` : ''})`),
+        ]
+      : []),
+    `Do not edit, create or delete any file in this tree: a change left here would block the next merge and be missing where the next developers start. Report findings instead.`,
+  ].join('\n');
+}
+
+/** How step 4 of the closer changes for a session with isolated developers. */
+function buildUnmergedCloserSection({ into, unmerged }) {
+  const merged = `Every task not listed as unmerged was merged into ${into}: close it as step 4 says, and if it still carries the label "awaiting-merge" remove that label in the same call.`;
+  if (unmerged.length === 0) {
+    return [`## Merged branches (dev_isolation: worktree; changes step 4)`, merged].join('\n');
+  }
+  return [
+    `## Unmerged tasks (dev_isolation: worktree; changes step 4)`,
+    `The work of these tasks is not merged into ${into}:`,
+    ...unmerged.map(
+      (u) => `- ${u.task_id}: ${u.branches.join(', ') || 'no branch reported'} — ${u.reason}${u.files.length > 0 ? `: ${u.files.join(', ')}` : ''}`,
+    ),
+    `Never set these to \`done\`, whatever their criteria say: in one \`handoff_update_task\` call set \`status: "review"\` with the label "awaiting-merge" (keeping the labels the task has) and \`notes_append\` naming the branch and what blocked the merge. Report \`status_set: "review"\` and \`awaiting_merge: true\`. A task that waits for a design decision stays in progress instead.`,
+    merged,
+  ].join('\n');
+}
+
+// --- END GENERATED: merge-stage ---
 
 // --- BEGIN GENERATED: design-decisions (source: lib/design-decisions.js) ---
 // AUTO-GENERATED — DO NOT EDIT BY HAND.
@@ -2471,8 +2727,34 @@ function renderWaitingForCloser(decisions, mode) {
 // How design decisions are handled (skills/design-decisions/SKILL.md), and the
 // ones the developer reports carry, over all rounds.
 const DECISION_MODE = resolveDecisionMode(_args.decision_mode);
-// Set by a session that ran in a track worktree (SPEC-RMAP-017).
-const CLOSE_AS = resolveCloseAs(_args.close_as);
+// Developers in worktrees of their own (SPEC-RMAP-017); null without
+// dev_isolation, and under a single-agent profile, which has one tree.
+const REQUESTED_ISOLATION = resolveIsolation(_args, sessionContext && sessionContext.branch);
+const ISOLATION = SINGLE_AGENT_MODE ? null : REQUESTED_ISOLATION;
+const isolationWarnings =
+  REQUESTED_ISOLATION && !ISOLATION
+    ? [`dev_isolation was not applied: the ${PROFILE} profile runs one agent in the current working tree.`]
+    : [];
+const mergeState = ISOLATION ? createMergeState(dev_assignments.length, ISOLATION.baseSha) : null;
+const mergeReport = [];
+
+/** The tasks whose work is not in the integration branch; [] without isolation. */
+function currentUnmerged() {
+  return ISOLATION ? unmergedTasks(mergeState, dev_assignments) : [];
+}
+
+/** What the tester and the reviewer are told about the merged tree; '' without isolation. */
+function renderMergedWork() {
+  if (!ISOLATION) return '';
+  const unmerged = currentUnmerged();
+  const left = new Set(unmerged.map((u) => u.task_id));
+  return buildMergedWorkSection({
+    into: ISOLATION.into,
+    head: mergeState.head,
+    mergedIds: tasks.map((t) => t.id).filter((id) => !left.has(id)),
+    unmerged,
+  });
+}
 let designDecisions = [];
 const designDecisionProblems = new Set();
 
@@ -2539,6 +2821,13 @@ function buildDevPrompt(assignment, currentRound, maxRound, reworkSource) {
         `Focus rework on the specific findings below. Gates (format, lint, type check) that ` +
         `passed in the previous round on unchanged files do not need re-running — focus on the fix ` +
         `and its directly affected tests.`
+      : '',
+    ISOLATION
+      ? `\n${buildIsolationSection({
+          baseSha: mergeState.head,
+          into: ISOLATION.into,
+          previous: mergeState.devs[dev_assignments.indexOf(assignment)].pending.map((p) => p.branch),
+        })}`
       : '',
     ``,
     `## Assigned tasks`,
@@ -2822,6 +3111,7 @@ function buildTestStagePrompt(currentRound, maxRound, reworkSource, reworkedDevI
     ``,
     reworkNotes ? `## Findings from the previous round (verify these were fixed)\n${reworkNotes}\n` : '',
     renderDecisionsForVerifiers(designDecisions, DECISION_MODE),
+    renderMergedWork(),
     ``,
     `## Spec/plan documents`,
     tasks
@@ -2898,6 +3188,7 @@ function buildReviewPrompt(opts) {
     testReport,
     ``,
     renderDecisionsForVerifiers(designDecisions, DECISION_MODE),
+    renderMergedWork(),
     ``,
     `## Spec/plan documents`,
     tasks
@@ -2947,19 +3238,9 @@ function renderPendingFollowupsForCloser() {
     .join('\n');
 }
 
-/** How step 4 changes for a track worktree; '' without `close_as`. */
-function renderCloseAsForCloser() {
-  if (!CLOSE_AS) return '';
-  return [
-    `## close_as: ${CLOSE_AS} (the branch of this session is not merged yet; changes step 4)`,
-    `A task that meets every condition of \`done\` in step 4 is not set to \`done\`: in one \`handoff_update_task\` call`,
-    `set \`status: "review"\` together with the label "awaiting-merge", keeping the labels the task has:`,
-    `\`handoff_update_task(task={id, status: "review", labels: [<the labels read in step 4>, "awaiting-merge"]})\`.`,
-    `Report \`status_set: "review"\` and \`awaiting_merge: true\` for it.`,
-    `Any other task stays in plain \`review\` (or \`in_progress\`) exactly as step 4 says, without the label: if it`,
-    `already carries "awaiting-merge", pass the labels without it in that call. Set no task of this session`,
-    `to \`done\`.`,
-  ].join('\n');
+/** How step 4 changes when the developers worked in worktrees; '' without isolation. */
+function renderMergeStateForCloser() {
+  return ISOLATION ? buildUnmergedCloserSection({ into: ISOLATION.into, unmerged: currentUnmerged() }) : '';
 }
 
 // Read-only prompt: the verifier reports what is on disk and never judges or fixes.
@@ -2970,7 +3251,7 @@ function buildCloserVerifierPrompt(taskIds) {
     `Tasks to read back: ${taskIds.join(', ')}`,
     ``,
     `For every task call handoff_get_task(task_id, include_orphan: true) (or the CLI \`handoff-mcp task get --task-id <id> --include-orphan true --project-dir .\`) and return, per task: task_id, status, checked_indices (the 0-based indices of the done_criteria whose "checked" is true), and orphan (the response's "orphan" field, true or false, verbatim; leave it out when the response has none). A task in review with orphan true is an expected state (the closer leaves a task with no requirement link in review): report it as it is. If a task cannot be read, return it with status "", checked_indices [] and an error message.`,
-    ...(CLOSE_AS
+    ...(ISOLATION
       ? [`Return awaiting_merge for every task as well: true when the task's "labels" include "awaiting-merge", else false. A task in review with that label is an expected state (its branch is not merged yet).`]
       : []),
     `Return only the structured result; error text may be in any language.`,
@@ -3016,7 +3297,7 @@ function buildCloserPrompt() {
     renderPendingFollowupsForCloser(),
     ``,
     renderWaitingForCloser(designDecisions, DECISION_MODE),
-    renderCloseAsForCloser(),
+    renderMergeStateForCloser(),
     `## Your procedure (per task, independently)`,
     `1. For every \`met: true\` line under \`### done_criteria progress\` in the task's developer`,
     `   report, call \`handoff_check_criterion(task_id, criterion_index, checked=true)\`.`,
@@ -3481,7 +3762,48 @@ function launchDeveloper(devIndex, currentRound, maxRound, reworkSource, phaseLa
     agentType: 'handoff-task-loop:session-developer',
     model: assignment.model_override || DEV_MODEL,
     effort: effortForRole(PROFILE, 'developer'),
+    ...(ISOLATION ? { isolation: 'worktree' } : {}),
   }, { round: currentRound, stage: 'implement', role: 'developer', task_ids: assignment.tasks });
+}
+
+/**
+ * Merge the branches the developers `devIndexes` reported, and those still
+ * unmerged from earlier rounds. `crashed` when the merger returned nothing:
+ * what is merged is then unknown.
+ */
+async function runMergeStage(round, devIndexes) {
+  const unreported = recordBranches(mergeState, devIndexes, devResults.map(reportText));
+  const branches = pendingBranches(mergeState).map((p) => p.branch);
+  if (branches.length === 0) return { crashed: false, failures: unreported };
+
+  phase('Merge');
+  log(`--- Round ${round}/${EFFECTIVE_MAX_ROUNDS} | Merge | ${branches.length} branch(es) into ${ISOLATION.into} ---`);
+  const result = await trackedAgent(
+    buildMergePrompt({ into: ISOLATION.into, allowDefaultBranch: ISOLATION.allowDefaultBranch, branches }),
+    {
+      label: 'merger',
+      phase: 'Merge',
+      agentType: 'handoff-task-loop:session-merger',
+      model: MERGER_MODEL,
+      effort: MERGER_EFFORT,
+      schema: MERGE_SCHEMA,
+    },
+    { round, stage: 'merge', role: 'merger', task_ids: TASK_IDS },
+  );
+  const crashed = !result || !Array.isArray(result.results);
+  const failures = crashed ? [] : foldMergeResult(mergeState, result);
+  mergeReport.push({
+    round,
+    results: crashed ? [] : result.results,
+    ...(result && result.error ? { error: result.error } : {}),
+  });
+  sessionLog.push({
+    round,
+    phase: 'merge',
+    merged: branches.length - failures.length,
+    unmerged: failures.map((f) => ({ branch: f.branch, reason: f.reason })),
+  });
+  return { crashed, failures: [...unreported, ...failures] };
 }
 
 // ============================================================
@@ -4807,6 +5129,11 @@ function sumEliteTokenUsage(usages) {
 // --- END GENERATED: elite-report ---
 
 const TASK_IDS = tasks.map((t) => t.id);
+/** The tasks the tester and the reviewer can see: those merged, or all. */
+function verifiedTaskIds() {
+  const unmerged = new Set(currentUnmerged().map((u) => u.task_id));
+  return TASK_IDS.filter((id) => !unmerged.has(id));
+}
 const workflowT0 = _now();
 
 // ============================================================
@@ -4880,6 +5207,12 @@ if (HAS_SPEC_PREP_STAGE) {
 
 let mainRound = 0;
 let sessionPassed = false;
+// dev_isolation: nothing could be merged, so there is nothing to verify; or the
+// merger returned nothing, so nobody knows what is merged.
+let nothingMerged = false;
+let mergerCrashed = false;
+// Developers whose work the tester has not seen yet.
+const awaitingTest = new Set();
 let pendingFollowups = [];
 // Did the review stage actually execute on the round the loop stopped at? A
 // last-round test-stage FAIL breaks out before Stage 3 ever runs, even under
@@ -5086,6 +5419,30 @@ while (!SINGLE_AGENT_MODE && mainRound < EFFECTIVE_MAX_ROUNDS && !sessionPassed)
     break;
   }
 
+  devsToLaunch.forEach((i) => awaitingTest.add(i));
+
+  if (ISOLATION) {
+    const merge = await runMergeStage(mainRound, devsToLaunch);
+    if (merge.crashed) {
+      mergerCrashed = true;
+      log(`The merger returned no result — round FAILED (fail-closed). Check ${ISOLATION.into} by hand.`);
+      break;
+    }
+    const retry = unmergedReworkNotes(merge.failures, dev_assignments, mainRound);
+    if (retry.size > 0 && mainRound < EFFECTIVE_MAX_ROUNDS) {
+      log(`Some branches were not merged. Sending them back to their developers before testing.`);
+      applyReworkNotes(tasks, retry);
+      continue;
+    }
+    applyReworkNotes(tasks, new Map());
+    const unmergedIds = new Set(currentUnmerged().map((u) => u.task_id));
+    if (TASK_IDS.every((id) => unmergedIds.has(id))) {
+      nothingMerged = true;
+      log(`No task's work is merged into ${ISOLATION.into} — nothing to verify.`);
+      break;
+    }
+  }
+
   // Under express, the developer's own gates are the only verification.
   if (!HAS_TEST_STAGE && !HAS_REVIEW_STAGE) {
     sessionPassed = true;
@@ -5101,7 +5458,7 @@ while (!SINGLE_AGENT_MODE && mainRound < EFFECTIVE_MAX_ROUNDS && !sessionPassed)
     log(`--- Round ${mainRound}/${EFFECTIVE_MAX_ROUNDS} | Test ---`);
 
     integrationResult = await launchVerdictAgent(
-      buildTestStagePrompt(mainRound, EFFECTIVE_MAX_ROUNDS, reworkSource, devsToLaunch),
+      buildTestStagePrompt(mainRound, EFFECTIVE_MAX_ROUNDS, reworkSource, [...awaitingTest].sort((a, b) => a - b)),
       {
         label: 'tester',
         phase: 'Test',
@@ -5145,7 +5502,7 @@ while (!SINGLE_AGENT_MODE && mainRound < EFFECTIVE_MAX_ROUNDS && !sessionPassed)
 
       const isLastRound = mainRound >= EFFECTIVE_MAX_ROUNDS;
       log(`Test stage FAILED (${testVerdict}). Extracting rework notes...`);
-      applyReworkNotes(tasks, extractIntegrationReworkNotes(integrationResult, TASK_IDS, mainRound));
+      applyReworkNotes(tasks, extractIntegrationReworkNotes(integrationResult, verifiedTaskIds(), mainRound));
 
       if (isLastRound) {
         // No escalation: the session does not fail outright. Unresolved
@@ -5215,7 +5572,7 @@ while (!SINGLE_AGENT_MODE && mainRound < EFFECTIVE_MAX_ROUNDS && !sessionPassed)
       }
 
       log(`Review FAILED (${reviewVerdict}). Extracting rework notes...`);
-      applyReworkNotes(tasks, extractReviewReworkNotes(reviewResult, TASK_IDS, mainRound));
+      applyReworkNotes(tasks, extractReviewReworkNotes(reviewResult, verifiedTaskIds(), mainRound));
 
       if (isLastRound) {
         // Same no-escalation policy as the test stage above: file follow-ups,
@@ -5248,7 +5605,8 @@ let reconcileStageRan = false;
 const reconcileWarnings = [];
 if (sessionPassed && HAS_RECONCILE_STAGE) {
   phase('Spec-Reconcile');
-  const reconcileMode = pendingFollowups.length > 0 ? 'audit' : 'apply';
+  // Code that is not in the tree must not be written into a normative spec.
+  const reconcileMode = pendingFollowups.length > 0 || currentUnmerged().length > 0 ? 'audit' : 'apply';
   log(`--- Spec-Reconcile | Session ${session_id} | mode ${reconcileMode} ---`);
   reconcileStageRan = true;
 
@@ -5290,7 +5648,24 @@ if (sessionPassed && HAS_RECONCILE_STAGE) {
 // verification stages. It is surfaced as `warnings` so the manager can finish
 // the close-out by hand instead of silently skipping it.
 let closerResult = null;
-const closerWarnings = [...specPrepWarnings, ...verdictWarnings, ...eliteWarnings, ...reconcileWarnings];
+const closerWarnings = [
+  ...isolationWarnings,
+  ...specPrepWarnings,
+  ...verdictWarnings,
+  ...eliteWarnings,
+  ...reconcileWarnings,
+];
+if (mergerCrashed) {
+  closerWarnings.push(
+    `dev_isolation: the merger returned no result; check which branches ${ISOLATION.into} holds before closing any task.`,
+  );
+}
+for (const u of currentUnmerged()) {
+  closerWarnings.push(
+    `dev_isolation: ${u.task_id} is not merged into ${ISOLATION.into} (${u.reason}${u.files.length > 0 ? `: ${u.files.join(', ')}` : ''}; `
+      + `branch ${u.branches.join(', ') || 'not reported'}). Clear it, then merge with handoff_worktree_merge only.`,
+  );
+}
 // Tasks whose close-out the closer reported as failed or incomplete
 // (ops_failed / unexecuted_ops), tasks missing from its tasks_processed, or
 // every task when the closer itself failed (`error`). Empty when the closer
@@ -5299,7 +5674,7 @@ const closerWarnings = [...specPrepWarnings, ...verdictWarnings, ...eliteWarning
 // left in `review` for a missing requirement link that the disk confirms is
 // NOT in here: it is reported under `warnings` (requirement_link_missing).
 const closerFailedTasks = [];
-if (sessionPassed && HAS_TEST_STAGE) {
+if ((sessionPassed || nothingMerged) && HAS_TEST_STAGE) {
   phase('Close');
   log(`--- Close | Session ${session_id} ---`);
   try {
@@ -5402,7 +5777,8 @@ if (sessionPassed && HAS_TEST_STAGE) {
       observed = verification.tasks;
     }
     const byTask = new Map();
-    for (const m of compareCloserClaimsWithDisk(claims, observed, { closeAs: CLOSE_AS })) {
+    const unmerged = ISOLATION ? currentUnmerged().map((u) => u.task_id) : null;
+    for (const m of compareCloserClaimsWithDisk(claims, observed, { unmerged })) {
       if (!byTask.has(m.task_id)) byTask.set(m.task_id, []);
       byTask.get(m.task_id).push(m.message);
     }
@@ -5430,9 +5806,10 @@ if (sessionPassed && HAS_TEST_STAGE) {
   if (Array.isArray(closerResult.warnings)) {
     closerWarnings.push(...closerResult.warnings);
   }
-  if (CLOSE_AS && closerFailedTasks.length > 0) {
+  const byHand = currentUnmerged().map((u) => u.task_id).filter((id) => closerFailedTasks.includes(id));
+  if (byHand.length > 0) {
     closerWarnings.push(
-      `close_as: close ${closerFailedTasks.join(', ')} by hand as \`review\` with the label awaiting-merge (in one call), never \`done\`.`,
+      `dev_isolation: close ${byHand.join(', ')} by hand as \`review\` with the label awaiting-merge (in one call), never \`done\`.`,
     );
   }
 }
@@ -5471,9 +5848,18 @@ return {
   // lacks a part, which `review_item_missing` then names.
   decision_mode: DECISION_MODE,
   design_decisions: withReviewItems(designDecisions, DECISION_MODE, RESPONSE_LANGUAGE),
-  // Present only when `close_as` was given: tasks are not `done` until the
-  // branch is merged, also the ones the manager closes by hand.
-  ...(CLOSE_AS ? { close_as: CLOSE_AS } : {}),
+  // Present only with `dev_isolation`: the tasks whose branch is not merged
+  // ({ task_id, branches, reason, files }; not `done` before the merge, also
+  // when the manager closes them by hand), the merger's answers per round, and
+  // the commit of the integration branch after the last merge.
+  ...(ISOLATION
+    ? {
+        dev_isolation: DEV_ISOLATION_WORKTREE,
+        unmerged_tasks: currentUnmerged(),
+        merge_report: mergeReport,
+        merged_head: mergeState.head,
+      }
+    : {}),
   test_reports: [],
   integration_report: integrationResult,
   review_report: reviewResult,

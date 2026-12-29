@@ -25,8 +25,13 @@ CODEX_SHARED=("skills/handoff/references/plan-settings.md")
 QUESTIONS_SOURCE="skills/handoff/references/plan-settings.md"
 QUESTIONS_SKILL="plugin-task-loop/skills/plan-settings/SKILL.md"
 
-# That skill: the reference below a frontmatter. A link to a file beside the
-# reference becomes its name, since only the reference itself is copied.
+# A shared file with its links to files beside it turned into their names, since
+# those files are not copied with it.
+named_links() {
+  sed 's/\[\([a-z-]*\.md\)\](\1)/`\1` of the `handoff` skill/g' "$ROOT/$1"
+}
+
+# That skill: the reference below a frontmatter.
 questions_skill() {
   printf '%s\n' \
     '---' \
@@ -36,7 +41,7 @@ questions_skill() {
     '' \
     "<!-- Generated from $QUESTIONS_SOURCE by scripts/sync-plugin-skills.sh: edit that file. -->" \
     ''
-  sed 's/\[\([a-z-]*\.md\)\](\1)/`\1` of the `handoff` skill/g' "$ROOT/$QUESTIONS_SOURCE"
+  named_links "$QUESTIONS_SOURCE"
 }
 
 # Running without an argument writes, so anything unknown is refused.
@@ -60,7 +65,7 @@ if [ "$CHECK_MODE" -eq 1 ]; then
     exit 1
   fi
   for shared in "${CODEX_SHARED[@]}"; do
-    if ! cmp -s "$ROOT/$shared" "$ROOT/$CODEX_REFS/$(basename "$shared")"; then
+    if ! cmp -s <(named_links "$shared") "$ROOT/$CODEX_REFS/$(basename "$shared")"; then
       echo "ERROR: $CODEX_REFS/$(basename "$shared") differs from $shared." >&2
       echo "Run './scripts/sync-plugin-skills.sh' and commit the result." >&2
       exit 1
@@ -78,7 +83,7 @@ fi
 rm -rf "$ROOT/plugin/skills"
 cp -a "$ROOT/skills" "$ROOT/plugin/skills"
 for shared in "${CODEX_SHARED[@]}"; do
-  cp "$ROOT/$shared" "$ROOT/$CODEX_REFS/$(basename "$shared")"
+  named_links "$shared" >"$ROOT/$CODEX_REFS/$(basename "$shared")"
 done
 mkdir -p "$(dirname "$ROOT/$QUESTIONS_SKILL")"
 questions_skill >"$ROOT/$QUESTIONS_SKILL"

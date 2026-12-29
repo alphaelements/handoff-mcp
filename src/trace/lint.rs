@@ -137,7 +137,7 @@ pub struct TaskFindingDetail {
     pub title: String,
     pub suggested_action: String,
     /// Why a task is missing from the roadmap (`task_off_roadmap` only):
-    /// `unlinked`, `closed_item` or `dangling`.
+    /// `unlinked`, `closed_item`, `dangling` or `no_roadmap`.
     pub reason: Option<&'static str>,
 }
 
@@ -575,8 +575,8 @@ pub struct LintContext<'a> {
     pub orphan_tasks: &'a [OrphanTask],
     /// The tasks missing from the roadmap
     /// ([`crate::roadmap::health::off_roadmap_tasks`]), in natural task-id
-    /// order — the `task_off_roadmap` rule's input. Empty without an active
-    /// plan.
+    /// order — the `task_off_roadmap` rule's input. Without an active plan
+    /// only put-off tasks are in it.
     pub off_roadmap: &'a [(&'a RoadmapTask, OffRoadmap)],
 }
 
@@ -1285,6 +1285,25 @@ fn evaluate_off_roadmap(
     for (task, why) in ctx.off_roadmap {
         let id = &task.id;
         let (message, suggested_action) = match why {
+            // `no-roadmap` is no way out for what was put off: it would only
+            // move the task to `OffRoadmap::NoRoadmap`.
+            OffRoadmap::Unlinked if task.is_put_off() => (
+                "was put off and belongs to no plan item".to_string(),
+                format!(
+                    "Put it on a plan item with handoff_update_task(task: {{id: \"{id}\", \
+                     plan_items: [\"PL-...\"]}}), or set it to \"skipped\" when the user decides \
+                     not to do it."
+                ),
+            ),
+            OffRoadmap::NoRoadmap => (
+                "was put off, and the label \"no-roadmap\" keeps it off every plan".to_string(),
+                format!(
+                    "Remove the label \"no-roadmap\" (from the task or the one above it) and put \
+                     it on a plan item with handoff_update_task(task: {{id: \"{id}\", labels: \
+                     [<the others>], plan_items: [\"PL-...\"]}}), or set it to \"skipped\" when \
+                     the user decides not to do it."
+                ),
+            ),
             OffRoadmap::Unlinked => (
                 "belongs to no plan item".to_string(),
                 format!(

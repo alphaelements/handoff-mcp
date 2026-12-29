@@ -351,7 +351,7 @@ handoff_trace_suspect(action?: "list"|"clear"|"baseline"="list", ...)
   - `update_recommended`: the baseline differs from the schedule.
   - `manual_baseline_detected`: the task is pinned and has a differing baseline. Do not overwrite it.
 
-  To act on a suggestion, call `handoff_update_task(schedule)`.
+  To act on a suggestion, call `handoff_update_task(task={id, schedule})`.
 
 **`baseline`:**
 
@@ -545,7 +545,7 @@ handoff_trace_update(ops: [op], task_id?, dry_run?=false, propose?=false, descri
 {op:"link"|"unlink", item, task?, role?: "implements"|"executes"}
 ```
 
-- Adds or removes a task-to-item requirement link, using the same path as `handoff_update_task(requirement_ids=...)`.
+- Adds or removes a task-to-item requirement link, using the same path as `handoff_update_task(task={id, requirement_ids})`.
 - When `role` is omitted, it is inferred from the item's category.
 - Several link ops for the same task are merged into one write of the task file.
 

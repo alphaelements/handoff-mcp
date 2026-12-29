@@ -249,6 +249,11 @@ below). Other developers in this session are still working; the tree is not yet 
 
 `git commit` is the manager's responsibility. You only leave changes in the working tree.
 
+The one exception is a git worktree of your own (the prompt has a `dev_isolation: worktree`
+section): there you commit your work on your own branch, never push, and never merge it into
+another branch. Follow that section, and end your report with the `### Worktree` section it asks
+for.
+
 ## Return format
 
 ```
@@ -314,7 +319,7 @@ Never leave it out and never leave it empty.)
 (one line per criterion, grouped under its OWN task_id — if you were assigned
 more than one task, do not merge their criteria lists. Index is 0-based, in the
 same order as that task's done_criteria list. The manager checks off each
-`met: true` line via `handoff_check_criterion(task_id, index)` as soon as this
+`met: true` line via `handoff_check_criterion(task_id, criterion_index)` as soon as this
 report comes in — write evidence a reader who did not implement this can
 verify, not just "done".)
 

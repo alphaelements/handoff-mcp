@@ -500,7 +500,7 @@ fn extract_requirement_roles(val: &Value, msg: &mut String) -> HashMap<String, S
     roles
 }
 
-/// Pure result of diffing a `handoff_update_task(requirement_ids=[...],
+/// Pure result of diffing a `handoff_update_task(task.requirement_ids,
 /// requirement_roles={...})` request against a task's currently-linked
 /// requirement stable_ids — no I/O. What of it can be written is decided by
 /// [`plan_requirement_change`].
@@ -758,7 +758,7 @@ fn apply_role_changes_in_memory(
 /// `task_links`, under the `flock` that `handle_update` passes down — and
 /// it must run *inside* that flock whenever `task_val` carries
 /// `requirement_ids` (round-3 rework, review round 2 MAJOR): otherwise two
-/// concurrent `handoff_update_task(requirement_ids=...)` calls on the same
+/// concurrent `handoff_update_task(task.requirement_ids)` calls on the same
 /// task can each diff against the same stale pre-lock snapshot and silently
 /// lose one side's add/remove (see
 /// `concurrent_requirement_ids_updates_do_not_lose_writes`). A `status`-only
@@ -3593,7 +3593,7 @@ mod flock_released_before_propagate_tests {
 
 /// Round-3 rework (review round 2 MAJOR): `requirement_ids` is a
 /// REPLACE-the-set operation over `TaskData.task_links` (D3, the source of
-/// truth) — two concurrent `handoff_update_task(requirement_ids=...)` calls
+/// truth) — two concurrent `handoff_update_task(task.requirement_ids)` calls
 /// on the same task must not each diff against the same stale pre-lock
 /// snapshot, or one side's add/remove is silently lost (see
 /// `handle_update`'s doc comment on why the diff+apply now runs *inside* the

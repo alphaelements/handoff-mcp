@@ -464,7 +464,7 @@ impl RequirementUnlinkReport {
                     "Make the document(s) {} readable first: handoff_update_task does not \
                      unlink these while they cannot be read. If the requirement turns out not \
                      to be defined there either, remove the links with \
-                     handoff_update_task(requirement_ids).",
+                     handoff_update_task(task={{id, requirement_ids: [...]}}).",
                     self.unreadable
                 ));
             }
@@ -598,11 +598,18 @@ fn unlink_task_from(handoff: &Path, task_id: &str, labels: &[&str]) -> Result<Op
 ///   deleted here (see the rework-round-2 note in [`sync_layer_items_local`]).
 fn requirement_change_warnings(
     doc_id: &str,
+    doc_type: &str,
     added: &[String],
     removed: &[String],
     removed_task_ids: &HashMap<String, Vec<String>>,
     by_stable_id: &HashMap<String, std::collections::BTreeSet<String>>,
 ) -> Vec<StructuredWarning> {
+    // The argument of handoff_update_task that links an item of this document.
+    let link_argument = if doc_type == crate::roadmap::PLAN_DOC_TYPE {
+        "plan_items"
+    } else {
+        "requirement_ids"
+    };
     let mut out = Vec::new();
     for stable_id in added {
         if by_stable_id.get(stable_id).is_some_and(|t| !t.is_empty()) {
@@ -615,8 +622,8 @@ fn requirement_change_warnings(
                 "New requirement {stable_id} detected. Consider creating a task to implement it."
             ),
             fix_hint: Some(format!(
-                "Create a task and link it with handoff_update_task(requirement_ids=[\"{stable_id}\"]), \
-                 or plan_items for an item of a plan."
+                "Create a task and link it with handoff_update_task(task={{title, {link_argument}: \
+                 [\"{stable_id}\"]}})."
             )),
             affected_doc_ids: vec![doc_id.to_string()],
             affected_items: Vec::new(),
@@ -634,8 +641,8 @@ fn requirement_change_warnings(
             code: CODE_REQUIREMENT_REMOVED.to_string(),
             message: format!(
                 "{} Affected tasks: [{task_list}]. \
-                 Use handoff_update_task(requirement_ids=[...]) to clean up links \
-                 (plan_items=[...] for an item of a plan).",
+                 Use handoff_update_task(task={{id, requirement_ids: [...]}}) to clean up links \
+                 (plan_items for an item of a plan).",
                 requirement_removed_prefix(stable_id)
             ),
             fix_hint: Some(
@@ -965,6 +972,7 @@ pub(crate) fn sync_layer_items_local(
     };
     let requirement_warnings = requirement_change_warnings(
         &doc.id,
+        &doc.doc_type,
         &announced,
         &outcome.removed,
         &outcome.removed_task_ids,
@@ -4944,7 +4952,7 @@ pub(crate) struct ResolvedSubItem {
 /// one document, which one the caller meant is genuinely ambiguous, so it is
 /// reported in the third return value (`ambiguous`) and **not** linked to
 /// either — silently picking "whichever document came first in the corpus
-/// scan" would make `handoff_update_task(requirement_ids=...)` link to a
+/// scan" would make `handoff_update_task(task.requirement_ids)` link to a
 /// different document depending on file iteration order, which is exactly
 /// the kind of non-deterministic behavior this task exists to prevent.
 fn resolve_stable_ids_in(
@@ -4962,7 +4970,7 @@ fn resolve_stable_ids_in(
 /// when the requested `stable_id` string happens to also exist in some
 /// *other* document, instead of [`resolve_stable_ids_in`]'s whole-corpus
 /// ambiguity guard — which exists for callers like
-/// `handoff_update_task(requirement_ids=...)` that have no document of
+/// `handoff_update_task(task.requirement_ids)` that have no document of
 /// their own to disambiguate with, and must keep refusing a genuinely
 /// cross-document collision. `own_doc_id: None` is exactly
 /// [`resolve_stable_ids_in`]'s own whole-corpus behavior; two `SubItem`s
@@ -5137,7 +5145,7 @@ fn infer_role_from_category(category: &str) -> &'static str {
 // helpers — `add_reverse_task_links` (append) and `remove_stale_reverse_links`
 // (remove, t323/M4) — were removed here. `link_task` now delegates entirely
 // to `apply_requirement_links` (the same task-side-primary path
-// `handoff_update_task(requirement_ids=...)` already uses), which has its
+// `handoff_update_task(task.requirement_ids)` already uses), which has its
 // own equivalent append/remove logic via the function below
 // (`apply_requirement_reverse_links`/`mutate_requirement_link_diff`).
 
@@ -6154,7 +6162,7 @@ fn read_linked_task(tasks_dir: &Path, task_id: &str) -> Result<Option<LinkedTask
 }
 
 /// The one path that writes a task's requirement links
-/// (`handoff_update_task(requirement_ids=...)` on create and update, and
+/// (`handoff_update_task(task.requirement_ids)` on create and update, and
 /// `handoff_trace_update`'s `link`/`unlink` ops): one `DocSet` load, the
 /// link diff ([`mutate_requirement_link_diff`]) applied to the documents, the
 /// dev_stage recompute on that same snapshot, one `flush`, then one write of
@@ -8170,7 +8178,7 @@ pub fn handle_doc_verify(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
     // summary refresh, since its response shape (a `backfilled` count)
     // differs from every other action's mutation-count summary. `link_task`
     // (M2-15, wiki/260 §4.8) was removed at the M3 release (wiki/270
-    // §4.8) — see `handoff_update_task(requirement_ids=...)` instead.
+    // §4.8) — see `handoff_update_task(task.requirement_ids)` instead.
     const SUMMARY_REFRESH_ACTIONS: [&str; 10] = [
         "generate",
         "check",
@@ -8752,7 +8760,7 @@ fn find_sub_item_mut_by_id<'a>(
 
 /// `handoff_doc_repair_task_ids` — the explicit-repair entry point
 /// ([`repair_task_ids_and_dev_stage`], t360.7, wiki/220 §2.5 / §4.3 r3). Every
-/// live link-change path (`handoff_update_task(requirement_ids=...)`,
+/// live link-change path (`handoff_update_task(task.requirement_ids)`,
 /// `handoff_doc_verify(action="link_task")`) and layer sync already keep
 /// `SubItem.task_ids` in sync differentially as they run; this tool exists
 /// for the case that state has drifted anyway (manual edits, a bug, a corpus
@@ -11926,7 +11934,7 @@ mod freeform_sub_item_resolution_tests {
 /// `unlink_requirements_from_task` calls into one `DocSet` load/flush, one
 /// task read-modify-write, and one summary write — the shape
 /// `update_task.rs`'s `apply_requirement_ids_diff` now always uses when a
-/// single `handoff_update_task(requirement_ids=...)` call both adds and
+/// single `handoff_update_task(task.requirement_ids)` call both adds and
 /// removes stable_ids.
 #[cfg(test)]
 mod apply_requirement_links_tests {
@@ -16421,6 +16429,7 @@ mod requirement_change_diag_tests {
 
         let out = requirement_change_warnings(
             "doc-1",
+            "spec",
             &["REQ-001".to_string(), "REQ-002".to_string()],
             &[],
             &HashMap::new(),

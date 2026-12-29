@@ -25,7 +25,7 @@ pub(crate) fn save_plan(server: &mut Server, slug: &str, prefix: &str, rules: &s
                            "layer": "requirement", "body": plan_body(prefix, rules) });
     if let Ok(text) = server.call_text(
         "handoff_doc_get",
-        json!({ "doc_id": slug, "format": "toc" }),
+        json!({ "doc_id": slug, "format": "meta" }),
     ) {
         let doc: Value = serde_json::from_str(&text).expect("document JSON");
         args["doc_id"] = json!(doc["id"].as_str().or(doc["doc_id"].as_str()));

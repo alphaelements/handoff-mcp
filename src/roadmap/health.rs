@@ -22,14 +22,16 @@ fn front_open_item(roadmap: &Roadmap, task: &RoadmapTask) -> Option<usize> {
 }
 
 /// The unfinished tasks no open item holds, with the reason, in natural id
-/// order. Empty without an active plan: there is nothing to be missing from.
+/// order. Without an active plan only the put-off ones
+/// ([`RoadmapTask::is_put_off`]) are listed: other work has nothing to be
+/// missing from, but what was put off must not fall silent when the last plan
+/// is finished or closed (FR-RMAP-011).
 pub fn off_roadmap_tasks(roadmap: &Roadmap) -> Vec<(&RoadmapTask, OffRoadmap)> {
-    if !has_active_plan(roadmap) {
-        return Vec::new();
-    }
+    let active = has_active_plan(roadmap);
     let mut missing: Vec<(&RoadmapTask, OffRoadmap)> = roadmap
         .tasks
         .iter()
+        .filter(|task| active || task.is_put_off())
         .filter_map(|task| Some((task, roadmap.off_roadmap(task)?)))
         .collect();
     missing.sort_by(|(a, _), (b, _)| natural_order(&a.id, &b.id).then_with(|| a.id.cmp(&b.id)));
@@ -37,17 +39,22 @@ pub fn off_roadmap_tasks(roadmap: &Roadmap) -> Vec<(&RoadmapTask, OffRoadmap)> {
 }
 
 /// The bugs and improvements that wait for the user to sort them out
-/// ([`RoadmapTask::awaits_triage`]) and are still `todo`, on a plan or not.
-/// Zero without an active plan.
+/// ([`RoadmapTask::awaits_triage`]) and are still `todo`, on a plan, off it or
+/// kept off it.
 pub fn triage_count(roadmap: &Roadmap) -> usize {
-    if !has_active_plan(roadmap) {
-        return 0;
-    }
     roadmap
         .tasks
         .iter()
-        .filter(|task| task.counts() && task.awaits_triage && task.status == WAITING_STATUS)
+        .filter(|task| task.is_put_off() && task.awaits_triage && task.status == WAITING_STATUS)
         .count()
+}
+
+/// The put-off bugs and improvements that no run over the open items reaches,
+/// in natural id order. `next` lists them whatever its scope is (FR-RMAP-011).
+pub fn stranded_issues(roadmap: &Roadmap) -> Vec<(&RoadmapTask, OffRoadmap)> {
+    let mut stranded = off_roadmap_tasks(roadmap);
+    stranded.retain(|(task, _)| task.awaits_triage);
+    stranded
 }
 
 /// The unfinished tasks that an open item held in `before` and none holds in
@@ -124,19 +131,19 @@ t9 todo
     }
 
     #[test]
-    fn nothing_is_missing_without_an_active_plan() {
+    fn nothing_but_put_off_work_is_missing_without_an_active_plan() {
         // No plan at all, only a closed item, and every item finished.
         for r in [
             roadmap(&[], &[], "t1 todo"),
             roadmap(
                 &[plan("p", "P", &["PL-001 One | milestone=old"])],
                 &[("old", "released")],
-                "t1 todo\nt2 todo PL-001 #triage #review-followup",
+                "t1 todo\nt2 todo PL-001 #review-followup",
             ),
             roadmap(
                 &[plan("p", "P", &["PL-001 One"])],
                 &[],
-                "t1 todo\nt2 done PL-001\nt3 todo #triage #review-followup",
+                "t1 todo\nt2 done PL-001\nt3 todo #review-followup",
             ),
         ] {
             assert!(off_roadmap_tasks(&r).is_empty());
@@ -159,8 +166,71 @@ t8 in_progress PL-002 #review-followup #triage
 t9 todo PL-002 #rework #bug #triage
 t10 todo PL-002 #triage",
         );
-        // t1, t2 and t5: whatever their plan says about their kind.
-        assert_eq!(triage_count(&r), 3);
+        // t1, t2 and t5: whatever their plan says about their kind. And t7:
+        // `no-roadmap` does not take a put-off issue out of the count.
+        assert_eq!(triage_count(&r), 4);
+    }
+
+    /// FR-RMAP-011: a put-off issue that is on no open plan item is told of,
+    /// and so is one that `no-roadmap` keeps off, wherever it is linked.
+    #[test]
+    fn a_put_off_task_no_run_would_reach_is_missing() {
+        let r = build(
+            "
+t1 todo #bug #triage
+t2 todo PL-001 #bug #triage
+t3 todo PL-002 #bug #triage #no-roadmap
+t4 todo #triage #no-roadmap
+t5 todo PL-002 #bug #triage
+t6 done #bug #triage #no-roadmap
+t7 skipped #bug #triage
+t8 todo PL-002 #no-roadmap
+t9 todo #bug #no-roadmap
+  t9.1 todo PL-002 #bug #triage
+t10 todo FR-001:executes #bug #triage",
+        );
+        assert_eq!(
+            off(&r),
+            [
+                ("t1", "unlinked"),
+                ("t2", "closed_item"),
+                ("t3", "no_roadmap"),
+                ("t4", "no_roadmap"),
+                ("t9.1", "no_roadmap"),
+                ("t10", "unlinked"),
+            ]
+        );
+    }
+
+    /// The last plan finishing or closing must not silence the put-off issues
+    /// that are left; other tasks are told of only while a plan is active.
+    #[test]
+    fn a_put_off_task_is_missing_without_an_active_plan_too() {
+        let r = roadmap(
+            &[plan("p", "P", &["PL-001 One | milestone=old"])],
+            &[("old", "released")],
+            "t1 todo\nt2 todo PL-001 #bug #triage\nt3 todo #triage\nt4 todo PL-001",
+        );
+        assert_eq!(off(&r), [("t2", "closed_item"), ("t3", "unlinked")]);
+        assert_eq!(triage_count(&r), 1);
+    }
+
+    #[test]
+    fn stranded_issues_are_the_put_off_bugs_and_improvements_no_run_reaches() {
+        let r = build(
+            "
+t1 todo #bug #triage
+t2 todo PL-001 #review-followup #triage
+t3 blocked PL-002 #bug #triage #no-roadmap
+t4 todo #triage
+t5 todo #bug
+t6 todo PL-002 #bug #triage",
+        );
+        let ids: Vec<&str> = stranded_issues(&r)
+            .into_iter()
+            .map(|(task, _)| task.id.as_str())
+            .collect();
+        assert_eq!(ids, ["t1", "t2", "t3"]);
     }
 
     #[test]

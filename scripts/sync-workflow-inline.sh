@@ -35,7 +35,8 @@ TARGET="plugin-task-loop/workflows/session-execute.js"
 # `elite-report` calls escapeRegExp() from `verdict-logic`. That is a function
 # declaration, hoisted across the whole script, so its position is free too.
 # `design-decisions` is self-contained; the workflow calls it right after its block.
-MODULES=(verdict-logic profile context-injection budget gate-ledger task-graph closer-verify elite-report design-decisions)
+# `merge-stage` is self-contained; it has to stand before the arguments are read.
+MODULES=(verdict-logic profile context-injection budget gate-ledger task-graph closer-verify merge-stage elite-report design-decisions)
 
 CHECK_MODE=0
 if [ $# -eq 1 ] && [ "$1" = "--check" ]; then

@@ -46,7 +46,7 @@ Load the project's handoff context at session start and get oriented on the curr
    - If an `in_progress` task has linked documents, the hook's
      `handoff_doc_query` (`UserPromptSubmit`/`PreToolUse`) injects them automatically
      — there is no need to call it explicitly at session start
-   - To read only a specific section, call `handoff_doc_get(doc_id, format="fragment", seq=N)`
+   - To read only a specific section, call `handoff_doc_get(doc_id, format="section", seq=N)`
      manually (for example when only the heading list was injected as an outline)
    - For document management details (staged injection, lineage tree, import procedure)
      see the `handoff-docs` skill

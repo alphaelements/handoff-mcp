@@ -407,7 +407,7 @@ fn import_invalid_priority_rejected() {
     );
     assert!(is_error(&resp));
     let text = get_text(&resp);
-    assert!(text.contains("Invalid priority"));
+    assert!(text.contains("priority' must be one of low, medium, high"));
 }
 
 #[test]
@@ -905,5 +905,5 @@ fn import_invalid_priority_in_child_rejected() {
     );
     assert!(is_error(&resp));
     let text = get_text(&resp);
-    assert!(text.contains("Invalid priority"));
+    assert!(text.contains("priority' must be one of low, medium, high"));
 }

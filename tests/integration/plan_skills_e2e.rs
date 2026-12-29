@@ -597,3 +597,51 @@ fn spec_rmap_016_the_session_plan_shows_every_lane_and_the_stop_conditions() {
         &["`item_heads`", "stop conditions"],
     );
 }
+
+/// FR-RMAP-011: putting an issue off settles the plan item that holds it, in
+/// every step that offers to put one off or files one.
+#[test]
+fn fr_rmap_011_putting_an_issue_off_settles_its_plan_item() {
+    const PROTOCOL: &str = "plugin-task-loop/agents/_bug-report-protocol.md";
+    const CODEX_ISSUES: &str =
+        "plugins/handoff-task-loop-codex/skills/handoff-session-loop/references/issues.md";
+    const SETTINGS: &str = "skills/handoff/references/plan-settings.md";
+    const SETTINGS_SKILL: &str = "plugin-task-loop/skills/plan-settings/SKILL.md";
+    for (path, start, end) in [
+        (PLAN_SKILL, "**Issues waiting for triage**", "## 6."),
+        (CODEX_PLAN_RUN, "For `discovered` issues", "## 6."),
+        (CONTINUE, "4. Show what", "5. Unless"),
+        (
+            PROTOCOL,
+            "### Place on the roadmap",
+            "### A bug that blocks",
+        ),
+        (CODEX_ISSUES, "## Place on the roadmap", "## A blocking bug"),
+        (SETTINGS, "- c: add `triage`", "## 6."),
+        (SETTINGS_SKILL, "- c: add `triage`", "## 6."),
+    ] {
+        let step = between(&read(path), start, end);
+        assert_says(path, &step, &["plan item", "never", "`no-roadmap`"]);
+    }
+}
+
+/// The end of a plan run shows all that was put off, the entries a response
+/// leaves out included.
+#[test]
+fn fr_rmap_011_the_end_of_a_plan_run_lists_every_put_off_issue() {
+    for (path, start, end) in [
+        (PLAN_SKILL, "## 10. Go on or stop", "## Tracks"),
+        (CODEX_PLAN_RUN, "## 10. Go on or stop", "## Tracks"),
+    ] {
+        let section = between(&read(path), start, end);
+        assert_says(
+            path,
+            &section,
+            &[
+                "every put-off issue",
+                "`discovered_total`",
+                "`handoff_list_tasks(label_filter=\"triage\")`",
+            ],
+        );
+    }
+}

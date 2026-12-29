@@ -49,14 +49,11 @@ Session N:
   +-- Session handoff -> next session
 ```
 
-> **Multi-WT mode (opt-in, off by default).** When `config.toml`
-> `[worktree.session_loop] auto_assign = true`, call
-> `Skill(handoff-task-loop:session-loop-multi-wt)` **before Step 2** and follow
-> its additional steps (1b–1d for WT grouping/setup, 5-wt for per-WT dispatch,
-> Step 9 for merge orchestration, Step 10 for cleanup). When `auto_assign = false`
-> (the default) or absent, ignore multi-WT — the flow above runs unchanged. The one
-> exception is a plan run with `track_mode: worktree`, or with tasks that wait for a
-> merge: it follows the section **Tracks** of that file (`session-loop-plan`, "Tracks").
+> **Parallel work in worktrees.** Only a plan run with `track_mode: worktree` uses git worktrees:
+> the agent runtime makes one for each developer (`dev_isolation`: `worktree`), as "Tracks" of
+> `session-loop-plan` says, and everything else runs in the current working tree. Their branches are
+> merged with `handoff_worktree_merge` only: never write `git merge`, `git worktree remove` or
+> `git reset` by hand. A `[worktree.session_loop]` section in `config.toml` is no longer used.
 
 > **Onboarding checks (opt-in, off by default).** Two checks can run right after the
 > session is established, before any task is fetched: `[onboarding] preflight`
@@ -705,7 +702,7 @@ Workflow({
     profile: 'standard',        // express | standard | full | elite — as resolved in step 2b
     integration_expected: true,  // see step 2c
     decision_mode: 'board',      // 'board' | 'ask' — as resolved in step 2 (item 6)
-    // close_as: 'awaiting_merge', // only in a track worktree (session-loop-multi-wt, Tracks)
+    // dev_isolation: 'worktree', base_sha: '<sha>', // parallel tracks: session-loop-plan, Tracks
     trace_profile: 'standard',   // see step 2f (omit for minimal/bugfix)
     tasks: [
       {
@@ -765,7 +762,10 @@ The workflow returns:
 | `profile` | string | resolved profile |
 | `stages_run` | object | `{ specPrep, implement, test, integrate, review, reconcile }` |
 | `decision_mode` | string | `board` or `ask`, the mode the agents worked under |
-| `close_as` | string | `awaiting_merge`, present only when it was passed (a track worktree): see "Tasks of a track worktree" |
+| `dev_isolation` | string | `worktree`, present only when it was passed (and the profile is not `elite`), with the three fields below |
+| `unmerged_tasks` | object[] | `{ task_id, branches[], reason, files[] }`: the tasks whose branch is not merged into the integration branch: see "Unmerged tasks" |
+| `merge_report` | object[] | Per round the merger's answers: `{ round, results[{ branch, status, reason, files, message, before, after, worktree_removed, kept_files }], error? }` |
+| `merged_head` | string | Commit of the integration branch after the last merge |
 | `design_decisions` | object[] | Every design decision the developer reports carry: `{ task_id, title, context?, options[{label, pros, cons}], recommended, switch_cost, files[], implemented, stop, review_item, review_item_missing? }`; `review_item` holds the arguments of `handoff_review_add`, ready to file. File them: see "Design decisions of the reports" |
 | `dev_reports` | (string\|null)[] | One per `dev_assignments` entry; `null` = developer crashed. Under `elite`: one per **task**, in `tasks` order — that task's `## dev result` block cut from the elite-developer's report; `null` = the report has no block for it |
 | `integration_report` | object\|null | `{ verdict, findings[], report }`. `null` under `express` or crash. Under `elite` it is derived from each block's `#### full_suite` (PASS only if every task's suite passed) and also carries `derived_from: 'elite-developer'` and `missing_sections[]` |
@@ -947,7 +947,7 @@ When you close tasks yourself (under `express`, on `passed: false`, or for a tas
 
 #### Review Board auto-sync
 
-Since v0.49.1, `handoff_update_task(status: "review")` automatically creates a Review Board
+Since v0.49.1, `handoff_update_task(task={id, status: "review"})` automatically creates a Review Board
 item with the task's unchecked done_criteria. A task labelled `awaiting-merge` (finished on a
 branch that is not merged yet) is the exception and gets no item. When the task later moves to
 `done`, the item is auto-resolved as `approved`; moving back to `in_progress` resolves it as
@@ -963,22 +963,23 @@ What the automatic sync does not cover is registered once each:
   `handoff_review_add(title="...", category="...", item_type="action", task_id="<task>",
   body="...")`, or `item_type="confirmation"` when the user only has to say yes or no.
 
-#### Tasks of a track worktree (`close_as`)
+#### Unmerged tasks (`dev_isolation`)
 
-When the run passed `close_as: "awaiting_merge"`, its branch is not merged, so no task of it is
-`done` yet. The closer leaves each task that meets the conditions of `done` in `review` with the
-label `awaiting-merge`. Wherever you close a task yourself (under `express`, where no closer runs;
-on `passed: false`; for a task of `closer_failed_tasks` or one a closer warning names), for a task
-that meets the conditions of `done` set `status: "review"` and the label `awaiting-merge` together
-in one `handoff_update_task` call, keeping its other labels. Any other task stays in `review`
-without the label. `done` comes after the merge (`session-loop-multi-wt`, Tracks).
+A task of `unmerged_tasks` is not `done`: its work is not in the integration branch. The closer
+leaves it in `review` with the label `awaiting-merge` and notes the branch and what blocked the
+merge. Wherever you close such a task yourself (under `express`, where no closer runs; on
+`passed: false`; for a task of `closer_failed_tasks` or one a closer warning names), set
+`status: "review"` and the label `awaiting-merge` together in one `handoff_update_task` call,
+keeping its other labels, with `notes_append` naming the branch. Show the user the reason and the
+files; never move or delete them. The merge and `done` follow "Merging waiting branches" of
+`session-loop-plan`. Commit nothing of the developers' work yourself: it is already on the branches.
 
 #### On success (passed: true, pending_followups empty)
 
 1. (done_criteria already checked off above)
 2. Mark tasks done: `handoff_update_task(task={ id, status: "done", notes_append: "..." })`
    (not a task that is still an orphan: see "Tasks left in review for a missing requirement
-   link" above; under `close_as`, see "Tasks of a track worktree" instead)
+   link" above; not a task of `unmerged_tasks`: see "Unmerged tasks")
 3. **File discovered issues**, every one, as `_bug-report-protocol.md` says:
    - Collect `### Discovered issues` from `dev_reports`, `integration_report`, `review_report`
    - Duplicate-check via `handoff_list_tasks`
@@ -1038,8 +1039,8 @@ Same as above, plus **before commit**:
    - Notes: problem, location, source stage, originating task_id, session ID
 3. Write a doc via `handoff_doc_save` for the batch — what's unresolved, recommended fix, open questions
 4. Tell the user explicitly — this is not a silent pass. If any `crashed: true`, call it out.
-5. Mark original tasks `done` (under `close_as`: `review` with `awaiting-merge`) — followups are
-   separate backlog items
+5. Mark original tasks `done` (not those of `unmerged_tasks`) — followups are separate backlog
+   items
 
 #### On failure (passed: false: a developer, the tester or the reviewer crashed or returned nothing usable)
 

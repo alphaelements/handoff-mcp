@@ -60,6 +60,8 @@ pub fn run(args: &[String]) -> i32 {
     // `trace update` reports a rejected or half-applied batch as a normal
     // response with a `failed` object; the exit code has to say so too.
     let is_trace_update = is_trace && action == Some("update");
+    // A refused merge is an answer of the tool; a script has to see it too.
+    let is_worktree = args.first().map(String::as_str) == Some("worktree");
     let mut ambiguous = false;
     let result = dispatch(args, &mut ambiguous);
     match result {
@@ -69,6 +71,10 @@ pub fn run(args: &[String]) -> i32 {
             ROADMAP_AMBIGUOUS_EXIT
         }
         Ok(output) if is_trace_update && trace_update_failed(&output) => {
+            println!("{output}");
+            1
+        }
+        Ok(output) if is_worktree && merge_refused(&output) => {
             println!("{output}");
             1
         }
@@ -117,6 +123,13 @@ fn trace_update_failed(output: &str) -> bool {
         .ok()
         .and_then(|v| v.get("failed").map(|f| !f.is_null()))
         .unwrap_or(false)
+}
+
+/// Whether a `worktree merge` response says that nothing was merged.
+fn merge_refused(output: &str) -> bool {
+    serde_json::from_str::<Value>(output)
+        .ok()
+        .is_some_and(|v| v["status"] == "refused")
 }
 
 /// The `trace tree` output format (`--format json|text`).
@@ -355,6 +368,9 @@ fn resolve_tool_name(group: &str, action: &str) -> anyhow::Result<String> {
         // init (no action needed)
         ("init", "") => "handoff_init",
 
+        // worktree
+        ("worktree", "merge") => "handoff_worktree_merge",
+
         // task
         ("task", "list") => "handoff_list_tasks",
         ("task", "get") => "handoff_get_task",
@@ -552,6 +568,7 @@ pub const GROUPS: &[(&str, &str)] = &[
     ),
     ("config", "Configuration (get, update)"),
     ("roadmap", "Plan roadmap (next, status, configure)"),
+    ("worktree", "Git worktrees (merge)"),
     (
         "memory",
         "Project memory (save, query, delete, cleanup, strip-usage-stats)",
@@ -690,6 +707,10 @@ fn group_actions(group: &str) -> Option<&'static [(&'static str, &'static str)]>
                 "Change the settings of a plan document (--doc-id <id|slug>, --set name=value and --reset name, repeatable, --confirmed, --questionnaire, --session-id); --set profile=null stores none",
             ),
         ],
+        "worktree" => &[(
+            "merge",
+            "Merge a branch into the branch of the primary worktree (--branch, --into, --allow-default-branch, --dry-run, --cleanup false); exit 0 merged or would merge, 1 refused or error",
+        )],
         "config" => &[
             ("get", "Read project config"),
             (

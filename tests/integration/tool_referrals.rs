@@ -416,7 +416,7 @@ fn invalid_referral_type_fails() {
     );
 
     assert!(is_error(&resp), "should reject invalid referral_type");
-    assert!(get_text(&resp).contains("Invalid referral_type"));
+    assert!(get_text(&resp).contains("'referral_type' must be one of "));
 }
 
 #[test]
@@ -434,7 +434,7 @@ fn referral_validates_priority() {
     );
 
     assert!(is_error(&resp), "should reject invalid priority");
-    assert!(get_text(&resp).contains("Invalid priority"));
+    assert!(get_text(&resp).contains("priority' must be one of low, medium, high"));
 }
 
 #[test]

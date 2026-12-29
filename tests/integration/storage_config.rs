@@ -541,3 +541,54 @@ fn init_with_the_beginner_preset_returns_what_it_set() {
         std::fs::read(other.path().join(".handoff/config.toml")).unwrap()
     );
 }
+
+/// What `session load` and `config get` say about the retired
+/// `[worktree.session_loop]` section of a project whose config ends with `tail`.
+#[cfg(unix)]
+fn retired_section_warnings(tail: &str) -> (String, String) {
+    use crate::support::onboarding_e2e::Sandbox;
+
+    let sandbox = Sandbox::initialized("");
+    let path = sandbox.handoff().join("config.toml");
+    if !tail.is_empty() {
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !text.contains("[worktree.session_loop]"),
+            "init writes a section nothing reads:\n{text}"
+        );
+        sandbox.append_config(tail);
+    }
+    let warnings = |args: &[&str]| {
+        let out = sandbox.cli(args);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        out.json()["warnings"].to_string()
+    };
+    (warnings(&["session", "load"]), warnings(&["config", "get"]))
+}
+
+/// SPEC-RMAP-017 AC11: values written in the retired section are no error, and
+/// both `load_context` and `get_config` say that nothing reads them.
+#[cfg(unix)]
+#[test]
+fn a_retired_worktree_session_loop_value_is_reported() {
+    let (load, config) = retired_section_warnings("[worktree.session_loop]\nauto_assign = true\n");
+    for warnings in [load, config] {
+        assert!(warnings.contains("worktree.session_loop"), "{warnings}");
+        assert!(warnings.contains("auto_assign"), "{warnings}");
+        assert!(warnings.contains("track_mode"), "{warnings}");
+        assert!(!warnings.contains("max_concurrent_wts"), "{warnings}");
+    }
+}
+
+/// Earlier versions of `init` wrote the section with its defaults into every
+/// project: that is not a choice of the user, and says nothing.
+#[cfg(unix)]
+#[test]
+fn the_default_values_that_init_used_to_write_are_not_reported() {
+    let (load, config) = retired_section_warnings(
+        "[worktree.session_loop]\nauto_assign = false\nmerge_strategy = \"merge-commit\"\n\
+         max_concurrent_wts = 4\nauto_cleanup = false\n",
+    );
+    assert!(!load.contains("worktree.session_loop"), "{load}");
+    assert!(!config.contains("worktree.session_loop"), "{config}");
+}

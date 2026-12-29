@@ -1098,21 +1098,13 @@ fn walk_tmp(dir: &std::path::Path) -> Vec<String> {
 fn worktree_session_loop_config_roundtrips_through_mcp_tools() {
     let dir = setup_project();
 
-    // handoff_get_config on a freshly-init'd project must default the
-    // session_loop sub-section per spec §3.6 (auto_assign=false,
-    // merge_strategy="merge-commit", max_concurrent_wts=4, auto_cleanup=false).
+    // The section is retired: a new project does not get it.
     let resp = call(&dir, "handoff_get_config", json!({}));
     assert!(!is_error(&resp), "get_config failed: {}", text(&resp));
     let cfg: Value = serde_json::from_str(&text(&resp)).unwrap();
-    assert_eq!(cfg["worktree"]["session_loop"]["auto_assign"], false);
-    assert_eq!(
-        cfg["worktree"]["session_loop"]["merge_strategy"],
-        "merge-commit"
-    );
-    assert_eq!(cfg["worktree"]["session_loop"]["max_concurrent_wts"], 4);
-    assert_eq!(cfg["worktree"]["session_loop"]["auto_cleanup"], false);
+    assert!(cfg["worktree"].get("session_loop").is_none(), "{cfg}");
 
-    // handoff_update_config must be able to set nested session_loop keys.
+    // Its keys can still be set, and stay as they are written.
     let resp = call(
         &dir,
         "handoff_update_config",

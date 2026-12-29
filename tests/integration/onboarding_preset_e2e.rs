@@ -188,12 +188,6 @@ max_depth = 5
 
 [worktree]
 auto_link = true
-
-[worktree.session_loop]
-auto_assign = false
-merge_strategy = "merge-commit"
-max_concurrent_wts = 4
-auto_cleanup = false
 "#;
 
 // --- tool schemas ---

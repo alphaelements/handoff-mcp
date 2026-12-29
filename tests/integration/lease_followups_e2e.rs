@@ -587,7 +587,12 @@ fn an_unreadable_task_does_not_lose_the_follow_ups_of_an_expired_lease() {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("_task.todo.json"), "{ broken").unwrap();
 
-            let _ = p.server.call_text(reader, json!({ "task_id": "t2" }));
+            let arguments = if reader == "handoff_claim_task" {
+                json!({ "task_id": "t2" })
+            } else {
+                json!({})
+            };
+            let _ = p.server.call_text(reader, arguments);
 
             // The two readers stop at a broken task listed first; they have
             // then not cleared the lease either.
@@ -801,7 +806,7 @@ fn taking_over_a_session_hands_its_claims_to_the_new_owner() {
         if paused {
             first.ok(
                 "handoff_save_context",
-                json!({ "summary": "break", "session_status": "paused",
+                json!({ "summary": "break",
                         "pause_session_id": session }),
             );
             assert_eq!(task(&p, "t1").1.lock.unwrap().agent_id, "agent-a");

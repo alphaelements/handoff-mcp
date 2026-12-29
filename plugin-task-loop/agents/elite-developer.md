@@ -378,7 +378,7 @@ language, or `- None` and nothing else)
 (one line per criterion, grouped under its OWN task_id — if you were assigned
 more than one task, do not merge their criteria lists. Index is 0-based, in the
 same order as that task's done_criteria list. The manager checks off each
-`met: true` line via `handoff_check_criterion(task_id, index)` as soon as this
+`met: true` line via `handoff_check_criterion(task_id, criterion_index)` as soon as this
 report comes in — write evidence a reader who did not implement this can
 verify, not just "done".)
 

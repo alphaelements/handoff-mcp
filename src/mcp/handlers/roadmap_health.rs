@@ -13,7 +13,7 @@ use super::docs::CallDocs;
 use super::session_roadmap::{LazyProject, Project};
 use super::task_reader::{Tasks, CREATED_BY_SESSION};
 use crate::roadmap::health::{detached, off_roadmap_tasks, triage_count};
-use crate::roadmap::Roadmap;
+use crate::roadmap::{OffRoadmap, Roadmap};
 use crate::storage::config::{read_config_lenient, MilestoneConfig};
 use crate::storage::docs::{DocMetadata, DocSet};
 use crate::storage::tasks::{build_task_index, find_task_dir_by_id, read_task, TaskIndex};
@@ -24,6 +24,7 @@ const HEALTH_TASK_IDS_MAX: usize = 5;
 const DETACHED_KEY: &str = "roadmap_detached";
 const DETACHED_CODE: &str = "ROADMAP_DETACHED";
 const UNPLACED_IN_SESSION_CODE: &str = "ROADMAP_UNPLACED_IN_SESSION";
+const PUT_OFF_CODE: &str = "ROADMAP_PUT_OFF_OFF_PLAN";
 
 /// The milestones that decide which items are open. An error when the config
 /// cannot be read: which items are closed is then unknown. The error does not
@@ -76,8 +77,9 @@ pub(super) fn health(project: &Project<'_>) -> Option<Value> {
 }
 
 /// The warnings of a save that closed the sessions `closed`: the plan
-/// documents that could not be read, and the tasks created in those sessions
-/// that are missing from the roadmap.
+/// documents that could not be read, the tasks created in those sessions that
+/// are missing from the roadmap, and every other put-off task that is. Each
+/// task is named once.
 pub(super) fn unplaced_in_sessions(
     handoff: &Path,
     project: &mut LazyProject<'_>,
@@ -94,7 +96,13 @@ pub(super) fn unplaced_in_sessions(
         .collect();
     let tasks_dir = handoff.join("tasks");
     let mut ids = Vec::new();
-    for (task, _) in off_roadmap_tasks(project.roadmap()) {
+    let mut put_off = Vec::new();
+    for (task, why) in off_roadmap_tasks(project.roadmap()) {
+        // The advice for a new task would be wrong for one `no-roadmap` holds.
+        if why == OffRoadmap::NoRoadmap {
+            put_off.push(task.id.clone());
+            continue;
+        }
         let Some(dir) = find_task_dir_by_id(&tasks_dir, &task.id)? else {
             continue;
         };
@@ -106,6 +114,8 @@ pub(super) fn unplaced_in_sessions(
         });
         if created_in.is_some_and(|session| closed.contains(&session)) {
             ids.push(task.id.clone());
+        } else if task.is_put_off() {
+            put_off.push(task.id.clone());
         }
     }
     if !ids.is_empty() {
@@ -113,6 +123,14 @@ pub(super) fn unplaced_in_sessions(
             "Warning [{UNPLACED_IN_SESSION_CODE}]: {} (created in the closed session and on no \
              open plan item; set task.plan_items, or label \"no-roadmap\" what belongs to no plan)",
             ids.join(", ")
+        ));
+    }
+    if !put_off.is_empty() {
+        warnings.push(format!(
+            "Warning [{PUT_OFF_CODE}]: {} (put off with the label \"triage\" and on no open plan \
+             item, so no run over a plan reaches it; set task.plan_items and remove \
+             \"no-roadmap\", or set the task to skipped when the user decides not to do it)",
+            put_off.join(", ")
         ));
     }
     Ok(warnings)

@@ -101,6 +101,8 @@ user to add it to the plan, and do not edit the plan document for it.
   with `handoff_update_task(task={id, plan_items: ["<item id>"]})`; when it belongs to no plan,
   write the reason with `notes_append` and add the label `no-roadmap` (`labels` replaces the list:
   pass the others too). No task of this session may stay without one of the two.
+- An issue with `triage` always gets a plan item, never `no-roadmap`: put off and on no plan, it
+  would be forgotten. Take the item of the work it was found in, else the last open one.
 
 How links are changed: `plan_items` replaces the task's place on the plan and nothing else.
 `requirement_ids` replaces the requirement links and keeps the plan items, so pass the ids already

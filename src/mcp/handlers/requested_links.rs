@@ -4,8 +4,10 @@
 //! A task links to plan items (`SubItem`s of `doc_type: plan` documents) and
 //! to requirements through the same `task_links`. `plan_items` replaces the
 //! first kind, `requirement_ids` the second, so that setting a task's
-//! requirements does not take it off the roadmap. A `requirement_ids` that
-//! names a plan item replaces both kinds, as it did before `plan_items`.
+//! requirements does not take it off the roadmap. Plan items named in
+//! `requirement_ids` are taken as plan items (SPEC-RMAP-021): a list of
+//! nothing else leaves the requirement links alone, and a list of both kinds
+//! replaces each with its own ids.
 
 use std::collections::HashSet;
 
@@ -139,6 +141,23 @@ fn defined_in(docs: &[DocMetadata], id: &str) -> (bool, bool) {
     (in_plan, elsewhere)
 }
 
+/// Whether `id`, given where requirements are named, stands for a plan item:
+/// a plan document defines it and no other does. When the documents cannot
+/// tell, a plan link the task already has says what the id meant.
+fn names_plan_item(docs: &[DocMetadata], id: &str, old_plan: &[String]) -> bool {
+    let (in_plan, elsewhere) = defined_in(docs, id);
+    (in_plan && !elsewhere) || (in_plan == elsewhere && old_plan.iter().any(|old| old == id))
+}
+
+/// The argument of `handoff_update_task` under which a new task links `id`.
+pub(super) fn link_argument(docs: &[DocMetadata], id: &str) -> &'static str {
+    if names_plan_item(docs, id, &[]) {
+        "plan_items"
+    } else {
+        "requirement_ids"
+    }
+}
+
 fn decide(
     docs: &[DocMetadata],
     existing: &[TaskLink],
@@ -160,13 +179,33 @@ fn decide(
     let mut named_plan = Vec::new();
     let mut rest = None;
     if let Some(ids) = requirement_ids {
-        let (plan, other): (Vec<_>, Vec<_>) = ids.into_iter().partition(|id| {
-            let (in_plan, elsewhere) = defined_in(docs, id);
-            // A link the task already has says what the id meant.
-            (in_plan && !elsewhere) || (in_plan == elsewhere && old_plan.contains(id))
-        });
+        let (plan, other): (Vec<_>, Vec<_>) = ids
+            .into_iter()
+            .partition(|id| names_plan_item(docs, id, &old_plan));
+        if other.is_empty() && !plan.is_empty() {
+            // Says nothing about requirements, unlike an empty list.
+            let kept = if old_rest.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", old_rest.join(", "))
+            };
+            out.note(&format!(
+                "Info [REQUIREMENT_LINKS_KEPT]: requirement_ids names only plan items ({}), \
+                 which belong in plan_items; the requirement links are unchanged{kept}.",
+                plan.join(", ")
+            ));
+        } else {
+            if !plan.is_empty() && plan_items.is_none() {
+                out.note(&format!(
+                    "Info [REQUIREMENT_IDS_SPLIT]: requirement_ids names both kinds, handled \
+                     apart: {} as plan items (like plan_items), {} as requirements.",
+                    plan.join(", "),
+                    other.join(", ")
+                ));
+            }
+            rest = Some(other);
+        }
         named_plan = plan;
-        rest = Some(other);
     }
 
     let plan = match plan_items {

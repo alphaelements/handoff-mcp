@@ -4,6 +4,7 @@
 //! suite links once instead of ~185 times. Run one module with
 //! `cargo test --test integration -- <module>::`.
 
+mod argument_check_e2e;
 mod concurrent_creation_e2e;
 mod support;
 
@@ -120,6 +121,7 @@ mod review_vrt_assignee_e2e;
 mod roadmap_configure_e2e;
 mod roadmap_health_e2e;
 mod roadmap_next_e2e;
+mod roadmap_no_plan_e2e;
 mod roadmap_plan_approval_e2e;
 mod roadmap_status_e2e;
 mod roadmap_tracks_e2e;
@@ -221,9 +223,9 @@ mod trace_tree_determinism;
 mod trace_tree_e2e;
 mod trace_tree_followups_e2e;
 mod trace_update_e2e;
-mod track_merge_e2e;
 mod unknown_milestone_warning_e2e;
 mod unreadable_docs_links_e2e;
 mod unreadable_tasks_e2e;
 mod update_task_done_guard_e2e;
 mod warning_noise_settings;
+mod worktree_merge_e2e;

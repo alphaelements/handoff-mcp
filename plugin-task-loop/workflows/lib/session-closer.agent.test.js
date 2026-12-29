@@ -233,23 +233,24 @@ test('the workflow verifier prompt asks for orphan', () => {
 });
 
 // ------------------------------------------------------------
-// close_as: awaiting_merge (SPEC-RMAP-017) — a track worktree's branch is not merged yet
+// dev_isolation: worktree (SPEC-RMAP-017) — a task whose branch is not merged
 // ------------------------------------------------------------
+const UNMERGED_SECTION = '## Unmerged branches (`dev_isolation: worktree`)';
 
-test('the closer leaves a finished task of a track branch in review with the label, in one call', () => {
-  const s = flat(step(parse().body, '## Track worktrees (`close_as: awaiting_merge`)'));
-  assert.match(s, /every condition of `done`[^.]*one `handoff_update_task` call/);
-  assert.ok(s.includes('handoff_update_task(task={id, status: "review", labels: [<the task\'s labels>, "awaiting-merge"]})'), s);
+test('the closer leaves an unmerged task in review with the label, in one call, with the blocker', () => {
+  const s = flat(step(parse().body, UNMERGED_SECTION));
+  assert.ok(s.includes('handoff_update_task(task={id, status: "review", labels: [<the task\'s labels>, "awaiting-merge"], notes_append: '), s);
   assert.match(s, /`labels` replaces the list/);
   assert.match(s, /`status_set: "review"` and `awaiting_merge: true`/);
-  assert.match(s, /plain `review`[^.]*without the label/);
   assert.match(s, /never `done`/i);
-  assert.match(s, /Step 5/);
+  assert.match(s, /branch/);
 });
 
-test('without close_as the closer closes as before', () => {
-  const s = flat(step(parse().body, '## Track worktrees (`close_as: awaiting_merge`)'));
-  assert.match(s, /only when the prompt gives `close_as: awaiting_merge`/i);
+test('a merged task is closed as usual and loses a stale label; without the section nothing changes', () => {
+  const s = flat(step(parse().body, UNMERGED_SECTION));
+  assert.match(s, /merged[^.]*Step 4[^.]*remove/i);
+  assert.match(s, /without such a section[^.]*ignore/i);
+  assert.doesNotMatch(parse().body, /close_as|[Tt]rack worktree/);
 });
 
 test('setting a task to review files no board item when it awaits the merge', () => {

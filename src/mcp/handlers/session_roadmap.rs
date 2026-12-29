@@ -374,6 +374,11 @@ impl<'a> Project<'a> {
         })
     }
 
+    /// Every document the roadmap was built from.
+    pub(super) fn docs(&self) -> &[DocMetadata] {
+        &self.docs
+    }
+
     /// The document of the plan at `plan` in [`Roadmap::plans`].
     pub(super) fn doc(&self, plan: usize) -> Option<&DocMetadata> {
         let id = &self.roadmap.plans[plan].doc_id;

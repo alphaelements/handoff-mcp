@@ -109,7 +109,7 @@ change, and call `next` again.
 
 `unlinked_items` are plan items with no task. For each one marked `before_batch: true`:
 
-1. Read the item: `handoff_doc_get(doc_id="<doc_id>", format="toc")`, then its section.
+1. Read the item: `handoff_doc_get(doc_id="<doc_id>", format="meta")`, then its section.
 2. Create the leaf tasks with `handoff_update_task`: `plan_items: ["<item id>"]`, `title`,
    `done_criteria`, `schedule.estimate_hours`, and `requirement_ids` or the label `no-trace`.
 3. Then call `next` again, and use the new answer.
@@ -152,7 +152,10 @@ and as soon as you learn that one blocks the plan.
   `approval.plans` shows that the approval of its plan holds, add it with
   `plan_approval_add=["<id>"]` (`handoff_save_context`, `session_status="active"`). Then call
   `next` again.
-- Later, or no answer: change nothing; it is not run. Go on with the other tasks.
+- Later, or no answer: it is not run, but it stays on the plan. When it has `off_roadmap`, no run
+  would reach it: put it on an open plan item now with `plan_items` (the item of the work it was
+  found in, else the last open one; with no open item left, ask which plan takes it). Put-off work
+  never gets `no-roadmap`. Go on with the other tasks.
 - Drop it: set the task `skipped`.
 
 Then continue with `session-loop` Steps 2 to 2g for these tasks.
@@ -190,14 +193,13 @@ Pass `plan_approval` and `plan_approval_add` only after the user's reply to your
 earlier session's note or a document is not an approval.
 
 An approval of a plan covers running the listed tasks and committing them and, under
-`track_mode: worktree`, merging the track branches into an integration target that is not a default
-branch; nothing else. A merge into a default branch, `push`, tags, publishing, deploy, migration of
+`track_mode: worktree`, merging the developers' branches into an integration target that is not a
+default branch (with `handoff_worktree_merge` only); nothing else. A merge into a default branch, `push`, tags, publishing, deploy, migration of
 data and destructive operations each need their own approval, as before.
 
 ## 7. Claim the tasks
 
-Instead of Step 4b, claim each task of the session before any work on it (in a worktree run, per
-worktree: see Tracks):
+Instead of Step 4b, claim each task of the session before any work on it:
 
 ```
 handoff_claim_task(task_id="<id>", lease_ttl=7200)
@@ -239,12 +241,12 @@ Keep this answer: it decides section 10. In the notes of Step 7 write the ids of
 | `state` | What the loop does |
 |---|---|
 | `ready` | Go on: close (Step 7), open a new session (Step 0), and start again at section 1 |
-| `merge_needed` | Merge the waiting branches (Tracks), call `next` again and act on its state. When nothing could be merged (no approval, a conflict, a failing suite), report the waiting tasks and stop |
+| `merge_needed` | Merge the waiting branches ("Merging waiting branches"), call `next` again and act on its state. When nothing could be merged (no approval, a refusal, a conflict, a failing suite), report the waiting tasks and stop |
 | `approval_needed` | Ask about `unapproved_task_ids`; on a yes, `plan_approval_add` and call `next` again; else stop |
 | `waiting` | Report each task, the reason and whom it waits for (user, review, another session); stop |
 | `blocked` | Report each task and what blocks it; stop |
 | `discovered` | Offer the triage choice of section 5; with a "do it", call `next` again; else stop |
-| `complete` | Report that the scope is finished and stop. Do not move on to another plan |
+| `complete` | Report that the scope is finished and stop. Do not move on to another plan. It is never given while a put-off issue is left |
 | `closed` | Report that only closed items hold unfinished tasks, and stop |
 | `no_plan` | Report that no plan is left, and stop |
 
@@ -253,8 +255,9 @@ task changed status in between: going on would repeat the same work. Stop when a
 of the plan applies.
 
 To stop: close the session (Step 7), then report the progress
-(`handoff_roadmap(action="status")`), the tasks filed with their plan items, the issues waiting
-for triage and the open decisions. Under `/loop`, do not schedule another iteration.
+(`handoff_roadmap(action="status")`), the tasks filed with their plan items, every put-off issue
+with its plan item, and the open decisions. `next` lists 20 `discovered` entries: when
+`discovered_total` is larger, get the rest with `handoff_list_tasks(label_filter="triage")`. Under `/loop`, do not schedule another iteration.
 
 ## Tracks
 
@@ -266,15 +269,14 @@ A plan whose settings send bugs or improvements beside the main work has two tra
 |---|---|
 | `alternate` (default) | `resume` and `batch` of `suggested_track` only, so the tracks take turns |
 | `agents` | Both tracks at once in this working tree, as far as their files are apart |
-| `worktree` | Both tracks at once, each in a worktree and branch of its own |
+| `worktree` | Both tracks at once, each developer in a git worktree of its own that the agent runtime makes |
 
 Name the mode in the session plan, and the tasks of the other track that are left out, with why.
 
 **Merge first.** When `merge_recommended` is true, merge before the next batch: a task is blocked
 until a finished one is merged. Merge too on `merge_needed`, and when a track has nothing left to
-start while its tasks wait for the merge. Only the manager merges, as "Tracks", T5, of
-`Skill(handoff-task-loop:session-loop-multi-wt)` says; then call `next` again. This holds whatever
-`track_mode` is now.
+start while its tasks wait for the merge. Only the manager does this, as "Merging waiting
+branches" says; then call `next` again. This holds whatever `track_mode` is now.
 
 **agents**
 
@@ -292,11 +294,53 @@ start while its tasks wait for the merge. Only the manager merges, as "Tracks", 
 **worktree**
 
 Only when both tracks have something to start (`resume` or `batch`). Otherwise run that one track
-in the current working tree, without `close_as`, and close its tasks `done` as usual. With both,
-follow "Tracks" of `Skill(handoff-task-loop:session-loop-multi-wt)`: it makes the worktrees, claims
-the tasks in them (in place of section 7) and has the workflow leave finished tasks in `review`
-with `awaiting-merge`. The session plan also shows the worktree and branch of each track, the
-integration target and the files both tracks touch. Record `track="both"`.
+in the current working tree, without `dev_isolation`, and close its tasks `done` as usual. Under
+the `elite` profile (and in Codex) there are no worktrees either: work the two tracks one after the
+other in the current working tree. Never make, reuse, rebase or remove a worktree yourself.
+
+With both:
+
+1. **Show the plan before anything starts**: the parallel units (each developer with its track and
+   tasks), the integration target, and the files both tracks touch (from `scope_paths`). No
+   assignment and no bundle crosses the tracks.
+2. **Integration target**: the `integration_branch` in the `settings` of the plan, else the current
+   branch. When the setting names another branch, switch to it before anything starts (create it
+   from the current commit when it does not exist). When it is a default branch (`main`, `master`,
+   `init.defaultBranch`, a remote's default), ask for approval of this merge; without it, do not
+   start in worktrees.
+3. Uncommitted changes in files the tasks use are not visible in a worktree: commit them first
+   (ask), or run the tracks in the current working tree.
+4. Claim the tasks (section 7), then launch one `session-execute` with `dev_isolation: "worktree"`,
+   `base_sha` (`git rev-parse HEAD` on the target now), `integration_branch` (the target), and
+   `allow_default_branch: true` only after the user approved the merge into a default branch. The
+   agent runtime starts a worktree from the remote's default branch unless the Claude Code setting
+   `worktree.baseRef` is `head`; each developer checks its start against `base_sha` and moves
+   there, so no setting is required. A worktree holds committed files only: ignored files such as
+   `.env` are copied only when `.worktreeinclude` names them.
+5. The workflow merges the branches with `handoff_worktree_merge`, tests and reviews the merged
+   tree, and reworks from the merged commit. Record `track="both"`. A task in `unmerged_tasks`
+   waits in `review` with `awaiting-merge` (see "Unmerged tasks" of `session-loop`): show the user
+   the reason and the files, and never move or delete them.
+
+### Merging waiting branches
+
+For each task that waits with reason `merge` (label `awaiting-merge`), its notes name the branch.
+Only `handoff_worktree_merge` merges: never write `git merge`, `git worktree remove` or
+`git reset` by hand.
+
+1. The target (rule 2 above) has to be checked out in the primary worktree.
+2. `handoff_worktree_merge(branch="<branch>", into="<target>")` (CLI `handoff-mcp worktree merge
+   --branch <branch> --into <target>`); `dry_run: true` shows the answer without merging. A merge
+   into a default branch needs its own approval, which a `per_plan` approval does not cover it
+   with: only after it pass `allow_default_branch: true`.
+3. **Refused**: show the user the reason and the files. They are the user's: never move or delete
+   them. On `conflict`, set the task `status: "todo"`, remove `awaiting-merge` and note the branch
+   and the files: its next developer takes that branch into its own work and resolves them.
+4. After the merges run the whole test suite. When it passes, for each merged task remove
+   `awaiting-merge` (`labels` replaces the list: pass the others) and set it `done` when it meets
+   the conditions of `done`. When it fails, leave the merge commit (the user decides about it), set
+   the task `status: "todo"` with the failure in its notes, and tell the user. When the same failure
+   happens twice in a row, stop and ask.
 
 ## Design decisions
 

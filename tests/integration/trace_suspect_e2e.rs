@@ -832,7 +832,10 @@ fn layer_bulk_clear_kinds_validation_and_baseline_scope_by_slug() {
         json!({ "project_dir": dir.to_string_lossy(), "action": "list", "kinds": ["links"] }),
     );
     assert!(is_error, "an unknown kind must be rejected, got: {text}");
-    assert!(text.contains("unknown kind"), "{text}");
+    assert!(
+        text.contains("must be one of link, task, result, code"),
+        "{text}"
+    );
 
     let clear = server.call(
         "handoff_trace_suspect",

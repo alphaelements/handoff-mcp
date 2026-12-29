@@ -48,7 +48,7 @@ These govern every user-facing turn.
    abstractions. Match the user's language (`response_language`).
 5. **Use what you know about them.** Query project memory for the user's profile before the first
    proposal, so you do not propose what they cannot build or buy:
-   `handoff_memory_query(query="user skills equipment budget preferences")`. Say what you assumed
+   `handoff_memory_query(text="user skills equipment budget preferences")`. Say what you assumed
    ("I'm assuming you have a 3D printer and basic soldering skills — correct me if not").
 6. **The coverage tracker is yours, not theirs.** Never show topic names, statuses, or "coverage
    42%". Steer the conversation toward uncovered topics naturally, one at a time.
@@ -312,7 +312,7 @@ undecided). Then Phase 4.
    handoff_save_context(
      session_status="closed",
      summary="Brainstorm complete: <topic summary>",
-     decisions=[{ decision: "<scope/priority headline>", confidence: "confirmed|likely", reason: "<evidence>" }],
+     decisions=[{ decision: "<scope/priority headline>", confidence: "confirmed"|"estimated", reason: "<evidence>" }],
      handoff_notes=[
        { category: "suggestion",
          note: "Brainstorm <brainstorm_id> finalized. Report doc <report_doc_id>. Next: /spec-loop (optional; recommended), then /requirement-loop. To skip spec-loop, run /requirement-loop directly (report is picked up automatically)." },

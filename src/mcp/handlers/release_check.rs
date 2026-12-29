@@ -613,7 +613,7 @@ mod tests {
         for (arguments, expected) in [
             (
                 json!({ "milestone": "v1", "results": [{ "id": "cmd_test", "command": "npm test", "exit_code": 0 }] }),
-                "is not a command check",
+                "'results[0].id' must be one of tests_pass, ",
             ),
             (
                 json!({ "milestone": "v1", "results": [{ "id": "tests_pass", "command": "npm test" }] }),
@@ -628,7 +628,7 @@ mod tests {
             ),
             (
                 json!({ "milestone": "v1", "results": { "id": "tests_pass" } }),
-                "`results` must be an array",
+                "'results' must be an array of objects",
             ),
             (
                 json!({ "milestone": "v1", "confirm": ["manual:docs_update"] }),
@@ -640,11 +640,11 @@ mod tests {
             ),
             (
                 json!({ "milestone": "v1", "confirm": "manual:docs_updated" }),
-                "`confirm` must be an array",
+                "'confirm' must be an array of strings",
             ),
             (
                 json!({ "milestone": "v1", "confirm": [1] }),
-                "`confirm` must be an array",
+                "'confirm' must be an array of strings",
             ),
             // A good result next to a bad confirmation: nothing is recorded.
             (

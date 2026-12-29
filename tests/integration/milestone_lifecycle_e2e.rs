@@ -151,7 +151,7 @@ fn status_accepts_five_values_and_rejects_others() {
     let resp = add(&dir, json!({ "name": "bad", "status": "done" }));
     assert!(is_error(&resp));
     assert!(
-        text(&resp).contains("Invalid milestone status"),
+        text(&resp).contains("'status' must be one of planning, "),
         "{}",
         text(&resp)
     );

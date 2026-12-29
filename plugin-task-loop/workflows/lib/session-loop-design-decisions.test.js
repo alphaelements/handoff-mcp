@@ -25,7 +25,6 @@ const SKILL = read(PLUGIN, 'skills', 'design-decisions', 'SKILL.md');
 const SESSION_LOOP = read(PLUGIN, 'commands', 'session-loop.md');
 const BUGFIX_LOOP = read(PLUGIN, 'commands', 'bugfix-loop.md');
 const PLAN_SKILL = read(PLUGIN, 'skills', 'session-loop-plan', 'SKILL.md');
-const MULTI_WT = read(PLUGIN, 'commands', 'session-loop-multi-wt.md');
 const DEVELOPER = read(PLUGIN, 'agents', 'session-developer.md');
 const ELITE = read(PLUGIN, 'agents', 'elite-developer.md');
 const CLOSER = read(PLUGIN, 'agents', 'session-closer.md');
@@ -251,40 +250,6 @@ test('the plan run follows the same skill and a valid approval answers no decisi
   assert.match(s, /valid approval[^.]*does not answer/i);
   assert.match(s, /overrides=\{decision_mode:/);
   assert.match(s, /`R-nnn`/);
-});
-
-// --- multi-worktree runs ---
-
-test('each worktree session gets the resolved mode and hands its decisions back', () => {
-  const s = section(MULTI_WT, '### 5-wt-1. Launch one subagent per WT group');
-  assert.match(s, /`decision_mode`[^.]*primary manager resolved[^.]*source/i);
-  assert.match(s, /Workflow `args`/);
-  assert.match(s, /never calls `handoff_review_add`/);
-  assert.match(s, /cannot ask the user/);
-  assert.match(s, /`design_decisions`/);
-  assert.match(s, /does not commit/);
-  const prompt = s.slice(s.indexOf('Agent({'));
-  assert.match(prompt, /decision_mode: /);
-  assert.match(prompt, /handoff_review_add/);
-  assert.match(prompt, /design_decisions/);
-});
-
-test('the primary manager collects, files and asks, then commits the worktree', () => {
-  const collect = section(MULTI_WT, '### 5-wt-3. Collect results');
-  for (const needle of ['`design_decisions`', '`decision_mode`', '`warnings`']) assert.ok(collect.includes(needle), needle);
-  const s = section(MULTI_WT, '## Step 6 multi-WT. Results processing');
-  assert.match(s, /handoff-task-loop:design-decisions/);
-  assert.match(s, /file each[^.]*once/i);
-  assert.match(s, /under `ask` only the stop-list ones/);
-  assert.match(s, /`ask`[^.]*ask the user/i);
-  assert.match(s, /`blocked`/);
-  assert.match(s, /`R-nnn`[^.]*commit message/i);
-  assert.match(s, /git -C <wt-path> commit/);
-});
-
-test('a worktree with uncommitted changes is not removed', () => {
-  const s = section(MULTI_WT, '### 1d-4. Post-completion cleanup');
-  assert.match(s, /uncommitted changes[^.]*not (be )?removed|never remove[^.]*uncommitted changes/i);
 });
 
 // --- the stop section reaches the developers ---

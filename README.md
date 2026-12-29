@@ -157,11 +157,14 @@ and goes on until something needs you.
 
 A plan can run found bugs beside its own work, and its `track_mode` says how:
 `alternate` takes turns between the two, `agents` does both in one session when
-their files are apart, and `worktree` gives each its own worktree and branch. A
-task finished on such a branch waits in `review` with the label `awaiting-merge`
-and is `done` only after the branch is merged and the whole test suite passes. A
-merge into a default branch always asks you first, and a merge that fails is
-undone.
+their files are apart, and `worktree` gives each developer a git worktree of its
+own that Claude Code makes (`isolation: worktree`); the session shows who works
+on what and the target branch before it starts. Their branches are merged with
+[`handoff_worktree_merge`](#merging-worktree-branches) only, then tested and
+reviewed together. A task whose branch is not merged waits in `review` with the
+label `awaiting-merge` and is `done` only after the merge and a passing test
+suite. A merge into a default branch always asks you first. Codex runs the
+tracks one after the other.
 
 `/session-loop` and `/bugfix-loop` do not stop to ask about a design decision the
 spec leaves open: they take the option they recommend and file it on the User
@@ -701,7 +704,7 @@ For a subtask, rename the directory inside its parent's directory the same way.
 |------|---------|
 | `handoff_list_tasks` | List tasks with filters (status, assignee, milestone, priority, label) |
 | `handoff_get_task` | Get full task details (notes, done_criteria, schedule, etc.); `include_orphan: true` adds `orphan` (whether the task has no requirement link, by the `task_orphan` rule) |
-| `handoff_update_task` | Create, update, or move tasks; supports `notes_append` for safe incremental notes, `requirement_ids` for linking to requirement SubItems, `plan_items` for the plan items it belongs to, and `origin_task_id` on creation; a new task is [put on the roadmap](#putting-new-tasks-on-the-roadmap) |
+| `handoff_update_task` | Create, update, or move tasks; supports `notes_append` for safe incremental notes, `requirement_ids` for linking to requirement SubItems, `plan_items` for the plan items it belongs to (ids of plan items given in `requirement_ids` are handled the same way and leave the requirement links alone when nothing else is named), and `origin_task_id` on creation; a new task is [put on the roadmap](#putting-new-tasks-on-the-roadmap) |
 | `handoff_check_criterion` | Toggle a single done_criteria item by index |
 | `handoff_log_time` | Log hours worked — adds to `actual_hours`, deducts from `remaining_hours` |
 | `handoff_bulk_update_tasks` | Update multiple tasks in one call (status, schedule, assignee, priority) |
@@ -793,6 +796,34 @@ See [Project Memory](#project-memory-1) below for what it is and how to wire aut
 | `handoff_release_task` | Release an agent lock on a task |
 | `handoff_reclaim_task` | Forcibly reclaim another agent's task lock |
 | `handoff_list_agents` | List registered agents and their claimed tasks |
+| `handoff_worktree_merge` | Merge the branch of a worktree into the branch of the primary worktree, [losing nothing](#merging-worktree-branches). CLI: `handoff-mcp worktree merge --branch <branch> --into <branch> [--dry-run]` |
+
+#### Merging worktree branches
+
+`handoff-mcp worktree merge --branch worktree-agent-x --into develop` (MCP:
+`handoff_worktree_merge`) merges a local branch into the branch that the primary
+worktree has checked out. Git on its own overwrites ignored files without a
+word, so everything is checked before the first change. A check that fails
+changes nothing, prints `status: "refused"` with a reason and the files in the
+way, and the command exits 1:
+
+| Reason | What is in the way |
+|---|---|
+| `default_branch` | `--into` is a default branch (`main`, `master`, `init.defaultBranch`, a remote's default, or a remote that does not tell). Pass `--allow-default-branch` only after approving that merge |
+| `not_checked_out` | The primary worktree has another branch checked out |
+| `in_progress` | An unfinished merge, rebase, cherry-pick and the like |
+| `uncommitted` | Staged changes, or uncommitted changes of files the merge writes, also those hidden by `skip-worktree` or `assume-unchanged` |
+| `branch_uncommitted` | The worktree of the branch has uncommitted or untracked files |
+| `untracked_in_the_way` | Ignored or untracked files would be overwritten or deleted |
+| `conflict` | The files that conflict |
+| `cannot_compute` | The result cannot be computed beforehand (git older than 2.38, or no common commit) |
+
+The merge always makes a merge commit and runs your hooks; nothing is stashed,
+reset, forced or pushed. Afterwards the worktree of the branch and the branch are
+removed when the worktree is under `.claude/worktrees/`, is not locked, and
+holds nothing but build output (ignored directories such as `node_modules`,
+`target`, `dist` or `.venv`) and unchanged copies of your files; otherwise it is
+kept and the files are listed. `--cleanup false` keeps it always.
 
 ### Roadmap settings
 
@@ -852,10 +883,10 @@ Every change of an approval is logged as a `roadmap.approved` event. A task reme
 | `suggested_track` | With both tracks: the other one than the `track` recorded by the newest session on this scope (`main` when it recorded none or `both`), unless only that one has something to do |
 | `waiting` | `review`, `merge` (in review with the label `awaiting-merge`), `user_action` (label `user-action`), `leased` or `other_session` |
 | `blocked` | A `blocked` status (with the ids of its open review board items), unfinished or missing dependencies, or a task file that cannot be read |
-| `discovered` | Bugs and improvements labelled `triage`, whatever the plan's setting for their kind, with the plan work they `blocks` |
+| `discovered` | Bugs and improvements labelled `triage`, whatever the plan's setting for their kind, with the plan work they `blocks`. Those that no open plan item holds are listed too, with the reason in `off_roadmap`, so a plan is not `complete` while a put-off issue is left |
 | `unlinked_items` | Unfinished plan items without a task; with `before_batch: true`, make their tasks first |
 | `item_heads` | With two or more open plan items in the scope: per item, in order, `{doc_id, item, title, task_id, task_title, state, remaining}`, where the task is what `next` offers first for that item alone (of `main`, else of `bugs`; left out when there is none, and `state` says why). A batch holds one item, so this is how the other lanes of a plan show. 10 entries (`item_heads_total` beyond) |
-| `state` | `ready`, `merge_needed`, `approval_needed`, `waiting`, `blocked`, `discovered`, `complete`, `closed` or `no_plan` |
+| `state` | `ready`, `merge_needed`, `approval_needed`, `waiting`, `blocked`, `discovered`, `complete`, `closed` or `no_plan` (then `next_step` says what to do about it) |
 
 Also returned: `scope`, `resolved_by`, the `settings` of each plan in force (`--override name=value` changes one for this call), the [sections of guidance](#sections-of-guidance) of each plan document as `guidance`, `remaining` by kind, `approval` and `warnings`. `approval.plans` says for each plan of the scope whether its approval holds (`approval.valid`: for all of them), and `approval.batch_covered` says per track whether an approval covers all of its `resume` and `batch`, which is what decides whether to ask. A batch never mixes covered tasks with tasks of a plan that has no holding approval: it follows its first task. Tasks that the approval of their plan does not cover are left out of `resume` and `batch`, and `approval.unapproved_task_ids` names those that could be started. An override of `approval=per_session` sets the approval aside for that call.
 
@@ -1105,7 +1136,7 @@ the rule off with `[trace.lint.rules] task_orphan = "off"`.
 | Lint rule | Default | Reports |
 |-----------|---------|---------|
 | `task_orphan` | warning | a task with no requirement link (see above) |
-| `task_off_roadmap` | warning | an unfinished task that no open plan item holds, in a project with an active plan (label `no-roadmap` what belongs to no plan) |
+| `task_off_roadmap` | warning | an unfinished task that no open plan item holds, in a project with an active plan (label `no-roadmap` what belongs to no plan). A task put off with the label `triage` is reported also without an active plan, and also with `no-roadmap` |
 | `task_unlinked` | warning | a task that links a layer document but none of its items |
 | `dev_stage_drift` | warning | a requirement whose recorded `dev_stage` differs from what its tasks derive (see below) |
 | `done_not_run` | info | a basic-spec or verification item whose linked tasks are all `done` but that has no recorded result (see below) |

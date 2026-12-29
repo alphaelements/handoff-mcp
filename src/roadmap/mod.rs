@@ -9,6 +9,7 @@ pub mod approval;
 pub mod guidance;
 pub mod health;
 pub mod next;
+pub mod no_plan;
 pub mod placement;
 pub mod selector;
 pub mod settings;
@@ -131,8 +132,11 @@ pub struct RoadmapTask {
     /// The items it belongs to: its own links, else those of the nearest
     /// ancestor that has any. Indexes into [`Roadmap::items`].
     pub items: Vec<usize>,
-    /// Kept off the roadmap on purpose, or a task that only runs a test.
+    /// Kept off the roadmap on purpose, or a task that only runs a test (one
+    /// that was put off with [`TRIAGE_LABEL`] is an issue, not a test run).
     pub excluded: bool,
+    /// It, or a task above it, carries [`NO_ROADMAP_LABEL`].
+    kept_off: bool,
     pub leaf: bool,
     /// It carries [`TRIAGE_LABEL`], whatever its kind: an approval does not
     /// record it (SPEC-RMAP-012).
@@ -157,6 +161,14 @@ impl RoadmapTask {
     pub fn is_done(&self) -> bool {
         self.status == "done"
     }
+
+    /// Unfinished work that was put off: it carries [`TRIAGE_LABEL`] and was
+    /// neither done nor dropped. [`NO_ROADMAP_LABEL`] does not take it out, so
+    /// that nothing put off is left undone without anybody deciding so
+    /// (FR-RMAP-011).
+    pub fn is_put_off(&self) -> bool {
+        self.leaf && self.has_triage_label && !self.is_done() && self.status != "skipped"
+    }
 }
 
 /// Why an unfinished task is not on the roadmap.
@@ -168,6 +180,9 @@ pub enum OffRoadmap {
     ClosedItem,
     /// The item it links to is gone.
     Dangling,
+    /// It was put off and [`NO_ROADMAP_LABEL`] keeps it off. Only a put-off
+    /// task has this reason: other work kept off is not missing.
+    NoRoadmap,
 }
 
 impl OffRoadmap {
@@ -176,6 +191,7 @@ impl OffRoadmap {
             Self::Unlinked => "unlinked",
             Self::ClosedItem => "closed_item",
             Self::Dangling => "dangling",
+            Self::NoRoadmap => "no_roadmap",
         }
     }
 }
@@ -360,7 +376,8 @@ impl Roadmap {
             status: task.status.clone(),
             kind,
             items: here.items.clone(),
-            excluded: off || only_runs_tests,
+            excluded: off || (only_runs_tests && !has_triage_label),
+            kept_off: off,
             leaf: task.children.is_empty(),
             has_triage_label,
             awaits_triage,
@@ -394,9 +411,13 @@ impl Roadmap {
     }
 
     /// Why a task is missing from the roadmap; `None` when it is on it, is
-    /// finished, or does not count.
+    /// finished, or does not count. A put-off task that is kept off with
+    /// [`NO_ROADMAP_LABEL`] is missing, wherever it is linked.
     pub fn off_roadmap(&self, task: &RoadmapTask) -> Option<OffRoadmap> {
-        if !task.counts() || task.is_done() || task.items.iter().any(|&i| self.items[i].open) {
+        if task.kept_off && task.is_put_off() {
+            Some(OffRoadmap::NoRoadmap)
+        } else if !task.counts() || task.is_done() || task.items.iter().any(|&i| self.items[i].open)
+        {
             None
         } else if !task.items.is_empty() {
             Some(OffRoadmap::ClosedItem)

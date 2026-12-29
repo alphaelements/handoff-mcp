@@ -313,6 +313,9 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     if let Some(warning) = version_mismatch_warning(handoff) {
         warnings.push(warning.into());
     }
+    if let Some(warning) = config.retired_settings_warning() {
+        warnings.push(warning.into());
+    }
     warnings.extend(ownership_warnings);
     warnings.extend(taken_claims.problems.into_iter().map(Warning::from));
     warnings.extend(lease_warnings.into_iter().map(Warning::from));
