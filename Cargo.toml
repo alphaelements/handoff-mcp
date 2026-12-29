@@ -1,6 +1,6 @@
 [package]
 name = "handoff-mcp"
-version = "0.52.0"
+version = "0.52.1"
 edition = "2021"
 description = "MCP server that gives AI coding agents persistent memory across sessions"
 license = "MIT"
@@ -10,7 +10,8 @@ readme = "README.md"
 keywords = ["mcp", "ai", "claude", "handoff", "context"]
 categories = ["command-line-utilities", "development-tools"]
 rust-version = "1.86"
-exclude = ["lefthook.yml", "tmp/", "wiki/", "docs/", ".claude/", ".vscode/"]
+# The leading slash matters: "docs/" would also match src/storage/docs/.
+exclude = ["/lefthook.yml", "/tmp/", "/wiki/", "/docs/", "/.claude/", "/.vscode/"]
 
 # Tuned for the prebuilt binaries published to npm. strip = "debuginfo" (not
 # "symbols") on purpose: users of the npm package cannot rebuild with symbols,

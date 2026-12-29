@@ -191,6 +191,9 @@ jobs:
       - name: plugin-skills-sync
         run: ./scripts/sync-plugin-skills.sh --check
 
+      - name: crate-package-check
+        run: ./scripts/check-crate-package.sh
+
       # All typst* compiler crates must resolve to one version (wiki/390 §6);
       # catches a Dependabot PR that bumps only some of them.
       - name: typst-version-check

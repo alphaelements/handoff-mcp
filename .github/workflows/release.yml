@@ -361,6 +361,14 @@ jobs:
             exit 1
           fi
 
+      # Every publish job needs this one, so a crate that does not build from
+      # its package stops the release before anything is on a registry.
+      - name: Install Rust toolchain
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+
+      - name: The crate must build from its package
+        run: cargo publish --dry-run
+
   # Platform packages FIRST. npm has no atomic multi-package publish, so the
   # wrapper must land last: while it is on the registry and its pinned platform
   # packages are not, every install of it fails to resolve a binary.
