@@ -72,7 +72,8 @@ fn instructions_fit_and_show_where_things_are_filed() {
         "plan_items",
         "handoff_roadmap(action=\"next\")",
         "project_dir",
-        "Never edit files in .handoff/ by hand.",
+        "Do not edit files in .handoff/ yourself.",
+        "review_board.md",
     ] {
         assert!(text.contains(part), "missing {part:?}");
     }

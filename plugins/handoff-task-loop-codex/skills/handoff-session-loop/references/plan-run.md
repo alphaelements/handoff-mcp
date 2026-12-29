@@ -89,7 +89,9 @@ it holds (only a `per_plan` plan can have one), and `approval.batch_covered.<tra
 approval covers every task of `resume` and `batch` of that track: that decides whether to ask.
 `approval.valid` is true only when every plan of the scope has a holding approval.
 
-- `batch_covered` is true for every track this session works: run without asking. List
+- `batch_covered` is true for every track this session works: write the session plan to the user,
+  then run without asking. Neither an approval nor "do not ask me" is a reason to leave the plan
+  out. List
   `unapproved_task_ids` and ask about them, but run the batch without waiting; on a yes pass
   `plan_approval_add=[...]`.
 - `batch_covered` is false for one of them: ask the user to approve the plan and start nothing

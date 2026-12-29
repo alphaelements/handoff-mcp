@@ -167,6 +167,7 @@ test('the developer is told to check the base, commit on its own branch and repo
   const text = buildIsolationSection({ baseSha: SHA, into: 'feat/x', previous: [] });
   assert.match(text, new RegExp(`git merge-base --is-ancestor ${SHA} HEAD`));
   assert.match(text, new RegExp(`git switch --no-overwrite-ignore -c [^\\n]*-at-base"? ${SHA}`));
+  assert.match(text, /remove the empty branch you left with `git branch -d <its name>`/);
   assert.match(text, /never push/i);
   assert.match(text, /git worktree remove/);
   assert.match(text, /### Worktree\n- branch: /);

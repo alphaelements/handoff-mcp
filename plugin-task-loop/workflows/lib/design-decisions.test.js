@@ -419,7 +419,7 @@ const developerReplies = (first) => ({ stem, label }) =>
 for (const profile of ['express', 'standard', 'full', 'elite']) {
   test(`${profile}: the developers get the mode and the stop list`, async () => {
     for (const mode of DECISION_MODES) {
-      const run = await runWorkflow('session-execute', argsFor('session-execute', profile, { decision_mode: mode }));
+      const run = await runWorkflow('session-execute', argsFor('session-execute', profile, { session_plan: 'the plan; to change: decision_mode: ask or decision_mode: board', decision_mode: mode }));
       const stem = profile === 'elite' ? 'elite-developer' : 'session-developer';
       const prompt = callsOf(run, stem)[0].prompt;
       assert.match(prompt, new RegExp(`decision_mode: ${mode}`));

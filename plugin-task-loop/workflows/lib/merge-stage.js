@@ -203,7 +203,7 @@ function unmergedReworkNotes(failures, assignments, round) {
 /** The part of the developer prompt for a worktree of its own. */
 function buildIsolationSection({ baseSha, into, previous }) {
   const steps = [
-    `Before any change, check your starting point: \`git merge-base --is-ancestor ${baseSha} HEAD\`. When it fails (your worktree started from another base), go over to the right one with \`git switch --no-overwrite-ignore -c "$(git branch --show-current)-at-base" ${baseSha}\` and work there.`,
+    `Before any change, check your starting point: \`git merge-base --is-ancestor ${baseSha} HEAD\`. When it fails (your worktree started from another base), go over to the right one with \`git switch --no-overwrite-ignore -c "$(git branch --show-current)-at-base" ${baseSha}\` and work there. Then remove the empty branch you left with \`git branch -d <its name>\`; when Git refuses, leave it and say so in your report.`,
     ...(previous.length > 0
       ? [
           `Take your earlier work that is not merged yet into your branch: ${previous.map((b) => `\`git merge --no-ff ${b}\``).join(', ')}. Resolve the conflicts, keeping what both sides intend, and commit. When the feedback says uncommitted files are left in the worktree of an earlier branch, first commit there what belongs to it (\`git -C <that worktree> add <files>\`, then \`git -C <that worktree> commit\`).`,

@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The session loops always show the session plan before they start**, also when the plan was approved for all its sessions or you asked not to be asked again: what is worked on side by side, where it is merged, and how design decisions are handled.
 - **A design decision with a choice that is already ticked is rejected** (`handoff_review_add`): it would count as answered before the user has seen it. A decision with fewer than two choices, a `task_id` or `doc_id` that does not exist, and a `similarity_pct` and `threshold` in different units are filed with a warning. The descriptions of the tool now carry an example for each kind of item.
 - **Nested choices and choices that start with `*`, `+` or a number count** on the User Review Board. Ticking one had no effect before.
 - **Image paths on the User Review Board are checked, and the images are kept** (`handoff_review_add`, `handoff_review_update`). A path is relative to the project directory, or absolute; the older forms seen from `.handoff/` still work. A file that is missing, outside the project, larger than 10 MB or not an image is refused, where it was stored without a word before. An image outside `.handoff/` is copied to `.handoff/review_board_assets/`, so an item still shows it after a test run replaced the original or its worktree was removed. The reply lists what was stored in `images`, and `handoff_review_update` can now change `expected_image`, `actual_image` and `diff_image`.

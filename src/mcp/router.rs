@@ -369,7 +369,7 @@ const INSTRUCTIONS: &str = r###"Handoff keeps a project's tasks, roadmap, review
 4. Record decisions and notes with handoff_update_session as you go.
 5. At the end, handoff_save_context: summary, decisions with reasons, blockers, handoff_notes (one "suggestion"), context_pointers.
 
-Working in another directory or worktree: pass project_dir. Never edit files in .handoff/ by hand."###;
+Working in another directory or worktree: pass project_dir. Do not edit files in .handoff/ yourself. Only the user does: they answer board items in .handoff/review_board.md."###;
 
 fn handle_initialize() -> JsonRpcResponse {
     let result = InitializeResult {

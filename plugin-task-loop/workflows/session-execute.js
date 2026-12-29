@@ -86,6 +86,11 @@ export const meta = {
 //     reviewer?: { max_turns?: number, max_tool_calls?: number, soft_wall_time_s?: number },
 //   },
 //
+//   // --- What the user was told (commands/session-loop.md, Step 5) ---
+//   session_plan?: string,             // the session plan as the manager wrote it to the
+//                                      // user; required with decision_mode or
+//                                      // dev_isolation, and printed at the start
+//
 //   // --- Design decisions (skills/design-decisions/SKILL.md) ---
 //   decision_mode?: 'board' | 'ask',   // default 'board'; an unknown value is an error
 //
@@ -2186,7 +2191,7 @@ function unmergedReworkNotes(failures, assignments, round) {
 /** The part of the developer prompt for a worktree of its own. */
 function buildIsolationSection({ baseSha, into, previous }) {
   const steps = [
-    `Before any change, check your starting point: \`git merge-base --is-ancestor ${baseSha} HEAD\`. When it fails (your worktree started from another base), go over to the right one with \`git switch --no-overwrite-ignore -c "$(git branch --show-current)-at-base" ${baseSha}\` and work there.`,
+    `Before any change, check your starting point: \`git merge-base --is-ancestor ${baseSha} HEAD\`. When it fails (your worktree started from another base), go over to the right one with \`git switch --no-overwrite-ignore -c "$(git branch --show-current)-at-base" ${baseSha}\` and work there. Then remove the empty branch you left with \`git branch -d <its name>\`; when Git refuses, leave it and say so in your report.`,
     ...(previous.length > 0
       ? [
           `Take your earlier work that is not merged yet into your branch: ${previous.map((b) => `\`git merge --no-ff ${b}\``).join(', ')}. Resolve the conflicts, keeping what both sides intend, and commit. When the feedback says uncommitted files are left in the worktree of an earlier branch, first commit there what belongs to it (\`git -C <that worktree> add <files>\`, then \`git -C <that worktree> commit\`).`,
@@ -2727,6 +2732,25 @@ function renderWaitingForCloser(decisions, mode) {
 // How design decisions are handled (skills/design-decisions/SKILL.md), and the
 // ones the developer reports carry, over all rounds.
 const DECISION_MODE = resolveDecisionMode(_args.decision_mode);
+// A manager that need not ask tends to start without telling, too. So the plan
+// is an argument: without it nothing starts, and the user sees it in the
+// progress display whatever the manager wrote.
+const SESSION_PLAN = typeof _args.session_plan === 'string' ? _args.session_plan.trim() : '';
+if (!SESSION_PLAN && (_args.decision_mode !== undefined || _args.dev_isolation !== undefined)) {
+  throw new Error(
+    'session-execute: session_plan is missing. Nothing was started. Write the session plan of Step 5 of session-loop to the user as text now (tasks, what runs side by side, where it is merged, checks, how design decisions are handled, what is not in this session), then launch again with that text in session_plan. An approval, or "do not ask me", does not replace it.',
+  );
+}
+// The user can only object to how design decisions are handled when told how.
+if (SESSION_PLAN && _args.decision_mode !== undefined) {
+  const other = DECISION_MODE === 'ask' ? 'board' : 'ask';
+  if (!new RegExp(`decision_mode\\s*[:=]\\s*["'\`]?${other}\\b`).test(SESSION_PLAN)) {
+    throw new Error(
+      `session-execute: session_plan does not say how to change the handling of design decisions. Nothing was started. Add the decision block of design-decisions section 1 (all four lines; the third one names \`decision_mode: ${other}\`), show the plan to the user, then launch again.`,
+    );
+  }
+}
+if (SESSION_PLAN) log(SESSION_PLAN);
 // Developers in worktrees of their own (SPEC-RMAP-017); null without
 // dev_isolation, and under a single-agent profile, which has one tree.
 const REQUESTED_ISOLATION = resolveIsolation(_args, sessionContext && sessionContext.branch);

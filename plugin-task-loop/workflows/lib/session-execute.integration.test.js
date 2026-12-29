@@ -215,14 +215,14 @@ async function runWorkflow(
     'args', 'agent', 'phase', 'parallel', 'log', 'pipeline', 'budget', 'workflow',
     src,
   );
-  let effectiveArgs = argsObj;
+  let effectiveArgs = typeof argsObj === 'string' ? argsObj : { session_plan: 'the plan; to change: decision_mode: ask or decision_mode: board', ...argsObj };
   if (typeof argsObj === 'string') {
     const parsed = JSON.parse(argsObj);
     if (typeof parsed.profile === 'string' && parsed.profile.trim().toLowerCase() === 'elite') {
       effectiveArgs = JSON.stringify({ ...parsed, elite_confirmed: true });
     }
   } else if (typeof argsObj.profile === 'string' && argsObj.profile.trim().toLowerCase() === 'elite') {
-    effectiveArgs = { ...argsObj, elite_confirmed: true };
+    effectiveArgs = { ...effectiveArgs, elite_confirmed: true };
   }
   const result = await fn(effectiveArgs, agent, () => {}, parallel, () => {}, pipeline, null, null);
   return { ...result, calls, prompts, agentOpts };
@@ -282,14 +282,14 @@ async function runWorkflowStaged(argsObj, { onTester, onReview } = {}, { onDev }
   const fn = new AsyncFunction(
     'args', 'agent', 'phase', 'parallel', 'log', 'pipeline', 'budget', 'workflow', src,
   );
-  let effectiveArgs = argsObj;
+  let effectiveArgs = typeof argsObj === 'string' ? argsObj : { session_plan: 'the plan; to change: decision_mode: ask or decision_mode: board', ...argsObj };
   if (typeof argsObj === 'string') {
     const parsed = JSON.parse(argsObj);
     if (typeof parsed.profile === 'string' && parsed.profile.trim().toLowerCase() === 'elite') {
       effectiveArgs = JSON.stringify({ ...parsed, elite_confirmed: true });
     }
   } else if (typeof argsObj.profile === 'string' && argsObj.profile.trim().toLowerCase() === 'elite') {
-    effectiveArgs = { ...argsObj, elite_confirmed: true };
+    effectiveArgs = { ...effectiveArgs, elite_confirmed: true };
   }
   const result = await fn(effectiveArgs, agent, () => {}, parallel, () => {}, pipeline, null, null);
   return { ...result, calls, prompts };
@@ -3901,4 +3901,35 @@ test('dev_isolation: bad arguments are errors before any agent is launched', asy
     await assert.rejects(runWorkflow(args, { onAgentCall: () => (launched += 1) }), message);
     assert.equal(launched, 0);
   }
+});
+
+// ---------------------------------------------------------------- session_plan
+
+test('a session of the manager does not start without the plan the user was shown', async () => {
+  const settings = [{ decision_mode: 'board' }, { dev_isolation: 'worktree', base_sha: 'a'.repeat(40) }];
+  for (const setting of settings) {
+    for (const session_plan of [undefined, '', '  \n', 3]) {
+      await assert.rejects(
+        runWorkflow({ ...baseArgs(), ...setting, session_plan }),
+        /session_plan is missing\. Nothing was started\..*to the user as text now/,
+      );
+    }
+  }
+  // Callers from before the argument existed pass neither setting.
+  await runWorkflow({ ...baseArgs(), session_plan: undefined });
+});
+
+test('the plan has to say how to change the handling of design decisions', async () => {
+  for (const [decision_mode, session_plan] of [
+    ['board', 'the plan'],
+    ['board', 'to change: decision_mode: board'],
+    ['ask', 'to change: decision_mode: ask'],
+  ]) {
+    await assert.rejects(
+      runWorkflow({ ...baseArgs(), decision_mode, session_plan }),
+      /does not say how to change the handling of design decisions\. Nothing was started/,
+    );
+  }
+  await runWorkflow({ ...baseArgs(), decision_mode: 'board', session_plan: '変更: `decision_mode: ask`' });
+  await runWorkflow({ ...baseArgs(), decision_mode: 'ask', session_plan: 'decision_mode = "board"' });
 });

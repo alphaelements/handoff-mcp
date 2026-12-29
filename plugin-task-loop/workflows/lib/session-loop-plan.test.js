@@ -365,3 +365,21 @@ test('the Codex version stays independent of the Claude Code files', () => {
     assert.doesNotMatch(text, /session-execute|Skill\(|AskUserQuestion/);
   }
 });
+
+test('the session plan is written to the user right before the launch, also without a question', () => {
+  const step = section(SESSION_LOOP, '### 5. Launch Workflow');
+  const rule = step.indexOf('**Show the session plan first, as text in the same message as the `Workflow()` call.**');
+  assert.ok(rule !== -1, 'Step 5 must require the plan');
+  assert.ok(rule < step.indexOf('```javascript'), 'before the Workflow example');
+  assert.match(flat(step), /also when the user said to go on without asking: that saves the question, not the plan/);
+  assert.match(flat(step), /Pass the same text as `session_plan`: the workflow does not start without it/);
+  assert.ok(step.includes("session_plan: 'Session plan"), 'the example passes it');
+  for (const line of ['Tasks:', 'Side by side:', 'Merged into:', 'Not in this session:']) {
+    assert.ok(step.includes(`- ${line}`), line);
+  }
+  assert.match(step, /<the decision block of design-decisions section 1: all four lines>/);
+  assert.match(
+    flat(section(SKILL, '## 6. Approval')),
+    /write the session plan to the user, decision block included .* Neither an approval nor "do not ask me" is a reason to leave the plan out/,
+  );
+});

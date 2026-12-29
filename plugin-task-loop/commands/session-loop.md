@@ -681,6 +681,26 @@ Inline scripts bypass agent definitions (session-developer = Sonnet, session-rev
 > **Resuming a Workflow run**: `resumeFromRunId` does NOT auto-inherit `args`.
 > Always pass the same `args` object again explicitly when resuming.
 
+**Show the session plan first, as text in the same message as the `Workflow()` call.** The user
+sees neither your reasoning nor the `args`, so a plan you only worked out was not shown. This
+holds for every session, also when an approval of the plan covers it, and also when the user said
+to go on without asking: that saves the question, not the plan. Pass the same text as `session_plan`:
+the workflow does not start without it. Then call `Workflow()` without waiting. In the user's language, one line each, leaving out what does not apply:
+
+```
+Session plan
+- Tasks: <id title, id title>
+- Side by side: <A: t1 (plan) | B: t2 (bug)>, each in a worktree of its own   (or: one after the other)
+- Merged into: <branch>                                                       (worktrees only)
+- Checks: <profile>, set by <source>
+- Stops when: <stop conditions of the plan, or none>
+- Not in this session: <issues put off, tasks waiting and for whom, tasks on no plan>
+<the decision block of design-decisions section 1: all four lines>
+```
+
+The third line of that block names the other mode as the user can type it, `decision_mode: ask` or
+`decision_mode: board`. Keep it in that form in every language: the workflow looks for it.
+
 **Elite cost warning (`elite` only).** When the profile resolved in step 2b is
 `elite`, show the user this warning before calling `Workflow()`:
 
@@ -701,6 +721,7 @@ Workflow({
     session_id: '<id>',
     profile: 'standard',        // express | standard | full | elite — as resolved in step 2b
     integration_expected: true,  // see step 2c
+    session_plan: 'Session plan\n- Tasks: ...\nTo change: this run, `decision_mode: ask`; ...', // the text you just wrote to the user
     decision_mode: 'board',      // 'board' | 'ask' — as resolved in step 2 (item 6)
     // dev_isolation: 'worktree', base_sha: '<sha>', // parallel tracks: session-loop-plan, Tracks
     trace_profile: 'standard',   // see step 2f (omit for minimal/bugfix)

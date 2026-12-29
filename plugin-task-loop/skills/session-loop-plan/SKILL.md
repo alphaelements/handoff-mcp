@@ -172,8 +172,9 @@ Step 2 (item 7). An approval is judged per plan:
 - `approval.valid`: true only when the approval of every plan of the scope holds. In a scope that
   mixes `per_plan` and `per_session` plans it stays false while covered batches go on.
 
-**`batch_covered` is true** for every track this session works: show the session plan, decision
-block included, and run the tasks without asking. When `unapproved_task_ids` is not empty, list
+**`batch_covered` is true** for every track this session works: write the session plan to the user,
+decision block included (the text of Step 5 of `session-loop`), and run the tasks without asking.
+Neither an approval nor "do not ask me" is a reason to leave the plan out. When `unapproved_task_ids` is not empty, list
 them with their titles and ask whether to do them too, but do not wait for the answer: run the
 batch. On a yes, `handoff_save_context(session_status="active", summary="...",
 plan_approval_add=[...])`.
@@ -310,7 +311,8 @@ With both:
    start in worktrees.
 3. Uncommitted changes in files the tasks use are not visible in a worktree: commit them first
    (ask), or run the tracks in the current working tree.
-4. Claim the tasks (section 7), then launch one `session-execute` with `dev_isolation: "worktree"`,
+4. Claim the tasks (section 7), then launch one `session-execute` with `session_plan` (the plan of
+   item 1 as you wrote it to the user), `dev_isolation: "worktree"`,
    `base_sha` (`git rev-parse HEAD` on the target now), `integration_branch` (the target), and
    `allow_default_branch: true` only after the user approved the merge into a default branch. The
    agent runtime starts a worktree from the remote's default branch unless the Claude Code setting
