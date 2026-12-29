@@ -480,7 +480,7 @@ pub fn run(opts: SetupOptions) -> Result<i32> {
         // JSON mode prints the diagnosis only, so it needs neither the hook
         // settings nor a home directory to read them from.
         let report = diagnose_current_project(opts.run_commands)?;
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        crate::outln!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(readiness_exit_code(&report));
     }
 
@@ -490,7 +490,7 @@ pub fn run(opts: SetupOptions) -> Result<i32> {
     if opts.check {
         run_check(&settings, &path, opts.global)?;
         let report = diagnose_current_project(opts.run_commands)?;
-        println!("\n{}", doctor::render_text(&report).trim_end());
+        crate::outln!("\n{}", doctor::render_text(&report).trim_end());
         return Ok(readiness_exit_code(&report));
     }
 
@@ -508,7 +508,7 @@ pub fn run(opts: SetupOptions) -> Result<i32> {
     run_install(&mut settings, &path, opts.yes, opts.global, opts.force)?;
     run_project_scaffold(&project_dir, opts.yes)?;
 
-    println!("\nRestart Claude Code for changes to take effect.");
+    crate::outln!("\nRestart Claude Code for changes to take effect.");
     Ok(EXIT_OK)
 }
 
@@ -563,7 +563,7 @@ fn current_project_dir() -> Result<PathBuf> {
 fn run_project_scaffold(project_dir: &Path, assume_yes: bool) -> Result<()> {
     let inference = infer::infer_commands(project_dir);
     for note in &inference.notes {
-        println!("  {note}");
+        crate::outln!("  {note}");
     }
 
     let config_path = crate::storage::handoff_dir(project_dir).join("config.toml");
@@ -575,7 +575,7 @@ fn run_project_scaffold(project_dir: &Path, assume_yes: bool) -> Result<()> {
             .join(", ")
     };
     if inference.commands.is_empty() {
-        println!(
+        crate::outln!(
             "  [commands]: no commands detected in the project's manifests. Write them under \
              [commands] in .handoff/config.toml."
         );
@@ -587,7 +587,7 @@ fn run_project_scaffold(project_dir: &Path, assume_yes: bool) -> Result<()> {
                     .iter()
                     .map(|(key, command)| (*key, command.clone()))
                     .collect();
-                println!(
+                crate::outln!(
                     "  [commands]: .handoff/config.toml not found, so the detected commands \
                      ({}) were not recorded. Initialize the project (`handoff_init`), then run \
                      `handoff-mcp setup` again.",
@@ -595,11 +595,11 @@ fn run_project_scaffold(project_dir: &Path, assume_yes: bool) -> Result<()> {
                 );
             }
             Ok(Some(pending)) if pending.is_empty() => {
-                println!("  [commands]: nothing to add to .handoff/config.toml");
+                crate::outln!("  [commands]: nothing to add to .handoff/config.toml");
             }
             Ok(Some(pending)) => {
                 let agreed = assume_yes || {
-                    println!();
+                    crate::outln!();
                     prompt_yn(&format!(
                         "Record detected commands in .handoff/config.toml [commands] ({})?",
                         listing(&pending)
@@ -607,18 +607,20 @@ fn run_project_scaffold(project_dir: &Path, assume_yes: bool) -> Result<()> {
                 };
                 if agreed {
                     match scaffold::record_inferred_commands(&config_path, &inference.commands)? {
-                        scaffold::CommandsOutcome::Added(added) => println!(
+                        scaffold::CommandsOutcome::Added(added) => crate::outln!(
                             "  [commands]: added {} to .handoff/config.toml",
                             listing(&added)
                         ),
                         // The file changed between the question and the write.
                         scaffold::CommandsOutcome::Unchanged
                         | scaffold::CommandsOutcome::NoConfig => {
-                            println!("  [commands]: nothing was added to .handoff/config.toml");
+                            crate::outln!(
+                                "  [commands]: nothing was added to .handoff/config.toml"
+                            );
                         }
                     }
                 } else {
-                    println!("  [commands]: skipped");
+                    crate::outln!("  [commands]: skipped");
                 }
             }
             // A config.toml that cannot be read is the user's to repair; it
@@ -633,11 +635,11 @@ fn run_project_scaffold(project_dir: &Path, assume_yes: bool) -> Result<()> {
     let claude_md = project_dir.join("CLAUDE.md");
     let missing = scaffold::missing_section_titles(&claude_md)?;
     if missing.is_empty() {
-        println!("  CLAUDE.md: project sections already present");
+        crate::outln!("  CLAUDE.md: project sections already present");
     } else {
         let listing = missing.join(", ");
         let agreed = assume_yes || {
-            println!();
+            crate::outln!();
             prompt_yn(&format!("Add project sections to CLAUDE.md ({listing})?"))
         };
         if agreed {
@@ -648,18 +650,18 @@ fn run_project_scaffold(project_dir: &Path, assume_yes: bool) -> Result<()> {
             } else {
                 "added"
             };
-            println!(
+            crate::outln!(
                 "  CLAUDE.md: {verb} project sections: {}",
                 outcome.added.join(", ")
             );
         } else {
-            println!("  CLAUDE.md: project sections skipped");
+            crate::outln!("  CLAUDE.md: project sections skipped");
         }
     }
 
     let unfilled = scaffold::todo_marker_count(&claude_md);
     if unfilled > 0 {
-        println!(
+        crate::outln!(
             "  CLAUDE.md: {unfilled} field(s) still marked {}. Fill each one in (write `n/a` \
              when the project has no such step).",
             scaffold::TODO_MARKER
@@ -669,7 +671,7 @@ fn run_project_scaffold(project_dir: &Path, assume_yes: bool) -> Result<()> {
 }
 
 fn run_check(settings: &Value, path: &Path, global: bool) -> Result<()> {
-    println!("Settings file: {}", path.display());
+    crate::outln!("Settings file: {}", path.display());
 
     let hooks_obj = settings.get("hooks");
     let desired = build_hooks_config();
@@ -682,18 +684,18 @@ fn run_check(settings: &Value, path: &Path, global: bool) -> Result<()> {
             .unwrap_or(false);
 
         if installed {
-            println!("  {event}: installed");
+            crate::outln!("  {event}: installed");
         } else {
-            println!("  {event}: NOT installed");
+            crate::outln!("  {event}: NOT installed");
             all_ok = false;
         }
     }
 
     if has_legacy_session_start_hook(settings) {
-        println!(
+        crate::outln!(
             "  {LEGACY_SESSION_START_EVENT}: legacy handoff_memory_cleanup hook found (removed in this version)"
         );
-        println!(
+        crate::outln!(
             "\nWARNING: a synchronous SessionStart cleanup hook from an older install was \
              found. This is the known trigger for VSCode hangs under many parallel \
              sub-agents. Run `handoff-mcp setup` (without --check) to remove it."
@@ -703,39 +705,41 @@ fn run_check(settings: &Value, path: &Path, global: bool) -> Result<()> {
 
     if global {
         if has_global_mcp_entry(settings) {
-            println!("  settings.json mcpServers: handoff server configured (global)");
+            crate::outln!("  settings.json mcpServers: handoff server configured (global)");
         } else {
-            println!("  settings.json mcpServers: handoff server NOT configured (global)");
+            crate::outln!("  settings.json mcpServers: handoff server NOT configured (global)");
             all_ok = false;
         }
     } else {
         let mcp_path = mcp_json_path();
         if has_mcp_json_entry(&mcp_path) {
-            println!("  .mcp.json: handoff server configured");
+            crate::outln!("  .mcp.json: handoff server configured");
         } else if mcp_path.exists() {
-            println!("  .mcp.json: handoff server NOT configured");
+            crate::outln!("  .mcp.json: handoff server NOT configured");
             all_ok = false;
         } else {
-            println!("  .mcp.json: not found (hooks need it — run `handoff-mcp setup`)");
+            crate::outln!("  .mcp.json: not found (hooks need it — run `handoff-mcp setup`)");
             all_ok = false;
         }
     }
 
     let claude_md = claude_md_path();
     if has_claude_md_handoff_section(&claude_md) {
-        println!("  CLAUDE.md: handoff section present");
+        crate::outln!("  CLAUDE.md: handoff section present");
     } else if claude_md.exists() {
-        println!("  CLAUDE.md: handoff section NOT present");
+        crate::outln!("  CLAUDE.md: handoff section NOT present");
         all_ok = false;
     } else {
-        println!("  CLAUDE.md: not found");
+        crate::outln!("  CLAUDE.md: not found");
         all_ok = false;
     }
 
     if all_ok {
-        println!("\nAll hooks are configured. Memory auto-injection is active.");
+        crate::outln!("\nAll hooks are configured. Memory auto-injection is active.");
     } else {
-        println!("\nSome items need attention. Run `handoff-mcp setup` to install/migrate them.");
+        crate::outln!(
+            "\nSome items need attention. Run `handoff-mcp setup` to install/migrate them."
+        );
     }
 
     Ok(())
@@ -743,7 +747,7 @@ fn run_check(settings: &Value, path: &Path, global: bool) -> Result<()> {
 
 fn prompt_yn(question: &str) -> bool {
     use std::io::{self, Write};
-    print!("{question} [Y/n] ");
+    crate::out!("{question} [Y/n] ");
     io::stdout().flush().ok();
     let mut input = String::new();
     if io::stdin().read_line(&mut input).is_err() {
@@ -756,25 +760,25 @@ fn prompt_yn(question: &str) -> bool {
 fn run_mcp_json_only(global: bool, settings: &mut Value, settings_path: &Path) -> Result<()> {
     if global {
         if has_global_mcp_entry(settings) {
-            println!("  settings.json mcpServers: handoff server already configured (global). Nothing to do.");
+            crate::outln!("  settings.json mcpServers: handoff server already configured (global). Nothing to do.");
             return Ok(());
         }
         let added = ensure_global_mcp_entry(settings)?;
         if added {
             write_settings(settings_path, settings)?;
-            println!("  settings.json mcpServers: added handoff server entry (global)");
-            println!("\nRestart Claude Code for changes to take effect.");
+            crate::outln!("  settings.json mcpServers: added handoff server entry (global)");
+            crate::outln!("\nRestart Claude Code for changes to take effect.");
         }
     } else {
         let mcp_path = mcp_json_path();
         if has_mcp_json_entry(&mcp_path) {
-            println!("  .mcp.json: handoff server already configured. Nothing to do.");
+            crate::outln!("  .mcp.json: handoff server already configured. Nothing to do.");
             return Ok(());
         }
         let added = ensure_mcp_json_entry(&mcp_path)?;
         if added {
-            println!("  .mcp.json: added handoff server entry");
-            println!("\nRestart Claude Code for changes to take effect.");
+            crate::outln!("  .mcp.json: added handoff server entry");
+            crate::outln!("\nRestart Claude Code for changes to take effect.");
         }
     }
     Ok(())
@@ -805,7 +809,7 @@ fn run_install(
     for (event, config) in desired {
         let existing = hooks_obj.get(event);
         if existing.map(has_handoff_hook).unwrap_or(false) {
-            println!("  {event}: already installed, skipping");
+            crate::outln!("  {event}: already installed, skipping");
             skipped += 1;
             continue;
         }
@@ -817,11 +821,11 @@ fn run_install(
                     merged.extend(new_entries.iter().cloned());
                 }
                 hooks_obj.insert(event.to_string(), Value::Array(merged));
-                println!("  {event}: merged with existing hooks");
+                crate::outln!("  {event}: merged with existing hooks");
             }
             _ => {
                 hooks_obj.insert(event.to_string(), config);
-                println!("  {event}: installed");
+                crate::outln!("  {event}: installed");
             }
         }
         installed += 1;
@@ -829,7 +833,7 @@ fn run_install(
 
     let migrated = strip_legacy_session_start_hook(hooks_obj);
     if migrated {
-        println!(
+        crate::outln!(
             "  {LEGACY_SESSION_START_EVENT}: removed legacy handoff_memory_cleanup hook \
              (known VSCode hang trigger)"
         );
@@ -839,11 +843,11 @@ fn run_install(
 
     if global {
         if has_global_mcp_entry(settings) {
-            println!("  settings.json mcpServers: handoff server already configured (global)");
+            crate::outln!("  settings.json mcpServers: handoff server already configured (global)");
         } else {
             let added = ensure_global_mcp_entry(settings)?;
             if added {
-                println!("  settings.json mcpServers: added handoff server entry (global)");
+                crate::outln!("  settings.json mcpServers: added handoff server entry (global)");
                 settings_dirty = true;
             }
         }
@@ -851,15 +855,17 @@ fn run_install(
 
     if settings_dirty {
         write_settings(path, settings)?;
-        println!("\nWrote {path}", path = path.display());
+        crate::outln!("\nWrote {path}", path = path.display());
         if installed > 0 {
-            println!("{installed} hook(s) installed, {skipped} already present.");
+            crate::outln!("{installed} hook(s) installed, {skipped} already present.");
         }
         if migrated {
-            println!("Legacy SessionStart cleanup hook removed. See README for migration details.");
+            crate::outln!(
+                "Legacy SessionStart cleanup hook removed. See README for migration details."
+            );
         }
     } else {
-        println!("\nAll hooks already installed.");
+        crate::outln!("\nAll hooks already installed.");
     }
 
     if !global {
@@ -870,23 +876,23 @@ fn run_install(
             let should_write = if yes {
                 true
             } else {
-                println!();
+                crate::outln!();
                 prompt_yn("Add handoff server to .mcp.json? (required for hooks)")
             };
 
             if should_write {
                 let added = ensure_mcp_json_entry(&mcp_path)?;
                 if added {
-                    println!("  .mcp.json: added handoff server entry");
+                    crate::outln!("  .mcp.json: added handoff server entry");
                 }
             } else {
-                println!(
+                crate::outln!(
                     "  .mcp.json: skipped. Hooks will not work without a handoff server.\n  \
                      Run `handoff-mcp setup --mcp-json` later, or add it manually."
                 );
             }
         } else {
-            println!("  .mcp.json: handoff server already configured");
+            crate::outln!("  .mcp.json: handoff server already configured");
         }
     }
 
@@ -894,7 +900,7 @@ fn run_install(
     let claude_md = claude_md_path();
     let has_section = has_claude_md_handoff_section(&claude_md);
     if has_section && !force {
-        println!("  CLAUDE.md: handoff section already present");
+        crate::outln!("  CLAUDE.md: handoff section already present");
     } else {
         let prompt_msg = if has_section {
             "Replace existing session handoff section in CLAUDE.md?"
@@ -904,7 +910,7 @@ fn run_install(
         let should_write = if yes || force {
             true
         } else {
-            println!();
+            crate::outln!();
             prompt_yn(prompt_msg)
         };
 
@@ -919,10 +925,10 @@ fn run_install(
                 } else {
                     "created"
                 };
-                println!("  CLAUDE.md: session handoff section {verb}");
+                crate::outln!("  CLAUDE.md: session handoff section {verb}");
             }
         } else {
-            println!("  CLAUDE.md: skipped");
+            crate::outln!("  CLAUDE.md: skipped");
         }
     }
 
@@ -953,7 +959,7 @@ fn run_uninstall(settings: &mut Value, path: &Path, global: bool) -> Result<()> 
 
             let after = arr.len();
             if before != after {
-                println!("  {event}: removed handoff hook(s)");
+                crate::outln!("  {event}: removed handoff hook(s)");
                 removed += 1;
             }
 
@@ -970,21 +976,21 @@ fn run_uninstall(settings: &mut Value, path: &Path, global: bool) -> Result<()> 
 
         if removed > 0 {
             anything_removed = true;
-            println!("{removed} hook event(s) cleaned up.");
+            crate::outln!("{removed} hook event(s) cleaned up.");
         }
     }
 
     if global && remove_global_mcp_entry(settings) {
-        println!("  settings.json mcpServers: removed handoff server entry (global)");
+        crate::outln!("  settings.json mcpServers: removed handoff server entry (global)");
         anything_removed = true;
     }
 
     if anything_removed {
         write_settings(path, settings)?;
-        println!("\nWrote {path}", path = path.display());
-        println!("\nRestart Claude Code for changes to take effect.");
+        crate::outln!("\nWrote {path}", path = path.display());
+        crate::outln!("\nRestart Claude Code for changes to take effect.");
     } else {
-        println!("No handoff hooks found. Nothing to remove.");
+        crate::outln!("No handoff hooks found. Nothing to remove.");
     }
 
     Ok(())

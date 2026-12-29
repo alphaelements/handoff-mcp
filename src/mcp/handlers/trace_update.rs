@@ -431,6 +431,16 @@ fn trace_update_attempt(
         }
     }
 
+    for record in &plans.records {
+        let field = format!("ops[{}].evidence", record.op_index);
+        warnings.extend(
+            record
+                .evidence
+                .iter()
+                .filter_map(|e| super::evidence_paths::warning(ctx, &field, e)),
+        );
+    }
+
     #[cfg(test)]
     retry_hook::run(handoff, retries_used);
 

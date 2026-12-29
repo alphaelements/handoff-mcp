@@ -84,7 +84,7 @@ workflow-js-test:
 npm-distribution-test:
   stage: test
   script:
-    - node --test "bin/*.test.js"
+    - node --test "bin/*.test.js" scripts/check-wiki.test.js
   allow_failure: true
 
 typst-version-check:

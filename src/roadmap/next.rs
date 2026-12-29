@@ -1766,6 +1766,26 @@ t6 todo PL-3 #bug order=1",
         assert_eq!(ids(&bugs(&w.run()).batch), ["t3", "t2"]);
     }
 
+    /// SPEC-RMAP-002: `ask` holds an issue back by its `triage` label only.
+    /// One without the label is offered beside the plan's work, as with
+    /// `parallel`; whether it may start is up to the approval.
+    #[test]
+    fn ask_offers_an_issue_that_has_no_triage_label() {
+        let tree = "t1 todo PL-1\nt2 todo PL-1 #review-followup\nt3 todo PL-1 #bug";
+        for placement in [Placement::Ask, Placement::Parallel] {
+            let mut w = world(&TWO, tree);
+            w.settings = IssueSettings {
+                bugs: placement,
+                improvements: placement,
+            };
+            let got = w.run();
+            let mut offered = ids(&bugs(&got).batch);
+            offered.sort_unstable();
+            assert_eq!(offered, ["t2", "t3"], "{placement:?}");
+            assert!(got.discovered.is_empty(), "{placement:?}");
+        }
+    }
+
     #[test]
     fn a_bugs_track_is_there_only_when_a_plan_of_the_scope_has_one() {
         let mut w = world(&TWO, "t1 todo PL-1 #bug");

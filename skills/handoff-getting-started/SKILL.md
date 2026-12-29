@@ -48,7 +48,7 @@ Done when: the reply lists what the preset applied.
 
 **What happens:** The project gets a `CLAUDE.md` with the sections the agents read (how to build and test, the coding rules, the structure, the documents), and the handoff server is registered in `.mcp.json`. Every field that could not be filled in is marked `TODO(handoff)`.
 
-1. Before you run anything, tell the user that setup also adds two hooks to their own Claude Code settings, which apply to every project: the hooks bring a project's memories and documents into later conversations by themselves. Wait for the user to agree. This is the one place in the walk where something outside the project directory changes.
+1. Before you run anything, tell the user that setup also adds two hooks to their own Claude Code settings, which apply to every project: the hooks bring a project's memories into later conversations by themselves. Wait for the user to agree. This is the one place in the walk where something outside the project directory changes.
 2. Run `handoff-mcp setup -y` in the project directory. A user who prefers to run it in a terminal types `handoff-mcp setup` and answers its questions.
 3. The hooks start working after Claude Code is restarted. The walk does not depend on them, so go on without restarting.
 

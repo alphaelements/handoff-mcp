@@ -63,29 +63,35 @@ pub fn run(args: &[String]) -> i32 {
     let is_trace_update = is_trace && action == Some("update");
     // A refused merge is an answer of the tool; a script has to see it too.
     let is_worktree = args.first().map(String::as_str) == Some("worktree");
+    // The updates of a bulk call that were refused are in its answer as well.
+    let is_bulk = args.first().map(String::as_str) == Some("task") && action == Some("bulk-update");
     let mut ambiguous = false;
     let result = dispatch(args, &mut ambiguous);
     match result {
         Ok(output) if is_trace_lint => print_trace_lint_output(&output),
         Ok(output) if ambiguous => {
-            println!("{output}");
+            crate::outln!("{output}");
             ROADMAP_AMBIGUOUS_EXIT
         }
         Ok(output) if is_trace_update && trace_update_failed(&output) => {
-            println!("{output}");
+            crate::outln!("{output}");
+            1
+        }
+        Ok(output) if is_bulk && update_refused(&output) => {
+            crate::outln!("{output}");
             1
         }
         Ok(output) if is_worktree && merge_refused(&output) => {
-            println!("{output}");
+            crate::outln!("{output}");
             1
         }
         Ok(output) => {
-            println!("{output}");
+            crate::outln!("{output}");
             0
         }
         Err(e) => {
             let err = json!({ "error": format!("{e:#}") });
-            println!(
+            crate::outln!(
                 "{}",
                 serde_json::to_string_pretty(&err).unwrap_or_else(|_| err.to_string())
             );
@@ -123,6 +129,14 @@ fn trace_update_failed(output: &str) -> bool {
     serde_json::from_str::<Value>(output)
         .ok()
         .and_then(|v| v.get("failed").map(|f| !f.is_null()))
+        .unwrap_or(false)
+}
+
+/// Whether a `task bulk-update` response lists updates that were not applied.
+fn update_refused(output: &str) -> bool {
+    serde_json::from_str::<Value>(output)
+        .ok()
+        .and_then(|v| v["errors"].as_array().map(|errors| !errors.is_empty()))
         .unwrap_or(false)
 }
 
@@ -191,15 +205,15 @@ fn render_tree_text(output: &str) -> anyhow::Result<String> {
 /// comment reserves exit 2 for, not a silent "nothing to report" exit 0.
 fn print_trace_lint_output(output: &str) -> i32 {
     let Ok(parsed) = serde_json::from_str::<Value>(output) else {
-        println!("{output}");
+        crate::outln!("{output}");
         return 2;
     };
     match parsed.get("text").and_then(|t| t.as_str()) {
         Some(text) => {
-            print!("{text}");
+            crate::out!("{text}");
             print_lint_warnings(&parsed);
         }
-        None => println!("{output}"),
+        None => crate::outln!("{output}"),
     }
     parsed
         .get("exit_code")
@@ -260,6 +274,14 @@ fn dispatch(args: &[String], ambiguous: &mut bool) -> anyhow::Result<String> {
                 .map_err(|e| anyhow::anyhow!("cannot read --body-file {path}: {e}"))?;
             arguments.as_object_mut().unwrap().remove("body_file");
             arguments["body"] = json!(body);
+        }
+    }
+    // A path typed in a shell is relative to where the shell is, not to the
+    // project the tool resolves it against.
+    if tool_name == "handoff_doc_reassemble" {
+        if let Some(path) = arguments.get("output_path").and_then(Value::as_str) {
+            let path = std::env::current_dir()?.join(path);
+            arguments["output_path"] = json!(path);
         }
     }
     let tree_format = if tool_name == "handoff_trace_tree" {
@@ -612,7 +634,7 @@ pub const GROUPS: &[(&str, &str)] = &[
 ];
 
 pub fn print_cli_help() {
-    println!(
+    crate::outln!(
         "handoff-mcp v{version} — CLI API
 
 USAGE:
@@ -622,9 +644,9 @@ COMMANDS:",
         version = env!("CARGO_PKG_VERSION")
     );
     for (name, desc) in GROUPS {
-        println!("    {name:<16}{desc}");
+        crate::outln!("    {name:<16}{desc}");
     }
-    println!(
+    crate::outln!(
         "
 GLOBAL OPTIONS:
     --project-dir <path>    Project directory (default: current directory)
@@ -641,12 +663,12 @@ EXAMPLES:
 
 pub fn print_group_help(group: &str) {
     if group == RELEASE_CHECK_COMMAND {
-        println!("{}", crate::release::cli::USAGE);
+        crate::outln!("{}", crate::release::cli::USAGE);
         return;
     }
     let Some(actions) = group_actions(group) else {
-        eprintln!("Unknown command group: {group}");
-        eprintln!("Run `handoff-mcp --help` for available commands.");
+        crate::errln!("Unknown command group: {group}");
+        crate::errln!("Run `handoff-mcp --help` for available commands.");
         return;
     };
 
@@ -655,22 +677,28 @@ pub fn print_group_help(group: &str) {
         .find(|(n, _)| *n == group)
         .map(|(_, d)| *d)
         .unwrap_or("");
-    println!("handoff-mcp {group} — {desc}\n");
-    println!("ACTIONS:");
+    crate::outln!("handoff-mcp {group} — {desc}\n");
+    crate::outln!("ACTIONS:");
     for (action, help) in actions {
         if action.is_empty() {
-            println!("    (default)       {help}");
+            crate::outln!("    (default)       {help}");
         } else {
-            println!("    {action:<24}{help}");
+            crate::outln!("    {action:<24}{help}");
         }
     }
-    println!(
+    crate::outln!(
         "\nGLOBAL OPTIONS:\n    --project-dir <path>    Project directory (default: current directory)"
     );
 }
 
+/// The tool behind `handoff-mcp <group> <action>`; `None` for a command that
+/// has no tool.
+pub fn tool_of(group: &str, action: &str) -> Option<String> {
+    resolve_tool_name(group, action).ok()
+}
+
 /// The `(action, help)` lines of a group that is dispatched to MCP tools.
-fn group_actions(group: &str) -> Option<&'static [(&'static str, &'static str)]> {
+pub fn group_actions(group: &str) -> Option<&'static [(&'static str, &'static str)]> {
     Some(match group {
         "init" => &[(
             "",

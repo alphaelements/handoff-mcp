@@ -18,6 +18,9 @@
 //!   [`CONFIRMATION_LABEL`] (outside a fence) that has a memo line after it, so
 //!   a task list in the body or in the memo is not mistaken for it, also when
 //!   the box was deleted by hand. Without one the memo is the last memo line.
+//! - An item with neither Japanese label is read by its English ones
+//!   ([`CONFIRMATION_LABEL_EN`], [`MEMO_LABEL_EN`]), but only when both are
+//!   there with nothing but blank lines between them.
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -28,9 +31,16 @@ pub const RB_ID_MARKER: &str = "rb-id:";
 /// Label of the confirmation checkbox every item ends with.
 pub const CONFIRMATION_LABEL: &str = "確認済み";
 
+/// English form of [`CONFIRMATION_LABEL`]. It is only read: items are written
+/// with the Japanese labels until every reader of the board knows both.
+pub const CONFIRMATION_LABEL_EN: &str = "Confirmed";
+
+/// English form of the memo label, only read as well.
+pub const MEMO_LABEL_EN: &str = "Memo:";
+
 /// Prefixes that start the memo line. The full-width colon is what a
 /// Japanese IME produces, so both spellings are accepted when reading.
-pub const MEMO_PREFIXES: [&str; 2] = ["メモ:", "メモ："];
+pub const MEMO_PREFIXES: [&str; 4] = ["メモ:", "メモ：", MEMO_LABEL_EN, "Memo："];
 
 /// Tracks fenced code blocks so headings and footer markers inside them are
 /// not mistaken for board structure.
@@ -330,7 +340,14 @@ pub fn task_list_line(line: &str) -> Option<(bool, &str)> {
 /// line belongs to the text around it.
 fn is_confirmation_checkbox(line: &str) -> bool {
     // "- [x]" is 5 ASCII bytes, so a checkbox line can be cut there.
-    checkbox_state(line).is_some() && line[5..].trim() == CONFIRMATION_LABEL
+    checkbox_state(line).is_some()
+        && [CONFIRMATION_LABEL, CONFIRMATION_LABEL_EN].contains(&line[5..].trim())
+}
+
+/// `true` when a checkbox or memo line of an item carries the English label.
+pub fn has_english_label(line: &str) -> bool {
+    line.starts_with("Memo")
+        || (is_confirmation_checkbox(line) && line[5..].trim() == CONFIRMATION_LABEL_EN)
 }
 
 /// Text after the memo prefix when `line` is the memo line.
@@ -361,19 +378,45 @@ pub struct Footer {
 /// Finds the checkbox and memo lines within `range` (indices into `lines`),
 /// skipping fenced lines. See the module docs for the rule.
 pub fn find_footer(lines: &[&str], fenced: &[bool], range: Range<usize>) -> Footer {
-    let usable = |i: &usize| !fenced[*i];
-    let memo_after = |from: usize| {
-        (from + 1..range.end)
-            .filter(usable)
-            .find(|&i| memo_rest(lines[i]).is_some())
+    let labels = |english: bool| -> (Vec<usize>, Vec<usize>) {
+        let with = |is_label: fn(&str) -> bool| {
+            let usable = range.clone().filter(|&i| !fenced[i]);
+            usable
+                .filter(|&i| is_label(lines[i]) && has_english_label(lines[i]) == english)
+                .collect()
+        };
+        (
+            with(is_confirmation_checkbox),
+            with(|line| memo_rest(line).is_some()),
+        )
     };
-    let checkboxes: Vec<usize> = range
-        .clone()
-        .filter(usable)
-        .filter(|&i| is_confirmation_checkbox(lines[i]))
-        .collect();
+
+    let (checkboxes, memos) = labels(false);
+    if checkboxes.is_empty() && memos.is_empty() {
+        // English words are as likely the text of an item whose labels were
+        // deleted, so only the two lines right after each other count.
+        let (checkboxes, memos) = labels(true);
+        for &cb in checkboxes.iter().rev() {
+            let memo = memos.iter().find(|&&memo| memo > cb);
+            let next_to_it = memo.filter(|&&memo| {
+                lines[cb + 1..memo]
+                    .iter()
+                    .all(|line| line.trim().is_empty())
+            });
+            if let Some(&memo) = next_to_it {
+                return Footer {
+                    checkbox: Some(cb),
+                    memo: Some(memo),
+                };
+            }
+        }
+        return Footer {
+            checkbox: None,
+            memo: None,
+        };
+    }
     for &cb in checkboxes.iter().rev() {
-        if let Some(memo) = memo_after(cb) {
+        if let Some(&memo) = memos.iter().find(|&&memo| memo > cb) {
             return Footer {
                 checkbox: Some(cb),
                 memo: Some(memo),
@@ -387,10 +430,7 @@ pub fn find_footer(lines: &[&str], fenced: &[bool], range: Range<usize>) -> Foot
         },
         None => Footer {
             checkbox: None,
-            memo: range
-                .rev()
-                .filter(usable)
-                .find(|&i| memo_rest(lines[i]).is_some()),
+            memo: memos.last().copied(),
         },
     }
 }
@@ -497,6 +537,44 @@ body quoting rb-id: R-9999
                 "{line}"
             );
         }
+    }
+
+    /// The labels are read in both languages, also mixed in one item.
+    #[test]
+    fn footer_reads_english_labels() {
+        let footer = |lines: &[&str]| {
+            let found = find_footer(lines, &vec![false; lines.len()], 1..lines.len());
+            (found.checkbox, found.memo)
+        };
+        for memo in ["Memo: go", "Memo： go"] {
+            let lines = ["### T", "text", "- [x] Confirmed", "", memo];
+            assert_eq!(footer(&lines), (Some(2), Some(4)), "{memo}");
+            assert_eq!(memo_rest(memo), Some("go"));
+        }
+        assert_eq!(memo_rest("Memorandum: x"), None);
+
+        // Beside a Japanese label the English words are text.
+        let lines = [
+            "### T",
+            "- [x] Confirmed",
+            "Memo: background",
+            "- [ ] 確認済み",
+        ];
+        assert_eq!(footer(&lines), (Some(3), None));
+        let lines = ["### T", "- [x] Confirmed", "- [ ] Rejected", "", "メモ:"];
+        assert_eq!(footer(&lines), (None, Some(4)));
+        let lines = [
+            "### T",
+            "- [ ] 確認済み",
+            "メモ: a",
+            "- [x] Confirmed",
+            "Memo: b",
+        ];
+        assert_eq!(footer(&lines), (Some(1), Some(2)));
+        // So they are without the other label next to them.
+        assert_eq!(footer(&["### T", "Memo: x", "- [ ] A"]), (None, None));
+        let lines = ["### T", "- [x] Confirmed", "- [ ] Rejected", "Memo: x"];
+        assert_eq!(footer(&lines), (None, None));
     }
 
     #[test]

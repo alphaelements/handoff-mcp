@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::Serialize;
 
 use super::{checks, git, Worktree};
@@ -117,10 +117,21 @@ fn remove(
     }
     remove_worktree(primary, &holder.path)?;
     done.removed = true;
-    // `-d` deletes only a branch that is merged.
-    git::run(primary, ["branch", "-d", "--", branch])?;
+    delete_branch(primary, branch)?;
     done.branch_deleted = true;
     Ok(())
+}
+
+/// Deletes the merged branch. `git branch -d` compares a branch that has an
+/// upstream with that instead of the branch checked out here, which says
+/// nothing about this merge, so the comparison is made here.
+fn delete_branch(primary: &Path, branch: &str) -> Result<()> {
+    let full = format!("refs/heads/{branch}");
+    let merged = git::output(primary, ["merge-base", "--is-ancestor", &full, "HEAD"])?;
+    if !merged.status.success() {
+        bail!("{branch} holds commits that are not merged");
+    }
+    git::run(primary, ["branch", "-D", "--", branch]).map(drop)
 }
 
 /// The commits the worktree was detached at when it went on to something else,

@@ -302,3 +302,79 @@ fn every_image_argument_says_where_its_path_starts() {
         .unwrap()
         .contains("project_dir"));
 }
+
+fn resolve(pd: &str, id: &str, more: Value) -> Value {
+    let mut arguments = json!({ "project_dir": pd, "id": id, "decision": "ok" });
+    for (key, value) in more.as_object().unwrap() {
+        arguments[key] = value.clone();
+    }
+    json_of(&call("handoff_review_resolve", arguments))
+}
+
+/// The copies made for an item go when it is resolved; what is still named
+/// somewhere, was drawn on, or is no copy stays.
+#[test]
+fn copies_go_with_the_last_item_that_shows_them() {
+    let (dir, pd) = project();
+    let handoff = dir.path().join(".handoff");
+    let there = |path: &str| handoff.join(path).exists();
+    for name in ["a.png", "b.png", "c.png", "d.png"] {
+        put_png(dir.path(), name);
+    }
+    let shown = |id: &str| read(&pd, id)["images"][0].as_str().unwrap().to_string();
+
+    // Two items share one copy.
+    let first = add(&pd, "First", json!(["a.png"]));
+    let second = add(&pd, "Second", json!(["a.png"]));
+    let copy = shown(&first);
+    assert_eq!(copy, shown(&second));
+    assert_eq!(resolve(&pd, &first, json!({}))["removed_images"], json!([]));
+    assert!(there(&copy));
+    assert_eq!(
+        resolve(&pd, &second, json!({}))["removed_images"],
+        json!([copy])
+    );
+    assert!(!there(&copy));
+    assert!(dir.path().join("a.png").exists(), "the original stays");
+
+    // The user drew on the copy.
+    let id = add(&pd, "Drawn on", json!(["b.png"]));
+    let copy = shown(&id);
+    std::fs::write(handoff.join(&copy), b"\x89PNG\r\n\x1a\nmarked").unwrap();
+    assert_eq!(resolve(&pd, &id, json!({}))["removed_images"], json!([]));
+    assert!(there(&copy));
+
+    // The task of an escalated item takes the links with it.
+    let id = add(&pd, "Escalated", json!(["c.png"]));
+    let copy = shown(&id);
+    resolve(&pd, &id, json!({ "escalate": true }));
+    assert!(there(&copy));
+
+    // A file the user keeps in `.handoff/` is no copy.
+    put_png(&handoff, "review_board_assets/own.png");
+    let id = add(&pd, "Own", json!([".handoff/review_board_assets/own.png"]));
+    resolve(&pd, &id, json!({}));
+    assert!(there("review_board_assets/own.png"));
+}
+
+/// Whatever way a file in `.handoff/` writes the name, the image stays.
+#[test]
+fn a_copy_named_in_another_spelling_stays() {
+    for (file, prefix) in [
+        ("notes.html", "%E5%9B%B3-a"),
+        ("data.json", "\\u56f3-a"),
+        ("notes", "図-a"),
+    ] {
+        let (dir, pd) = project();
+        std::fs::write(dir.path().join("図 a.png"), b"\x89PNG\r\n\x1a\nx").unwrap();
+        let id = add(&pd, "Look", json!(["図 a.png"]));
+        let assets = dir.path().join(".handoff/review_board_assets");
+        let copy = std::fs::read_dir(&assets).unwrap().next().unwrap().unwrap();
+        let name = copy.file_name().into_string().unwrap();
+        let hash = name.rsplit_once('-').unwrap().1;
+        let link = format!("{prefix}-{hash}");
+        std::fs::write(dir.path().join(".handoff").join(file), link).unwrap();
+        resolve(&pd, &id, json!({}));
+        assert!(copy.path().exists(), "{file}");
+    }
+}

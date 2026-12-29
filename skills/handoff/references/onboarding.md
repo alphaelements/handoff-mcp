@@ -27,9 +27,10 @@ The states are checked in this order; the first that applies is the answer.
 | 4 | `in_progress` | a task is `in_progress`, or a session is active | `handoff_get_task(...)`, or `handoff_get_session(...)` when only a session is active |
 | 5 | `no_brainstorm` | no finalized brainstorm report and no requirement item | `/brainstorm-loop` |
 | 6 | `no_requirements` | the requirement layer has no item | `/requirement-loop` |
-| 7 | `ready_tasks` | a `todo` task whose dependencies are all done or skipped | `/session-loop` |
-| 8 | `release_ready` | no unfinished task, and a milestone that is neither released nor cancelled | `handoff_release_check(milestone: "...")` |
-| 9 | `all_done` | none of the above | `/brainstorm-loop` to plan what comes next; `handoff_list_tasks()` when unfinished tasks remain that cannot start (blocked, or waiting for a dependency) |
+| 7 | `no_tasks` | requirement items exist, but the project has no task | `handoff_trace_tasks(select: {layers: ["requirement"]})` previews the tasks to make; add `mode: "apply"` and `estimate_hours` to create them |
+| 8 | `ready_tasks` | a `todo` task whose dependencies are all done or skipped | `/session-loop` |
+| 9 | `release_ready` | no unfinished task, and a milestone that is neither released nor cancelled | `handoff_release_check(milestone: "...")` |
+| 10 | `all_done` | none of the above | `/brainstorm-loop` to plan what comes next; `handoff_list_tasks()` when unfinished tasks remain that cannot start (blocked, or waiting for a dependency) |
 
 How to use the answer:
 

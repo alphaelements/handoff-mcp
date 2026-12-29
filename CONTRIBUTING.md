@@ -13,6 +13,12 @@ git submodule update --init docs/wiki
 - A page is changed in the wiki repository first. Push that commit before you
   commit the new submodule pointer here: a pointer to a commit that is not
   published breaks the checkout for everyone else.
+- The pages `Reference-*.md` are generated from the program. The master copy is in
+  `docs/reference/`, and a test fails when it is out of date. Regenerate it with
+  `HANDOFF_UPDATE_REFERENCE=1 cargo test --test integration reference_docs`, and copy
+  the files to the wiki at a release.
+- `node scripts/check-wiki.js docs/wiki --bin <handoff-mcp>` checks links, names and JSON
+  examples of the pages, and runs their commands.
 - Do not check the submodule out in a linked worktree. `git worktree remove`
   refuses a worktree with a checked-out submodule.
 - Comments such as `wiki/240` name a page of an older, internal design wiki. It is

@@ -573,6 +573,33 @@ fn parse_evidence(v: &Value) -> Result<EvidenceEntry> {
     Ok(entry)
 }
 
+/// The files `entries` name that cannot be opened.
+fn evidence_warnings(ctx: &HandlerContext, entries: &[EvidenceEntry]) -> Vec<String> {
+    entries
+        .iter()
+        .flat_map(|entry| {
+            let vrt = entry.vrt.iter().flat_map(|v| {
+                [
+                    ("evidence.vrt.baseline_path", v.baseline_path.as_deref()),
+                    ("evidence.vrt.actual_path", v.actual_path.as_deref()),
+                    ("evidence.vrt.diff_path", v.diff_path.as_deref()),
+                ]
+            });
+            std::iter::once(("evidence.path", Some(entry.path.as_str()))).chain(vrt)
+        })
+        .filter_map(|(field, path)| super::evidence_paths::warning(ctx, field, path?))
+        .collect()
+}
+
+/// [`campaign_summary`] with the warnings, when there are any.
+fn summary_with(record: &TestRunRecord, warnings: Vec<String>) -> Value {
+    let mut summary = campaign_summary(record);
+    if !warnings.is_empty() {
+        summary["warnings"] = json!(warnings);
+    }
+    summary
+}
+
 fn handle_get(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let id = required_str(arguments, "test_run_id")?;
     let Some(record) = find_test_run(&ctx.handoff_dir, id)? else {
@@ -597,15 +624,16 @@ fn handle_record_check(ctx: &HandlerContext, arguments: &Value) -> Result<String
         .and_then(Value::as_str)
         .map(str::to_string)
         .or_else(|| ctx.agent_id.clone());
-    let evidence = match arguments.get("evidence") {
+    let evidence: Vec<EvidenceEntry> = match arguments.get("evidence") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(arr)) => arr.iter().map(parse_evidence).collect::<Result<_>>()?,
         Some(_) => bail!("'evidence' must be an array of {{path,type,caption}}"),
     };
+    let warnings = evidence_warnings(ctx, &evidence);
     let record = update_test_run(&ctx.handoff_dir, id, |r| {
         record_check(r, item_id, result, note, verified_by, evidence)
     })?;
-    Ok(pretty(&campaign_summary(&record)))
+    Ok(pretty(&summary_with(&record, warnings)))
 }
 
 fn handle_add_evidence(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
@@ -616,8 +644,9 @@ fn handle_add_evidence(ctx: &HandlerContext, arguments: &Value) -> Result<String
             .get("evidence")
             .ok_or_else(|| anyhow::anyhow!("'evidence' ({{path,type,caption}}) is required"))?,
     )?;
+    let warnings = evidence_warnings(ctx, std::slice::from_ref(&entry));
     let record = update_test_run(&ctx.handoff_dir, id, |r| add_evidence(r, item_id, entry))?;
-    Ok(pretty(&campaign_summary(&record)))
+    Ok(pretty(&summary_with(&record, warnings)))
 }
 
 fn handle_set_status(ctx: &HandlerContext, arguments: &Value) -> Result<String> {

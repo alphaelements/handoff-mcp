@@ -16,14 +16,15 @@ use support::{Sandbox, Server, FILLED_CLAUDE_MD};
 
 const COMMANDS: &str = "[commands]\ntest = \"true\"\n";
 
-/// The nine states, in the order they are checked.
-const STATES: [&str; 9] = [
+/// The ten states, in the order they are checked.
+const STATES: [&str; 10] = [
     "not_initialized",
     "not_ready",
     "review_pending",
     "in_progress",
     "no_brainstorm",
     "no_requirements",
+    "no_tasks",
     "ready_tasks",
     "release_ready",
     "all_done",
@@ -104,6 +105,11 @@ fn project_in(state: &str) -> Sandbox {
             task(&mut server, "t1", "todo", &[]);
             sandbox
         }
+        "no_tasks" => {
+            let sandbox = ready_project("[milestones.v1]\n");
+            requirement(&mut sandbox.server());
+            sandbox
+        }
         "ready_tasks" => {
             let sandbox = ready_project("[milestones.v1]\n");
             let mut server = sandbox.server();
@@ -177,7 +183,7 @@ fn the_tool_is_listed_as_a_read_only_tool_of_its_own() {
 // SPEC-ONB-011 AC1, AC2, AC3 and the done criterion "nothing under .handoff/
 // changes".
 #[test]
-fn ac1_ac2_ac3_each_of_the_nine_states_is_reported_twice_alike_and_nothing_is_written() {
+fn ac1_ac2_ac3_each_of_the_ten_states_is_reported_twice_alike_and_nothing_is_written() {
     for state in STATES {
         let sandbox = project_in(state);
         let before = fingerprint(&sandbox.project);
@@ -235,6 +241,10 @@ fn each_state_recommends_its_documented_operation() {
         ("in_progress", "handoff_get_task(task_id: \"t2\")"),
         ("no_brainstorm", "/brainstorm-loop"),
         ("no_requirements", "/requirement-loop"),
+        (
+            "no_tasks",
+            "handoff_trace_tasks(select: {layers: [\"requirement\"]})",
+        ),
         ("ready_tasks", "/session-loop"),
         ("release_ready", "handoff_release_check(milestone: \"v1\")"),
         ("all_done", "/brainstorm-loop"),
@@ -265,6 +275,44 @@ fn each_state_recommends_its_documented_operation() {
             "doctor": { "ready": false, "failed": ["claude_md_sections", "commands_defined"] },
         })
     );
+}
+
+/// The call that `no_tasks` recommends is one the server accepts, and what it
+/// previews can be created as the reason says.
+#[test]
+fn the_call_for_a_project_without_tasks_works() {
+    let sandbox = project_in("no_tasks");
+    let mut server = sandbox.server();
+    let select = json!({ "layers": ["requirement"] });
+    let preview = server.call("handoff_trace_tasks", json!({ "select": select }));
+    assert!(preview.to_string().contains("REQ-1"), "{preview}");
+    server.call(
+        "handoff_trace_tasks",
+        json!({ "select": select, "mode": "apply", "estimate_hours": 1.0 }),
+    );
+    assert_eq!(next_step(&mut server)["state"], json!("ready_tasks"));
+}
+
+/// No task is made from the steps of a plan, so a project that has only a plan
+/// is told another way.
+#[test]
+fn a_plan_without_tasks_is_told_how_to_add_one() {
+    let sandbox = ready_project("");
+    let mut server = sandbox.server();
+    server.call(
+        "handoff_doc_save",
+        json!({ "slug": "plan", "title": "Plan", "doc_type": "plan", "layer": "requirement",
+                "body": "# Plan\n\n## PL-001 First\n\n- order: 1\n" }),
+    );
+    let step = next_step(&mut server);
+    assert_eq!(step["state"], json!("no_tasks"), "{step}");
+    let command = step["action"]["command"].as_str().unwrap();
+    assert!(command.contains("plan_items"), "{command}");
+    server.ok(
+        "handoff_update_task",
+        json!({ "task": { "title": "Work", "plan_items": ["PL-001"] } }),
+    );
+    assert_eq!(next_step(&mut server)["state"], json!("ready_tasks"));
 }
 
 #[test]

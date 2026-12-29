@@ -183,7 +183,7 @@ jobs:
       # the wrapper's resolution table, the build matrix, and the exact-version
       # optionalDependencies pins must all agree.
       - name: npm-distribution-test
-        run: node --test "bin/*.test.js"
+        run: node --test "bin/*.test.js" scripts/check-wiki.test.js
 
       - name: plugin-version-sync
         run: ./scripts/sync-plugin-version.sh --check

@@ -254,7 +254,7 @@ pub(super) fn run(target: Target, args: &[String]) -> i32 {
     let options = match parse(target, args) {
         Ok(Invocation::Hold(options)) => options,
         Ok(Invocation::Help) => {
-            println!("{}", usage(target));
+            crate::outln!("{}", usage(target));
             return EXIT_OK;
         }
         Err(e) => {

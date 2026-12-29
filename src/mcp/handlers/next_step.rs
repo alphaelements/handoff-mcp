@@ -21,11 +21,13 @@ use crate::context::next_step::{
     next_step, FailedCheck, MilestoneFact, NextStep, Planning, Project, Readiness, SessionFact,
     TaskFact, Work,
 };
+use crate::roadmap::PLAN_DOC_TYPE;
 use crate::setup::doctor::{
     diagnose, locate_handoff_dir, CheckStatus, DoctorRequest, ResultSource,
 };
 use crate::storage::config::read_config;
 use crate::storage::docs::layer::REQUIREMENT_LAYER;
+use crate::storage::docs::model::DocMetadata;
 use crate::storage::docs::DocSet;
 use crate::storage::sessions::read_session_entries;
 use crate::storage::tasks::collect_all_tasks;
@@ -130,20 +132,24 @@ impl Project for ProjectOnDisk<'_> {
     fn planning(&self) -> Result<Planning> {
         let handoff = self.handoff()?;
         let docs = DocSet::load(handoff)?;
-        let requirement_items = docs
+        let count = |doc: &DocMetadata| {
+            doc.verification
+                .iter()
+                .flat_map(|verification| &verification.items)
+                .flat_map(|item| &item.sub_items)
+                .filter(|sub| sub.stable_id.is_some())
+                .filter(|sub| {
+                    sub.layer.as_deref().or(doc.layer.as_deref()) == Some(REQUIREMENT_LAYER)
+                })
+                .count()
+        };
+        let requirement_items = docs.docs().iter().map(count).sum();
+        let plan_items = docs
             .docs()
             .iter()
-            .flat_map(|doc| {
-                doc.verification
-                    .iter()
-                    .flat_map(|verification| &verification.items)
-                    .flat_map(|item| &item.sub_items)
-                    .filter(|sub| sub.stable_id.is_some())
-                    .filter(|sub| {
-                        sub.layer.as_deref().or(doc.layer.as_deref()) == Some(REQUIREMENT_LAYER)
-                    })
-            })
-            .count();
+            .filter(|doc| doc.doc_type == PLAN_DOC_TYPE)
+            .map(count)
+            .sum();
         // A document that cannot be read may be the one holding the
         // requirements: "there are none" cannot be said without it.
         if requirement_items == 0 && !docs.unreadable().is_empty() {
@@ -162,6 +168,7 @@ impl Project for ProjectOnDisk<'_> {
         Ok(Planning {
             brainstorm_reports: finalized_count(handoff)?,
             requirement_items,
+            plan_items,
         })
     }
 

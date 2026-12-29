@@ -85,7 +85,7 @@ fn run() {
                 use handoff_mcp::setup::SetupCommand;
                 let result = SetupCommand::parse(&args[2..]).and_then(|command| match command {
                     SetupCommand::Help => {
-                        println!("{}", handoff_mcp::setup::SETUP_USAGE);
+                        handoff_mcp::outln!("{}", handoff_mcp::setup::SETUP_USAGE);
                         Ok(0)
                     }
                     SetupCommand::Run(opts) => handoff_mcp::setup::run(opts),
@@ -93,13 +93,13 @@ fn run() {
                 match result {
                     Ok(exit_code) => std::process::exit(exit_code),
                     Err(e) => {
-                        eprintln!("Error: {e:#}");
+                        handoff_mcp::errln!("Error: {e:#}");
                         std::process::exit(1);
                     }
                 }
             }
             "--version" | "-V" => {
-                println!("handoff-mcp v{}", env!("CARGO_PKG_VERSION"));
+                handoff_mcp::outln!("handoff-mcp v{}", env!("CARGO_PKG_VERSION"));
                 return;
             }
             "--help" | "-h" => {
@@ -117,8 +117,8 @@ fn run() {
                     let code = handoff_mcp::cli::run(&cli_args);
                     std::process::exit(code);
                 }
-                eprintln!("Unknown command: {other}");
-                eprintln!("Run `handoff-mcp --help` for usage.");
+                handoff_mcp::errln!("Unknown command: {other}");
+                handoff_mcp::errln!("Run `handoff-mcp --help` for usage.");
                 std::process::exit(1);
             }
         }
@@ -201,7 +201,7 @@ fn run() {
 
 fn print_help() {
     handoff_mcp::cli::print_cli_help();
-    println!(
+    handoff_mcp::outln!(
         "
 SERVER MODE:
     handoff-mcp              Start the MCP server (stdio transport)

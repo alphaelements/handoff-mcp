@@ -3,7 +3,7 @@ use chrono::NaiveDate;
 use serde_json::{json, Value};
 
 use super::HandlerContext;
-use crate::scheduling::calendar::parse_calendar_for;
+use crate::scheduling::calendar::{parse_calendar_for, Calendar};
 use crate::storage::config::read_config;
 use crate::storage::tasks::{build_task_index, is_terminal_status, TaskIndex};
 
@@ -59,7 +59,15 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         .unwrap_or(0.2);
     if tasks_dir.exists() {
         let (tree, _) = build_task_index(&tasks_dir, u32::MAX)?;
-        allocate_task_hours(&tree, assignee_filter, &start, &end, &mut days, multiplier);
+        allocate_task_hours(
+            &tree,
+            assignee_filter,
+            &calendar,
+            &start,
+            &end,
+            &mut days,
+            multiplier,
+        );
     }
 
     let allocated_hours: f64 = days
@@ -82,6 +90,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
 fn allocate_task_hours(
     tree: &[TaskIndex],
     assignee_filter: Option<&str>,
+    calendar: &Calendar,
     start: &NaiveDate,
     end: &NaiveDate,
     days: &mut [Value],
@@ -114,11 +123,24 @@ fn allocate_task_hours(
                         let overlap_start = (*start).max(task_start);
                         let overlap_end = (*end).min(task_end);
                         if overlap_start <= overlap_end {
-                            let task_days = (task_end - task_start).num_days().max(1) as f64;
-                            let hours_per_day = est / task_days;
+                            // Both ends belong to the task. Its hours go to its
+                            // work days, or to all days when it has none.
+                            let span = || task_start.iter_days().take_while(|d| *d <= task_end);
+                            let work_days =
+                                span().filter(|d| calendar.capacity_for(d) > 0.0).count();
+                            let shares = if work_days > 0 {
+                                work_days
+                            } else {
+                                span().count()
+                            };
+                            let hours_per_day = est / shares as f64;
 
                             let mut date = overlap_start;
                             while date <= overlap_end {
+                                if work_days > 0 && calendar.capacity_for(&date) <= 0.0 {
+                                    date += chrono::Duration::days(1);
+                                    continue;
+                                }
                                 let idx = (date - *start).num_days() as usize;
                                 if idx < days.len() {
                                     if let Some(obj) = days[idx].as_object_mut() {
@@ -143,6 +165,7 @@ fn allocate_task_hours(
         allocate_task_hours(
             &node.children,
             assignee_filter,
+            calendar,
             start,
             end,
             days,
@@ -194,5 +217,56 @@ mod tests {
     fn capacity_totals_ignore_max_utilization() {
         let v = capacity("[calendar]\nmax_utilization = 50\n", week());
         assert_eq!(v["total_hours"], 40.0);
+    }
+
+    /// `allocated_hours` per day of `week()` for one open task with 10 hours
+    /// left between the two dates.
+    fn allocation(start: &str, due: &str) -> (Vec<f64>, f64) {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = HandlerContext {
+            agent_id: None,
+            project_dir: tmp.path().to_path_buf(),
+            handoff_dir: tmp.path().join(".handoff"),
+        };
+        let call = |tool: &str, args: Value| {
+            let result = super::super::handle_tool_call(&ctx, tool, &args)
+                .result
+                .unwrap();
+            assert_ne!(result["isError"], json!(true), "{tool}: {result}");
+        };
+        call("handoff_init", json!({ "project_name": "p" }));
+        call(
+            "handoff_update_task",
+            json!({ "task": { "title": "T", "schedule": {
+                "start_date": start, "due_date": due, "remaining_hours": 10.0 } } }),
+        );
+        let v: Value = serde_json::from_str(&handle(&ctx, &week()).unwrap()).unwrap();
+        let hours = |d: &Value| d["allocated_hours"].as_f64().unwrap();
+        (
+            v["days"].as_array().unwrap().iter().map(hours).collect(),
+            hours(&v),
+        )
+    }
+
+    #[test]
+    fn a_task_is_allocated_its_hours_once() {
+        // One day, two days, a whole week, and a start before the range.
+        assert_eq!(allocation("2026-06-22", "2026-06-22").1, 10.0);
+        let (days, total) = allocation("2026-06-22", "2026-06-23");
+        assert_eq!(days[..3], [5.0, 5.0, 0.0]);
+        assert_eq!(total, 10.0);
+        assert_eq!(
+            allocation("2026-06-22", "2026-06-28").0,
+            [2.0, 2.0, 2.0, 2.0, 2.0, 0.0, 0.0]
+        );
+        // Friday before the range and its Monday: half of it lies outside.
+        assert_eq!(allocation("2026-06-19", "2026-06-22").1, 5.0);
+    }
+
+    #[test]
+    fn a_task_on_closed_days_only_still_counts() {
+        let (days, total) = allocation("2026-06-27", "2026-06-28");
+        assert_eq!(days[5..], [5.0, 5.0]);
+        assert_eq!(total, 10.0);
     }
 }

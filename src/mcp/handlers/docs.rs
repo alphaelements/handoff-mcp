@@ -20,7 +20,7 @@ use super::tree_guard::{
     heading_writes_dotted_id, node_from_parsed, nodes_from_stored_doc, orphaned_children,
     previous_from_stored, TreeValidationFailed,
 };
-use super::{roadmap_health, HandlerContext, StructuredWarning, Warning};
+use super::{resolve_project_path, roadmap_health, HandlerContext, StructuredWarning, Warning};
 use crate::context::injection::{rank_by_bm25_and_scope, RankConfig};
 use crate::roadmap::guidance::unknown_section_warnings;
 use crate::roadmap::PLAN_DOC_TYPE;
@@ -2073,6 +2073,12 @@ pub fn handle_doc_save(ctx: &HandlerContext, arguments: &Value) -> Result<String
     }
     let task_id_delta = TaskIdDelta::from_arguments(arguments)?;
     let mut corpus = CallDocs::new(handoff);
+    // `doc_id` may name the document by its slug, like in `handoff_doc_get`.
+    let named_by_slug = match doc_id {
+        Some(name) if validate_slug(name).is_ok() => read_doc(handoff, name)?.map(|doc| doc.id),
+        _ => None,
+    };
+    let doc_id = named_by_slug.as_deref().or(doc_id);
     let existing = match doc_id {
         Some(id) => {
             // A delta is applied to the set as it is now, under the lock the
@@ -3389,8 +3395,10 @@ pub fn handle_doc_reassemble(ctx: &HandlerContext, arguments: &Value) -> Result<
         "drifted": drifted,
     });
     if let Some(path) = output_path {
-        std::fs::write(path, &body)
-            .with_context(|| format!("Failed to write reassembled document to {path}"))?;
+        let path = resolve_project_path(&ctx.project_dir, path);
+        std::fs::write(&path, &body).with_context(|| {
+            format!("Failed to write reassembled document to {}", path.display())
+        })?;
         out["output_path"] = json!(path);
     }
 

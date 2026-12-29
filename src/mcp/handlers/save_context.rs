@@ -530,7 +530,13 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         msg.push_str(&format!("\nWarning: metrics snapshot failed: {e:#}"));
     }
 
-    for w in collect_save_warnings(&handoff_updates, project_dir) {
+    // Judged on the session as it is stored now: what `handoff_update_session`
+    // recorded earlier counts as much as what this call passed.
+    let stored = path.as_deref().and_then(|p| {
+        let text = std::fs::read_to_string(p).ok()?;
+        serde_json::from_str::<SessionData>(&text).ok()
+    });
+    for w in collect_save_warnings(stored.as_ref().unwrap_or(&handoff_updates), project_dir) {
         msg.push_str(&format!("\n{w}"));
     }
 

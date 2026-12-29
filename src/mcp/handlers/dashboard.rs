@@ -14,7 +14,7 @@ use super::task_reader::Tasks;
 use super::HandlerContext;
 use crate::roadmap::PLAN_DOC_TYPE;
 use crate::storage::agents::{compute_status, list_agents};
-use crate::storage::config::{read_config, Config, DashboardConfig};
+use crate::storage::config::{read_config, read_config_lenient, Config, DashboardConfig};
 use crate::storage::docs::model::{DocMetadata, SubItem, UNSET_DEV_STAGE};
 use crate::storage::docs::read_all_docs_with_unreadable;
 use crate::storage::expand_tilde;
@@ -31,20 +31,30 @@ const COVERED_DEV_STAGES: &[&str] = &["implemented", "tested", "verified"];
 /// `item_progress.tested` (a subset of [`COVERED_DEV_STAGES`]).
 const TESTED_DEV_STAGES: &[&str] = &["tested", "verified"];
 
-/// `handoff_dashboard` scans multiple projects under `scan_dirs`, so it does
-/// not use `ctx.project_dir`/`ctx.handoff_dir` (there is no single project in
-/// scope). `ctx` is accepted for signature consistency with every other
-/// handler and to leave room for future per-agent dashboard filtering.
-pub fn handle(_ctx: &HandlerContext, arguments: &Value) -> Result<String> {
-    let scan_dirs: Vec<String> = arguments
-        .get("scan_dirs")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_else(|| vec!["~/pro/".to_string()]);
+/// `handoff_dashboard` scans multiple projects under `scan_dirs`: the argument,
+/// else `[dashboard] scan_dirs` of the calling project's config, else the
+/// built-in default. Nothing else of the calling project matters here.
+pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
+    let mut warnings = Vec::new();
+    // `own` is the calling project's section when its `scan_dirs` are used: its
+    // depth and exclusions belong to them.
+    let (scan_dirs, own): (Vec<String>, Option<DashboardConfig>) =
+        match arguments.get("scan_dirs").and_then(|v| v.as_array()) {
+            Some(dirs) => (
+                dirs.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect(),
+                None,
+            ),
+            None => {
+                let (config, warning) = read_config_lenient(&ctx.handoff_dir);
+                warnings.extend(warning);
+                match config {
+                    Some(config) => (config.dashboard.scan_dirs.clone(), Some(config.dashboard)),
+                    None => (DashboardConfig::default().scan_dirs, None),
+                }
+            }
+        };
 
     let mut projects = Vec::new();
     let mut total_active = 0u32;
@@ -52,14 +62,16 @@ pub fn handle(_ctx: &HandlerContext, arguments: &Value) -> Result<String> {
 
     let deadline = reader_deadline();
     for scan_dir in &scan_dirs {
-        let expanded = expand_tilde(scan_dir);
-        let expanded_path = Path::new(&expanded);
+        // A relative directory counts from the calling project.
+        let expanded = ctx.project_dir.join(expand_tilde(scan_dir));
+        let expanded_path = expanded.as_path();
 
         if !expanded_path.exists() {
             continue;
         }
 
-        let (max_depth, exclude_patterns) = resolve_scan_config(expanded_path, arguments);
+        let (max_depth, exclude_patterns) =
+            resolve_scan_config(expanded_path, arguments, own.as_ref());
 
         let mut discovered = Vec::new();
         scan_recursive(
@@ -79,11 +91,14 @@ pub fn handle(_ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         }
     }
 
-    let result = serde_json::json!({
+    let mut result = serde_json::json!({
         "projects": projects,
         "total_active_tasks": total_active,
         "total_blocked": total_blocked,
     });
+    if !warnings.is_empty() {
+        result["warnings"] = serde_json::json!(warnings);
+    }
 
     serde_json::to_string_pretty(&result).context("Failed to serialize dashboard")
 }
@@ -91,7 +106,9 @@ pub fn handle(_ctx: &HandlerContext, arguments: &Value) -> Result<String> {
 /// Resolves effective `max_depth` / `exclude_patterns` for a single scan_dir.
 ///
 /// Precedence: explicit tool `arguments` override (applies uniformly across
-/// all scan_dirs, since it's an explicit user choice), then this scan_dir's
+/// all scan_dirs, since it's an explicit user choice), then `caller` (the
+/// calling project's section, given when it says something about depth or
+/// exclusions and its `scan_dirs` are the ones scanned), then this scan_dir's
 /// own `.handoff/config.toml` (if present), then — in the common umbrella-
 /// workspace topology where the scan_dir itself is not a handoff project (e.g.
 /// `~/pro/`) — the first *discovered child* project's config within this same
@@ -99,11 +116,20 @@ pub fn handle(_ctx: &HandlerContext, arguments: &Value) -> Result<String> {
 ///
 /// Scoped to a single `expanded_path` so config discovered under one scan_dir
 /// never leaks into sibling scan_dirs in a multi-root dashboard call.
-fn resolve_scan_config(expanded_path: &Path, arguments: &Value) -> (usize, Vec<String>) {
+fn resolve_scan_config(
+    expanded_path: &Path,
+    arguments: &Value,
+    caller: Option<&DashboardConfig>,
+) -> (usize, Vec<String>) {
     let mut defaults = DashboardConfig::default();
 
     let own_config_path = expanded_path.join(".handoff").join("config.toml");
-    if let Ok(config) = read_config(&own_config_path) {
+    let caller = caller.filter(|c| {
+        c.max_depth != DashboardConfig::default().max_depth || !c.exclude_patterns.is_empty()
+    });
+    if let Some(caller) = caller {
+        defaults = caller.clone();
+    } else if let Ok(config) = read_config(&own_config_path) {
         defaults = config.dashboard;
     } else {
         // scan_dir itself has no config of its own (typical umbrella-workspace
