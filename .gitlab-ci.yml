@@ -63,7 +63,7 @@ windows-check:
     - . scripts/cargo-env.sh
   script:
     - rustup target add x86_64-pc-windows-msvc 2>/dev/null || true
-    - cargo clippy --target x86_64-pc-windows-msvc --lib --bins -- -D warnings
+    - cargo clippy --target x86_64-pc-windows-msvc --all-targets -- -D warnings
   allow_failure: true
 
 # --- Test stage (parallel) ---

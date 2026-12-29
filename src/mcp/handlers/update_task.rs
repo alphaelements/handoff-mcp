@@ -5360,7 +5360,8 @@ mod one_document_read_tests {
     }
 }
 
-#[cfg(test)]
+// Unix only: the tests take away the permission to write.
+#[cfg(all(test, unix))]
 mod new_task_link_failure_tests {
     use serde_json::json;
 
