@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.52.1] - 2026-12-29
+
+### Fixed
+
+- **handoff-mcp can be installed from crates.io again.** Version 0.52.0 was published to npm only: its crate package lacked some source files and did not build, so crates.io has no 0.52.0. Apart from the package contents, 0.52.1 is the same as 0.52.0.
+
 ## [0.52.0] - 2026-12-29
 
 ### Added
