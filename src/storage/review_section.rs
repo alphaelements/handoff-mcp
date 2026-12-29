@@ -35,6 +35,7 @@ use super::review_board::{
 use super::review_board_items::{
     choices, detect_status, recommended_selected, Recommendation, ReviewStatus,
 };
+use super::review_images::{store_copies, ImageCopy};
 use super::review_lock::BoardLock;
 use super::review_scan::{
     attr_block_end, board_warnings, checkbox_state, fenced_flags, find_footer, heading, memo_rest,
@@ -201,16 +202,26 @@ pub struct ReviewUpdates {
     pub memo: Option<String>,
     /// Replaces the body's standalone image lines; empty removes them.
     pub images: Option<Vec<String>>,
+    /// The images of a comparison; an empty string removes the attribute line.
+    pub expected_image: Option<String>,
+    pub actual_image: Option<String>,
+    pub diff_image: Option<String>,
+    /// The files the image paths above need in `.handoff/`; written only when
+    /// the update is accepted.
+    pub image_copies: Vec<ImageCopy>,
 }
 
 impl ReviewUpdates {
-    const KEYS: [&'static str; 6] = [
+    const KEYS: [&'static str; 9] = [
         "body",
         "priority",
         "assignee",
         "checkbox_checked",
         "memo",
         "images",
+        "expected_image",
+        "actual_image",
+        "diff_image",
     ];
 
     /// Parses the `updates` argument. Unknown keys and wrongly typed values
@@ -256,6 +267,10 @@ impl ReviewUpdates {
             checkbox_checked,
             memo: string("memo")?,
             images,
+            expected_image: string("expected_image")?,
+            actual_image: string("actual_image")?,
+            diff_image: string("diff_image")?,
+            image_copies: Vec::new(),
         };
         if updates == Self::default() {
             bail!(
@@ -287,12 +302,27 @@ impl ReviewUpdates {
         if self.images.is_some() {
             names.push("images");
         }
+        for (key, value) in self.comparison_images() {
+            if value.is_some() {
+                names.push(key);
+            }
+        }
         names
+    }
+
+    /// The attributes that hold the images of a comparison.
+    fn comparison_images(&self) -> [(&'static str, &Option<String>); 3] {
+        [
+            ("expected_image", &self.expected_image),
+            ("actual_image", &self.actual_image),
+            ("diff_image", &self.diff_image),
+        ]
     }
 
     /// Rejects values that would corrupt the board's structure when written.
     fn validate(&self) -> Result<()> {
-        for (key, value) in [("priority", &self.priority), ("assignee", &self.assignee)] {
+        let attributes = [("priority", &self.priority), ("assignee", &self.assignee)];
+        for (key, value) in attributes.into_iter().chain(self.comparison_images()) {
             if let Some(v) = value {
                 if v.contains(['\n', '\r']) {
                     bail!("'updates.{key}' must be a single line");
@@ -453,6 +483,7 @@ pub fn update_item(
         bail!("refusing to write: the update would change the board's section structure");
     }
 
+    store_copies(handoff_dir, &updates.image_copies)?;
     super::atomic_write(board_path(handoff_dir), new_text.as_bytes())
         .context("Failed to write review_board.md")?;
     if let Some(images) = &updates.images {
@@ -650,14 +681,8 @@ pub(super) fn parse_item(section: &str, span: &SectionSpan) -> ReviewSection {
         provisional: attr(PROVISIONAL_KEY).is_some_and(|v| v.eq_ignore_ascii_case("true")),
     };
 
-    let fenced = fenced_lines(&lines);
-    let images = lines
-        .iter()
-        .enumerate()
-        .skip(1)
-        .filter(|(i, _)| !fenced[*i])
-        .flat_map(|(_, l)| image_spans(&l.text).into_iter().map(|s| s.path))
-        .collect();
+    // Without the heading line.
+    let images = link_paths(&lines[1.min(lines.len())..]);
 
     ReviewSection {
         seq: span.seq,
@@ -740,6 +765,11 @@ fn apply_updates(section: &str, updates: &ReviewUpdates) -> Result<String> {
     }
     if let Some(assignee) = &updates.assignee {
         set_attr(&mut lines, &eol, "assignee", assignee.trim());
+    }
+    for (key, value) in updates.comparison_images() {
+        if let Some(path) = value {
+            set_attr(&mut lines, &eol, key, path.trim());
+        }
     }
     if let Some(checked) = updates.checkbox_checked {
         set_checkbox(&mut lines, &eol, checked);
@@ -915,6 +945,22 @@ fn validate_free_text(field: &str, text: &str) -> Result<()> {
 // ---------------------------------------------------------------------------
 // Images
 // ---------------------------------------------------------------------------
+
+/// The paths of the image links in `text`, code fences left out.
+pub fn image_link_paths(text: &str) -> Vec<String> {
+    link_paths(&to_lines(text))
+}
+
+fn link_paths(lines: &[Line]) -> Vec<String> {
+    let fenced = fenced_lines(lines);
+    lines
+        .iter()
+        .zip(fenced)
+        .filter(|(_, fenced)| !fenced)
+        .flat_map(|(line, _)| image_spans(&line.text))
+        .map(|span| span.path)
+        .collect()
+}
 
 struct ImageSpan {
     start: usize,

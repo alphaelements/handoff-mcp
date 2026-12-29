@@ -218,15 +218,6 @@ fn a_rejected_recommendation_writes_nothing() {
 }
 
 #[test]
-fn a_recommendation_without_provisional_may_have_a_ticked_choice() {
-    let mut p = Project::new("");
-    let mut args = decision_args("T", "Which?\n\n- [x] A\n- [ ] B");
-    args["recommended"] = json!("B");
-    let id = p.server.call(ADD, args)["id"].as_str().unwrap().to_string();
-    assert_recommendation(&p.read(&id), json!("B"), false, json!(false));
-}
-
-#[test]
 fn an_item_without_the_new_arguments_is_written_as_before() {
     let mut p = Project::new("");
     let id = p.decision("Plain", json!({ "priority": "low" }));

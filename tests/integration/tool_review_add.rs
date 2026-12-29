@@ -84,6 +84,7 @@ fn init_creates_the_board_once() {
 fn add_appends_an_item_and_returns_its_id() {
     let dir = tempfile::tempdir().unwrap();
     let pd = init(&dir);
+    crate::support::images::put_png(dir.path(), ".handoff/review_board_assets/a.png");
     let resp = call(
         "handoff_review_add",
         json!({

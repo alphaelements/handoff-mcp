@@ -31,6 +31,7 @@ pub fn lock_path(handoff_dir: &Path) -> PathBuf {
 #[derive(Debug)]
 pub struct BoardLock {
     file: File,
+    path: PathBuf,
 }
 
 impl BoardLock {
@@ -40,6 +41,12 @@ impl BoardLock {
     /// demand and is never removed (removing it would let two writers lock
     /// two different inodes).
     pub fn acquire(handoff_dir: &Path) -> Result<Self> {
+        Self::acquire_unless(handoff_dir, || false)
+    }
+
+    /// [`Self::acquire`] that stops waiting once `given_up` says that nobody
+    /// wants the lock any more.
+    pub fn acquire_unless(handoff_dir: &Path, given_up: impl Fn() -> bool) -> Result<Self> {
         let path = lock_path(handoff_dir);
         let file = crate::storage::open_lock_file(&path)
             .with_context(|| format!("Failed to open lock file {}", path.display()))?;
@@ -47,6 +54,12 @@ impl BoardLock {
         while let Err(e) = file.try_lock_exclusive() {
             if e.raw_os_error() != fs2::lock_contended_error().raw_os_error() {
                 return Err(e).with_context(|| format!("Failed to lock {}", path.display()));
+            }
+            if given_up() {
+                anyhow::bail!(
+                    "gave up waiting for {}: the caller closed stdin",
+                    path.display()
+                );
             }
             if start.elapsed() >= MAX_WAIT {
                 anyhow::bail!(
@@ -58,7 +71,27 @@ impl BoardLock {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        Ok(Self { file })
+        Ok(Self { file, path })
+    }
+
+    /// The lock file is still the one that was locked, so a program that locks
+    /// it now is kept out. Always true where files have no identity to compare
+    /// (Windows).
+    pub fn is_current(&self) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let (Ok(held), Ok(there)) = (self.file.metadata(), std::fs::metadata(&self.path))
+            else {
+                return false;
+            };
+            (held.dev(), held.ino()) == (there.dev(), there.ino())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = &self.path;
+            true
+        }
     }
 }
 

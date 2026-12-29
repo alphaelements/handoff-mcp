@@ -1,6 +1,8 @@
 //! Image comparison metadata and assignee validation of the review board
 //! (RB-011, RB-012 / SPEC-RB-031..039) through the real JSON-RPC dispatch.
 
+use crate::support::images::put_png;
+
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
@@ -42,6 +44,10 @@ impl Project {
             json!({ "project_dir": path, "project_name": "review-vrt" }),
         );
         assert!(!is_error(&init), "{init}");
+        for name in ["golden", "actual", "diff"] {
+            let image = format!(".handoff/review_board_assets/{name}.png");
+            put_png(dir.path(), &image);
+        }
         Self { dir, path }
     }
 
@@ -126,12 +132,18 @@ fn add_writes_all_five_comparison_lines_in_order_before_the_body() {
         "{board}"
     );
     assert!(board.find("- threshold: 99").unwrap() < board.find("Looks off").unwrap());
-    // Attribute paths are neither copied nor turned into image links.
+    // Attribute paths are not turned into image links, and an image that is in
+    // `.handoff/` already is used as it is.
     assert!(!board.contains("!["));
-    assert!(!p.dir.path().join(".handoff/review_board_assets").exists());
-    let gitignore =
-        std::fs::read_to_string(p.dir.path().join(".handoff/.gitignore")).unwrap_or_default();
-    assert!(!gitignore.contains("review_board_assets"));
+    let assets = p.dir.path().join(".handoff/review_board_assets");
+    assert_eq!(std::fs::read_dir(assets).unwrap().count(), 3);
+    let copied: Vec<bool> = out["images"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["copied"].as_bool().unwrap())
+        .collect();
+    assert_eq!(copied, [false, false, false]);
 }
 
 #[test]
@@ -242,13 +254,13 @@ fn list_carries_comparison_values_equal_to_read_and_has_comparison() {
     let p = Project::new();
     p.add(json!({
         "title": "Full",
-        "expected_image": "e.png",
-        "actual_image": "a.png",
-        "diff_image": "d.png",
+        "expected_image": "review_board_assets/golden.png",
+        "actual_image": "review_board_assets/actual.png",
+        "diff_image": "review_board_assets/diff.png",
         "similarity_pct": 98.5,
         "threshold": 99
     }));
-    p.add(json!({ "title": "Expected only", "expected_image": "e.png" }));
+    p.add(json!({ "title": "Expected only", "expected_image": "review_board_assets/golden.png" }));
     p.add(json!({ "title": "Numbers only", "similarity_pct": 90, "threshold": 95 }));
     p.add(json!({ "title": "Plain" }));
     let listed = p.list(json!({}));
@@ -274,8 +286,8 @@ fn list_carries_comparison_values_equal_to_read_and_has_comparison() {
 fn comparison_lines_survive_update_and_a_user_edit_is_read_back() {
     let p = Project::new();
     p.add(json!({
-        "expected_image": "e.png",
-        "actual_image": "a.png",
+        "expected_image": "review_board_assets/golden.png",
+        "actual_image": "review_board_assets/actual.png",
         "similarity_pct": 97.2,
         "threshold": 99
     }));

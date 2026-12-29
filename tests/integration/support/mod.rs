@@ -4,6 +4,7 @@
 pub mod binary;
 pub mod call_examples;
 pub mod chart_timeout;
+pub mod images;
 pub mod isolated;
 pub mod onboarding_e2e;
 pub mod paths;

@@ -2,6 +2,7 @@
 //! `handoff-mcp` binary over stdio JSON-RPC: `handoff_update_task` moving a
 //! task into `review` adds a board item, moving it out resolves it.
 
+use crate::support::images::put_png;
 use crate::support::onboarding_e2e as support;
 
 use serde_json::json;
@@ -289,17 +290,34 @@ fn vrt_evidence_of_a_linked_requirement_sets_the_expected_and_actual_images() {
             }],
         }),
     );
-    task(&mut server, json!({ "id": "t1", "status": "review" }));
-
-    let text = board(&sandbox);
-    assert!(text.contains("- expected_image: vrt/golden.png"), "{text}");
-    assert!(text.contains("- actual_image: vrt/actual.png"), "{text}");
-    assert!(text.contains("- diff_image: vrt/diff.png"), "{text}");
-    let list = server.call("handoff_review_list", json!({}));
-    assert_eq!(
-        list["items"][0]["expected_image"], "vrt/golden.png",
-        "{list}"
+    // The evidence names its images from the project directory; the diff was
+    // never written.
+    let project = sandbox.handoff().parent().unwrap().to_path_buf();
+    put_png(&project, "vrt/golden.png");
+    put_png(&project, "vrt/actual.png");
+    let reply = task(&mut server, json!({ "id": "t1", "status": "review" }));
+    assert!(
+        reply.contains("Warning: review board:") && reply.contains("vrt/diff.png"),
+        "{reply}"
     );
+    let shown = server.call("handoff_get_task", json!({ "task_id": "t1" }));
+    assert_eq!(shown["status"], "review", "{shown}");
+
+    // A later run replaces the pictures; the item keeps the ones under review.
+    let golden = std::fs::read(project.join("vrt/golden.png")).unwrap();
+    std::fs::remove_dir_all(project.join("vrt")).unwrap();
+    let list = server.call("handoff_review_list", json!({}));
+    let item = &list["items"][0];
+    let stored = |key: &str| {
+        let path = item[key]
+            .as_str()
+            .unwrap_or_else(|| panic!("{key}: {item}"));
+        std::fs::read(sandbox.handoff().join(path)).unwrap()
+    };
+    assert_eq!(stored("expected_image"), golden);
+    assert_ne!(stored("actual_image"), golden);
+    assert!(item["diff_image"].is_null(), "{item}");
+    assert_eq!(item["similarity_pct"], 99.5);
 }
 
 #[test]
@@ -459,4 +477,26 @@ fn a_board_failure_on_creation_is_a_warning() {
         "{reply}"
     );
     assert!(reply.contains("Tasks created: 1"), "{reply}");
+}
+
+/// A plan item says when the work is done, not what it has to meet.
+#[test]
+fn plan_items_are_not_listed_as_requirements() {
+    let (sandbox, mut server) = project();
+    for (slug, doc_type, id) in [("reqs", "spec", "REQ-903"), ("plan", "plan", "PL-903")] {
+        server.ok(
+            "handoff_doc_save",
+            json!({ "slug": slug, "title": slug, "doc_type": doc_type, "layer": "requirement",
+                "body": format!("# D\n\n## {id} About {slug}\n- order: 1\n") }),
+        );
+    }
+    task(
+        &mut server,
+        json!({ "id": "t1", "title": "T", "status": "in_progress",
+            "requirement_ids": ["REQ-903"], "plan_items": ["PL-903"] }),
+    );
+    task(&mut server, json!({ "id": "t1", "status": "review" }));
+    let text = board(&sandbox);
+    assert!(text.contains("- REQ-903: About reqs"), "{text}");
+    assert!(!text.contains("PL-903"), "{text}");
 }

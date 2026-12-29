@@ -333,6 +333,7 @@ fn list_ignores_headings_in_code_fences_and_body_checkboxes() {
 fn list_reads_back_items_written_by_review_add() {
     let dir = tempfile::tempdir().unwrap();
     let p = init(&dir);
+    crate::support::images::put_png(dir.path(), "shots/a.png");
     let add = call(
         "handoff_review_add",
         json!({

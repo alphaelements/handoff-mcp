@@ -356,7 +356,7 @@ mod tests {
         assert!(board(&h).contains("## 設計判断"));
     }
 
-    /// An item with a decision-style body, as `handoff_review_add` writes it.
+    /// A decision with ticked choices, as the user leaves it on the board.
     fn add_rich(h: &Path) -> String {
         let item = NewReviewItem {
             title: "Pick store",
@@ -365,11 +365,17 @@ mod tests {
             task_id: Some("t-9"),
             doc_id: Some("doc-4"),
             body: Some(
-                "Which store?\n\n- [x] **A** files\n- [ ] **B** sqlite\n- [X] **C** both\n\n```\n- [x] fenced\n```",
+                "Which store?\n\n- [ ] **A** files\n- [ ] **B** sqlite\n- [ ] **C** both\n\n```\n- [x] fenced\n```",
             ),
             ..Default::default()
         };
-        add_item(h, &item, d("2026-11-10")).unwrap().id
+        let id = add_item(h, &item, d("2026-11-10")).unwrap().id;
+        // The user ticks two of them.
+        let text = board(h)
+            .replace("- [ ] **A**", "- [x] **A**")
+            .replace("- [ ] **C**", "- [X] **C**");
+        std::fs::write(board_path(h), text).unwrap();
+        id
     }
 
     fn answer(h: &Path, memo: &str) {

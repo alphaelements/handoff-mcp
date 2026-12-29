@@ -116,6 +116,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
                 require_estimate_hours,
                 ctx.agent_id.as_deref(),
                 session_id.as_deref(),
+                &ctx.project_dir,
                 handoff,
                 &done_guard,
                 force,
@@ -151,6 +152,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             task_val,
             arguments,
             require_estimate_hours,
+            &ctx.project_dir,
             handoff,
             &done_guard,
             force,
@@ -172,6 +174,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         task_val,
         arguments,
         require_estimate_hours,
+        &ctx.project_dir,
         handoff,
         &done_guard,
         force,
@@ -1012,6 +1015,7 @@ pub(super) fn handle_create(
     task_val: &Value,
     arguments: &Value,
     require_estimate_hours: bool,
+    project_dir: &std::path::Path,
     handoff_dir: &std::path::Path,
     done_guard: &str,
     force: bool,
@@ -1154,6 +1158,7 @@ pub(super) fn handle_create(
     }
     // After the links are written: the board item lists them.
     append_review_board_sync(
+        project_dir,
         handoff_dir,
         tasks_dir,
         &new_id,
@@ -1185,6 +1190,7 @@ fn handle_upsert_create(
     task_val: &Value,
     arguments: &Value,
     require_estimate_hours: bool,
+    project_dir: &std::path::Path,
     handoff_dir: &std::path::Path,
     done_guard: &str,
     force: bool,
@@ -1315,6 +1321,7 @@ fn handle_upsert_create(
         msg.push_str(&format!("\n{warning}"));
     }
     append_review_board_sync(
+        project_dir,
         handoff_dir,
         tasks_dir,
         task_id,
@@ -1378,6 +1385,7 @@ fn handle_update(
     require_estimate_hours: bool,
     agent_id: Option<&str>,
     session_id: Option<&str>,
+    project_dir: &std::path::Path,
     handoff_dir: &std::path::Path,
     done_guard: &str,
     force: bool,
@@ -1459,7 +1467,7 @@ fn handle_update(
                 review_transition,
                 docs: propagated.docs.as_ref(),
             };
-            followups.append(handoff_dir, tasks_dir, task_id, &mut msg);
+            followups.append(project_dir, handoff_dir, tasks_dir, task_id, &mut msg);
             Ok(msg)
         })();
         drop(flock);
@@ -1506,7 +1514,7 @@ fn handle_update(
         review_transition,
         docs: propagated.docs.as_ref(),
     };
-    followups.append(handoff_dir, tasks_dir, task_id, &mut msg);
+    followups.append(project_dir, handoff_dir, tasks_dir, task_id, &mut msg);
 
     Ok(msg)
 }
@@ -1529,6 +1537,7 @@ pub(super) struct StatusFollowups<'a> {
 impl StatusFollowups<'_> {
     pub(super) fn append(
         self,
+        project_dir: &std::path::Path,
         handoff_dir: &std::path::Path,
         tasks_dir: &std::path::Path,
         task_id: &str,
@@ -1545,6 +1554,7 @@ impl StatusFollowups<'_> {
             msg,
         );
         append_review_board_sync(
+            project_dir,
             handoff_dir,
             tasks_dir,
             task_id,
@@ -1565,6 +1575,7 @@ impl StatusFollowups<'_> {
 /// has read them. Shared with `handoff_bulk_update_tasks` and
 /// `handoff_import_context`.
 pub(super) fn append_review_board_sync(
+    project_dir: &std::path::Path,
     handoff_dir: &std::path::Path,
     tasks_dir: &std::path::Path,
     task_id: &str,
@@ -1575,7 +1586,8 @@ pub(super) fn append_review_board_sync(
     let Some(t) = transition else {
         return;
     };
-    let (task, enrich_warnings) = review_task_for(handoff_dir, tasks_dir, task_id, &t, docs);
+    let (task, enrich_warnings) =
+        review_task_for(project_dir, handoff_dir, tasks_dir, task_id, &t, docs);
     for warning in &enrich_warnings {
         msg.push_str(&format!("\nWarning: review board: {warning}"));
     }
@@ -1601,6 +1613,7 @@ pub(super) fn append_review_board_sync(
 /// under the task lock still make a (less rich) item, with a warning. A task
 /// leaving `review` only needs its id.
 fn review_task_for(
+    project_dir: &std::path::Path,
     handoff_dir: &std::path::Path,
     tasks_dir: &std::path::Path,
     task_id: &str,
@@ -1622,7 +1635,7 @@ fn review_task_for(
         .and_then(|dir| dir.map(|d| read_task(&d)).transpose())
         .map(Option::flatten);
     match read {
-        Ok(Some((data, _))) => ReviewTask::from_task(handoff_dir, &data, docs),
+        Ok(Some((data, _))) => ReviewTask::from_task(project_dir, handoff_dir, &data, docs),
         Ok(None) => (
             captured(),
             vec![format!(
@@ -2216,6 +2229,9 @@ pub(super) const DONE_TASK_OVERWRITE_CODE: &str = "DONE_TASK_OVERWRITE";
 /// - the patch uses `notes_append`, which adds to the notes and is how a
 ///   finished task is meant to be annotated.
 ///
+/// For a task in any other status, a replaced `done_criteria` list that loses a
+/// checked item is reported instead ([`checked_criteria_lost`]).
+///
 /// `before` must be the task as read, before `patch` is applied. Shared with
 /// `handoff_bulk_update_tasks`.
 pub(super) fn done_task_overwrite_warnings(
@@ -2225,8 +2241,13 @@ pub(super) fn done_task_overwrite_warnings(
     patch: &Value,
     force: bool,
 ) -> Vec<String> {
-    if force || !matches!(current_status, "done" | "review") {
+    if force {
         return Vec::new();
+    }
+    if !matches!(current_status, "done" | "review") {
+        return checked_criteria_lost(task_id, before, patch)
+            .into_iter()
+            .collect();
     }
     let mut warnings = Vec::new();
     if let Some(title) = patch.get("title").and_then(|v| v.as_str()) {
@@ -2288,6 +2309,33 @@ pub(super) fn done_task_overwrite_warnings(
         }
     }
     warnings
+}
+
+/// Stable code of the warning for a checked criterion that an update dropped.
+const CHECKED_CRITERION_LOST_CODE: &str = "CHECKED_CRITERION_LOST";
+
+/// The warning when the `done_criteria` of `patch`, which replace the stored
+/// list whole, leave out a criterion that was checked, or give it without
+/// `checked`. A criterion sent with `checked: false` is unchecked on purpose.
+fn checked_criteria_lost(task_id: &str, before: &TaskData, patch: &Value) -> Option<String> {
+    let sent = patch.get("done_criteria")?.as_array()?;
+    let kept = |item: &str| {
+        sent.iter()
+            .any(|c| c["item"].as_str() == Some(item) && c["checked"].is_boolean())
+    };
+    let lost: Vec<&str> = before
+        .done_criteria
+        .iter()
+        .filter(|c| c.checked && !kept(&c.item))
+        .map(|c| c.item.as_str())
+        .collect();
+    (!lost.is_empty()).then(|| {
+        format!(
+            "Warning [{CHECKED_CRITERION_LOST_CODE}]: done_criteria replaces the whole list, so \
+             task {task_id} lost checked items: {lost:?}. Send every item with its `checked` \
+             value, and tick one with handoff_check_criterion."
+        )
+    })
 }
 
 /// Records a direct `schedule.actual_hours` change (`before` -> `after`) in
@@ -2634,8 +2682,14 @@ mod review_transition_tests {
         let dir = tempfile::tempdir().unwrap();
         let waiting = task(&["awaiting-merge"]);
         let t = ReviewTransition::of("in_progress", "review", &waiting).unwrap();
-        let (item, warnings) =
-            review_task_for(dir.path(), &dir.path().join("tasks"), "t1", &t, None);
+        let (item, warnings) = review_task_for(
+            dir.path(),
+            dir.path(),
+            &dir.path().join("tasks"),
+            "t1",
+            &t,
+            None,
+        );
         assert!(item.awaiting_merge);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
     }
@@ -2772,7 +2826,14 @@ mod done_task_overwrite_tests {
                 )]
             );
             assert!(warn("done", &before, json!({ field: [] }), true).is_empty());
-            assert!(warn("todo", &before, json!({ field: [] }), false).is_empty());
+            // Of a task still being worked on, only checked criteria are missed.
+            let open = warn("todo", &before, json!({ field: [] }), false);
+            if field == "done_criteria" {
+                assert_eq!(open.len(), 1, "{open:?}");
+                assert!(open[0].contains(CHECKED_CRITERION_LOST_CODE), "{open:?}");
+            } else {
+                assert!(open.is_empty(), "{open:?}");
+            }
         }
     }
 
@@ -2874,6 +2935,7 @@ mod lease_tests {
             Some("agent-1"),
             None,
             tmp.path(),
+            tmp.path(),
             "warn",
             false,
             &mut None,
@@ -2910,6 +2972,7 @@ mod lease_tests {
             Some("agent-2"),
             None,
             tmp.path(),
+            tmp.path(),
             "warn",
             false,
             &mut None,
@@ -2939,6 +3002,7 @@ mod lease_tests {
             false,
             Some("agent-2"),
             None,
+            tmp.path(),
             tmp.path(),
             "warn",
             false,
@@ -2974,6 +3038,7 @@ mod lease_tests {
             Some("agent-1"),
             None,
             tmp.path(),
+            tmp.path(),
             "warn",
             false,
             &mut None,
@@ -3001,6 +3066,7 @@ mod lease_tests {
             Some("agent-2"),
             None,
             tmp.path(),
+            tmp.path(),
             "warn",
             false,
             &mut None,
@@ -3027,6 +3093,7 @@ mod lease_tests {
             false,
             Some("agent-1"),
             None,
+            tmp.path(),
             tmp.path(),
             "warn",
             false,
@@ -3056,6 +3123,7 @@ mod lease_tests {
             false,
             Some("agent-1"),
             None,
+            tmp.path(),
             tmp.path(),
             "warn",
             false,
@@ -3119,6 +3187,7 @@ mod lease_tests {
                     Some("agent-updater"),
                     None,
                     &tmp_path,
+                    &tmp_path,
                     "warn",
                     false,
                     &mut None,
@@ -3177,6 +3246,7 @@ mod lease_tests {
             None,
             None,
             tmp.path(),
+            tmp.path(),
             "warn",
             false,
             &mut None,
@@ -3207,6 +3277,7 @@ mod lease_tests {
             None,
             None,
             tmp.path(),
+            tmp.path(),
             "warn",
             false,
             &mut None,
@@ -3230,6 +3301,7 @@ mod lease_tests {
             None,
             None,
             tmp.path(),
+            tmp.path(),
             "warn",
             false,
             &mut None,
@@ -3243,6 +3315,7 @@ mod lease_tests {
             false,
             None,
             None,
+            tmp.path(),
             tmp.path(),
             "warn",
             false,
@@ -3264,6 +3337,7 @@ mod lease_tests {
             &serde_json::json!({ "title": "New", "dependencies": ["t99"] }),
             &serde_json::json!({}),
             false,
+            tmp.path(),
             tmp.path(),
             "warn",
             false,
@@ -3291,6 +3365,7 @@ mod lease_tests {
             &serde_json::json!({ "title": "New", "dependencies": ["t99"] }),
             &serde_json::json!({}),
             false,
+            tmp.path(),
             tmp.path(),
             "warn",
             false,
@@ -3551,6 +3626,7 @@ mod flock_released_before_propagate_tests {
                 None,
                 None,
                 &worker_handoff,
+                &worker_handoff,
                 "warn",
                 false,
                 &mut None,
@@ -3761,6 +3837,7 @@ mod concurrent_requirement_ids_tests {
                 None,
                 None,
                 &worker_handoff,
+                &worker_handoff,
                 "warn",
                 false,
                 &mut None,
@@ -3797,6 +3874,7 @@ mod concurrent_requirement_ids_tests {
                 false,
                 None,
                 None,
+                &waiter_handoff,
                 &waiter_handoff,
                 "warn",
                 false,
@@ -4004,6 +4082,7 @@ mod done_guard_tests {
             None,
             None,
             &handoff,
+            &handoff,
             "warn",
             false,
             &mut None,
@@ -4032,6 +4111,7 @@ mod done_guard_tests {
             false,
             None,
             None,
+            &handoff,
             &handoff,
             "warn",
             false,
@@ -4062,6 +4142,7 @@ mod done_guard_tests {
             None,
             None,
             &handoff,
+            &handoff,
             "block",
             false,
             &mut None,
@@ -4089,6 +4170,7 @@ mod done_guard_tests {
             false,
             None,
             None,
+            &handoff,
             &handoff,
             "off",
             false,
@@ -4140,6 +4222,7 @@ mod done_guard_tests {
             None,
             None,
             &handoff,
+            &handoff,
             "warn",
             false,
             &mut None,
@@ -4163,6 +4246,7 @@ mod done_guard_tests {
             false,
             None,
             None,
+            &handoff,
             &handoff,
             "block",
             false,
@@ -4191,6 +4275,7 @@ mod done_guard_tests {
             None,
             None,
             &handoff,
+            &handoff,
             "block",
             true,
             &mut None,
@@ -4213,6 +4298,7 @@ mod done_guard_tests {
             false,
             None,
             None,
+            &handoff,
             &handoff,
             "off",
             false,
@@ -4260,6 +4346,7 @@ mod done_guard_tests {
             false,
             None,
             None,
+            &handoff,
             &handoff,
             "warn",
             false,
@@ -4316,6 +4403,7 @@ mod done_guard_tests {
             false,
             None,
             None,
+            &handoff,
             &handoff,
             "block",
             false,
@@ -4410,6 +4498,7 @@ mod done_guard_tests {
             None,
             None,
             &handoff,
+            &handoff,
             "block",
             false,
             &mut None,
@@ -4449,6 +4538,7 @@ mod done_guard_tests {
             false,
             None,
             None,
+            &handoff,
             &handoff,
             "block",
             false,
@@ -4509,6 +4599,7 @@ mod done_guard_tests {
             false,
             None,
             None,
+            &handoff,
             &handoff,
             "block",
             false,
@@ -4622,6 +4713,7 @@ mod done_guard_tests {
             false,
             None,
             None,
+            handoff,
             handoff,
             mode,
             false,
@@ -4775,6 +4867,7 @@ mod done_guard_tests {
             None,
             None,
             &handoff,
+            &handoff,
             "block",
             false,
             &mut None,
@@ -4822,6 +4915,7 @@ mod baseline_schedule_tests {
             false,
             None,
             None,
+            tmp,
             tmp,
             "warn",
             false,
@@ -5024,6 +5118,7 @@ mod review_board_sync_tests {
             false,
             None,
             None,
+            tmp,
             tmp,
             "off",
             true,

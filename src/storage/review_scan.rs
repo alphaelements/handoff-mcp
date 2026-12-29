@@ -301,6 +301,31 @@ pub fn checkbox_state(line: &str) -> Option<bool> {
     }
 }
 
+/// `(checked, text)` of a task-list line of any form Markdown knows: nested,
+/// and with any list marker (`-`, `*`, `+`, `1.`, `1)`).
+pub fn task_list_line(line: &str) -> Option<(bool, &str)> {
+    let line = line.trim_start();
+    let digits = line.chars().take_while(char::is_ascii_digit).count();
+    let after_marker = if digits > 0 {
+        line[digits..].strip_prefix(['.', ')'])?
+    } else {
+        line.strip_prefix(['-', '*', '+'])?
+    };
+    let bracket = after_marker.trim_start();
+    // A marker without a space after it starts no list.
+    if bracket.len() == after_marker.len() {
+        return None;
+    }
+    let rest = bracket.strip_prefix('[')?;
+    let checked = match rest.chars().next()? {
+        ' ' => false,
+        'x' | 'X' => true,
+        _ => return None,
+    };
+    // The mark is one ASCII byte.
+    Some((checked, rest[1..].strip_prefix(']')?.trim()))
+}
+
 /// `true` for the checkbox line an item is confirmed with. Any other checkbox
 /// line belongs to the text around it.
 fn is_confirmation_checkbox(line: &str) -> bool {

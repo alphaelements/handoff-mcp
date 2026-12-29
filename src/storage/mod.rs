@@ -22,6 +22,7 @@ pub mod review_autosync;
 pub mod review_board;
 pub mod review_board_items;
 pub mod review_decisions;
+pub mod review_images;
 pub mod review_lock;
 pub mod review_scan;
 pub mod review_section;

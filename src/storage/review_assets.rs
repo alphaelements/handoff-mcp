@@ -7,13 +7,15 @@
 //! 1. the standard asset location `review_board_assets/<file>` (also accepted
 //!    as `.handoff/review_board_assets/<file>`, which is rewritten to the form
 //!    that resolves from the board);
-//! 2. any other relative path, stored as given (`../design/mockup.png`
-//!    resolves to `<project>/design/mockup.png`).
+//! 2. any other relative path, stored as given.
+//!
+//! The paths a caller gives are checked and brought into this form before they
+//! get here: see [`super::review_images`], which also copies images into the
+//! asset directory.
 //!
 //! The asset directory holds machine-local screenshots, so the first time an
 //! item references it `review_board_assets/` is added to `.handoff/.gitignore`
-//! (NFR-RB-SEC-001). Files are never copied or moved, and a project-relative
-//! path never touches `.gitignore`.
+//! (NFR-RB-SEC-001).
 
 use std::borrow::Cow;
 use std::path::Path;

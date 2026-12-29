@@ -19,7 +19,7 @@ use serde::Serialize;
 use serde_json::Number;
 
 use super::review_board::DECISION_ITEM_TYPE;
-use super::review_scan::{checkbox_state, fenced_flags, CONFIRMATION_LABEL};
+use super::review_scan::{fenced_flags, task_list_line, CONFIRMATION_LABEL};
 use super::review_section::{index_sections, parse_item, ReviewSection};
 
 /// Review state of an item.
@@ -373,8 +373,8 @@ impl BoardSummary {
     }
 }
 
-/// The task-list lines (`- [ ] ...`, `- [x] ...`) of an item body that offer a
-/// choice, in order. The confirmation checkbox, lines inside fenced code and
+/// The task-list lines (`- [ ] ...`, `- [x] ...`, nested ones and those with
+/// another list marker included) of an item body that offer a choice, in order. The confirmation checkbox, lines inside fenced code and
 /// the task-state checklist that autosync renders (see
 /// [`is_done_criteria_label`]) are not choices: a pre-checked task criterion is
 /// not a user's selection.
@@ -396,11 +396,9 @@ pub fn choices(body: &str) -> Vec<Choice<'_>> {
         if in_criteria {
             continue;
         }
-        let Some(checked) = checkbox_state(line) else {
+        let Some((checked, text)) = task_list_line(line) else {
             continue;
         };
-        // "- [x]" is 5 ASCII bytes.
-        let text = line[5..].trim();
         if !text.is_empty() && text != CONFIRMATION_LABEL {
             out.push(Choice { checked, text });
         }
@@ -588,6 +586,27 @@ mod tests {
             assert!(recommendation.provisional);
             assert_eq!(recommendation.recommended_selected, Some(true));
         }
+    }
+
+    #[test]
+    fn choices_are_found_nested_and_with_every_list_marker() {
+        let body = "- [ ] A\n  - [x] A1\n\t* [X] tab\n* [x] star\n+ [ ] plus\n1. [x] one\n\
+                    12) [x] twelve\n-  [x] two spaces\n  - [x] 確認済み\n- [y] no\n-[x] no\n\
+                    1 [x] no\n[x] no\n- x [x] no\n* [x]\n```\n* [x] code\n```\n1. [x";
+        let found: Vec<(bool, &str)> = choices(body).iter().map(|c| (c.checked, c.text)).collect();
+        assert_eq!(
+            found,
+            [
+                (false, "A"),
+                (true, "A1"),
+                (true, "tab"),
+                (true, "star"),
+                (false, "plus"),
+                (true, "one"),
+                (true, "twelve"),
+                (true, "two spaces"),
+            ]
+        );
     }
 
     #[test]
@@ -867,8 +886,8 @@ mod tests {
             "~~~\n- [x] quoted example\n~~~",
             // The confirmation label is never a choice.
             "- [x] 確認済み\n- [ ] A",
-            // Neither an indented line nor an empty one is a choice.
-            "  - [x] nested\n- [ ] A",
+            "  - [x] 確認済み\n- [ ] A",
+            // Nor is a line without a text.
             "- [x]\n- [ ] A",
         ] {
             assert_eq!(

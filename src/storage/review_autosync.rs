@@ -31,12 +31,14 @@ use std::path::Path;
 use anyhow::Result;
 use chrono::NaiveDate;
 
-use super::docs::DocSet;
+use super::docs::{DocMetadata, DocSet};
 use super::review_board::{add_item, board_path, read_optional, NewReviewItem};
 use super::review_board_items::parse_items;
 use super::review_decisions::resolve_item;
-use super::tasks::{DoneCriterion, TaskData};
+use super::review_images::{ImageCopy, ImageResolver};
+use super::tasks::{DoneCriterion, TaskData, TaskLink};
 use super::test_runs::{list_test_runs, VrtEvidence};
+use crate::roadmap::is_plan_link;
 
 /// Category of the items this module creates and resolves.
 pub const AUTO_CATEGORY: &str = "Task Review";
@@ -79,6 +81,8 @@ pub struct VrtImages {
     pub diff: Option<String>,
     pub similarity_pct: Option<f64>,
     pub threshold: Option<f64>,
+    /// The files the paths need in `.handoff/`.
+    pub copies: Vec<ImageCopy>,
 }
 
 impl VrtImages {
@@ -92,7 +96,36 @@ impl VrtImages {
             diff: vrt.diff_path.clone(),
             similarity_pct: vrt.similarity_pct,
             threshold: vrt.threshold,
+            copies: Vec::new(),
         })
+    }
+
+    /// Turns the paths of the evidence, relative to the project directory, into
+    /// the ones the board stores. An image that cannot be used is left out: it
+    /// never stops the change of status, and the returned warnings name it.
+    fn resolve(&mut self, project_dir: &Path, handoff_dir: &Path) -> Vec<String> {
+        let resolver = ImageResolver::new(project_dir, handoff_dir);
+        let mut warnings = Vec::new();
+        for (field, slot) in [
+            ("expected_image", &mut self.expected),
+            ("actual_image", &mut self.actual),
+            ("diff_image", &mut self.diff),
+        ] {
+            let Some(given) = slot.take() else {
+                continue;
+            };
+            match resolver.resolve(field, &given) {
+                Ok(image) => {
+                    *slot = Some(image.written);
+                    self.copies.extend(image.copy);
+                    warnings.extend(image.warning);
+                }
+                Err(e) => warnings.push(format!(
+                    "the image {given:?} of the visual evidence was left out of the item: {e:#}"
+                )),
+            }
+        }
+        warnings
     }
 }
 
@@ -119,8 +152,10 @@ impl ReviewTask {
     /// The lookups are best-effort enrichment: when documents or test runs
     /// cannot be read the item is still created, without the titles or
     /// images, and the reason comes back as a warning for the caller to show.
-    /// `docs` are the documents when the caller has read them.
+    /// `docs` are the documents when the caller has read them; the images are
+    /// looked up in `project_dir`.
     pub fn from_task(
+        project_dir: &Path,
         handoff_dir: &Path,
         data: &TaskData,
         docs: Option<&DocSet>,
@@ -136,14 +171,24 @@ impl ReviewTask {
             return (task, Vec::new());
         }
         let mut warnings = Vec::new();
-        let ids = requirement_ids(data);
-        let titles = match requirement_titles(handoff_dir, &ids, docs) {
-            Ok(titles) => titles,
-            Err(e) => {
-                warnings.push(format!("requirement titles unavailable: {e:#}"));
-                Vec::new()
-            }
+        let own_docs;
+        let docs: &[DocMetadata] = match docs {
+            Some(loaded) => loaded.docs(),
+            // Nothing to look up in them.
+            None if !data.task_links.iter().any(is_requirement_link) => &[],
+            None => match DocSet::load(handoff_dir) {
+                Ok(loaded) => {
+                    own_docs = loaded;
+                    own_docs.docs()
+                }
+                Err(e) => {
+                    warnings.push(format!("requirement titles unavailable: {e:#}"));
+                    &[]
+                }
+            },
         };
+        let ids = requirement_ids(docs, data);
+        let titles = requirement_titles(docs, &ids);
         let requirements = ids
             .iter()
             .map(|id| RequirementRef {
@@ -154,13 +199,16 @@ impl ReviewTask {
                     .map(|(_, title)| title.clone()),
             })
             .collect();
-        let vrt = match latest_vrt(handoff_dir, &ids) {
+        let mut vrt = match latest_vrt(handoff_dir, &ids) {
             Ok(vrt) => vrt,
             Err(e) => {
                 warnings.push(format!("VRT evidence unavailable: {e:#}"));
                 None
             }
         };
+        if let Some(vrt) = &mut vrt {
+            warnings.extend(vrt.resolve(project_dir, handoff_dir));
+        }
         let task = Self {
             id: data.id.clone(),
             title: data.title.clone(),
@@ -175,14 +223,20 @@ impl ReviewTask {
     }
 }
 
+fn is_requirement_link(link: &TaskLink) -> bool {
+    link.link_type == REQUIREMENT_LINK_TYPE
+}
+
 /// Stable ids of the requirements `data` links to, first-seen order, no
-/// duplicates. A link's `label` is the id; `target` stands in without one.
-fn requirement_ids(data: &TaskData) -> Vec<String> {
+/// duplicates. A link's `label` is the id; `target` stands in without one. A
+/// plan item is linked the same way and is not a requirement: it says when the
+/// work is done, not what it has to meet.
+fn requirement_ids(docs: &[DocMetadata], data: &TaskData) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();
     for link in data
         .task_links
         .iter()
-        .filter(|l| l.link_type == REQUIREMENT_LINK_TYPE)
+        .filter(|l| is_requirement_link(l) && !is_plan_link(docs, l))
     {
         let id = link.label.as_deref().unwrap_or(&link.target).trim();
         if !id.is_empty() && !ids.iter().any(|i| i == id) {
@@ -192,27 +246,10 @@ fn requirement_ids(data: &TaskData) -> Vec<String> {
     ids
 }
 
-/// `(stable_id, description)` of every requested id some document defines.
-/// No document is loaded when `ids` is empty or `loaded` holds them already.
-fn requirement_titles(
-    handoff_dir: &Path,
-    ids: &[String],
-    loaded: Option<&DocSet>,
-) -> Result<Vec<(String, String)>> {
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let own_docs;
-    let doc_set = match loaded {
-        Some(doc_set) => doc_set,
-        None => {
-            own_docs = DocSet::load(handoff_dir)?;
-            &own_docs
-        }
-    };
+/// `(stable_id, description)` of every requested id one of `docs` defines.
+fn requirement_titles(docs: &[DocMetadata], ids: &[String]) -> Vec<(String, String)> {
     let mut found: Vec<(String, String)> = Vec::new();
-    for sub in doc_set
-        .docs()
+    for sub in docs
         .iter()
         .filter_map(|d| d.verification.as_ref())
         .flat_map(|v| v.items.iter())
@@ -225,7 +262,7 @@ fn requirement_titles(
             found.push((sid.to_string(), sub.description.clone()));
         }
     }
-    Ok(found)
+    found
 }
 
 /// The VRT images of the newest test run that holds visual evidence for one
@@ -352,6 +389,7 @@ fn add_for_task(handoff_dir: &Path, task: &ReviewTask, date: NaiveDate) -> Resul
             diff_image: vrt.diff.as_deref(),
             similarity_pct: vrt.similarity_pct,
             threshold: vrt.threshold,
+            image_copies: &vrt.copies,
             ..Default::default()
         },
         date,
@@ -884,6 +922,7 @@ mod tests {
             diff: Some("out/diff.png".to_string()),
             similarity_pct: Some(99.5),
             threshold: Some(98.0),
+            copies: Vec::new(),
         });
         on_status_change(&h, &t, "todo", "review", date()).unwrap();
         let text = board(&h);
@@ -902,7 +941,6 @@ mod tests {
 
     #[test]
     fn from_task_reads_notes_scope_requirement_links_and_titles() {
-        use crate::storage::tasks::{TaskData, TaskLink};
         let (_d, h) = setup();
         let data = TaskData {
             id: "t1".to_string(),
@@ -927,7 +965,7 @@ mod tests {
             ],
             ..serde_json::from_str(r#"{"id":"t1","title":"T"}"#).unwrap()
         };
-        let (task, warnings) = ReviewTask::from_task(&h, &data, None);
+        let (task, warnings) = ReviewTask::from_task(_d.path(), &h, &data, None);
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(task.notes.as_deref(), Some("n"));
         assert_eq!(task.scope_paths, vec!["src/x.rs"]);

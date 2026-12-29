@@ -1,6 +1,6 @@
-//! `handoff-mcp doc lock --hold`: holds `.handoff/docs.lock` on behalf of a
-//! process that cannot take an OS advisory lock itself (Node.js has no
-//! `flock`).
+//! `handoff-mcp doc lock --hold` and `handoff-mcp review lock --hold`: hold
+//! `.handoff/docs.lock` or `.handoff/review_board.lock` on behalf of a process
+//! that cannot take an OS advisory lock itself (Node.js has no `flock`).
 //!
 //! The caller owns this process's standard input and keeps the lock for as long
 //! as it keeps that pipe open; the pipe also closes when the caller is killed.
@@ -11,6 +11,7 @@
 //! client's next write wait for it.
 
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::Arc;
@@ -21,17 +22,103 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::json;
 
 use crate::mcp::handlers;
-use crate::storage::docs::{lock_documents_unless, lock_file_path};
+use crate::storage::docs::{lock_documents_unless, lock_file_path, DocsLock};
+use crate::storage::review_lock::{self, BoardLock};
 
 pub(super) const ACTION: &str = "lock";
 
-pub(super) const HELP_SUMMARY: &str = "Hold .handoff/docs.lock until stdin closes, for programs \
+pub(super) const DOCUMENTS_HELP: &str = "Hold .handoff/docs.lock until stdin closes, for programs \
      without flock (--hold, --max-hold-ms N). While holding it, do not call commands that write \
      documents";
 
-/// Below the 20 s other callers wait for the lock, so a caller that forgets to
-/// let go does not make them fail.
-const DEFAULT_MAX_HOLD_MS: u64 = 15_000;
+pub(super) const REVIEW_BOARD_HELP: &str = "Hold .handoff/review_board.lock until stdin closes, \
+     for programs without flock (--hold, --max-hold-ms N). While holding it, do not call commands \
+     that write the review board";
+
+/// A lock of the project that another program can hold through this command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Target {
+    /// `doc lock`
+    Documents,
+    /// `review lock`
+    ReviewBoard,
+}
+
+impl Target {
+    /// The lock `handoff-mcp <group> <action>` is about.
+    pub(super) fn of(group: &str, action: &str) -> Option<Self> {
+        match (group, action) {
+            ("doc", ACTION) => Some(Self::Documents),
+            ("review", ACTION) => Some(Self::ReviewBoard),
+            _ => None,
+        }
+    }
+
+    fn group(self) -> &'static str {
+        match self {
+            Self::Documents => "doc",
+            Self::ReviewBoard => "review",
+        }
+    }
+
+    fn lock_name(self) -> &'static str {
+        match self {
+            Self::Documents => "docs.lock",
+            Self::ReviewBoard => review_lock::LOCK_FILE,
+        }
+    }
+
+    /// Below the time other callers wait for the lock (20 s and 5 s), so a
+    /// caller that forgets to let go does not make them fail.
+    fn default_max_hold_ms(self) -> u64 {
+        match self {
+            Self::Documents => 15_000,
+            Self::ReviewBoard => 3_000,
+        }
+    }
+
+    /// Waits for the lock, or until `given_up` says that nobody wants it.
+    fn acquire(self, handoff: &Path, given_up: impl Fn() -> bool) -> Result<Held> {
+        match self {
+            Self::Documents => {
+                let lock = lock_documents_unless(handoff, given_up)?;
+                if !lock.is_held() {
+                    bail!(
+                        "cannot take the documents lock {}: the file does not exist and cannot be \
+                         created (is .handoff/ a writable directory?)",
+                        lock_file_path(handoff).display()
+                    );
+                }
+                Ok(Held::Documents(lock))
+            }
+            Self::ReviewBoard => {
+                BoardLock::acquire_unless(handoff, given_up).map(Held::ReviewBoard)
+            }
+        }
+    }
+
+    fn path(self, handoff: &Path) -> PathBuf {
+        match self {
+            Self::Documents => lock_file_path(handoff),
+            Self::ReviewBoard => review_lock::lock_path(handoff),
+        }
+    }
+}
+
+enum Held {
+    Documents(DocsLock),
+    ReviewBoard(BoardLock),
+}
+
+impl Held {
+    /// The lock file is still the one that was locked.
+    fn is_current(&self) -> bool {
+        match self {
+            Self::Documents(lock) => lock.is_current(),
+            Self::ReviewBoard(lock) => lock.is_current(),
+        }
+    }
+}
 
 const EXIT_OK: i32 = 0;
 /// The lock was never held, could not be announced or watched, or its file was
@@ -40,14 +127,35 @@ const EXIT_FAILED: i32 = 1;
 /// The lock was held and then taken back: the caller no longer has it.
 const EXIT_MAX_HOLD: i32 = 3;
 
-fn usage() -> String {
+fn usage(target: Target) -> String {
+    let group = target.group();
+    let lock = target.lock_name();
+    let default_ms = target.default_max_hold_ms();
+    let (longest_wait, replaced, warning) = match target {
+        Target::Documents => (
+            "HANDOFF_DOCS_LOCK_TIMEOUT_MS (default 20000)",
+            "handoff-mcp processes
+         stayed excluded, but what the caller wrote was not protected from
+         other programs that lock the file",
+            "that writes documents (including task updates that change a status or
+requirement links). It would wait for your own lock. This is not supported.",
+        ),
+        Target::ReviewBoard => (
+            "5 seconds",
+            "what the caller wrote
+         was not protected",
+            "that writes the review board (including task updates that move a task into or
+out of `review`). It would wait for your own lock and then fail. Read the board
+after taking the lock, not before: another process may have changed it.",
+        ),
+    };
     format!(
-        "Usage: handoff-mcp doc lock --hold [--max-hold-ms N] [--project-dir PATH]
+        "Usage: handoff-mcp {group} lock --hold [--max-hold-ms N] [--project-dir PATH]
 
-Holds .handoff/docs.lock for a program that cannot lock files itself. Once the
+Holds .handoff/{lock} for a program that cannot lock files itself. Once the
 lock is held, prints one line to stdout:
 
-    {{\"locked\":true,\"path\":\"<.handoff/docs.lock>\"}}
+    {{\"locked\":true,\"path\":\"<.handoff/{lock}>\"}}
 
 and keeps it until stdin is closed (data written to stdin is ignored), which
 also happens when the calling process is killed. stdin must be a pipe that the
@@ -58,7 +166,7 @@ for the lock ends the wait.
 OPTIONS:
     --hold                 Required
     --max-hold-ms N        Longest time to hold the lock, from taking it, in
-                           milliseconds (default {DEFAULT_MAX_HOLD_MS}; a positive integer)
+                           milliseconds (default {default_ms}; a positive integer)
     --project-dir PATH     Project directory (default: CLAUDE_PROJECT_DIR if
                            set, else the current directory). A blank or
                            unexpanded (${{...}}) PATH is refused
@@ -66,18 +174,15 @@ OPTIONS:
 EXIT CODES:
     0    stdin was closed and the lock was released
     1    never held, or could not be announced or watched: another process held
-         it for longer than HANDOFF_DOCS_LOCK_TIMEOUT_MS (default 20000),
+         it for longer than {longest_wait},
          stdin was closed while waiting, no .handoff/, the lock file cannot be
          created, or a wrong command line. Also when the lock file was removed
-         or replaced while held (noticed on Unix only): handoff-mcp processes
-         stayed excluded, but what the caller wrote was not protected from
-         other programs that lock the file
+         or replaced while held (noticed on Unix only): {replaced}
     3    --max-hold-ms passed with stdin still open: the lock was released, so
          whatever the caller wrote after that was not protected
 
 WARNING: while holding the lock, do not call any handoff-mcp command or MCP tool
-that writes documents (including task updates that change a status or
-requirement links). It would wait for your own lock. This is not supported."
+{warning}"
     )
 }
 
@@ -91,10 +196,10 @@ enum Invocation {
     Hold(Options),
 }
 
-fn parse(args: &[String]) -> Result<Invocation> {
+fn parse(target: Target, args: &[String]) -> Result<Invocation> {
     let mut hold = false;
     let mut project_dir = None;
-    let mut max_hold_ms = DEFAULT_MAX_HOLD_MS;
+    let mut max_hold_ms = target.default_max_hold_ms();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if arg == "--help" || arg == "-h" {
@@ -129,7 +234,7 @@ fn parse(args: &[String]) -> Result<Invocation> {
         }
     }
     if !hold {
-        bail!("doc lock does nothing without --hold");
+        bail!("{} lock does nothing without --hold", target.group());
     }
     Ok(Invocation::Hold(Options {
         project_dir,
@@ -143,21 +248,21 @@ fn report(message: &str) {
     let _ = writeln!(io::stderr(), "{message}");
 }
 
-/// Entry point for `doc lock`, given the arguments after it. Returns the exit
+/// Entry point for `<group> lock`, given the arguments after it. Returns the exit
 /// code.
-pub(super) fn run(args: &[String]) -> i32 {
-    let options = match parse(args) {
+pub(super) fn run(target: Target, args: &[String]) -> i32 {
+    let options = match parse(target, args) {
         Ok(Invocation::Hold(options)) => options,
         Ok(Invocation::Help) => {
-            println!("{}", usage());
+            println!("{}", usage(target));
             return EXIT_OK;
         }
         Err(e) => {
-            report(&format!("Error: {e:#}\n\n{}", usage()));
+            report(&format!("Error: {e:#}\n\n{}", usage(target)));
             return EXIT_FAILED;
         }
     };
-    match hold(&options) {
+    match hold(target, &options) {
         Ok(code) => code,
         Err(e) => {
             report(&format!("Error: {e:#}"));
@@ -166,22 +271,15 @@ pub(super) fn run(args: &[String]) -> i32 {
     }
 }
 
-fn hold(options: &Options) -> Result<i32> {
+fn hold(target: Target, options: &Options) -> Result<i32> {
     let project_dir =
         handlers::resolve_project_dir(&json!({ "project_dir": options.project_dir }))?;
     let handoff = crate::storage::ensure_handoff_exists(&project_dir)?;
-    let path = lock_file_path(&handoff);
+    let path = target.path(&handoff);
     // Watched from before the wait, so that a caller that gives up or is killed
     // while another process holds the lock leaves nobody queued for it.
     let stdin = watch_stdin();
-    let lock = lock_documents_unless(&handoff, || stdin.closed.load(Ordering::SeqCst))?;
-    if !lock.is_held() {
-        bail!(
-            "cannot take the documents lock {}: the file does not exist and cannot be created \
-             (is .handoff/ a writable directory?)",
-            path.display()
-        );
-    }
+    let lock = target.acquire(&handoff, || stdin.closed.load(Ordering::SeqCst))?;
     let line = json!({ "locked": true, "path": path.to_string_lossy() }).to_string();
 
     // Both printing and waiting for stdin can block, so they run beside the
@@ -200,7 +298,7 @@ fn hold(options: &Options) -> Result<i32> {
             closed?;
             if replaced {
                 bail!(
-                    "the documents lock file {} was removed or replaced while it was held: \
+                    "the lock file {} was removed or replaced while it was held: \
                      what was written in the meantime was not protected from programs that \
                      lock only that file (older handoff-mcp versions among them)",
                     path.display()
@@ -210,7 +308,7 @@ fn hold(options: &Options) -> Result<i32> {
         }
         Err(RecvTimeoutError::Timeout) => {
             report(&format!(
-                "Error: stdin was still open after the maximum hold time of {} ms: the documents \
+                "Error: stdin was still open after the maximum hold time of {} ms: the \
                  lock {} has been released and is no longer yours",
                 options.max_hold.as_millis(),
                 path.display()

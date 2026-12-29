@@ -768,6 +768,7 @@ pub fn handle_trace_tasks(ctx: &HandlerContext, arguments: &Value) -> Result<Str
             &task_val,
             &create_args,
             require_estimate_hours,
+            &ctx.project_dir,
             handoff,
             &done_guard,
             false,

@@ -954,9 +954,11 @@ A plain Markdown file, `.handoff/review_board.md`, where the AI puts questions f
 
 A task that enters `review` gets an item of its own, except one labelled `awaiting-merge`: its work is finished on a branch and only waits to be merged. Adding that label to a task already in `review` resolves its pending item, as `approved` when you had ticked its confirmation box and as `superseded` otherwise; removing it while the task stays in `review` files an item again. Leaving `review` resolves the item (`done`: `approved`, `in_progress`: `rework`, anything else: `superseded`). This holds for every way the status changes, bulk updates included.
 
-An item counts as answered when its confirmation box (`確認済み`) is ticked or its memo line has text. A design decision (`item_type: decision`) also counts as answered when at least one of its choices (a `- [x] text` line outside code blocks) is ticked. The confirmation box is only the line labelled `確認済み`; any other task-list line belongs to the body.
+An item counts as answered when its confirmation box (`確認済み`) is ticked or its memo line has text. A design decision (`item_type: decision`) also counts as answered when at least one of its choices (a `- [x] text` line outside code blocks) is ticked. The confirmation box is only the line labelled `確認済み`; any other task-list line belongs to the body. A choice may be nested and may start with `-`, `*`, `+` or a number.
 
 A decision can say which choice the AI advises, and that the work already goes on with it: `handoff_review_add` takes `recommended` (one choice in full, or the start of exactly one, such as `Option A`; the full choice is written) and `provisional: true` (needs `recommended` and no ticked choice). Both become attribute lines (`- recommended:`, `- provisional: true`) and are only for `item_type: decision`. `handoff_review_list`, `handoff_review_read` and the answered items of `handoff_load_context` report them with `recommended_selected`: `true` when only the recommended choice is ticked, `false` when something else is, `null` when nothing is ticked or the recommendation names no single choice. `review_board.provisional_pending_count` counts the provisional decisions still waiting for you, and the [release check](#release-check) names them.
+
+Images are given relative to the project directory, or as absolute paths (`image_paths`, and `expected_image`, `actual_image`, `diff_image` for a comparison). A file that is missing, outside the project, larger than 10 MB or not a PNG, JPEG, GIF, WebP or SVG is refused. An image outside `.handoff/` is copied to `.handoff/review_board_assets/`, which Git ignores, so the item still shows it after the original has changed.
 
 | Tool | Purpose |
 |------|---------|
@@ -964,7 +966,7 @@ A decision can say which choice the AI advises, and that the work already goes o
 | `handoff_review_add` | Append an item (`### title <!-- rb-id: R-NNN -->`, attribute lines, body, checkbox, memo line) to a category |
 | `handoff_review_list` | List the items with their status and a pending/answered summary; filters by status, assignee and category |
 | `handoff_review_read` | Read one item, by id or position: body, status, memo, image paths and `content_hash` |
-| `handoff_review_update` | Change one item (body, priority, assignee, confirmation box, memo, images) under its `content_hash` |
+| `handoff_review_update` | Change one item (body, priority, assignee, confirmation box, memo, images, comparison images) under its `content_hash` |
 | `handoff_review_resolve` | Move one item to `review_board_decisions.md` with the decision taken (`escalate` turns it into a `user-action` task) |
 
 ### Document Management
@@ -2127,6 +2129,25 @@ While you hold the lock, do not call any handoff-mcp command or MCP tool that
 writes documents, including task updates that change a status or requirement
 links. That call would wait for your own lock. Nested use like this is not
 supported. There is no MCP tool for holding the lock.
+
+### Holding the review board lock from another program
+
+A program that writes `.handoff/review_board.md` itself can keep handoff-mcp from
+writing it at the same time, so that neither loses what the other wrote:
+
+```bash
+handoff-mcp review lock --hold [--max-hold-ms 3000] [--project-dir <path>]
+```
+
+It works like `doc lock` above, with the same steps and exit codes, on
+`.handoff/review_board.lock`. What differs:
+
+- Read the board after the `locked` line, not before: another process may have
+  changed it while you waited.
+- The default `--max-hold-ms` is 3000. Other writers wait 5 seconds for the lock
+  and then fail, so hold it only for the read and the write.
+- While you hold it, do not call a tool that writes the board. This includes a
+  task update that moves a task into or out of `review`.
 
 ## MCP Resources
 

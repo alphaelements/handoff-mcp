@@ -17,7 +17,8 @@ use chrono::NaiveDate;
 
 use super::config::{push_config_warning, read_config_lenient};
 use super::review_assets::{ensure_assets_ignored, normalize_image_path};
-use super::review_board_items::{choices, match_choice};
+use super::review_board_items::{choices, match_choice, selected_choices};
+use super::review_images::{store_copies, ImageCopy};
 use super::review_lock::BoardLock;
 use super::review_scan::{
     board_warnings, heading, heading_id_numbers, normalize_mixed_line_endings, split_eol, Fence,
@@ -79,7 +80,7 @@ pub struct NewReviewItem<'a> {
     /// The work goes on with `recommended` until the user answers.
     pub provisional: bool,
     /// Expected / golden image path (RB-011); written as an attribute line,
-    /// not copied and not embedded.
+    /// not embedded.
     pub expected_image: Option<&'a str>,
     pub actual_image: Option<&'a str>,
     pub diff_image: Option<&'a str>,
@@ -88,6 +89,9 @@ pub struct NewReviewItem<'a> {
     /// Pass/fail threshold of the comparison (RB-011).
     pub threshold: Option<f64>,
     pub image_paths: &'a [String],
+    /// The files the image paths above need in `.handoff/`; written only when
+    /// the item is accepted.
+    pub image_copies: &'a [ImageCopy],
 }
 
 /// Outcome of [`add_item`].
@@ -165,6 +169,7 @@ pub fn add_item(
         .with_context(|| format!("Failed to read {}", path.display()))?;
     let mut warnings = board_warnings(&raw);
     warnings.extend(assignee_warnings(handoff_dir, item.assignee));
+    warnings.extend(item_warnings(item));
     let text = normalize_mixed_line_endings(&raw);
     let decisions = read_optional(&handoff_dir.join(DECISIONS_FILE))?;
 
@@ -173,6 +178,7 @@ pub fn add_item(
     let block = render_item(&valid, &id, date, eol);
     let (new_text, category_created) = insert_item(&text, valid.category, &block, eol);
 
+    store_copies(handoff_dir, item.image_copies)?;
     crate::storage::atomic_write(&path, new_text.as_bytes())?;
     // After the write, so a rejected or failed add never touches `.gitignore`.
     ensure_assets_ignored(handoff_dir, &valid.images)?;
@@ -249,6 +255,9 @@ impl<'a> ValidItem<'a> {
             }
             attributes.push(("item_type", ty.to_string()));
         }
+        if item_type == Some(DECISION_ITEM_TYPE) {
+            check_unticked(body)?;
+        }
         if let Some(choice) = recommended_choice(item, item_type, body)? {
             attributes.push((RECOMMENDED_KEY, choice.to_string()));
         }
@@ -296,6 +305,46 @@ impl<'a> ValidItem<'a> {
     }
 }
 
+/// Rejects a choice that is ticked from the start: the item would count as
+/// answered although the user has not seen it (FR-RMAP-024).
+fn check_unticked(body: Option<&str>) -> Result<()> {
+    let ticked = body.map(selected_choices).unwrap_or_default();
+    if ticked.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "a \"{DECISION_ITEM_TYPE}\" item must not have a ticked choice (ticked: {ticked:?}): \
+         ticking is the user's answer. Write every choice as `- [ ]`, and name the one you \
+         advise in '{RECOMMENDED_KEY}'"
+    )
+}
+
+/// What looks wrong about an accepted item, for the caller to put right.
+fn item_warnings(item: &NewReviewItem<'_>) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if item.item_type.map(str::trim) == Some(DECISION_ITEM_TYPE) {
+        let count = item.body.map(choices).unwrap_or_default().len();
+        if count < 2 {
+            warnings.push(format!(
+                "this decision offers {count} choice(s): the user can only answer in the memo. \
+                 Put each choice in the body on a line of its own, `- [ ] Option A: ...`, or use \
+                 another item_type"
+            ));
+        }
+    }
+    if let (Some(similarity), Some(threshold)) = (item.similarity_pct, item.threshold) {
+        // 0.97 beside 99: one is a share of 1, the other a percentage.
+        let is_share = |n: f64| n > 0.0 && n <= 1.0;
+        if is_share(similarity) != is_share(threshold) && similarity.max(threshold) > 1.0 {
+            warnings.push(format!(
+                "similarity_pct ({similarity}) and threshold ({threshold}) seem to use different \
+                 units: give both in percent (0 to 100)"
+            ));
+        }
+    }
+    warnings
+}
+
 /// The choice of `body` that `recommended` names, checked against the rules of
 /// SPEC-RMAP-014. `None` when the item recommends nothing.
 fn recommended_choice<'a>(
@@ -329,12 +378,6 @@ fn recommended_choice<'a>(
              blocks, without {CONFIRMATION_LABEL}): {texts:?}"
         )
     })?;
-    if item.provisional && offered.iter().any(|c| c.checked) {
-        bail!(
-            "a '{PROVISIONAL_KEY}' item must not have a ticked choice: ticking is the user's \
-             answer, so write every choice as `- [ ]`"
-        );
-    }
     Ok(Some(texts[index]))
 }
 

@@ -10,6 +10,7 @@
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
+use super::review_board::GivenImages;
 use super::HandlerContext;
 use crate::storage::review_section::{
     read_item_with_warnings, update_item, ReviewUpdates, SectionRef,
@@ -61,19 +62,38 @@ pub fn handle_update(ctx: &HandlerContext, arguments: &Value) -> Result<String> 
         .ok_or_else(|| anyhow::anyhow!("'id' parameter is required"))?;
     let expected_hash = optional_str(arguments, "expected_hash")?
         .ok_or_else(|| anyhow::anyhow!("'expected_hash' parameter is required"))?;
-    let updates = ReviewUpdates::from_json(
+    let mut updates = ReviewUpdates::from_json(
         arguments
             .get("updates")
             .ok_or_else(|| anyhow::anyhow!("'updates' parameter is required"))?,
     )?;
 
-    let done = update_item(&ctx.handoff_dir, id, expected_hash, &updates)?;
+    let mut images = GivenImages::new(ctx);
+    for given in updates.images.iter_mut().flatten() {
+        *given = images.take("images", given)?;
+    }
+    for (field, slot) in [
+        ("expected_image", &mut updates.expected_image),
+        ("actual_image", &mut updates.actual_image),
+        ("diff_image", &mut updates.diff_image),
+    ] {
+        // An empty value removes the line.
+        if let Some(given) = slot.as_mut().filter(|given| !given.trim().is_empty()) {
+            *given = images.take(field, given)?;
+        }
+    }
+    images.check_body(updates.body.as_deref());
+    updates.image_copies = std::mem::take(&mut images.copies);
+
+    let mut done = update_item(&ctx.handoff_dir, id, expected_hash, &updates)?;
+    done.warnings.append(&mut images.warnings);
     let result = json!({
         "id": id,
         "updated": done.fields,
         "status": done.item.status,
         "checkbox_checked": done.item.checkbox_checked,
         "content_hash": done.item.content_hash,
+        "images": images.report,
         "warnings": done.warnings,
     });
     serde_json::to_string_pretty(&result).map_err(Into::into)

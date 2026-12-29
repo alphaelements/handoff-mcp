@@ -115,6 +115,7 @@ fn create_escalation_task(ctx: &HandlerContext, id: &str, reason: &str) -> Resul
         &task,
         &json!({}),
         require_estimate,
+        &ctx.project_dir,
         &ctx.handoff_dir,
         &update_task::resolve_done_guard(&ctx.handoff_dir),
         false,

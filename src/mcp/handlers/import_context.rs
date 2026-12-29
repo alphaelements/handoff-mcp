@@ -312,6 +312,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let mut board_warnings = String::new();
     for (task_id, change) in board_changes {
         append_review_board_sync(
+            &ctx.project_dir,
             handoff,
             &tasks_dir,
             &task_id,

@@ -1,0 +1,263 @@
+[
+  {
+    "name": "check",
+    "board": "basic.board.md",
+    "id": "R-002",
+    "updates": { "checkbox_checked": true }
+  },
+  {
+    "name": "uncheck",
+    "board": "basic.board.md",
+    "id": "R-001",
+    "updates": { "checkbox_checked": false }
+  },
+  {
+    "name": "check-next-to-similar-choice",
+    "board": "choices.board.md",
+    "id": "R-002",
+    "updates": { "checkbox_checked": true }
+  },
+  {
+    "name": "check-inserts-the-box",
+    "board": "memo.board.md",
+    "id": "R-004",
+    "updates": { "checkbox_checked": true }
+  },
+  {
+    "name": "check-inserts-box-and-leaves-memo-missing",
+    "board": "memo.board.md",
+    "id": "R-003",
+    "updates": { "checkbox_checked": true }
+  },
+  {
+    "name": "memo-multi-line",
+    "board": "basic.board.md",
+    "id": "R-001",
+    "updates": { "memo": "first\nsecond\n\n- third" }
+  },
+  {
+    "name": "memo-replaces-next-line-memo",
+    "board": "memo.board.md",
+    "id": "R-002",
+    "updates": { "memo": "short" }
+  },
+  {
+    "name": "memo-clears-full-width",
+    "board": "memo.board.md",
+    "id": "R-001",
+    "updates": { "memo": "" }
+  },
+  {
+    "name": "memo-inserted",
+    "board": "memo.board.md",
+    "id": "R-003",
+    "updates": { "memo": "\n\nadded\r\nlines\n\n" }
+  },
+  {
+    "name": "memo-inserted-after-box",
+    "board": "memo.board.md",
+    "id": "R-005",
+    "updates": { "memo": "added" }
+  },
+  {
+    "name": "memo-unterminated",
+    "board": "trailing-section.board.md",
+    "id": "R-002",
+    "updates": { "memo": "a\nb" }
+  },
+  {
+    "name": "memo-before-a-title-section",
+    "board": "trailing-section.board.md",
+    "id": "R-001",
+    "updates": { "memo": "changed" }
+  },
+  {
+    "name": "memo-crlf",
+    "board": "crlf.board.md",
+    "id": "R-001",
+    "updates": { "memo": "one\ntwo" }
+  },
+  {
+    "name": "memo-mixed-eol",
+    "board": "mixed-eol.board.md",
+    "id": "R-001",
+    "updates": { "memo": "one" }
+  },
+  {
+    "name": "memo-with-title-heading",
+    "board": "basic.board.md",
+    "id": "R-001",
+    "updates": { "memo": "a\n# b" }
+  },
+  {
+    "name": "memo-with-fenced-heading",
+    "board": "basic.board.md",
+    "id": "R-001",
+    "updates": { "memo": "```\n## ok\n```" }
+  },
+  {
+    "name": "memo-with-category-heading",
+    "board": "basic.board.md",
+    "id": "R-001",
+    "updates": { "memo": "a\n## b" }
+  },
+  {
+    "name": "memo-with-item-heading",
+    "board": "basic.board.md",
+    "id": "R-001",
+    "updates": { "memo": "a\n  ### b" }
+  },
+  {
+    "name": "memo-with-open-fence",
+    "board": "basic.board.md",
+    "id": "R-001",
+    "updates": { "memo": "```\ncode" }
+  },
+  {
+    "name": "memo-with-checkbox",
+    "board": "basic.board.md",
+    "id": "R-001",
+    "updates": { "memo": "a\n- [x] b" }
+  },
+  {
+    "name": "priority-add",
+    "board": "choices.board.md",
+    "id": "R-002",
+    "updates": { "priority": "  high  " }
+  },
+  {
+    "name": "priority-remove",
+    "board": "basic.board.md",
+    "id": "R-001",
+    "updates": { "priority": "" }
+  },
+  {
+    "name": "priority-after-comparison",
+    "board": "attributes.board.md",
+    "id": "R-001",
+    "updates": { "priority": "medium" }
+  },
+  {
+    "name": "assignee-add",
+    "board": "basic.board.md",
+    "id": "R-002",
+    "updates": { "assignee": "carol" }
+  },
+  {
+    "name": "assignee-before-unknown-key",
+    "board": "memo.board.md",
+    "id": "R-003",
+    "updates": { "assignee": "dave" }
+  },
+  {
+    "name": "assignee-crlf",
+    "board": "crlf.board.md",
+    "id": "R-003",
+    "updates": { "assignee": "erin" }
+  },
+  {
+    "name": "body-replace",
+    "board": "choices.board.md",
+    "id": "R-001",
+    "updates": { "body": "- [ ] A: keep\n- [x] B: replace" }
+  },
+  { "name": "body-clear", "board": "basic.board.md", "id": "R-002", "updates": { "body": "" } },
+  {
+    "name": "body-add-to-empty",
+    "board": "memo.board.md",
+    "id": "R-001",
+    "updates": { "body": "new body" }
+  },
+  {
+    "name": "body-fenced-heading",
+    "board": "fences.board.md",
+    "id": "R-002",
+    "updates": { "body": "```\n### kept\n```\n# title" }
+  },
+  {
+    "name": "body-with-item-heading",
+    "board": "basic.board.md",
+    "id": "R-002",
+    "updates": { "body": "### evil" }
+  },
+  {
+    "name": "duplicate-id-update",
+    "board": "duplicate-id.board.md",
+    "id": "R-001",
+    "updates": { "checkbox_checked": true }
+  },
+  {
+    "name": "duplicate-id-other-item",
+    "board": "duplicate-id.board.md",
+    "id": "R-002",
+    "updates": { "checkbox_checked": true }
+  },
+  {
+    "name": "duplicate-id-resolve",
+    "board": "duplicate-id.board.md",
+    "id": "R-001",
+    "resolve": "done"
+  },
+  {
+    "name": "resolve-fenced-heading",
+    "board": "fences.board.md",
+    "id": "R-001",
+    "resolve": "done"
+  },
+  {
+    "name": "resolve-before-a-title-section",
+    "board": "trailing-section.board.md",
+    "id": "R-001",
+    "resolve": "done"
+  },
+  {
+    "name": "resolve-unterminated-last",
+    "board": "trailing-section.board.md",
+    "id": "R-002",
+    "resolve": "done"
+  },
+  { "name": "resolve-crlf", "board": "crlf.board.md", "id": "R-002", "resolve": "done" },
+  { "name": "resolve-mixed-eol", "board": "mixed-eol.board.md", "id": "R-002", "resolve": "done" },
+  {
+    "name": "resolve-with-a-ticked-choice",
+    "board": "choices.board.md",
+    "id": "R-001",
+    "resolve": "Go with A"
+  },
+  {
+    "name": "resolve-provisional",
+    "board": "choices.board.md",
+    "id": "R-002",
+    "resolve": "  A \n\n"
+  },
+  {
+    "name": "resolve-uncounted-ticks",
+    "board": "choices.board.md",
+    "id": "R-003",
+    "resolve": "A1"
+  },
+  {
+    "name": "resolve-task-review",
+    "board": "choices.board.md",
+    "id": "R-007",
+    "resolve": "shipped"
+  },
+  {
+    "name": "resolve-multi-line-memo",
+    "board": "memo.board.md",
+    "id": "R-002",
+    "resolve": "See the memo"
+  },
+  {
+    "name": "resolve-decision-with-headings",
+    "board": "basic.board.md",
+    "id": "R-001",
+    "resolve": "# One\n  ## Two  \n#### Four\n#tag\n```\n## code\n```\nend"
+  },
+  {
+    "name": "resolve-decision-open-fence",
+    "board": "basic.board.md",
+    "id": "R-001",
+    "resolve": "a\n```\ncode"
+  }
+]

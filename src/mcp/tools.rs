@@ -411,6 +411,7 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                             },
                             "labels": {
                                 "type": "array",
+                                "description": "Replaces the whole list: send the labels the task has as well. These have an effect: \"bug\" (a bug), \"triage\" (put off until someone decides), \"no-roadmap\" (belongs to no plan), \"no-trace\" (needs no requirement), \"user-action\" (only the user can do it), \"awaiting-merge\" (finished on a branch that is not merged). Any other text is free.",
                                 "items": { "type": "string" }
                             },
                             "links": {
@@ -419,6 +420,7 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                             },
                             "done_criteria": {
                                 "type": "array",
+                                "description": "Replaces the whole list: send every item, with `checked` for those already verified. To tick one item use handoff_check_criterion.",
                                 "items": {
                                     "type": "object",
                                     "properties": {
@@ -2656,7 +2658,7 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "handoff_review_update".to_string(),
-            description: "Update ONE item section of the User Review Board (`.handoff/review_board.md`) under an optimistic lock. Read the section first with handoff_review_read and pass its content_hash as expected_hash. Only the target section's bytes are rewritten; every other byte of the file (including sections the user edited meanwhile) is preserved exactly, and the file is replaced atomically (temp file + rename). If expected_hash is stale the call fails, the file is untouched, and the error reports the section's `current_hash` so you can re-read and retry. updates keys (all optional, at least one required; an unknown key is an error): body (replaces the whole body, image links included), priority / assignee (empty string removes the attribute line; an assignee key outside the config.toml `[assignees]` roster is still written but returns a warning), checkbox_checked, memo (replaces the memo text; empty clears it), images (replaces the body's standalone image-link lines with links to these paths; empty array removes them). Text that would restructure the board (a ## or ### heading, an unclosed code fence, a checkbox line inside memo) is rejected. The heading and its rb-id comment never change. Returns {id, updated[], status, checkbox_checked, content_hash} where content_hash is the section's new hash.".to_string(),
+            description: "Update ONE item section of the User Review Board (`.handoff/review_board.md`) under an optimistic lock. Read the section first with handoff_review_read and pass its content_hash as expected_hash. Only the target section's bytes are rewritten; every other byte of the file (including sections the user edited meanwhile) is preserved exactly, and the file is replaced atomically (temp file + rename). If expected_hash is stale the call fails, the file is untouched, and the error reports the section's `current_hash` so you can re-read and retry. updates keys (all optional, at least one required; an unknown key is an error): body (replaces the whole body, image links included), priority / assignee (empty string removes the attribute line; an assignee key outside the config.toml `[assignees]` roster is still written but returns a warning), checkbox_checked, memo (replaces the memo text; empty clears it), images (replaces the body's standalone image-link lines with links to these images; empty array removes them), expected_image / actual_image / diff_image (the images of a visual comparison; empty string removes the line). Text that would restructure the board (a ## or ### heading, an unclosed code fence, a checkbox line inside memo) is rejected. The heading and its rb-id comment never change. Returns {id, updated[], status, checkbox_checked, images[] ({field, given, written, copied} per image path of the call), content_hash} where content_hash is the section's new hash.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -2684,8 +2686,11 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                             "images": {
                                 "type": "array",
                                 "items": { "type": "string" },
-                                "description": "Image paths (`.handoff/review_board_assets/...` or project-relative); replaces the body's standalone image-link lines."
-                            }
+                                "description": "Replaces the body's standalone image-link lines with these images, e.g. [\"design/login.png\"]. Each path is relative to the project directory (`project_dir`), not to your shell's current directory, or absolute; checked and copied as `image_paths` of handoff_review_add. The paths handoff_review_read returns are accepted as they are. An empty array removes the images."
+                            },
+                            "expected_image": { "type": "string", "description": "Expected / golden image of a visual comparison: relative to the project directory, or absolute, as `images`; empty string removes the line." },
+                            "actual_image": { "type": "string", "description": "Actual screenshot of a visual comparison: relative to the project directory, or absolute, as `images`; empty string removes the line." },
+                            "diff_image": { "type": "string", "description": "Computed diff image of a visual comparison: relative to the project directory, or absolute, as `images`; empty string removes the line." }
                         },
                         "additionalProperties": false
                     }
@@ -2738,7 +2743,7 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "handoff_review_add".to_string(),
-            description: "Add an item to the User Review Board (`.handoff/review_board.md`) for the user to review. Appends a `### <title> <!-- rb-id: R-NNN -->` section at the end of the `##` category section named `category` (the section is created when missing, and so is the board). The section holds visible `- item_type:` / `- recommended:` / `- provisional:` / `- priority:` / `- assignee:` / `- task_id:` / `- doc_id:` / `- expected_image:` / `- actual_image:` / `- diff_image:` / `- similarity_pct:` / `- threshold:` lines (only those given; the last five record an image comparison / VRT verdict), `- date: YYYY-MM-DD`, the body with any image links, a `- [ ] 確認済み` checkbox and an empty `メモ:` line the user fills in. The stable id R-NNN is one more than the highest id used so far. Titles, attributes and image paths must be single-line; the body must not contain `##` or `###` heading lines (use `####` or bold) or an unclosed code fence. Nothing is written when the input is rejected. For item_type=decision, recommended names the choice you advise and provisional=true says the work goes on with it until the user answers (both are errors for any other item). The choices are the `- [ ] text` / `- [x] text` lines of the body outside code blocks, without the confirmation box; recommended must equal one of them, or be the start of exactly one (\"Option A\"), and is written as that full choice. provisional=true requires recommended and no ticked choice. An assignee key that is not an `[assignees.<key>]` entry of config.toml is still written but returns a warning. Returns {id, category, category_created, board_created, warnings, path}.".to_string(),
+            description: "Add an item to the User Review Board (`.handoff/review_board.md`) for the user to review. Appends a `### <title> <!-- rb-id: R-NNN -->` section at the end of the `##` category section named `category` (the section is created when missing, and so is the board). The section holds visible `- item_type:` / `- recommended:` / `- provisional:` / `- priority:` / `- assignee:` / `- task_id:` / `- doc_id:` / `- expected_image:` / `- actual_image:` / `- diff_image:` / `- similarity_pct:` / `- threshold:` lines (only those given; the last five record an image comparison / VRT verdict), `- date: YYYY-MM-DD`, the body with any image links, a `- [ ] 確認済み` checkbox and an empty `メモ:` line the user fills in. The stable id R-NNN is one more than the highest id used so far. Titles, attributes and image paths must be single-line; the body must not contain `##` or `###` heading lines (use `####` or bold) or an unclosed code fence. Nothing is written when the input is rejected. For item_type=decision, recommended names the choice you advise and provisional=true says the work goes on with it until the user answers (both are errors for any other item). The choices are the `- [ ] text` / `- [x] text` lines of the body outside code blocks, without the confirmation box; recommended must equal one of them, or be the start of exactly one (\"Option A\"), and is written as that full choice. provisional=true requires recommended and no ticked choice. An assignee key that is not an `[assignees.<key>]` entry of config.toml is still written but returns a warning. Returns {id, category, category_created, board_created, images[] ({field, given, written, copied} per image path of the call), warnings, path}.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -2752,7 +2757,7 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "category": {
                         "type": "string",
-                        "description": "Text of the `##` category heading to add the item under, e.g. \"設計判断\". A category that does not exist is created."
+                        "description": "Text of the `##` heading to file the item under. Use one of the default headings unless the board has a better one: 設計判断 (decisions), 実装確認 (implementation), テスト確認 (tests), その他 (other). Another text creates a new heading."
                     },
                     "body": {
                         "type": "string",
@@ -2769,12 +2774,12 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                     "image_paths": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Image paths embedded as Markdown image links after the body: `.handoff/review_board_assets/...` (relative to `.handoff/`: `review_board_assets/x.png`) or a project-relative path as seen from `.handoff/` (`../design/x.png`). A `.handoff/review_board_assets/...` path is written as `review_board_assets/...`; the first asset path adds `review_board_assets/` to `.handoff/.gitignore`. Files are not copied."
+                        "description": "Images shown after the body, e.g. [\"design/login.png\", \"/abs/path/shot.png\"]. Each path is relative to the project directory (`project_dir`), not to your shell's current directory, or absolute. The file must exist inside the project and be a PNG, JPEG, GIF, WebP or SVG of at most 10 MB; otherwise nothing is written and the error names the places that were tried. A file outside `.handoff/` is copied to `.handoff/review_board_assets/` (kept out of Git), so the item still shows it when the original changes or its worktree is removed."
                     },
                     "item_type": {
                         "type": "string",
                         "enum": ["decision", "confirmation", "information", "action"],
-                        "description": "Structured template kind, written as `- item_type: <value>` (first attribute line). The tool does not expand a template, the caller (skill) shapes the body (decision: checkbox choices with descriptions; confirmation: embedded image links; information; action). A `decision` item with a ticked choice counts as answered, so write its choices unticked. handoff_review_list and handoff_review_read return it. Any other value is rejected."
+                        "description": "What you need from the user, written as `- item_type: <value>`. Give the body this shape:\n- decision: the question, then two or more unticked choices, and `recommended`. body \"Which format do we store settings in?\\n\\n- [ ] Option A: JSON - no new dependency\\n- [ ] Option B: TOML - allows comments\", recommended \"Option A\". Add provisional=true when the work goes on with it.\n- confirmation: what to open and what counts as correct. body \"Open /login and compare it with the images. Correct: same fields, nothing overlaps.\"\n- action: numbered steps only the user can do. body \"1. Create a deploy key in the console.\\n2. Write its id after メモ:.\"\n- information: one fact, no answer needed. body \"The API limit is now 100 requests/min.\"\nLeave choices unticked: a ticked choice is the user's answer, so a decision that has one is rejected. The `- [ ] 確認済み` line is added for you; do not write it. Any other value is rejected."
                     },
                     "recommended": {
                         "type": "string",
@@ -2794,15 +2799,15 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "expected_image": {
                         "type": "string",
-                        "description": "Expected / golden image path of a visual comparison, written as `- expected_image: <value>` exactly as given. Not copied and not embedded as an image link; it lets the compare view open the item."
+                        "description": "Expected / golden image of a visual comparison, e.g. \"design/golden/login.png\": relative to the project directory (`project_dir`), not to your shell's current directory, or absolute. Checked and copied like `image_paths`; written as `- expected_image: <stored path>` for the compare view, not as an image link."
                     },
                     "actual_image": {
                         "type": "string",
-                        "description": "Actual screenshot path of a visual comparison, written as `- actual_image: <value>`."
+                        "description": "Actual screenshot of a visual comparison, e.g. \"out/login.png\": relative to the project directory, or absolute, as `expected_image`. Written as `- actual_image: <stored path>`."
                     },
                     "diff_image": {
                         "type": "string",
-                        "description": "Computed diff image path of a visual comparison, written as `- diff_image: <value>`."
+                        "description": "Computed diff image of a visual comparison, e.g. \"out/login-diff.png\": relative to the project directory, or absolute, as `expected_image`. Written as `- diff_image: <stored path>`."
                     },
                     "similarity_pct": {
                         "type": "number",

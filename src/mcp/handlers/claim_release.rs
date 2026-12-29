@@ -325,7 +325,13 @@ pub fn handle_release(ctx: &HandlerContext, arguments: &Value) -> Result<String>
             review_transition: update_task::ReviewTransition::of(&from, revert_status, &data),
             docs: propagated.docs.as_ref(),
         };
-        followups.append(&ctx.handoff_dir, &tasks_dir, task_id, &mut msg);
+        followups.append(
+            &ctx.project_dir,
+            &ctx.handoff_dir,
+            &tasks_dir,
+            task_id,
+            &mut msg,
+        );
     }
     for warning in lease_warnings {
         msg.push_str(&format!("\nWarning: {warning}"));
@@ -424,7 +430,13 @@ pub fn handle_reclaim(ctx: &HandlerContext, arguments: &Value) -> Result<String>
         for warning in propagate_dev_stage(&ctx.handoff_dir, &data.task_links) {
             msg.push_str(&format!("\n{warning}"));
         }
-        back_to_todo(&from, &data).append(&ctx.handoff_dir, &tasks_dir, task_id, &mut msg);
+        back_to_todo(&from, &data).append(
+            &ctx.project_dir,
+            &ctx.handoff_dir,
+            &tasks_dir,
+            task_id,
+            &mut msg,
+        );
     }
     Ok(msg)
 }
@@ -496,6 +508,8 @@ pub(crate) fn follow_up_expired_leases(
             ..back_to_todo(&lease.from, &lease.data)
         };
         followups.append(
+            // Back to `todo`: no item is filed, so no image is looked up.
+            handoff_dir.parent().unwrap_or(handoff_dir),
             handoff_dir,
             &handoff_dir.join("tasks"),
             &lease.task_id,

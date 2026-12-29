@@ -11,8 +11,8 @@ use serde_json::{json, Value};
 use crate::mcp::handlers;
 
 mod claim;
-mod doc_lock;
 mod flags;
+mod lock_hold;
 
 use flags::parse_flags;
 
@@ -45,11 +45,12 @@ pub fn run(args: &[String]) -> i32 {
     if args.first().map(String::as_str) == Some(RELEASE_CHECK_COMMAND) {
         return crate::release::cli::run(&args[1..]);
     }
-    // `doc lock` runs until its caller lets go and has no MCP tool.
-    if args.first().map(String::as_str) == Some("doc")
-        && args.get(1).map(String::as_str) == Some(doc_lock::ACTION)
-    {
-        return doc_lock::run(&args[2..]);
+    // `doc lock` and `review lock` run until their caller lets go and have no
+    // MCP tool.
+    if let [group, action, rest @ ..] = args {
+        if let Some(target) = lock_hold::Target::of(group, action) {
+            return lock_hold::run(target, rest);
+        }
     }
     let is_trace = args.first().map(String::as_str) == Some("trace");
     let action = args.get(1).map(String::as_str);
@@ -603,6 +604,7 @@ pub const GROUPS: &[(&str, &str)] = &[
         "report",
         "Reports (generate, list, get, submit, approve, reject, publish)",
     ),
+    ("review", "User Review Board (lock)"),
     (
         "trace",
         "V-model trace graph (report, record, slice, history, ingest, scaffold, suspect, impact, lint, propose, tasks, matrix, next, update, test-run, tree)",
@@ -806,8 +808,15 @@ fn group_actions(group: &str) -> Option<&'static [(&'static str, &'static str)]>
             ("export", "Export documents as PDF (--doc-id <id> | --doc-ids a,b,c, --format pdf, --output-dir, --template, --include-toc, --cover-version/--cover-status/--cover-organization, --bundle [--bundle-title <t>] to merge --doc-ids into one PDF, --enrich false for plain output without requirement meta blocks)"),
             ("repair-frontmatter", "Repair document frontmatter (--slug, --dry-run)"),
             ("repair-task-ids", "Repair requirement task_ids and dev_stage (--dry-run previews without writing; --task-id t1,t2 only recomputes the dev_stage of the requirements those tasks link)"),
-            (doc_lock::ACTION, doc_lock::HELP_SUMMARY),
+            (
+                lock_hold::ACTION,
+                lock_hold::DOCUMENTS_HELP,
+            ),
         ],
+        "review" => &[(
+            lock_hold::ACTION,
+            lock_hold::REVIEW_BOARD_HELP,
+        )],
         "trace" => &[
             ("report", "Rebuild and write _trace_report.json, print the result (--layers, --gap-kinds, --limit, --include-items)"),
             ("record", "Record execution results (--results '[{...}]', --task-id, --executor-kind)"),
@@ -1090,7 +1099,7 @@ mod tests {
     fn every_flag_in_the_help_is_accepted_by_its_command() {
         for (group, _) in GROUPS.iter().filter(|(g, _)| *g != RELEASE_CHECK_COMMAND) {
             for (action, help) in group_actions(group).unwrap() {
-                if *action == doc_lock::ACTION {
+                if *action == lock_hold::ACTION {
                     continue;
                 }
                 let tool = resolve_tool_name(group, action).unwrap();
