@@ -811,10 +811,11 @@ way, and the command exits 1:
 |---|---|
 | `default_branch` | `--into` is a default branch (`main`, `master`, `init.defaultBranch`, a remote's default, or a remote that does not tell). Pass `--allow-default-branch` only after approving that merge |
 | `not_checked_out` | The primary worktree has another branch checked out |
-| `in_progress` | An unfinished merge, rebase, cherry-pick and the like |
+| `in_progress` | An unfinished merge, rebase, cherry-pick and the like, or another merge with this tool (waited for up to 10 seconds) |
 | `uncommitted` | Staged changes, or uncommitted changes of files the merge writes, also those hidden by `skip-worktree` or `assume-unchanged` |
 | `branch_uncommitted` | The worktree of the branch has uncommitted or untracked files |
-| `untracked_in_the_way` | Ignored or untracked files would be overwritten or deleted |
+| `untracked_in_the_way` | Ignored or untracked files, or the files of a submodule, would be overwritten or deleted |
+| `commit_missing` | The branch does not hold the commit given with `--commit` |
 | `conflict` | The files that conflict |
 | `cannot_compute` | The result cannot be computed beforehand (git older than 2.38, or no common commit) |
 
@@ -823,7 +824,9 @@ reset, forced or pushed. Afterwards the worktree of the branch and the branch ar
 removed when the worktree is under `.claude/worktrees/`, is not locked, and
 holds nothing but build output (ignored directories such as `node_modules`,
 `target`, `dist` or `.venv`) and unchanged copies of your files; otherwise it is
-kept and the files are listed. `--cleanup false` keeps it always.
+kept and the files are listed. It is also kept when a hook changed the merge
+commit, or when the worktree alone knows commits made on a detached HEAD.
+`--cleanup false` keeps it always.
 
 ### Roadmap settings
 

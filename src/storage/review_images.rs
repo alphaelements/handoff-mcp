@@ -142,7 +142,7 @@ impl<'a> ImageResolver<'a> {
         let (written, copy) = match inside {
             Some(relative) => (relative, None),
             None => {
-                let path = format!("{ASSETS_DIR}/{}", copy_name(file, &bytes, extension));
+                let path = self.copy_path(file, &bytes, extension);
                 let copy = ImageCopy {
                     path: path.clone(),
                     bytes,
@@ -159,6 +159,25 @@ impl<'a> ImageResolver<'a> {
             copy,
             warning,
         })
+    }
+
+    /// Where in `.handoff/` the copy goes: under a name that is free or already
+    /// holds this very content. The user may have drawn on an earlier copy.
+    fn copy_path(&self, file: &Path, bytes: &[u8], extension: &str) -> String {
+        let (stem, hash) = copy_name(file, bytes);
+        let mut name = format!("{stem}-{hash}");
+        let mut number = 1;
+        loop {
+            let path = format!("{ASSETS_DIR}/{name}.{extension}");
+            let target = self.handoff_dir.join(&path);
+            let free = std::fs::symlink_metadata(&target)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            if free || std::fs::read(&target).is_ok_and(|there| there == bytes) {
+                return path;
+            }
+            number += 1;
+            name = format!("{stem}-{hash}-{number}");
+        }
     }
 
     /// The real directories an image may be in, `.handoff/` first. The project
@@ -216,7 +235,7 @@ impl<'a> ImageResolver<'a> {
 }
 
 /// Writes `copies` into `.handoff/` and keeps them out of Git. A copy that is
-/// already there is left alone: its name carries the hash of its content.
+/// already there is left alone, and a file with other content is never replaced.
 pub fn store_copies(handoff_dir: &Path, copies: &[ImageCopy]) -> Result<()> {
     let paths: Vec<&str> = copies.iter().map(|c| c.path.as_str()).collect();
     // First, so that the images are never visible to Git.
@@ -225,6 +244,12 @@ pub fn store_copies(handoff_dir: &Path, copies: &[ImageCopy]) -> Result<()> {
         let target = handoff_dir.join(&copy.path);
         if std::fs::read(&target).is_ok_and(|there| there == copy.bytes) {
             continue;
+        }
+        if std::fs::symlink_metadata(&target).is_ok() {
+            bail!(
+                "{} was written meanwhile with other content; it was left as it is. Call again",
+                target.display()
+            );
         }
         if let Some(dir) = target.parent() {
             std::fs::create_dir_all(dir)
@@ -291,8 +316,8 @@ fn image_type(file: &Path, bytes: &[u8]) -> Option<&'static str> {
     (named_svg && String::from_utf8_lossy(probe).contains("<svg")).then_some("svg")
 }
 
-/// `<name of the file>-<hash of its content>.<extension>`.
-fn copy_name(file: &Path, bytes: &[u8], extension: &str) -> String {
+/// The parts of `<name of the file>-<hash of its content>`.
+fn copy_name(file: &Path, bytes: &[u8]) -> (String, String) {
     let stem: String = file
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -308,8 +333,8 @@ fn copy_name(file: &Path, bytes: &[u8], extension: &str) -> String {
         .take(MAX_STEM_CHARS)
         .collect();
     let digest = Sha256::digest(bytes);
-    let hash: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
-    format!("{stem}-{hash}.{extension}")
+    let hash = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
+    (stem, hash)
 }
 
 /// `path` with `/` between its parts; `None` when it is not valid Unicode.
@@ -512,6 +537,33 @@ mod tests {
         assert_eq!(std::fs::read(handoff.join(&first)).unwrap(), PNG);
         let ignored = std::fs::read_to_string(handoff.join(".gitignore")).unwrap();
         assert_eq!(ignored, "review_board_assets/\n");
+    }
+
+    /// The user may draw on the stored copy to show what they mean.
+    #[test]
+    fn a_copy_that_was_edited_is_never_replaced() {
+        let (_tmp, project, handoff) = project();
+        let resolver = ImageResolver::new(&project, &handoff);
+        put(project.join("shot.png"), PNG);
+        let store = || {
+            let image = resolver.resolve("f", "shot.png").unwrap();
+            store_copies(&handoff, &[image.copy.unwrap()]).unwrap();
+            image.written
+        };
+        let first = store();
+        std::fs::write(handoff.join(&first), OTHER_PNG).unwrap();
+        let second = store();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(handoff.join(&first)).unwrap(), OTHER_PNG);
+        assert_eq!(std::fs::read(handoff.join(&second)).unwrap(), PNG);
+        assert_eq!(second, store(), "the same content is stored once");
+
+        let late = ImageCopy {
+            path: first.clone(),
+            bytes: PNG.to_vec(),
+        };
+        assert!(store_copies(&handoff, &[late]).is_err());
+        assert_eq!(std::fs::read(handoff.join(&first)).unwrap(), OTHER_PNG);
     }
 
     #[test]

@@ -711,7 +711,7 @@ fn group_actions(group: &str) -> Option<&'static [(&'static str, &'static str)]>
         ],
         "worktree" => &[(
             "merge",
-            "Merge a branch into the branch of the primary worktree (--branch, --into, --allow-default-branch, --dry-run, --cleanup false); exit 0 merged or would merge, 1 refused or error",
+            "Merge a branch into the branch of the primary worktree (--branch, --into, --commit, --allow-default-branch, --dry-run, --cleanup false); exit 0 merged or would merge, 1 refused or error",
         )],
         "config" => &[
             ("get", "Read project config"),

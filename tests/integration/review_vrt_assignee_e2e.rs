@@ -337,16 +337,16 @@ fn assignee_warnings(v: &Value) -> Vec<String> {
 #[test]
 fn a_roster_assignee_gets_no_warning() {
     let p = Project::new();
-    p.write_config("[assignees.ryoma]\ndisplay_name = \"Ryoma\"\n");
-    let out = p.add(json!({ "assignee": "ryoma" }));
+    p.write_config("[assignees.erika]\ndisplay_name = \"Erika\"\n");
+    let out = p.add(json!({ "assignee": "erika" }));
     assert!(warnings(&out).is_empty(), "{out}");
-    assert!(p.board().contains("- assignee: ryoma\n"));
+    assert!(p.board().contains("- assignee: erika\n"));
 }
 
 #[test]
 fn an_unknown_assignee_is_written_with_a_warning_naming_the_key() {
     let p = Project::new();
-    p.write_config("[assignees.ryoma]\ndisplay_name = \"Ryoma\"\n");
+    p.write_config("[assignees.erika]\ndisplay_name = \"Erika\"\n");
     let out = p.add(json!({ "assignee": "nobody" }));
     let w = assignee_warnings(&out);
     assert_eq!(w.len(), 1, "{out}");
@@ -357,8 +357,8 @@ fn an_unknown_assignee_is_written_with_a_warning_naming_the_key() {
 #[test]
 fn assignee_keys_are_case_sensitive() {
     let p = Project::new();
-    p.write_config("[assignees.ryoma]\n");
-    let out = p.add(json!({ "assignee": "Ryoma" }));
+    p.write_config("[assignees.erika]\n");
+    let out = p.add(json!({ "assignee": "Erika" }));
     assert_eq!(assignee_warnings(&out).len(), 1, "{out}");
 }
 
@@ -366,12 +366,12 @@ fn assignee_keys_are_case_sensitive() {
 fn a_missing_roster_or_config_makes_every_key_unknown_but_the_write_succeeds() {
     let p = Project::new();
     // The config `handoff_init` wrote has no `[assignees]` table.
-    let out = p.add(json!({ "assignee": "ryoma" }));
+    let out = p.add(json!({ "assignee": "erika" }));
     assert_eq!(assignee_warnings(&out).len(), 1, "{out}");
-    assert!(p.board().contains("- assignee: ryoma\n"));
+    assert!(p.board().contains("- assignee: erika\n"));
 
     std::fs::remove_file(p.dir.path().join(".handoff/config.toml")).unwrap();
-    let out = p.add(json!({ "assignee": "ryoma" }));
+    let out = p.add(json!({ "assignee": "erika" }));
     assert_eq!(
         warnings(&out).len(),
         1,
@@ -384,15 +384,15 @@ fn a_missing_roster_or_config_makes_every_key_unknown_but_the_write_succeeds() {
 fn an_unreadable_config_never_turns_a_write_into_an_error() {
     let p = Project::new();
     p.replace_config("this is = = not toml [[[");
-    let out = p.add(json!({ "assignee": "ryoma" }));
-    assert!(p.board().contains("- assignee: ryoma\n"));
-    assert!(assignee_warnings(&out).iter().any(|w| w.contains("ryoma")));
+    let out = p.add(json!({ "assignee": "erika" }));
+    assert!(p.board().contains("- assignee: erika\n"));
+    assert!(assignee_warnings(&out).iter().any(|w| w.contains("erika")));
 }
 
 #[test]
 fn add_without_or_with_an_empty_assignee_returns_no_assignee_warning() {
     let p = Project::new();
-    p.write_config("[assignees.ryoma]\n");
+    p.write_config("[assignees.erika]\n");
     assert!(assignee_warnings(&p.add(json!({}))).is_empty());
     assert!(assignee_warnings(&p.add(json!({ "assignee": "" }))).is_empty());
     assert!(assignee_warnings(&p.add(json!({ "assignee": "   " }))).is_empty());
@@ -401,8 +401,8 @@ fn add_without_or_with_an_empty_assignee_returns_no_assignee_warning() {
 #[test]
 fn update_validates_the_assignee_and_empty_removal_is_not_validated() {
     let p = Project::new();
-    p.write_config("[assignees.ryoma]\n");
-    p.add(json!({ "assignee": "ryoma" }));
+    p.write_config("[assignees.erika]\n");
+    p.add(json!({ "assignee": "erika" }));
     let update = |assignee: &str| {
         let hash = p.read("R-001")["content_hash"]
             .as_str()
@@ -413,7 +413,7 @@ fn update_validates_the_assignee_and_empty_removal_is_not_validated() {
             json!({"id": "R-001", "expected_hash": hash, "updates": {"assignee": assignee}}),
         ))
     };
-    let known = update("ryoma");
+    let known = update("erika");
     assert!(assignee_warnings(&known).is_empty(), "{known}");
     let unknown = update("nobody");
     assert_eq!(assignee_warnings(&unknown).len(), 1, "{unknown}");
@@ -441,7 +441,7 @@ fn update_validates_the_assignee_and_empty_removal_is_not_validated() {
 #[test]
 fn read_and_list_do_not_warn_about_an_assignee_outside_the_roster() {
     let p = Project::new();
-    p.write_config("[assignees.ryoma]\n");
+    p.write_config("[assignees.erika]\n");
     p.add(json!({ "assignee": "nobody" }));
     assert!(assignee_warnings(&p.read("R-001")).is_empty());
     assert!(assignee_warnings(&p.list(json!({}))).is_empty());
@@ -450,11 +450,11 @@ fn read_and_list_do_not_warn_about_an_assignee_outside_the_roster() {
 #[test]
 fn assignee_filter_matches_exactly_combines_with_and_and_never_writes() {
     let p = Project::new();
-    p.write_config("[assignees.ryoma]\n[assignees.alice]\n");
-    p.add(json!({ "title": "A", "assignee": "ryoma" }));
+    p.write_config("[assignees.erika]\n[assignees.alice]\n");
+    p.add(json!({ "title": "A", "assignee": "erika" }));
     p.add(json!({ "title": "B", "assignee": "alice" }));
     p.add(json!({ "title": "C" }));
-    p.add(json!({ "title": "D", "assignee": "ryoma" }));
+    p.add(json!({ "title": "D", "assignee": "erika" }));
     let hash = p.read("R-004")["content_hash"]
         .as_str()
         .unwrap()
@@ -473,12 +473,12 @@ fn assignee_filter_matches_exactly_combines_with_and_and_never_writes() {
             .map(|i| i["id"].as_str().unwrap().to_string())
             .collect()
     };
-    let ryoma = p.list(json!({ "assignee_filter": "ryoma" }));
-    assert_eq!(ids(&ryoma), ["R-001", "R-004"]);
-    let both = p.list(json!({ "assignee_filter": "ryoma", "status_filter": "answered" }));
+    let erika = p.list(json!({ "assignee_filter": "erika" }));
+    assert_eq!(ids(&erika), ["R-001", "R-004"]);
+    let both = p.list(json!({ "assignee_filter": "erika", "status_filter": "answered" }));
     assert_eq!(ids(&both), ["R-004"]);
     // Unassigned items never match, nor does a different case or an unknown key.
-    for filter in ["Ryoma", "nobody", ""] {
+    for filter in ["Erika", "nobody", ""] {
         let none = p.list(json!({ "assignee_filter": filter }));
         assert_eq!(
             none["summary"],

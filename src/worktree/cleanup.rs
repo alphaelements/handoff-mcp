@@ -107,12 +107,60 @@ fn remove(
         done.note = Some("only the worktree holds these files".to_string());
         return Ok(());
     }
+    let left = left_commits(&holder.path)?;
+    if !left.is_empty() {
+        done.note = Some(format!(
+            "commits made on a detached HEAD are on no branch and known only to the worktree: {}",
+            left.join(", ")
+        ));
+        return Ok(());
+    }
     remove_worktree(primary, &holder.path)?;
     done.removed = true;
     // `-d` deletes only a branch that is merged.
     git::run(primary, ["branch", "-d", "--", branch])?;
     done.branch_deleted = true;
     Ok(())
+}
+
+/// The commits the worktree was detached at when it went on to something else,
+/// and that no branch or tag holds: only its own reflog still names them.
+/// Commits that an amend or a rebase replaced are not among them.
+fn left_commits(worktree: &Path) -> Result<Vec<String>> {
+    let log = git::run(worktree, ["reflog", "show", "--format=%gs", "HEAD"])?;
+    let mut left = BTreeSet::new();
+    for entry in String::from_utf8_lossy(&log).lines() {
+        let from = entry
+            .strip_prefix("checkout: moving from ")
+            .and_then(|rest| rest.split(' ').next())
+            .filter(|from| from.len() >= 40 && from.bytes().all(|b| b.is_ascii_hexdigit()));
+        let Some(from) = from else {
+            continue;
+        };
+        let object = format!("{from}^{{commit}}");
+        if !git::output(worktree, ["cat-file", "-e", &object])?
+            .status
+            .success()
+        {
+            continue;
+        }
+        let only_here = git::line(
+            worktree,
+            &[
+                "rev-list",
+                "-1",
+                from,
+                "--not",
+                "--branches",
+                "--tags",
+                "--remotes",
+            ],
+        )?;
+        if !only_here.is_empty() {
+            left.insert(from.to_string());
+        }
+    }
+    Ok(left.into_iter().collect())
 }
 
 /// Removes the worktree, without `--force`. The link to the shared state goes

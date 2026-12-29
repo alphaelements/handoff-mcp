@@ -4,7 +4,7 @@
 //! シナリオ」に限定する — 重複した網羅は避ける。
 //!
 //! 1. minimal プロファイルの要件文書を作成し、`needs: acceptance` を設定
-//! 2. 要件項目に `assignee: ryoma` を設定
+//! 2. 要件項目に `assignee: erika` を設定
 //! 3. approval を draft -> review -> approved に遷移させ、監査ファイルを確認
 //! 4. 本文を変更して自動差し戻し（approved -> draft）を確認
 //! 5. `trace_baseline create` でベースラインを作成
@@ -16,7 +16,7 @@
 //!    `trace_test_run progress`
 //! 9. `trace_lint` で品質ルール（ambiguous_word, missing_acceptance）を確認
 //! 10. `trace_lint(action="quality_prompt")` でプロンプトテンプレートを取得
-//! 11. `trace_next(assignee="ryoma")` でフィルタ
+//! 11. `trace_next(assignee="erika")` でフィルタ
 //! 12. done ガードで `approval_blocker` が報告されること
 
 use std::io::{BufRead, BufReader, Write};
@@ -150,14 +150,14 @@ fn m3_full_scenario_approval_baseline_delta_test_run_lint_next_done_guard() {
     );
     let req_doc_id = req["doc_id"].as_str().expect("doc_id").to_string();
 
-    // 2. assignee: ryoma を要件項目に設定（ロスター登録の上で属性ブロックに
-    //    `- assignee: ryoma` を追記 — `trace_update` の `upsert_item.attrs`
+    // 2. assignee: erika を要件項目に設定（ロスター登録の上で属性ブロックに
+    //    `- assignee: erika` を追記 — `trace_update` の `upsert_item.attrs`
     //    には `assignee`/`needs` キーが存在しない（reserved attrs は
     //    Markdown の属性行経由でのみ設定できる、§2.2）ので `doc_save` で
     //    本文を直接書き換える。
     server.call(
         "handoff_add_assignee",
-        json!({ "project_dir": pd, "key": "ryoma" }),
+        json!({ "project_dir": pd, "key": "erika" }),
     );
     server.call(
         "handoff_doc_save",
@@ -167,7 +167,7 @@ fn m3_full_scenario_approval_baseline_delta_test_run_lint_next_done_guard() {
             "body": "# Requirements\n\n### REQ-100 Account lockout\n\n\
                 - priority: P1\n\
                 - needs: acceptance\n\
-                - assignee: ryoma\n\n\
+                - assignee: erika\n\n\
                 After 5 consecutive failed logins, the account locks for 15 minutes.\n\n\
                 受入基準:\n\
                 - AC1: Given 4回失敗済み When 5回目に失敗する Then アカウントがロックされる\n",
@@ -176,7 +176,7 @@ fn m3_full_scenario_approval_baseline_delta_test_run_lint_next_done_guard() {
 
     // `assignee` is not itself surfaced on `trace_report` items (it only
     // feeds `trace_next`'s `manual_pending` kind/filter, §4.5) — step 11
-    // below verifies it end to end via `trace_next(assignee="ryoma")`.
+    // below verifies it end to end via `trace_next(assignee="erika")`.
     let report = server.call(
         "handoff_trace_report",
         json!({ "project_dir": pd, "include_items": true }),
@@ -217,7 +217,7 @@ fn m3_full_scenario_approval_baseline_delta_test_run_lint_next_done_guard() {
         json!({
             "project_dir": pd,
             "executor_kind": "human",
-            "executor_id": "ryoma",
+            "executor_id": "erika",
             "ops": [{"op": "set", "item": "REQ-100", "approval": "approved"}],
         }),
     );
@@ -251,7 +251,7 @@ fn m3_full_scenario_approval_baseline_delta_test_run_lint_next_done_guard() {
             "body": "# Requirements\n\n### REQ-100 Account lockout\n\n\
                 - priority: P1\n\
                 - needs: acceptance\n\
-                - assignee: ryoma\n\n\
+                - assignee: erika\n\n\
                 Revised requirement statement text.\n\n\
                 受入基準:\n\
                 - AC1: Given 4回失敗済み When 5回目に失敗する Then アカウントがロックされる\n",
@@ -453,20 +453,20 @@ fn m3_full_scenario_approval_baseline_delta_test_run_lint_next_done_guard() {
         "{prompt}"
     );
 
-    // 11. trace_next(assignee="ryoma") でフィルタ
+    // 11. trace_next(assignee="erika") でフィルタ
     let next = server.call(
         "handoff_trace_next",
-        json!({ "project_dir": pd, "assignee": "ryoma" }),
+        json!({ "project_dir": pd, "assignee": "erika" }),
     );
     let actions = next["actions"].as_array().unwrap();
     assert!(
         actions.iter().any(|a| a["item"] == "REQ-100"),
-        "assignee=ryoma must surface at least one action tied to REQ-100 \
-         (the only item with `assignee: ryoma` in this project): {next}"
+        "assignee=erika must surface at least one action tied to REQ-100 \
+         (the only item with `assignee: erika` in this project): {next}"
     );
     assert!(
         actions.iter().all(|a| a["item"] != "REQ-101"),
-        "assignee=ryoma must exclude REQ-101, which has no assignee: {next}"
+        "assignee=erika must exclude REQ-101, which has no assignee: {next}"
     );
 
     // 12. done ガードで approval_blocker が報告されること（REQ-100 は draft

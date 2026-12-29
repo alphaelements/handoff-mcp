@@ -30,10 +30,11 @@ use serde_json::{json, Map, Number, Value};
 
 use super::review_assets::{ensure_assets_ignored, normalize_image_path};
 use super::review_board::{
-    assignee_warnings, board_path, CHECKBOX_LINE, MEMO_LINE, PROVISIONAL_KEY, RECOMMENDED_KEY,
+    assignee_warnings, board_path, CHECKBOX_LINE, DECISION_ITEM_TYPE, MEMO_LINE, PROVISIONAL_KEY,
+    RECOMMENDED_KEY,
 };
 use super::review_board_items::{
-    choices, detect_status, recommended_selected, Recommendation, ReviewStatus,
+    choices, detect_status, recommended_selected, selected_choices, Recommendation, ReviewStatus,
 };
 use super::review_images::{store_copies, ImageCopy};
 use super::review_lock::BoardLock;
@@ -334,6 +335,14 @@ impl ReviewUpdates {
         }
         if let Some(memo) = &self.memo {
             validate_free_text("memo", memo)?;
+            // The first line is written behind `メモ:`, where a fence opens nothing.
+            let mut fence = Fence::default();
+            if memo.lines().next().is_some_and(|l| fence.skips(l)) {
+                bail!(
+                    "'updates.memo' must not start with a code fence: its first line stands \
+                     behind '{MEMO_LINE}'. Put a line of text before the fence"
+                );
+            }
             if let Some(line) = memo.lines().find(|l| checkbox_state(l).is_some()) {
                 bail!(
                     "'updates.memo' must not contain a checkbox line (found '{line}'): a memo \
@@ -468,6 +477,9 @@ pub fn update_item(
         .into());
     }
 
+    if let Some(body) = &updates.body {
+        refuse_new_ticks(&parse_item(section, span), body)?;
+    }
     let new_section = apply_updates(section, updates)?;
     let mut new_text = String::with_capacity(text.len() - section.len() + new_section.len());
     new_text.push_str(&text[..span.start]);
@@ -500,6 +512,26 @@ pub fn update_item(
         fields: updates.field_names(),
         warnings,
     })
+}
+
+/// Ticking a choice of a decision is the user's answer: a new body keeps the
+/// ticks there are and adds none.
+fn refuse_new_ticks(item: &ReviewSection, body: &str) -> Result<()> {
+    if item.item_type.as_deref() != Some(DECISION_ITEM_TYPE) {
+        return Ok(());
+    }
+    let ticked = selected_choices(&item.body);
+    let added: Vec<String> = selected_choices(body)
+        .into_iter()
+        .filter(|choice| !ticked.contains(choice))
+        .collect();
+    if added.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "'updates.body' must not tick a choice of a decision (newly ticked: {added:?}): ticking \
+         is the user's answer. Write the choice as `- [ ]`"
+    )
 }
 
 /// FNV-1a hash of a section's raw bytes.
@@ -919,8 +951,8 @@ fn set_memo(lines: &mut Vec<Line>, eol: &str, memo: &str) {
 // Free-text validation
 // ---------------------------------------------------------------------------
 
-/// Rejects free text that would add a `##`/`###` heading or leave a code fence
-/// open, either of which would restructure the board.
+/// Rejects free text that would add a `#`/`##`/`###` heading, which ends the
+/// item, or leave a code fence open: either would restructure the board.
 fn validate_free_text(field: &str, text: &str) -> Result<()> {
     let mut fence = Fence::default();
     for line in text.lines() {
@@ -928,7 +960,7 @@ fn validate_free_text(field: &str, text: &str) -> Result<()> {
             continue;
         }
         if let Some((level, _)) = heading(line) {
-            if level == 2 || level == 3 {
+            if level <= 3 {
                 bail!(
                     "'updates.{field}' must not contain a level-{level} heading (found '{line}'): \
                      it would split the item"
@@ -1064,7 +1096,7 @@ mod tests {
 
 ### First <!-- rb-id: R-001 -->
 - priority: high
-- assignee: ryoma
+- assignee: erika
 - date: 2026-11-17
 
 Body one.
@@ -1143,6 +1175,62 @@ second memo line
         }
     }
 
+    /// What follows a `# ` line is outside the item, so it would be lost to
+    /// every reader; a fence behind `メモ:` opens nothing and its end opens one.
+    #[test]
+    fn text_that_would_leave_the_item_is_refused() {
+        for text in ["a\n# b\nkeep me", "# b", "a\n   # b"] {
+            for updates in [
+                ReviewUpdates {
+                    memo: Some(text.to_string()),
+                    ..upd()
+                },
+                ReviewUpdates {
+                    body: Some(text.to_string()),
+                    ..upd()
+                },
+            ] {
+                let message = updates.validate().unwrap_err().to_string();
+                assert!(message.contains("level-1 heading"), "{message}");
+            }
+        }
+        let memo = |text: &str| ReviewUpdates {
+            memo: Some(text.to_string()),
+            ..upd()
+        };
+        for text in ["```\ncode\n```", "~~~\ncode\n~~~"] {
+            let message = memo(text).validate().unwrap_err().to_string();
+            assert!(
+                message.contains("must not start with a code fence"),
+                "{message}"
+            );
+        }
+        memo("see\n```\n# a comment\n```").validate().unwrap();
+        memo("#1 is fine").validate().unwrap();
+    }
+
+    #[test]
+    fn a_new_body_ticks_no_choice_of_a_decision() {
+        let item = |item_type: &str, body: &str| ReviewSection {
+            item_type: Some(item_type.to_string()),
+            body: body.to_string(),
+            ..parse_board_item()
+        };
+        let decision = item("decision", "- [x] A\n- [ ] B");
+        refuse_new_ticks(&decision, "more\n\n- [x] A\n- [ ] B\n- [ ] C").unwrap();
+        for body in ["- [x] A\n- [x] B", "- [ ] A\n- [X] B"] {
+            let message = refuse_new_ticks(&decision, body).unwrap_err().to_string();
+            assert!(message.contains("must not tick a choice"), "{message}");
+        }
+        refuse_new_ticks(&item("confirmation", ""), "- [x] seen").unwrap();
+    }
+
+    fn parse_board_item() -> ReviewSection {
+        let text = board_text();
+        let span = &index_sections(&text)[0];
+        parse_item(&text[span.start..span.end], span)
+    }
+
     // --- indexing ------------------------------------------------------
 
     #[test]
@@ -1185,7 +1273,7 @@ second memo line
         let item = read_item(&h, SectionRef::Id("R-001")).unwrap();
         assert_eq!(item.title, "First");
         assert_eq!(item.priority.as_deref(), Some("high"));
-        assert_eq!(item.assignee.as_deref(), Some("ryoma"));
+        assert_eq!(item.assignee.as_deref(), Some("erika"));
         assert_eq!(item.date.as_deref(), Some("2026-11-17"));
         assert_eq!(item.category, "設計判断");
         assert!(item.body.contains("Body one."));
@@ -1548,12 +1636,12 @@ second memo line
             &hash,
             &ReviewUpdates {
                 priority: Some("high".into()),
-                assignee: Some("ryoma".into()),
+                assignee: Some("erika".into()),
                 ..upd()
             },
         )
         .unwrap();
-        assert!(file(&h).contains("### Second <!-- rb-id: R-002 -->\n- priority: high\n- assignee: ryoma\n- date: 2026-11-17\n"));
+        assert!(file(&h).contains("### Second <!-- rb-id: R-002 -->\n- priority: high\n- assignee: erika\n- date: 2026-11-17\n"));
         // Remove with an empty string.
         let hash = hash_of(&h, "R-002");
         update_item(
@@ -1570,7 +1658,7 @@ second memo line
             read_item(&h, SectionRef::Id("R-002")).unwrap().priority,
             None
         );
-        assert!(file(&h).contains("### Second <!-- rb-id: R-002 -->\n- assignee: ryoma\n- date"));
+        assert!(file(&h).contains("### Second <!-- rb-id: R-002 -->\n- assignee: erika\n- date"));
     }
 
     #[test]
@@ -1904,7 +1992,7 @@ second memo line
         assert_eq!(item.priority.as_deref(), Some("low"));
         assert_eq!(item.id.as_deref(), Some("R-001"));
 
-        let edited = file(&h).replace("- assignee: ryoma", "- assignee: someone");
+        let edited = file(&h).replace("- assignee: erika", "- assignee: someone");
         std::fs::write(board_path(&h), edited).unwrap();
         let item = read_item(&h, SectionRef::Id("R-001")).unwrap();
         assert_eq!(item.assignee.as_deref(), Some("someone"));

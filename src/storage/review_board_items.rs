@@ -637,10 +637,10 @@ mod tests {
     #[test]
     fn attributes_are_read_from_the_block_under_the_heading_only() {
         let it = one(
-            "### T <!-- rb-id: R-001 -->\n- priority: high\n- assignee: ryoma\n- task_id: t-1\n- doc_id: d-1\n- date: 2026-11-17\n\nbody\n- priority: low\n",
+            "### T <!-- rb-id: R-001 -->\n- priority: high\n- assignee: erika\n- task_id: t-1\n- doc_id: d-1\n- date: 2026-11-17\n\nbody\n- priority: low\n",
         );
         assert_eq!(it.priority.as_deref(), Some("high"));
-        assert_eq!(it.assignee.as_deref(), Some("ryoma"));
+        assert_eq!(it.assignee.as_deref(), Some("erika"));
         assert_eq!(it.task_id.as_deref(), Some("t-1"));
         assert_eq!(it.doc_id.as_deref(), Some("d-1"));
         assert_eq!(it.date.as_deref(), Some("2026-11-17"));

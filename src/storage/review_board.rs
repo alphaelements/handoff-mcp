@@ -673,7 +673,7 @@ mod tests {
                 category: "設計判断",
                 body: Some("Which one?\n\nOption A or B."),
                 priority: Some("high"),
-                assignee: Some("ryoma"),
+                assignee: Some("erika"),
                 task_id: Some("t-1"),
                 doc_id: Some("doc-1"),
                 image_paths: &paths,
@@ -687,7 +687,7 @@ mod tests {
         let expected = "\
 ### Pick the layout <!-- rb-id: R-001 -->
 - priority: high
-- assignee: ryoma
+- assignee: erika
 - task_id: t-1
 - doc_id: doc-1
 - date: 2026-11-17
@@ -732,12 +732,12 @@ Option A or B.
         let (_d, h) = setup();
         let mut it = item("A", "その他");
         it.priority = Some("high");
-        it.assignee = Some("ryoma");
+        it.assignee = Some("erika");
         add_item(&h, &it, date()).unwrap();
         let lines: Vec<String> = read(&h).lines().map(str::to_string).collect();
         let n = lines.iter().position(|l| l.starts_with("### A")).unwrap();
         assert_eq!(lines[n + 1], "- priority: high");
-        assert_eq!(lines[n + 2], "- assignee: ryoma");
+        assert_eq!(lines[n + 2], "- assignee: erika");
     }
 
     // --- add: item_type (FR-RB-102) -------------------------------------

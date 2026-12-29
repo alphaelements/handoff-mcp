@@ -427,7 +427,7 @@ fn campaign_full_lifecycle_checklist_evidence_status_and_progress() {
         &pd,
         json!({
             "action": "record_check", "test_run_id": id, "item_id": "ST-900",
-            "result": "pass", "note": "looks right", "verified_by": "ryoma",
+            "result": "pass", "note": "looks right", "verified_by": "erika",
             "evidence": [{ "path": "evidence/st900.png", "type": "screenshot", "caption": "after" }],
         }),
     );
@@ -518,7 +518,7 @@ fn campaign_full_lifecycle_checklist_evidence_status_and_progress() {
         2
     );
     assert_eq!(on_disk["checklist"][0]["evidence"][0]["type"], "screenshot");
-    assert_eq!(on_disk["checklist"][0]["verified_by"], "ryoma");
+    assert_eq!(on_disk["checklist"][0]["verified_by"], "erika");
     assert_eq!(on_disk["progress"]["waived"], 1);
 
     // list and legacy progress stay compatible, with campaign info added.

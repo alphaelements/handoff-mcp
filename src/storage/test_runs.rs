@@ -759,7 +759,7 @@ mod tests {
             scope: TestRunScope {
                 layers: vec!["acceptance".to_string(), "system_test".to_string()],
                 kinds: vec!["rerun".to_string(), "fix_failing".to_string()],
-                assignee: Some("ryoma".to_string()),
+                assignee: Some("erika".to_string()),
                 items: Vec::new(),
             },
             target_items: target_items.into_iter().map(String::from).collect(),
@@ -805,7 +805,7 @@ mod tests {
         assert_eq!(parsed.label.as_deref(), Some("Sprint 5 regression"));
         assert_eq!(parsed.scope.layers, vec!["acceptance", "system_test"]);
         assert_eq!(parsed.scope.kinds, vec!["rerun", "fix_failing"]);
-        assert_eq!(parsed.scope.assignee.as_deref(), Some("ryoma"));
+        assert_eq!(parsed.scope.assignee.as_deref(), Some("erika"));
         assert_eq!(parsed.target_items, vec!["AT-REQ-001-1", "ST-040"]);
         assert_eq!(parsed.total_target_count, 2);
     }
@@ -1052,7 +1052,7 @@ mod tests {
             "A",
             CheckResult::Pass,
             Some("ok".to_string()),
-            Some("ryoma".to_string()),
+            Some("erika".to_string()),
             vec![shot("e/1.png")],
         )
         .unwrap();
@@ -1060,7 +1060,7 @@ mod tests {
         let item = &r.checklist[0];
         assert_eq!(item.result, CheckResult::Pass);
         assert_eq!(item.note, "ok");
-        assert_eq!(item.verified_by.as_deref(), Some("ryoma"));
+        assert_eq!(item.verified_by.as_deref(), Some("erika"));
         assert!(item.verified_at.is_some());
         record_check(
             &mut r,

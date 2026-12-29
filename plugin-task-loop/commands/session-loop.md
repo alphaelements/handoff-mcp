@@ -1060,8 +1060,9 @@ Same as above, plus **before commit**:
    - Notes: problem, location, source stage, originating task_id, session ID
 3. Write a doc via `handoff_doc_save` for the batch — what's unresolved, recommended fix, open questions
 4. Tell the user explicitly — this is not a silent pass. If any `crashed: true`, call it out.
-5. Mark original tasks `done` (not those of `unmerged_tasks`) — followups are separate backlog
-   items
+5. Mark original tasks `done` (not those of `unmerged_tasks`) — once filed, the followups are
+   separate backlog items. The closer had left a task with a followup in `review`, because nothing
+   was filed yet; a task with a BLOCKER or `crashed: true` followup stays there
 
 #### On failure (passed: false: a developer, the tester or the reviewer crashed or returned nothing usable)
 

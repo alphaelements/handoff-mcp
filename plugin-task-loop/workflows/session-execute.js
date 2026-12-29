@@ -2004,7 +2004,7 @@ function compareCloserClaimsWithDisk(claims, observed, options) {
 const DEV_ISOLATION_WORKTREE = 'worktree';
 
 /** Refusals of `handoff_worktree_merge` that the developer of the branch can fix. */
-const DEVELOPER_REFUSALS = ['conflict', 'branch_uncommitted'];
+const DEVELOPER_REFUSALS = ['conflict', 'branch_uncommitted', 'commit_missing'];
 
 const MERGE_SCHEMA = {
   type: 'object',
@@ -2110,8 +2110,10 @@ function recordBranches(state, devIndexes, reports) {
     entry.unreported = section === undefined;
     if (section === undefined) {
       failures.push({ dev, branch: null, reason: 'no_branch_reported', files: [], message: '', developer: true });
-    } else if (section.branch !== null && !entry.pending.some((p) => p.branch === section.branch)) {
-      entry.pending.push({ branch: section.branch, reason: null, files: [] });
+    } else if (section.branch !== null) {
+      const known = entry.pending.find((p) => p.branch === section.branch);
+      if (known) known.commit = section.commit;
+      else entry.pending.push({ branch: section.branch, commit: section.commit, reason: null, files: [] });
     }
   }
   return failures;
@@ -2119,7 +2121,7 @@ function recordBranches(state, devIndexes, reports) {
 
 /** The branches to merge, the newest of each developer first: it holds the older ones it took over. */
 function pendingBranches(state) {
-  return state.devs.flatMap((d, dev) => d.pending.map((p) => ({ dev, branch: p.branch })).reverse());
+  return state.devs.flatMap((d, dev) => d.pending.map((p) => ({ dev, branch: p.branch, commit: p.commit })).reverse());
 }
 
 /**
@@ -2191,7 +2193,7 @@ function unmergedReworkNotes(failures, assignments, round) {
 /** The part of the developer prompt for a worktree of its own. */
 function buildIsolationSection({ baseSha, into, previous }) {
   const steps = [
-    `Before any change, check your starting point: \`git merge-base --is-ancestor ${baseSha} HEAD\`. When it fails (your worktree started from another base), go over to the right one with \`git switch --no-overwrite-ignore -c "$(git branch --show-current)-at-base" ${baseSha}\` and work there. Then remove the empty branch you left with \`git branch -d <its name>\`; when Git refuses, leave it and say so in your report.`,
+    `Before any change, check your starting point: \`test "$(git rev-parse HEAD)" = "$(git rev-parse ${baseSha})"\`. When it fails (your worktree started from another commit, older or newer: what it holds beyond this one must not be merged), go over to the right one with \`git switch --no-overwrite-ignore -c "$(git branch --show-current)-at-base" ${baseSha}\` and work there. Then remove the empty branch you left with \`git branch -d <its name>\`; when Git refuses, leave it and say so in your report.`,
     ...(previous.length > 0
       ? [
           `Take your earlier work that is not merged yet into your branch: ${previous.map((b) => `\`git merge --no-ff ${b}\``).join(', ')}. Resolve the conflicts, keeping what both sides intend, and commit. When the feedback says uncommitted files are left in the worktree of an earlier branch, first commit there what belongs to it (\`git -C <that worktree> add <files>\`, then \`git -C <that worktree> commit\`).`,
@@ -2208,18 +2210,22 @@ function buildIsolationSection({ baseSha, into, previous }) {
   ].join('\n');
 }
 
-/** The prompt of the session-merger. */
+/** The prompt of the session-merger; `branches` as `pendingBranches` gives them. */
 function buildMergePrompt({ into, allowDefaultBranch, branches }) {
   const allow = allowDefaultBranch ? ', allow_default_branch=true' : '';
   return [
     `You are a session-merger. Merge the branches of the developers into \`${into}\`, one at a time, in this order, and call the tool for every one of them also when an earlier one was refused:`,
-    ...branches.map((branch, i) => `${i + 1}. handoff_worktree_merge(branch="${branch}", into="${into}"${allow})`),
+    ...branches.map(
+      ({ branch, commit }, i) =>
+        `${i + 1}. handoff_worktree_merge(branch="${branch}", into="${into}"${commit ? `, commit="${commit}"` : ''}${allow})`,
+    ),
     ``,
-    `Without the MCP tool use the CLI: \`handoff-mcp worktree merge --branch <branch> --into ${into}${allowDefaultBranch ? ' --allow-default-branch' : ''} --project-dir .\`.`,
+    `Without the MCP tool use the CLI: \`handoff-mcp worktree merge --branch <branch> --into ${into} --commit <commit>${allowDefaultBranch ? ' --allow-default-branch' : ''} --project-dir .\`.`,
     allowDefaultBranch
       ? `The user approved merging into this default branch for this session.`
       : `Do not pass allow_default_branch: the user has not approved a merge into a default branch.`,
     `This tool is your only write operation: never run git merge, git worktree remove, git branch -d, git reset, git stash, git checkout or git push, and never edit, move or delete a file. A refusal is an answer to report, not something to work around.`,
+    `When a call timed out or gave no answer, or was refused with in_progress because another merge is running, make the same call again until it answers: with \`commit\` a branch that was merged meanwhile answers already_merged.`,
     `Report one result per branch from the tool's answer: branch, status, reason, files, message, before, after, worktree_removed (cleanup.removed) and kept_files (cleanup.kept_files). When a call fails, report status "error" with the error text as message.`,
   ].join('\n');
 }
@@ -2736,15 +2742,16 @@ const DECISION_MODE = resolveDecisionMode(_args.decision_mode);
 // is an argument: without it nothing starts, and the user sees it in the
 // progress display whatever the manager wrote.
 const SESSION_PLAN = typeof _args.session_plan === 'string' ? _args.session_plan.trim() : '';
-if (!SESSION_PLAN && (_args.decision_mode !== undefined || _args.dev_isolation !== undefined)) {
+const isGiven = (value) => value !== undefined && value !== null && value !== '';
+if (!SESSION_PLAN && (isGiven(_args.decision_mode) || isGiven(_args.dev_isolation))) {
   throw new Error(
     'session-execute: session_plan is missing. Nothing was started. Write the session plan of Step 5 of session-loop to the user as text now (tasks, what runs side by side, where it is merged, checks, how design decisions are handled, what is not in this session), then launch again with that text in session_plan. An approval, or "do not ask me", does not replace it.',
   );
 }
 // The user can only object to how design decisions are handled when told how.
-if (SESSION_PLAN && _args.decision_mode !== undefined) {
+if (SESSION_PLAN && isGiven(_args.decision_mode)) {
   const other = DECISION_MODE === 'ask' ? 'board' : 'ask';
-  if (!new RegExp(`decision_mode\\s*[:=]\\s*["'\`]?${other}\\b`).test(SESSION_PLAN)) {
+  if (!new RegExp(`decision_mode["'\`]?\\s*[:=]\\s*["'\`]?${other}\\b`).test(SESSION_PLAN)) {
     throw new Error(
       `session-execute: session_plan does not say how to change the handling of design decisions. Nothing was started. Add the decision block of design-decisions section 1 (all four lines; the third one names \`decision_mode: ${other}\`), show the plan to the user, then launch again.`,
     );
@@ -3797,7 +3804,7 @@ function launchDeveloper(devIndex, currentRound, maxRound, reworkSource, phaseLa
  */
 async function runMergeStage(round, devIndexes) {
   const unreported = recordBranches(mergeState, devIndexes, devResults.map(reportText));
-  const branches = pendingBranches(mergeState).map((p) => p.branch);
+  const branches = pendingBranches(mergeState);
   if (branches.length === 0) return { crashed: false, failures: unreported };
 
   phase('Merge');
@@ -5440,6 +5447,8 @@ while (!SINGLE_AGENT_MODE && mainRound < EFFECTIVE_MAX_ROUNDS && !sessionPassed)
   if (!allDevelopersReported(devResults)) {
     const dead = devResults.filter((r) => !reportText(r)).length;
     log(`${dead} developer(s) returned no report — round FAILED (fail-closed). Cannot proceed.`);
+    // The others may have committed work, which is then listed as not merged.
+    if (ISOLATION) recordBranches(mergeState, devsToLaunch, devResults.map(reportText));
     break;
   }
 

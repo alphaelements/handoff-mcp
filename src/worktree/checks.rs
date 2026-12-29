@@ -30,6 +30,8 @@ struct Plan {
     /// Paths the merge removes.
     removed: BTreeSet<PathBuf>,
     conflicts: Vec<PathBuf>,
+    /// The tree the merge gives.
+    tree: String,
 }
 
 pub(super) struct Context<'a> {
@@ -63,6 +65,18 @@ impl Context<'_> {
         if let Some(refusal) = self.branch_uncommitted()? {
             return Ok(Verdict::Refused(refusal));
         }
+        if let Some(commit) = &self.request.commit {
+            if !super::holds(self.primary, commit, self.branch_ref)? {
+                return Ok(Verdict::Refused(Refusal::new(
+                    Reason::CommitMissing,
+                    format!(
+                        "{} does not hold the commit {commit}; nothing was changed. Name the \
+                         branch the work was committed on",
+                        self.request.branch
+                    ),
+                )));
+            }
+        }
         let ancestor = ["merge-base", "--is-ancestor", self.branch_ref, "HEAD"];
         if git::optional(self.primary, &ancestor)?.is_some() {
             return Ok(Verdict::AlreadyMerged);
@@ -90,7 +104,7 @@ impl Context<'_> {
                 .with_files(plan.conflicts),
             ));
         }
-        Ok(Verdict::Ready)
+        Ok(Verdict::Ready { tree: plan.tree })
     }
 
     fn not_checked_out(&self) -> Result<Option<Refusal>> {
@@ -270,6 +284,7 @@ impl Context<'_> {
             written: BTreeSet::new(),
             removed: BTreeSet::new(),
             conflicts,
+            tree,
         };
         let mut fields = git::records(&changes);
         while let (Some(status), Some(path)) = (fields.next(), fields.next()) {
@@ -304,7 +319,9 @@ impl Context<'_> {
                 continue;
             };
             let path = git::path(path);
-            if index != b' ' || (worktree != b' ' && touched(&path)) {
+            // `A` in the second column is a file added with intent, which git
+            // cannot merge beside.
+            if index != b' ' || worktree == b'A' || (worktree != b' ' && touched(&path)) {
                 files.insert(path);
             }
         }
@@ -320,6 +337,33 @@ impl Context<'_> {
             )
             .with_files(files),
         ))
+    }
+
+    /// The submodules with files that the merge replaces with a file, alone or
+    /// with a directory above them. Git deletes all they hold, and what is
+    /// ignored, untracked or not pushed in there shows in no listing of this
+    /// repository.
+    fn replaced_submodules(&self, plan: &Plan) -> Result<Vec<PathBuf>> {
+        let here = submodules(&git::run(self.primary, ["ls-files", "--stage", "-z"])?);
+        if here.is_empty() {
+            return Ok(Vec::new());
+        }
+        let after = submodules(&git::run(
+            self.primary,
+            ["ls-tree", "-r", "-z", "--full-tree", &plan.tree],
+        )?);
+        let mut replaced = Vec::new();
+        for submodule in here.difference(&after) {
+            if !plan.written.iter().any(|path| submodule.starts_with(path)) {
+                continue;
+            }
+            let holds_files = std::fs::read_dir(self.primary.join(submodule))
+                .is_ok_and(|mut entries| entries.next().is_some());
+            if holds_files {
+                replaced.push(submodule.clone());
+            }
+        }
+        Ok(replaced)
     }
 
     /// Git overwrites ignored files, and removes them with a directory that
@@ -354,6 +398,7 @@ impl Context<'_> {
                 files.extend(git::records(&others).map(git::path));
             }
         }
+        files.extend(self.replaced_submodules(plan)?);
         if files.is_empty() {
             return Ok(None);
         }
@@ -366,6 +411,17 @@ impl Context<'_> {
             .with_files(files),
         ))
     }
+}
+
+/// The submodules a `ls-files --stage` or `ls-tree` listing names.
+fn submodules(listing: &[u8]) -> BTreeSet<PathBuf> {
+    git::records(listing)
+        .filter(|record| record.starts_with(b"160000 "))
+        .filter_map(|record| {
+            let tab = record.iter().position(|b| *b == b'\t')?;
+            Some(git::path(&record[tab + 1..]))
+        })
+        .collect()
 }
 
 /// Whether git knows the object.

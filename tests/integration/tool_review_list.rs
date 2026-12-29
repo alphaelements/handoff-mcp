@@ -68,7 +68,7 @@ fn sample_board() -> String {
     b.push_str(&item(
         "R-001",
         "Pending A",
-        &[("priority", "high"), ("assignee", "ryoma")],
+        &[("priority", "high"), ("assignee", "erika")],
         "",
         false,
         "",
@@ -76,7 +76,7 @@ fn sample_board() -> String {
     b.push_str(&item(
         "R-002",
         "Checked B",
-        &[("assignee", "ryoma")],
+        &[("assignee", "erika")],
         "",
         true,
         "",
@@ -101,7 +101,7 @@ fn sample_board() -> String {
     b.push_str(&item(
         "R-005",
         "Both E",
-        &[("assignee", "ryoma")],
+        &[("assignee", "erika")],
         "",
         true,
         "ok",
@@ -109,7 +109,7 @@ fn sample_board() -> String {
     b.push_str(&item(
         "R-006",
         "Pending F",
-        &[("assignee", "ryoma")],
+        &[("assignee", "erika")],
         "",
         false,
         "",
@@ -169,7 +169,7 @@ fn list_returns_all_items_in_file_order_with_summary() {
     assert_eq!(first["title"], "Pending A");
     assert_eq!(first["status"], "pending");
     assert_eq!(first["priority"], "high");
-    assert_eq!(first["assignee"], "ryoma");
+    assert_eq!(first["assignee"], "erika");
     assert_eq!(first["date"], "2026-11-17");
     assert_eq!(first["category"], "設計判断");
     assert_eq!(first["has_images"], false);
@@ -243,18 +243,18 @@ fn list_invalid_status_filter_is_error() {
 #[test]
 fn list_assignee_and_category_filters_combine() {
     let (_d, p) = setup_with_board();
-    let by_assignee = text_of(&list(&p, json!({ "assignee_filter": "ryoma" })));
+    let by_assignee = text_of(&list(&p, json!({ "assignee_filter": "erika" })));
     assert_eq!(ids(&by_assignee), ["R-001", "R-002", "R-005", "R-006"]);
     let by_cat = text_of(&list(&p, json!({ "category_filter": "実装確認" })));
     assert_eq!(ids(&by_cat), ["R-005", "R-006", "R-007", "R-008"]);
     let both = text_of(&list(
         &p,
-        json!({ "assignee_filter": "ryoma", "category_filter": "実装確認" }),
+        json!({ "assignee_filter": "erika", "category_filter": "実装確認" }),
     ));
     assert_eq!(ids(&both), ["R-005", "R-006"]);
     let all_three = text_of(&list(
         &p,
-        json!({ "assignee_filter": "ryoma", "category_filter": "実装確認", "status_filter": "pending" }),
+        json!({ "assignee_filter": "erika", "category_filter": "実装確認", "status_filter": "pending" }),
     ));
     assert_eq!(ids(&all_three), ["R-006"]);
 }
@@ -342,7 +342,7 @@ fn list_reads_back_items_written_by_review_add() {
             "category": "設計判断",
             "body": "Which one?",
             "priority": "high",
-            "assignee": "ryoma",
+            "assignee": "erika",
             "image_paths": ["shots/a.png"],
         }),
     );
@@ -358,7 +358,7 @@ fn list_reads_back_items_written_by_review_add() {
     assert_eq!(first["title"], "Pick layout");
     assert_eq!(first["status"], "pending");
     assert_eq!(first["priority"], "high");
-    assert_eq!(first["assignee"], "ryoma");
+    assert_eq!(first["assignee"], "erika");
     assert_eq!(first["category"], "設計判断");
     assert_eq!(first["has_images"], true);
     assert_eq!(parsed["items"][1]["category"], "新カテゴリ");

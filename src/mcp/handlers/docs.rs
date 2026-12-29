@@ -13705,7 +13705,7 @@ mod layer_sync_wiring_tests {
                 .unwrap();
             sub.approval = Some("approved".to_string());
             sub.approved_hash = sub.def_hash.clone();
-            sub.approved_by = Some("ryoma".to_string());
+            sub.approved_by = Some("erika".to_string());
             sub.approved_at = Some("2026-10-01T00:00:00Z".to_string());
             let def_hash = sub.def_hash.clone();
             crate::storage::docs::write_doc(&handoff, &doc).unwrap();
@@ -13742,7 +13742,7 @@ mod layer_sync_wiring_tests {
             sub.approved_hash, original_def_hash,
             "approved_hash must NOT be cleared by the automatic reset"
         );
-        assert_eq!(sub.approved_by.as_deref(), Some("ryoma"));
+        assert_eq!(sub.approved_by.as_deref(), Some("erika"));
     }
 
     /// Companion to the above: an item whose `def_hash` changes but whose
@@ -15523,11 +15523,11 @@ mod layer_sync_wiring_tests {
         let (_tmp, handoff) = setup();
         std::fs::write(
             handoff.join("config.toml"),
-            "[project]\nname = \"p\"\n\n[assignees.ryoma]\ndisplay_name = \"Ryoma\"\n",
+            "[project]\nname = \"p\"\n\n[assignees.erika]\ndisplay_name = \"Erika\"\n",
         )
         .unwrap();
         let body =
-            "# Requirements\n\n### REQ-003 ログイン失敗時のロック\n\n- assignee: ryoma\n\n本文。\n";
+            "# Requirements\n\n### REQ-003 ログイン失敗時のロック\n\n- assignee: erika\n\n本文。\n";
         let out = handle_doc_save(
             &ctx(handoff.clone()),
             &json!({ "slug": "req-doc", "title": "Requirements doc", "body": body, "layer": "requirement" }),
@@ -15550,7 +15550,7 @@ mod layer_sync_wiring_tests {
             .flat_map(|i| i.sub_items)
             .find(|s| s.stable_id.as_deref() == Some("REQ-003"))
             .unwrap();
-        assert_eq!(sub.assignee.as_deref(), Some("ryoma"));
+        assert_eq!(sub.assignee.as_deref(), Some("erika"));
     }
 
     /// `- assignee: <key>` whose `<key>` has **no** matching
@@ -15561,7 +15561,7 @@ mod layer_sync_wiring_tests {
         let (_tmp, handoff) = setup();
         std::fs::write(
             handoff.join("config.toml"),
-            "[project]\nname = \"p\"\n\n[assignees.ryoma]\ndisplay_name = \"Ryoma\"\n",
+            "[project]\nname = \"p\"\n\n[assignees.erika]\ndisplay_name = \"Erika\"\n",
         )
         .unwrap();
         let body = "# Requirements\n\n### REQ-003 ログイン失敗時のロック\n\n- assignee: nobody\n\n本文。\n";
@@ -15601,7 +15601,7 @@ mod layer_sync_wiring_tests {
     fn doc_save_assignee_with_no_roster_configured_warns() {
         let (_tmp, handoff) = setup();
         let body =
-            "# Requirements\n\n### REQ-003 ログイン失敗時のロック\n\n- assignee: ryoma\n\n本文。\n";
+            "# Requirements\n\n### REQ-003 ログイン失敗時のロック\n\n- assignee: erika\n\n本文。\n";
         let out = handle_doc_save(
             &ctx(handoff.clone()),
             &json!({ "slug": "req-doc", "title": "Requirements doc", "body": body, "layer": "requirement" }),
@@ -15612,7 +15612,7 @@ mod layer_sync_wiring_tests {
         assert!(
             warnings.iter().any(|w| {
                 let s = w.as_str().unwrap_or("");
-                s.contains("ryoma") && s.contains("assignee")
+                s.contains("erika") && s.contains("assignee")
             }),
             "with no roster at all, every assignee key must warn: {warnings:?}"
         );

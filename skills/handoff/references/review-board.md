@@ -11,7 +11,7 @@ headings are items.
 ```markdown
 ### Choose the storage layout <!-- rb-id: R-001 -->
 - priority: high
-- assignee: ryoma
+- assignee: erika
 - task_id: t12
 - date: 2026-11-17
 

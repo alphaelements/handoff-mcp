@@ -468,9 +468,9 @@ fn trace_report_persists_next_actions_matching_the_live_tool() {
 // -- M3-02: assignee filter + manual_pending kind
 // (wiki/270-vmodel-m3-design.md §4.5, FR-307) --
 
-/// REQ-010 (P1) is verified by AT-010 (method: manual, assignee: ryoma, never
+/// REQ-010 (P1) is verified by AT-010 (method: manual, assignee: erika, never
 /// run) and AT-011 (method: auto, no assignee, never run) — only AT-010
-/// qualifies for `manual_pending`; `assignee="ryoma"` must return exactly
+/// qualifies for `manual_pending`; `assignee="erika"` must return exactly
 /// that item and nothing else, while the unfiltered call returns a strictly
 /// larger set (REQ-010 itself has no create_task candidate since dev_stage
 /// defaults unset -> not_started with no task, so it also appears).
@@ -482,7 +482,7 @@ fn build_assignee_project(server: &mut Server, dir: &std::path::Path) {
     );
     server.call(
         "handoff_add_assignee",
-        json!({ "project_dir": pd, "key": "ryoma" }),
+        json!({ "project_dir": pd, "key": "erika" }),
     );
     server.call(
         "handoff_doc_save",
@@ -501,7 +501,7 @@ fn build_assignee_project(server: &mut Server, dir: &std::path::Path) {
             "slug": "acceptance-assignee-e2e",
             "title": "Acceptance tests",
             "layer": "acceptance",
-            "body": "# Acceptance\n\n### AT-010 Manual check\n\n- verifies: REQ-010\n- method: manual\n- assignee: ryoma\n\nManually eyeball the output.\n\n### AT-011 Automated check\n\n- verifies: REQ-010\n- method: auto\n\nRun the automated suite.\n",
+            "body": "# Acceptance\n\n### AT-010 Manual check\n\n- verifies: REQ-010\n- method: manual\n- assignee: erika\n\nManually eyeball the output.\n\n### AT-011 Automated check\n\n- verifies: REQ-010\n- method: auto\n\nRun the automated suite.\n",
         }),
     );
 }
@@ -524,7 +524,7 @@ fn assignee_filter_returns_only_that_assignees_items_and_fewer_than_unfiltered()
 
     let filtered = server.call(
         "handoff_trace_next",
-        json!({ "project_dir": pd, "assignee": "ryoma", "limit": 50 }),
+        json!({ "project_dir": pd, "assignee": "erika", "limit": 50 }),
     );
     let filtered_actions = filtered["actions"].as_array().expect("actions array");
 
@@ -534,7 +534,7 @@ fn assignee_filter_returns_only_that_assignees_items_and_fewer_than_unfiltered()
     );
     assert!(
         filtered_actions.iter().all(|a| a["item"] == "AT-010"),
-        "assignee=ryoma must only surface AT-010's own actions, got {filtered_actions:#?}"
+        "assignee=erika must only surface AT-010's own actions, got {filtered_actions:#?}"
     );
     assert!(
         filtered_actions.len() < unfiltered_actions.len(),
@@ -577,7 +577,7 @@ fn cli_trace_next_assignee_flag_reaches_the_handler() {
         "--project-dir",
         dir_str,
         "--assignee",
-        "ryoma",
+        "erika",
         "--limit",
         "50",
     ]);

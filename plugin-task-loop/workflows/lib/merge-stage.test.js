@@ -165,7 +165,9 @@ test('an `after` that is not a commit does not become the next base', () => {
 
 test('the developer is told to check the base, commit on its own branch and report it', () => {
   const text = buildIsolationSection({ baseSha: SHA, into: 'feat/x', previous: [] });
-  assert.match(text, new RegExp(`git merge-base --is-ancestor ${SHA} HEAD`));
+  // Equal, not only an ancestor: a newer start would bring foreign commits along.
+  assert.ok(text.includes(`test "$(git rev-parse HEAD)" = "$(git rev-parse ${SHA})"`), text);
+  assert.doesNotMatch(text, /is-ancestor/);
   assert.match(text, new RegExp(`git switch --no-overwrite-ignore -c [^\\n]*-at-base"? ${SHA}`));
   assert.match(text, /remove the empty branch you left with `git branch -d <its name>`/);
   assert.match(text, /never push/i);
@@ -178,13 +180,16 @@ test('the developer is told to check the base, commit on its own branch and repo
 });
 
 test('the merger gets the branches in order and only the merge tool', () => {
-  const text = buildMergePrompt({ into: 'develop', allowDefaultBranch: false, branches: ['a2', 'a1'] });
+  const text = buildMergePrompt({ into: 'develop', allowDefaultBranch: false, branches: [{ branch: 'a2', commit: SHA }, { branch: 'a1', commit: null }] });
+  assert.match(text, new RegExp(`branch="a2", into="develop", commit="${SHA}"\\)`));
+  assert.match(text, /branch="a1", into="develop"\)/);
+  assert.match(text, /timed out or gave no answer, .* make the same call again until it answers/);
   assert.ok(text.indexOf('a2') < text.indexOf('a1'));
   assert.match(text, /handoff_worktree_merge/);
   assert.match(text, /handoff-mcp worktree merge/);
   assert.match(text, /never run git merge, git worktree remove/i);
   assert.match(text, /Do not pass allow_default_branch/);
-  const approved = buildMergePrompt({ into: 'main', allowDefaultBranch: true, branches: ['a1'] });
+  const approved = buildMergePrompt({ into: 'main', allowDefaultBranch: true, branches: [{ branch: 'a1', commit: null }] });
   assert.match(approved, /allow_default_branch=true/);
   assert.deepEqual(MERGE_SCHEMA.required, ['results']);
 });
@@ -222,4 +227,21 @@ test('the developer commits only in a worktree of its own', () => {
   assert.match(text, /## Do not commit/);
   assert.match(text, /dev_isolation: worktree[^#]*commit your work on your own branch/i);
   assert.match(text, /never push/i);
+});
+
+test('a branch reported again carries the newer commit', () => {
+  const state = createMergeState(1, SHA);
+  const report = (commit) => `### Worktree\n- branch: a1\n- commit: ${commit}\n`;
+  recordBranches(state, [0], [report('a'.repeat(40))]);
+  recordBranches(state, [0], [report('b'.repeat(40))]);
+  assert.deepEqual(pendingBranches(state), [{ dev: 0, branch: 'a1', commit: 'b'.repeat(40) }]);
+});
+
+test('a branch without the reported commit goes back to its developer', () => {
+  const state = createMergeState(1, SHA);
+  recordBranches(state, [0], [`### Worktree\n- branch: a1\n- commit: ${SHA}\n`]);
+  const [failure] = foldMergeResult(state, {
+    results: [{ branch: 'a1', status: 'refused', reason: 'commit_missing', files: [], message: 'm' }],
+  });
+  assert.equal(failure.developer, true);
 });

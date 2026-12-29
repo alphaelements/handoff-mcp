@@ -1641,12 +1641,12 @@ mod tests {
             index: 0,
             description: "REQ-003".to_string(),
             stable_id: Some("REQ-003".to_string()),
-            assignee: Some("ryoma".to_string()),
+            assignee: Some("erika".to_string()),
             ..Default::default()
         };
         let json = serde_json::to_string(&sub).unwrap();
         let back: SubItem = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.assignee.as_deref(), Some("ryoma"));
+        assert_eq!(back.assignee.as_deref(), Some("erika"));
         assert!(
             !back.reserved_attrs.contains_key("assignee"),
             "assignee must not also appear in reserved_attrs: {json}"
@@ -1722,7 +1722,7 @@ mod tests {
             stable_id: Some("REQ-003".to_string()),
             approval: Some("approved".to_string()),
             approved_hash: Some("a1b2c3d4".to_string()),
-            approved_by: Some("ryoma".to_string()),
+            approved_by: Some("erika".to_string()),
             approved_at: Some("2026-10-05T14:15:00.123Z".to_string()),
             ..Default::default()
         };
@@ -1730,7 +1730,7 @@ mod tests {
         let back: SubItem = serde_json::from_str(&json).unwrap();
         assert_eq!(back.approval.as_deref(), Some("approved"));
         assert_eq!(back.approved_hash.as_deref(), Some("a1b2c3d4"));
-        assert_eq!(back.approved_by.as_deref(), Some("ryoma"));
+        assert_eq!(back.approved_by.as_deref(), Some("erika"));
         assert_eq!(
             back.approved_at.as_deref(),
             Some("2026-10-05T14:15:00.123Z")

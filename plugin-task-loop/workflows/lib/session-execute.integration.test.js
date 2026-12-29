@@ -3744,7 +3744,7 @@ test('dev_isolation: only developers are isolated, and they are merged before th
     assert.equal(optsFor(r, label).isolation, undefined, label);
   }
   assert.equal(optsFor(r, 'merger').agentType, 'handoff-task-loop:session-merger');
-  assert.match(promptFor(r, 'dev:d1'), new RegExp(`merge-base --is-ancestor ${BASE_SHA} HEAD`));
+  assert.match(promptFor(r, 'dev:d1'), new RegExp(`git rev-parse HEAD\\)" = "\\$\\(git rev-parse ${BASE_SHA}\\)`));
   assert.deepEqual(branchesOf(promptFor(r, 'merger')), ['worktree-agent-d1-1', 'worktree-agent-d2-1']);
   assert.match(promptFor(r, 'merger'), new RegExp(`into="${baseArgs().context.branch}"`));
   assert.match(promptFor(r, 'tester'), /Merged tasks: t1, t2\./);
@@ -3765,7 +3765,7 @@ test('dev_isolation: a conflict goes back to its developer, who starts from the 
   const rework = r.prompts.filter((p) => p.label === 'dev:d2')[1].prompt;
   assert.match(rework, /conflict/);
   assert.match(rework, /app\.txt/);
-  assert.match(rework, new RegExp(`merge-base --is-ancestor ${mergedHead(1)} HEAD`));
+  assert.match(rework, new RegExp(`git rev-parse HEAD\\)" = "\\$\\(git rev-parse ${mergedHead(1)}\\)`));
   assert.match(rework, /git merge --no-ff worktree-agent-d2-1/);
   const second = r.prompts.filter((p) => p.label === 'merger')[1].prompt;
   assert.deepEqual(branchesOf(second), ['worktree-agent-d2-2', 'worktree-agent-d2-1']);
@@ -3855,7 +3855,7 @@ test('dev_isolation: test findings are reworked in fresh worktrees from the merg
     closerResult: CLOSED,
   });
   const rework = r.prompts.filter((p) => p.label === 'dev:d1')[1];
-  assert.match(rework.prompt, new RegExp(`merge-base --is-ancestor ${mergedHead(1)} HEAD`));
+  assert.match(rework.prompt, new RegExp(`git rev-parse HEAD\\)" = "\\$\\(git rev-parse ${mergedHead(1)}\\)`));
   assert.doesNotMatch(rework.prompt, /git merge --no-ff/);
   assert.equal(r.merged_head, mergedHead(2));
 });
@@ -3932,4 +3932,24 @@ test('the plan has to say how to change the handling of design decisions', async
   }
   await runWorkflow({ ...baseArgs(), decision_mode: 'board', session_plan: '変更: `decision_mode: ask`' });
   await runWorkflow({ ...baseArgs(), decision_mode: 'ask', session_plan: 'decision_mode = "board"' });
+});
+
+test('dev_isolation: work of the others is named when a developer returns nothing', async () => {
+  const r = await runWorkflow(isolatedArgs(), { devReply: ownBranches, crashDevLabels: ['dev:d2'] });
+  assert.equal(r.passed, false);
+  assert.ok(!r.calls.includes('merger'));
+  assert.deepEqual(
+    r.unmerged_tasks.map((u) => [u.task_id, u.branches, u.reason]),
+    [
+      ['t1', ['worktree-agent-d1-1'], 'not_merged'],
+      ['t2', [], 'no_branch_reported'],
+    ],
+  );
+});
+
+test('an absent setting needs no plan, and the plan may quote the setting', async () => {
+  await runWorkflow({ ...baseArgs(), decision_mode: null, dev_isolation: '', session_plan: undefined });
+  for (const session_plan of ['`decision_mode`: `ask`', '"decision_mode": "ask"']) {
+    await runWorkflow({ ...baseArgs(), decision_mode: 'board', session_plan });
+  }
 });

@@ -930,8 +930,9 @@ Save `reqflow_state` (`completed_phases: [0..5]`, `current_phase: 6`).
 2. `handoff_trace_baseline(action="list")` — if a baseline tagged `reqflow-<project>-v1` already
    exists (a resumed Phase 6), reuse it; otherwise
    `handoff_trace_baseline(action="create", tag="reqflow-<project>-v1")` and list again to confirm.
-3. Mark the `reqflow` parent task `done` (its children stay `todo` for `/session-loop`), with
-   `notes_append` listing the baseline id and plan doc id.
+3. Add the baseline id and the plan doc id to the `reqflow` parent task (`notes_append`) and set it
+   back to `todo`. It cannot be `done` while its children are open; `/session-loop` closes it after
+   the last one.
 4. Close the session so `/session-loop` can pick up cleanly:
 
    ```

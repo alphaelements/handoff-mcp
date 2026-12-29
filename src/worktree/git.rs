@@ -39,6 +39,19 @@ pub(super) fn command(dir: &Path) -> Command {
     command
 }
 
+/// Sets a configuration value for `command` alone, after every other source.
+/// `-c` cannot carry a key with a `=`, which a branch name may hold.
+pub(super) fn configure(command: &mut Command, key: &str, value: &str) {
+    let count: usize = std::env::var("GIT_CONFIG_COUNT")
+        .ok()
+        .and_then(|count| count.parse().ok())
+        .unwrap_or(0);
+    command
+        .env("GIT_CONFIG_COUNT", (count + 1).to_string())
+        .env(format!("GIT_CONFIG_KEY_{count}"), key)
+        .env(format!("GIT_CONFIG_VALUE_{count}"), value);
+}
+
 /// What `git <args>` answered, whatever its exit code.
 pub(super) fn output<I, S>(dir: &Path, args: I) -> Result<Output>
 where

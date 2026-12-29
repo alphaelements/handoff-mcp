@@ -27,6 +27,10 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let request = Request {
         branch: text(arguments, "branch")?,
         into: text(arguments, "into")?,
+        commit: arguments
+            .get("commit")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         allow_default_branch: flag(arguments, "allow_default_branch", false)?,
         dry_run: flag(arguments, "dry_run", false)?,
         cleanup: flag(arguments, "cleanup", true)?,

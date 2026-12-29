@@ -1137,7 +1137,230 @@ fn options_of_the_branch_do_not_change_how_it_is_merged() {
     }
 }
 
+/// A strategy named for the branch would be tried beside ours: `ours` drops the
+/// work and reports a success.
+#[test]
+fn a_strategy_of_the_branch_does_not_drop_the_work() {
+    for options in ["-s ours", "-X ours", "--strategy=ours"] {
+        let repo = Repo::new();
+        repo.branch_with(AGENT, "app.txt", "agent\n");
+        commit(repo.dir(), "other.txt", "moved on\n");
+        git(
+            repo.dir(),
+            &["config", "branch.develop.mergeOptions", options],
+        );
+        repo.merge(AGENT).assert_merged();
+        assert_eq!(read(&repo.dir().join("app.txt")), "agent\n", "{options}");
+    }
+}
+
+/// Git gives its own lock up before the hooks run, so two merges at once would
+/// take each other's index.
+#[test]
+fn two_merges_at_once_are_made_one_after_the_other() {
+    let repo = Repo::new();
+    repo.branch_with(AGENT, "one.txt", "one\n");
+    repo.branch_with(OTHER, "two.txt", "two\n");
+    for hook in ["pre-merge-commit", "commit-msg"] {
+        repo.hook(hook, "sleep 0.3");
+    }
+    std::thread::scope(|scope| {
+        let calls = [AGENT, OTHER].map(|branch| scope.spawn(|| repo.merge(branch)));
+        for call in calls {
+            call.join().expect("merge").assert_merged();
+        }
+    });
+    assert_eq!(read(&repo.dir().join("one.txt")), "one\n");
+    assert_eq!(read(&repo.dir().join("two.txt")), "two\n");
+    assert_eq!(repo.uncommitted(), "");
+    assert_eq!(
+        git(repo.dir(), &["rev-list", "--merges", "--count", "HEAD"]),
+        "2"
+    );
+}
+
+#[test]
+fn a_merge_that_waits_too_long_for_another_one_changes_nothing() {
+    let repo = Repo::new();
+    repo.branch_with(AGENT, "one.txt", "one\n");
+    let held = std::fs::File::create(repo.dir().join(".git/handoff-worktree-merge.lock"))
+        .expect("lock file");
+    fs2::FileExt::lock_exclusive(&held).expect("lock");
+    let refused = repo.merge(AGENT);
+    refused.assert_refused("in_progress");
+    assert!(
+        refused.body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("another merge is running")),
+        "{}",
+        refused.body
+    );
+    // A check changes nothing and need not wait.
+    let checked = repo.merge_into(AGENT, BASE, &["--dry-run"]);
+    assert_eq!(checked.status(), "would_merge", "{}", checked.body);
+    drop(held);
+    repo.merge(AGENT).assert_merged();
+}
+
+/// A hook may change what is committed; then the worktree is the only place
+/// that still holds what the developer wrote.
+#[test]
+fn a_commit_that_a_hook_changed_keeps_the_worktree() {
+    let repo = Repo::new();
+    let worktree = repo.branch_with(AGENT, "one.txt", "one\n");
+    repo.hook(
+        "post-merge",
+        "git update-ref HEAD \"$(git commit-tree -p HEAD^1 -p HEAD^2 -m changed 'HEAD^1^{tree}')\"",
+    );
+    let merged = repo.merge(AGENT);
+    merged.assert_merged();
+    assert_eq!(merged.body["cleanup"]["removed"], false, "{}", merged.body);
+    assert!(
+        merged.body["cleanup"]["note"]
+            .as_str()
+            .is_some_and(|n| n.contains("differs")),
+        "{}",
+        merged.body
+    );
+    assert_eq!(read(&worktree.join("one.txt")), "one\n");
+}
+
+/// Hooks may take longer than a request is waited for otherwise.
+#[test]
+fn a_slow_hook_does_not_time_the_call_out() {
+    let repo = Repo::new();
+    repo.branch_with(AGENT, "one.txt", "one\n");
+    repo.hook("pre-merge-commit", "sleep 2");
+    let request = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "handoff_worktree_merge",
+        "arguments": { "branch": AGENT, "into": BASE } } });
+    let mut child = repo
+        .command()
+        .env("HANDOFF_MCP_REQUEST_TIMEOUT_SECS", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("server");
+    {
+        use std::io::Write;
+        let mut stdin = child.stdin.take().expect("stdin");
+        writeln!(stdin, "{request}").expect("write");
+    }
+    let output = child.wait_with_output().expect("answer");
+    let answer = String::from_utf8_lossy(&output.stdout);
+    assert!(!answer.contains("timed out"), "{answer}");
+    assert!(
+        answer.contains("merged develop") || answer.contains(&format!("merged {AGENT}")),
+        "{answer}"
+    );
+}
+
+/// With the commit a call can be repeated, and a wrong branch is noticed.
+#[test]
+fn the_reported_commit_is_checked_and_makes_a_call_repeatable() {
+    let repo = Repo::new();
+    let worktree = repo.branch_with(AGENT, "one.txt", "one\n");
+    let made = git(&worktree, &["rev-parse", "HEAD"]);
+    repo.worktree(OTHER);
+    let with = |branch: &str, commit: &str| repo.merge_into(branch, BASE, &["--commit", commit]);
+
+    with(OTHER, &made).assert_refused("commit_missing");
+    with(AGENT, &"0".repeat(40)).assert_refused("commit_missing");
+    assert!(with(AGENT, "HEAD").error().contains("commit"));
+
+    with(AGENT, &made).assert_merged();
+    let head = repo.head(BASE);
+    let again = with(AGENT, &made);
+    assert_eq!(again.status(), "already_merged", "{}", again.body);
+    assert_eq!(repo.head(BASE), head);
+    // Without it, or with a commit nobody has, a branch that is gone is an error.
+    assert!(repo.merge(AGENT).error().contains("local branch"));
+    assert!(with(AGENT, &"0".repeat(40))
+        .error()
+        .contains("local branch"));
+}
+
+/// What a submodule holds shows in no listing of the repository around it.
+#[test]
+fn a_submodule_with_files_is_not_replaced() {
+    for replacement in ["lib", "lib/inner"] {
+        let repo = Repo::new();
+        let source = repo.sandbox.root.path().join("source");
+        std::fs::create_dir_all(&source).expect("dir");
+        git(&source, &["init", "--quiet"]);
+        commit(&source, "code.txt", "code\n");
+        git(
+            repo.dir(),
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "--quiet",
+                "add",
+                "--",
+                &source.to_string_lossy(),
+                replacement,
+            ],
+        );
+        git(repo.dir(), &["commit", "--quiet", "-m", "submodule"]);
+        let worktree = repo.worktree(AGENT);
+        git(&worktree, &["rm", "--quiet", "-r", "lib"]);
+        if worktree.join("lib").is_dir() {
+            std::fs::remove_dir_all(worktree.join("lib")).expect("empty directory");
+        }
+        commit(&worktree, "lib", "a file\n");
+        let key = format!("{replacement}/my.key");
+        repo.sandbox.write(&key, SECRET);
+
+        let refused = repo.merge(AGENT);
+        refused.assert_refused("untracked_in_the_way");
+        assert_eq!(refused.files(), [replacement], "{}", refused.body);
+        assert_eq!(read(&repo.dir().join(&key)), SECRET);
+    }
+}
+
+#[test]
+fn a_file_added_with_intent_elsewhere_is_named() {
+    let repo = Repo::new();
+    repo.branch_with(AGENT, "one.txt", "one\n");
+    repo.sandbox.write("mine.txt", "mine\n");
+    git(repo.dir(), &["add", "-N", "mine.txt"]);
+    let refused = repo.merge(AGENT);
+    refused.assert_refused("uncommitted");
+    assert_eq!(refused.files(), ["mine.txt"], "{}", refused.body);
+}
+
 // ---------------------------------------------------------------- cleanup
+
+/// Only the reflog of the worktree names a commit made on a detached HEAD.
+#[test]
+fn a_commit_left_on_a_detached_head_keeps_the_worktree() {
+    let repo = Repo::new();
+    let worktree = repo.branch_with(AGENT, "one.txt", "one\n");
+    // An amended commit is replaced on purpose and keeps nothing.
+    git(&worktree, &["commit", "--quiet", "--amend", "-m", "better"]);
+    git(&worktree, &["switch", "--quiet", "--detach"]);
+    commit(&worktree, "lost.txt", "lost\n");
+    let lost = git(&worktree, &["rev-parse", "HEAD"]);
+    git(&worktree, &["switch", "--quiet", AGENT]);
+
+    let merged = repo.merge(AGENT);
+    merged.assert_merged();
+    assert_eq!(merged.body["cleanup"]["removed"], false, "{}", merged.body);
+    assert!(
+        merged.body["cleanup"]["note"]
+            .as_str()
+            .is_some_and(|n| n.contains(&lost)),
+        "{}",
+        merged.body
+    );
+
+    let other = repo.branch_with(OTHER, "two.txt", "two\n");
+    git(&other, &["commit", "--quiet", "--amend", "-m", "better"]);
+    let merged = repo.merge(OTHER);
+    assert_eq!(merged.body["cleanup"]["removed"], true, "{}", merged.body);
+}
 
 /// AC10: what only the worktree holds keeps it; the merge still succeeds.
 #[test]

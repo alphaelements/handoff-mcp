@@ -32,7 +32,10 @@ CLI through Bash; Bash is for that command and for nothing that writes.
 
 1. Call the tool once per branch, in the order given. Go on with the next branch also when one was
    refused or failed: they are independent.
-2. Do not retry a refusal and do not work around it. It is an answer to report.
+2. Pass `commit` as the prompt gives it. When a call timed out or gave no answer, or was refused
+   with `in_progress` because another merge is running, make the same call again until it answers:
+   a branch that was merged and removed meanwhile answers `already_merged`.
+3. Do not retry any other refusal and do not work around it. It is an answer to report.
 
 ## Result
 

@@ -430,7 +430,7 @@ fn manual_pending_fires_for_assigned_manual_item_never_run() {
     let at = item_with_method("AT-001", "acceptance", &["REQ-001"], "manual");
     let inp = input(vec![req, at]);
     let graph = TraceGraph::build(&inp);
-    let meta = meta_with_assignee("AT-001", "ryoma");
+    let meta = meta_with_assignee("AT-001", "erika");
 
     let (actions, _) = derive_next_actions(&graph, &inp, &meta, None, &[], None, None, 10);
     let a = actions
@@ -449,7 +449,7 @@ fn manual_pending_fires_for_visual_and_review_methods() {
         let at = item_with_method("AT-001", "acceptance", &["REQ-001"], method);
         let inp = input(vec![req, at]);
         let graph = TraceGraph::build(&inp);
-        let meta = meta_with_assignee("AT-001", "ryoma");
+        let meta = meta_with_assignee("AT-001", "erika");
 
         let (actions, _) = derive_next_actions(&graph, &inp, &meta, None, &[], None, None, 10);
         assert!(
@@ -470,7 +470,7 @@ fn manual_pending_does_not_fire_for_auto_method() {
     let at = item_with_method("AT-001", "acceptance", &["REQ-001"], "auto");
     let inp = input(vec![req, at]);
     let graph = TraceGraph::build(&inp);
-    let meta = meta_with_assignee("AT-001", "ryoma");
+    let meta = meta_with_assignee("AT-001", "erika");
 
     let (actions, _) = derive_next_actions(&graph, &inp, &meta, None, &[], None, None, 10);
     assert!(actions
@@ -505,7 +505,7 @@ fn manual_pending_does_not_fire_once_a_result_is_recorded() {
     inp.runs_latest
         .insert("AT-001".to_string(), "pass".to_string());
     let graph = TraceGraph::build(&inp);
-    let meta = meta_with_assignee("AT-001", "ryoma");
+    let meta = meta_with_assignee("AT-001", "erika");
 
     let (actions, _) = derive_next_actions(&graph, &inp, &meta, None, &[], None, None, 10);
     assert!(actions
@@ -522,7 +522,7 @@ fn assignee_filter_restricts_to_the_matching_assignee_only() {
     let req2 = item("REQ-002", "requirement", &[], &[]);
     let inp = input(vec![req1, req2]);
     let graph = TraceGraph::build(&inp);
-    let mut meta = meta_with_assignee("REQ-001", "ryoma");
+    let mut meta = meta_with_assignee("REQ-001", "erika");
     meta.insert(
         "REQ-002".to_string(),
         ItemNextMeta {
@@ -531,7 +531,7 @@ fn assignee_filter_restricts_to_the_matching_assignee_only() {
         },
     );
 
-    let (actions, _) = derive_next_actions(&graph, &inp, &meta, None, &[], Some("ryoma"), None, 10);
+    let (actions, _) = derive_next_actions(&graph, &inp, &meta, None, &[], Some("erika"), None, 10);
     assert!(!actions.is_empty());
     assert!(actions.iter().all(|a| a.item.as_deref() != Some("REQ-002")));
 }
@@ -544,7 +544,7 @@ fn assignee_filter_with_no_match_yields_fewer_actions_than_unfiltered() {
     let req2 = item("REQ-002", "requirement", &[], &[]);
     let inp = input(vec![req1, req2]);
     let graph = TraceGraph::build(&inp);
-    let meta = meta_with_assignee("REQ-001", "ryoma");
+    let meta = meta_with_assignee("REQ-001", "erika");
 
     let (unfiltered, _) = derive_next_actions(&graph, &inp, &meta, None, &[], None, None, 10);
     let (filtered, _) = derive_next_actions(

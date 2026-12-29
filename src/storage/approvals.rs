@@ -129,7 +129,7 @@ mod tests {
             approved_at: "2026-10-05T14:15:00.123Z".to_string(),
             executor: ApprovalExecutor {
                 kind: "human".to_string(),
-                id: Some("ryoma".to_string()),
+                id: Some("erika".to_string()),
             },
             items: vec![ApprovedItem {
                 id: "REQ-003".to_string(),
