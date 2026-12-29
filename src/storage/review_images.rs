@@ -261,6 +261,102 @@ pub fn store_copies(handoff_dir: &Path, copies: &[ImageCopy]) -> Result<()> {
     Ok(())
 }
 
+/// Deletes the copies among `paths` (as the board stores them) that nothing in
+/// `.handoff/` names any more, and returns them. The caller holds the board
+/// lock and has already written the board without the item.
+///
+/// Only files [`store_copies`] made and nobody changed since are deleted: the
+/// name carries the hash of the content. What cannot be read or checked stays.
+pub fn remove_unused_copies(handoff_dir: &Path, paths: &[&str]) -> Vec<String> {
+    let mut copies: Vec<(&str, String)> = paths
+        .iter()
+        .filter_map(|path| Some((*path, untouched_copy(handoff_dir, path)?)))
+        .collect();
+    copies.sort_unstable();
+    copies.dedup();
+    if copies.is_empty() || drop_named_copies(handoff_dir, &mut copies).is_err() {
+        return Vec::new();
+    }
+    copies
+        .into_iter()
+        .filter(|(path, _)| std::fs::remove_file(handoff_dir.join(path)).is_ok())
+        .map(|(path, _)| path.to_string())
+        .collect()
+}
+
+/// The end of the file name of `path` from its hash on, when `path` is directly
+/// in [`ASSETS_DIR`] and still holds the content its name was made from.
+fn untouched_copy(handoff_dir: &Path, path: &str) -> Option<String> {
+    let name = path.strip_prefix(ASSETS_DIR)?.strip_prefix('/')?;
+    if name.contains(['/', '\\']) {
+        return None;
+    }
+    let file = handoff_dir.join(path);
+    if !std::fs::symlink_metadata(&file).ok()?.is_file() {
+        return None;
+    }
+    let (_, hash) = copy_name(&file, &std::fs::read(&file).ok()?);
+    // `<stem>-<hash>.<extension>` or `<stem>-<hash>-<number>.<extension>`.
+    let start = name.rfind(&format!("-{hash}"))? + 1;
+    let (rest, _) = name[start + hash.len()..].rsplit_once('.')?;
+    let numbered = rest
+        .strip_prefix('-')
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    (rest.is_empty() || numbered).then(|| name[start..].to_string())
+}
+
+/// Files that hold no text naming an image. Everything else is searched.
+const NOT_SEARCHED: [&str; 8] = ["png", "jpg", "jpeg", "gif", "webp", "pdf", "lock", "ttf"];
+
+/// Takes out of `copies` each one that a file below `.handoff/` names. Only the
+/// end of the name is looked for: it is plain ASCII, so it is the same in a
+/// link, in JSON and in every Unicode form. A directory behind a link is not
+/// entered; it is an error, since what it names is not known.
+fn drop_named_copies(handoff_dir: &Path, copies: &mut Vec<(&str, String)>) -> std::io::Result<()> {
+    let mut directories = vec![handoff_dir.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(&directory)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                let name = entry.file_name();
+                if name != ".git" && name != ASSETS_DIR {
+                    directories.push(path);
+                }
+                continue;
+            }
+            let skipped = path.extension().is_some_and(|extension| {
+                NOT_SEARCHED
+                    .iter()
+                    .any(|other| extension.eq_ignore_ascii_case(other))
+            });
+            if skipped {
+                continue;
+            }
+            let bytes = match std::fs::metadata(&path) {
+                Ok(meta) if meta.is_dir() => {
+                    return Err(std::io::Error::other("a directory behind a link"))
+                }
+                // Such as a socket, which a read could wait for.
+                Ok(meta) if !meta.is_file() => continue,
+                Ok(_) => std::fs::read(&path),
+                Err(e) => Err(e),
+            };
+            let text = match bytes {
+                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                // Written anew by another process under another name.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            copies.retain(|(_, end)| !text.contains(end.as_str()));
+            if copies.is_empty() {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn is_url(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.starts_with("https://") || lower.starts_with("http://")

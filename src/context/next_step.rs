@@ -1,4 +1,4 @@
-//! The recommended next step for a project (SPEC-ONB-011): which of nine
+//! The recommended next step for a project (SPEC-ONB-011): which of ten
 //! states the project is in, and the one operation that moves it on.
 //!
 //! This module decides; it reads nothing itself. What it needs to know comes
@@ -42,6 +42,8 @@ pub enum State {
     NoBrainstorm,
     /// The requirement layer has no item.
     NoRequirements,
+    /// Requirement items exist, but the project has no task at all.
+    NoTasks,
     /// A `todo` task has no unfinished dependency.
     ReadyTasks,
     /// No task is unfinished and a milestone is not released yet.
@@ -159,6 +161,8 @@ pub struct Work {
 pub struct Planning {
     pub brainstorm_reports: usize,
     pub requirement_items: usize,
+    /// How many of them are steps of a plan, which nothing makes tasks from.
+    pub plan_items: usize,
 }
 
 /// A milestone and its lifecycle status.
@@ -340,7 +344,42 @@ pub fn next_step(project: &dyn Project) -> Result<NextStep> {
         });
     }
 
-    // 7. ready_tasks
+    // 7. no_tasks
+    if work.tasks.is_empty() && planning.plan_items >= planning.requirement_items {
+        return Ok(NextStep {
+            state: State::NoTasks,
+            action: Action {
+                title: "Make tasks for the steps of the plan".to_string(),
+                command: "handoff_update_task(task: {title: \"<work>\", plan_items: \
+                          [\"<PL-id>\"]})"
+                    .to_string(),
+                reason: format!(
+                    "The plan has {} step(s), but there is no task yet. Make at least one per \
+                     step, beginning with the first (handoff_roadmap(action: \"next\") lists \
+                     them under unlinked_items).",
+                    planning.plan_items
+                ),
+            },
+            facts,
+        });
+    }
+    if work.tasks.is_empty() {
+        return Ok(NextStep {
+            state: State::NoTasks,
+            action: Action {
+                title: "Make tasks from the requirements".to_string(),
+                command: "handoff_trace_tasks(select: {layers: [\"requirement\"]})".to_string(),
+                reason: format!(
+                    "{} requirement item(s) exist, but there is no task yet. The call shows the \
+                     tasks it would make; mode: \"apply\" with estimate_hours creates them.",
+                    planning.requirement_items - planning.plan_items
+                ),
+            },
+            facts,
+        });
+    }
+
+    // 8. ready_tasks
     if let Some(first) = ready.first() {
         return Ok(NextStep {
             state: State::ReadyTasks,
@@ -358,7 +397,7 @@ pub fn next_step(project: &dyn Project) -> Result<NextStep> {
         });
     }
 
-    // 8. release_ready
+    // 9. release_ready
     let milestones = project.milestones()?;
     let unreleased: Vec<&MilestoneFact> = milestones
         .iter()
@@ -400,7 +439,7 @@ pub fn next_step(project: &dyn Project) -> Result<NextStep> {
         }
     }
 
-    // 9. all_done: none of the above.
+    // 10. all_done: none of the above.
     let action = if unfinished > 0 {
         // Unfinished work exists, but none of it can start.
         let blocked = by_status.get(STATUS_BLOCKED).copied().unwrap_or(0);
@@ -563,6 +602,7 @@ mod tests {
                 planning: Planning {
                     brainstorm_reports: 1,
                     requirement_items: 3,
+                    plan_items: 0,
                 },
                 ..Self::ready()
             }
@@ -680,8 +720,16 @@ mod tests {
                     planning: Planning {
                         brainstorm_reports: 1,
                         requirement_items: 0,
+                        plan_items: 0,
                     },
                     ..Fake::ready()
+                },
+            ),
+            (
+                State::NoTasks,
+                Fake {
+                    milestones: vec![milestone("v1", "planning")],
+                    ..Fake::planned()
                 },
             ),
             (
@@ -720,9 +768,9 @@ mod tests {
 
     // SPEC-ONB-011 AC1, AC2
     #[test]
-    fn each_of_the_nine_states_is_recognized_and_has_one_action() {
+    fn each_of_the_ten_states_is_recognized_and_has_one_action() {
         let projects = one_project_per_state();
-        assert_eq!(projects.len(), 9);
+        assert_eq!(projects.len(), 10);
         let mut names = Vec::new();
         for (state, project) in &projects {
             let step = project.step();
@@ -756,6 +804,7 @@ mod tests {
                 "in_progress",
                 "no_brainstorm",
                 "no_requirements",
+                "no_tasks",
                 "ready_tasks",
                 "release_ready",
                 "all_done"
@@ -778,6 +827,7 @@ mod tests {
                 "handoff_get_task(task_id: \"t2\")",
                 "/brainstorm-loop",
                 "/requirement-loop",
+                "handoff_trace_tasks(select: {layers: [\"requirement\"]})",
                 "/session-loop",
                 "handoff_release_check(milestone: \"v1\")",
                 "/brainstorm-loop",
@@ -836,7 +886,7 @@ mod tests {
     /// beyond the state that applied.
     #[test]
     fn only_what_the_decision_needs_is_read_and_reported() {
-        let expected: [(State, &[&str], &[&str]); 9] = [
+        let expected: [(State, &[&str], &[&str]); 10] = [
             (State::NotInitialized, &[], &["initialized"]),
             (State::NotReady, &["readiness"], &["initialized", "doctor"]),
             (
@@ -863,6 +913,18 @@ mod tests {
             ),
             (
                 State::NoRequirements,
+                &["readiness", "work", "planning"],
+                &[
+                    "initialized",
+                    "doctor",
+                    "tasks",
+                    "active_sessions",
+                    "brainstorm_reports",
+                    "requirement_items",
+                ],
+            ),
+            (
+                State::NoTasks,
                 &["readiness", "work", "planning"],
                 &[
                     "initialized",
@@ -999,6 +1061,7 @@ mod tests {
             planning: Planning {
                 brainstorm_reports: 0,
                 requirement_items: 1,
+                plan_items: 0,
             },
             ..Fake::ready().with_tasks(&[("t1", "todo")])
         };
@@ -1171,14 +1234,17 @@ mod tests {
         }
     }
 
-    /// A project without any task has no unfinished one.
+    /// A project without any task has nothing finished either: neither a
+    /// release nor the next round of planning is due.
     #[test]
-    fn a_planned_project_without_tasks_is_offered_its_unreleased_milestone() {
-        let project = Fake {
-            milestones: vec![milestone("v1", "planning")],
-            ..Fake::planned()
-        };
-        assert_eq!(project.step().state, State::ReleaseReady);
+    fn a_planned_project_without_tasks_is_told_to_make_them() {
+        for milestones in [vec![], vec![milestone("v1", "planning")]] {
+            let project = Fake {
+                milestones,
+                ..Fake::planned()
+            };
+            assert_eq!(project.step().state, State::NoTasks);
+        }
     }
 
     /// Unfinished tasks that cannot start are not "all done": the state name

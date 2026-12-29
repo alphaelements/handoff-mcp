@@ -260,38 +260,6 @@ mod tests {
         assert!(font_dirs(Some(OsStr::new(""))).is_empty());
     }
 
-    /// Whether the compiler can read the font at `path`: systems also ship
-    /// formats and placeholder fonts it does not.
-    fn is_readable_font(path: &Path) -> bool {
-        std::fs::read(path).is_ok_and(|data| Font::iter(Bytes::new(data)).next().is_some())
-    }
-
-    /// Some font file on this machine, to feed the directory search.
-    fn any_system_font() -> Option<PathBuf> {
-        let roots = [
-            "/usr/share/fonts",
-            "/usr/local/share/fonts",
-            "/System/Library/Fonts",
-            "/Library/Fonts",
-            "C:\\Windows\\Fonts",
-        ];
-        let mut pending: Vec<PathBuf> = roots.iter().map(PathBuf::from).collect();
-        while let Some(path) = pending.pop() {
-            if path.is_dir() {
-                // A directory that cannot be read has no font to offer.
-                let entries = std::fs::read_dir(&path).into_iter().flatten();
-                pending.extend(entries.flatten().map(|e| e.path()));
-            } else if matches!(
-                path.extension().and_then(OsStr::to_str),
-                Some("ttf" | "otf")
-            ) && is_readable_font(&path)
-            {
-                return Some(path);
-            }
-        }
-        None
-    }
-
     #[test]
     fn embedded_fonts_are_visible_without_any_system_font() {
         // Headless machines have no system fonts; the embedded set (Latin,
@@ -314,13 +282,11 @@ mod tests {
 
     #[test]
     fn font_families_come_from_the_searched_directories_sorted_and_unique() {
-        let Some(font) = any_system_font() else {
-            eprintln!("SKIPPED: no .ttf/.otf font on this machine");
-            return;
-        };
+        // An embedded font written to a file: not every machine has a system font.
+        let (font, _) = typst_kit::fonts::embedded().next().unwrap();
         let dir = tempfile::tempdir().unwrap();
-        std::fs::copy(&font, dir.path().join(font.file_name().unwrap())).unwrap();
-        std::fs::copy(&font, dir.path().join("copy-of-the-same-font.ttf")).unwrap();
+        std::fs::write(dir.path().join("a-font.ttf"), font.data()).unwrap();
+        std::fs::write(dir.path().join("copy-of-the-same-font.ttf"), font.data()).unwrap();
         let sources = FontSources {
             system: false,
             dirs: vec![dir.path().to_path_buf()],

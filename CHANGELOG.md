@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.53.0] - 2026-12-30
+
+### Added
+
+- **`handoff_next_step` tells when requirements exist but no task does** (new state `no_tasks`, with the call that makes the tasks). It used to say that everything was done, or that a milestone could be released.
+- **Review board items with English labels are read** (`- [ ] Confirmed`, `Memo:`), beside the Japanese ones, and keep their language when they are changed. New items are still written with the Japanese labels.
+- **Copied images are removed with the review item that showed them** (`removed_images` of `handoff_review_resolve`), unless something in `.handoff/` still names them or they were edited.
+- **Evidence that names a missing file, or one outside the project, is recorded with a warning** (`handoff_trace_record`, `handoff_trace_update`, `handoff_trace_test_run`). `handoff_trace_impact` and `handoff_doc_req_impact` say so when `file` does not exist.
+- **The reference of all tools, commands and settings is generated from the program** (`docs/reference/`), and a test fails when it is out of date.
+
+### Changed
+
+- **`handoff-mcp task bulk-update` exits with 1 when an entry was refused.** The entries that were accepted are still applied and the answer is the same.
+- **`handoff_doc_reassemble` resolves `output_path` against the project directory**, not the directory the server runs in, and returns the absolute path. On the command line a relative path is still relative to the current directory.
+- **The long tool descriptions begin with what the tool is for and how to call it**, and the path arguments say what they are relative to.
+
+### Fixed
+
+- **`handoff_get_capacity` counted the hours of a task more than once**: a task of 10 hours on two days was allocated 20. Its hours are now spread over its work days, both ends included.
+- **`handoff_dashboard` ignored `[dashboard] scan_dirs`** of the project it is called from and always scanned `~/pro/`. `max_depth` and `exclude_patterns` beside it count too.
+- **`handoff_doc_save` accepts a slug as `doc_id`**, like the other document tools.
+- **Closing a session no longer warns about missing decisions, notes or checklist items that were recorded earlier in the session.**
+- **Commands no longer panic when their output is cut** (`handoff-mcp metrics | head`); the exit code stays that of the command.
+- **`handoff_worktree_merge` deletes a merged branch that has an upstream**, such as `origin/main`; it used to be left with an error of git. Whether it is merged is judged by the branch it was merged into.
+- **A merge that only changes upper and lower case of a file name is refused with its own reason** (`same_name_on_disk`) on disks that do not tell the names apart, instead of calling the file untracked.
+
 ## [0.52.1] - 2026-12-29
 
 ### Fixed

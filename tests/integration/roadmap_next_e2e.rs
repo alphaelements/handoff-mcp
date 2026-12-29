@@ -176,7 +176,7 @@ impl Project {
     }
 
     /// The file of the task `id`.
-    fn task_file(&self, id: &str) -> std::path::PathBuf {
+    pub(crate) fn task_file(&self, id: &str) -> std::path::PathBuf {
         let tasks = self.sandbox.handoff().join("tasks");
         let dir = std::fs::read_dir(&tasks)
             .expect("tasks")
@@ -198,7 +198,7 @@ impl Project {
             .expect("task file")
     }
 
-    fn edit_task(&self, id: &str, edit: impl FnOnce(&mut Value)) {
+    pub(crate) fn edit_task(&self, id: &str, edit: impl FnOnce(&mut Value)) {
         let path = self.task_file(id);
         let mut data: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
@@ -206,7 +206,7 @@ impl Project {
         std::fs::write(path, data.to_string()).expect("write");
     }
 
-    fn edit_session(&self, id: &str, edit: impl FnOnce(&mut Value)) {
+    pub(crate) fn edit_session(&self, id: &str, edit: impl FnOnce(&mut Value)) {
         let dir = self.sandbox.handoff().join("sessions");
         for entry in std::fs::read_dir(dir).expect("sessions") {
             let path = entry.expect("entry").path();

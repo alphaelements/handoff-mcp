@@ -65,6 +65,7 @@ pub enum Reason {
     Uncommitted,
     BranchUncommitted,
     UntrackedInTheWay,
+    SameNameOnDisk,
     CommitMissing,
     Conflict,
     CannotCompute,

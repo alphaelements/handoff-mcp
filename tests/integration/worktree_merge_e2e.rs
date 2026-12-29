@@ -1537,3 +1537,54 @@ fn a_worktree_that_git_refuses_to_remove_keeps_its_link() {
         Some(&handoff)
     );
 }
+
+/// Git compares a branch with its upstream when it has one. The branch is
+/// merged here all the same, so it goes.
+#[test]
+fn a_merged_branch_with_an_upstream_is_deleted_too() {
+    let repo = Repo::new();
+    let remote = repo.sandbox.root.path().join("remote.git");
+    let url = remote.to_string_lossy().into_owned();
+    git(repo.dir(), &["init", "--quiet", "--bare", &url]);
+    git(repo.dir(), &["remote", "add", "origin", &url]);
+    git(repo.dir(), &["push", "--quiet", "origin", "main"]);
+    git(repo.dir(), &["remote", "set-head", "origin", "main"]);
+    repo.branch_with(AGENT, "feature.txt", "feature\n");
+    git(
+        repo.dir(),
+        &["branch", "--quiet", "--set-upstream-to=origin/main", AGENT],
+    );
+
+    let merged = repo.merge(AGENT);
+    merged.assert_merged();
+    let cleanup = &merged.body["cleanup"];
+    assert_eq!(cleanup["branch_deleted"], true, "{cleanup}");
+    assert_eq!(cleanup["note"], serde_json::Value::Null, "{cleanup}");
+    assert_eq!(git(repo.dir(), &["branch", "--list", AGENT]), "");
+}
+
+/// A disk that does not tell upper from lower case shows the old name of the
+/// file as if it were an untracked one in the way.
+#[test]
+fn a_change_of_case_only_is_told_apart_from_a_file_in_the_way() {
+    let repo = Repo::new();
+    let worktree = repo.worktree(AGENT);
+    git(&worktree, &["mv", "app.txt", "App.txt"]);
+    git(&worktree, &["commit", "--quiet", "-m", "rename"]);
+
+    if repo.dir().join("APP.TXT").exists() {
+        let refused = repo.merge(AGENT);
+        refused.assert_refused("same_name_on_disk");
+        assert_eq!(refused.files(), ["App.txt"]);
+        assert_eq!(read(&repo.dir().join("app.txt")), "one\n");
+    } else {
+        repo.merge(AGENT).assert_merged();
+        // With a file of the user under the new name it is the usual reason.
+        let repo = Repo::new();
+        let worktree = repo.worktree(AGENT);
+        git(&worktree, &["mv", "app.txt", "App.txt"]);
+        git(&worktree, &["commit", "--quiet", "-m", "rename"]);
+        write_in(repo.dir(), "App.txt", "mine\n");
+        repo.merge(AGENT).assert_refused("untracked_in_the_way");
+    }
+}

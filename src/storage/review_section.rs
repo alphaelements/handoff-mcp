@@ -30,8 +30,7 @@ use serde_json::{json, Map, Number, Value};
 
 use super::review_assets::{ensure_assets_ignored, normalize_image_path};
 use super::review_board::{
-    assignee_warnings, board_path, CHECKBOX_LINE, DECISION_ITEM_TYPE, MEMO_LINE, PROVISIONAL_KEY,
-    RECOMMENDED_KEY,
+    assignee_warnings, board_path, DECISION_ITEM_TYPE, MEMO_LINE, PROVISIONAL_KEY, RECOMMENDED_KEY,
 };
 use super::review_board_items::{
     choices, detect_status, recommended_selected, selected_choices, Recommendation, ReviewStatus,
@@ -39,9 +38,9 @@ use super::review_board_items::{
 use super::review_images::{store_copies, ImageCopy};
 use super::review_lock::BoardLock;
 use super::review_scan::{
-    attr_block_end, board_warnings, checkbox_state, fenced_flags, find_footer, heading, memo_rest,
-    normalize_mixed_line_endings, parse_attr, parse_item_heading, parse_number, split_eol, Fence,
-    CONFIRMATION_LABEL,
+    attr_block_end, board_warnings, checkbox_state, fenced_flags, find_footer, has_english_label,
+    heading, memo_rest, normalize_mixed_line_endings, parse_attr, parse_item_heading, parse_number,
+    split_eol, Fence, CONFIRMATION_LABEL, CONFIRMATION_LABEL_EN, MEMO_LABEL_EN,
 };
 
 /// Attribute keys in the order the tool writes them. A key the tool adds to
@@ -923,11 +922,14 @@ fn set_checkbox(lines: &mut Vec<Line>, eol: &str, checked: bool) {
             }
         }
         None => {
-            let line = if checked {
-                CHECKBOX_LINE.replacen("[ ]", "[x]", 1)
+            let english = lay.memo.is_some_and(|i| has_english_label(&lines[i].text));
+            let label = if english {
+                CONFIRMATION_LABEL_EN
             } else {
-                CHECKBOX_LINE.to_string()
+                CONFIRMATION_LABEL
             };
+            let mark = if checked { 'x' } else { ' ' };
+            let line = format!("- [{mark}] {label}");
             let at = lay.memo.unwrap_or(lay.content_end);
             lines.insert(at, new_line(line, eol));
         }
@@ -937,9 +939,15 @@ fn set_checkbox(lines: &mut Vec<Line>, eol: &str, checked: bool) {
 fn set_memo(lines: &mut Vec<Line>, eol: &str, memo: &str) {
     let lay = layout(lines);
     let mut memo_lines = text_lines(memo).into_iter();
+    // The item keeps the language it was written in.
+    let english = lay
+        .memo
+        .or(lay.checkbox)
+        .is_some_and(|i| has_english_label(&lines[i].text));
+    let label = if english { MEMO_LABEL_EN } else { MEMO_LINE };
     let first = match memo_lines.next() {
-        Some(t) => format!("{MEMO_LINE} {t}"),
-        None => MEMO_LINE.to_string(),
+        Some(t) => format!("{label} {t}"),
+        None => label.to_string(),
     };
     let mut replacement = vec![new_line(first, eol)];
     replacement.extend(memo_lines.map(|t| new_line(t, eol)));

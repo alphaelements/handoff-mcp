@@ -112,6 +112,12 @@ pub fn handle_trace_record(ctx: &HandlerContext, arguments: &Value) -> Result<St
                     .collect()
             })
             .unwrap_or_default();
+        let field = format!("results[{i}].evidence");
+        warnings.extend(
+            evidence
+                .iter()
+                .filter_map(|e| super::evidence_paths::warning(ctx, &field, e)),
+        );
         inputs.push(RunResultInput {
             item,
             result,

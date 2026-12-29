@@ -246,6 +246,15 @@ pub fn handle_trace_impact(ctx: &HandlerContext, arguments: &Value) -> Result<St
         changed_ids = ids.into_iter().collect();
         if changed_ids.is_empty() {
             warnings.push("no requirement matched the given file(s)".to_string());
+            if let Some(file) = file_arg {
+                let path = super::resolve_project_path(&ctx.project_dir, file);
+                if !path.exists() {
+                    warnings.push(format!(
+                        "there is no file {}: 'file' is relative to the project directory",
+                        path.display()
+                    ));
+                }
+            }
         }
     }
 

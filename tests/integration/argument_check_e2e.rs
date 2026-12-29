@@ -386,6 +386,28 @@ fn the_commands_of_the_vscode_extension_keep_their_arguments() {
             "--approved-by",
             "me",
         ],
+        vec![
+            "doc",
+            "export",
+            "--scope",
+            r#"{"layer":"requirement","milestone":"v1"}"#,
+            "--format",
+            "pdf",
+        ],
+        vec!["report", "approve", "--report-id", "r1", "--reviewer=me"],
+        vec!["report", "reject", "--report-id", "r1", "--comment=no"],
+        vec![
+            "report",
+            "generate",
+            "--report-type",
+            "weekly",
+            "--format",
+            "pdf",
+            "--output-dir",
+            "out",
+        ],
+        vec!["doc", "lock"],
+        vec!["doc", "lock", "--hold"],
         vec!["metrics"],
     ];
     let project = sandbox.project.to_str().unwrap().to_string();

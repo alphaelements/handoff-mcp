@@ -135,19 +135,19 @@ fn set_milestone(milestone: &mut Option<String>, name: String) -> Result<()> {
 pub fn run(args: &[String]) -> i32 {
     match parse(args).and_then(|invocation| match invocation {
         Invocation::Help => {
-            println!("{USAGE}");
+            crate::outln!("{USAGE}");
             Ok(EXIT_OK)
         }
         Invocation::Check(options) => {
             let report = check(&options)?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            crate::outln!("{}", serde_json::to_string_pretty(&report)?);
             Ok(if report.ok { EXIT_OK } else { EXIT_NOT_OK })
         }
     }) {
         Ok(code) => code,
         Err(e) => {
             let error = json!({ "error": format!("{e:#}") });
-            println!(
+            crate::outln!(
                 "{}",
                 serde_json::to_string_pretty(&error).unwrap_or_else(|_| error.to_string())
             );

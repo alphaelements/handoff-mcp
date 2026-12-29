@@ -208,6 +208,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         // caller can pass it on unchanged (FR-RB-103).
         "decision": review_session_decision::session_decision(&resolved.id, &resolved.title, decision),
         "escalated_task_id": escalated_task_id,
+        "removed_images": resolved.removed_images,
         "decisions_path": format!(".handoff/{DECISIONS_FILE}"),
         "warnings": warnings,
     });

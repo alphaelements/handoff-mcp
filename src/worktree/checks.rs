@@ -372,6 +372,7 @@ impl Context<'_> {
         let listing = git::run(self.primary, ["ls-files", "-z"])?;
         let tracked: HashSet<PathBuf> = git::records(&listing).map(git::path).collect();
         let mut files = BTreeSet::new();
+        let mut same_name = BTreeSet::new();
         for path in &plan.written {
             let mut prefix = PathBuf::new();
             for part in path.components() {
@@ -384,7 +385,12 @@ impl Context<'_> {
                 }
                 // Nothing lies behind a file or a link.
                 if !tracked.contains(&prefix) {
-                    files.insert(prefix.clone());
+                    let spelled = name_on_disk(self.primary, &prefix)?;
+                    if spelled.is_none_or(|name| name != prefix && tracked.contains(&name)) {
+                        same_name.insert(prefix.clone());
+                    } else {
+                        files.insert(prefix.clone());
+                    }
                 }
                 break;
             }
@@ -400,7 +406,19 @@ impl Context<'_> {
         }
         files.extend(self.replaced_submodules(plan)?);
         if files.is_empty() {
-            return Ok(None);
+            if same_name.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(
+                Refusal::new(
+                    Reason::SameNameOnDisk,
+                    "the merge writes files whose names this disk does not tell apart from names \
+                     that are already there (they differ only in upper and lower case, or in the \
+                     Unicode form); git can lose such a file, so nothing was changed. Rename in \
+                     two steps: to a different name, merged first, then to the wanted one",
+                )
+                .with_files(same_name),
+            ));
         }
         Ok(Some(
             Refusal::new(
@@ -411,6 +429,35 @@ impl Context<'_> {
             .with_files(files),
         ))
     }
+}
+
+/// The path the disk has for `path`, which exists below `root`: `path` itself,
+/// or one that differs in upper and lower case. `None` when it is there under a
+/// name that differs in another way, such as the Unicode form.
+fn name_on_disk(root: &Path, path: &Path) -> Result<Option<PathBuf>> {
+    let mut spelled = PathBuf::new();
+    for part in path.components() {
+        let directory = root.join(&spelled);
+        let mut found = None;
+        for entry in std::fs::read_dir(&directory)
+            .with_context(|| format!("cannot read {}", directory.display()))?
+        {
+            let name = entry?.file_name();
+            if name == part.as_os_str() {
+                found = Some(name);
+                break;
+            }
+            let lower = |name: &std::ffi::OsStr| name.to_string_lossy().to_lowercase();
+            if lower(&name) == lower(part.as_os_str()) {
+                found = Some(name);
+            }
+        }
+        let Some(name) = found else {
+            return Ok(None);
+        };
+        spelled.push(name);
+    }
+    Ok(Some(spelled))
 }
 
 /// The submodules a `ls-files --stage` or `ls-tree` listing names.

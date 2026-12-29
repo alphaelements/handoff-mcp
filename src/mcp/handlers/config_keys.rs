@@ -10,7 +10,7 @@ use super::arg_check::closest;
 
 /// Every key, as dotted paths. `*` is a name the project chooses; a trailing
 /// `**` leaves what is below to the check of that section.
-const KEYS: &[&str] = &[
+pub const KEYS: &[&str] = &[
     "project.name",
     "project.description",
     "started_at",

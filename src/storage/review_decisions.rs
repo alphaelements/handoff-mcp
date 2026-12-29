@@ -34,6 +34,7 @@ use super::review_board::{
     board_path, read_optional, DECISIONS_FILE, PROVISIONAL_KEY, RECOMMENDED_KEY,
 };
 use super::review_board_items::section_choices;
+use super::review_images::remove_unused_copies;
 use super::review_lock::BoardLock;
 use super::review_scan::{heading, Fence};
 use super::review_section::{index_sections, locate, parse_item, read_board, SectionRef};
@@ -60,6 +61,8 @@ pub struct ResolvedItem {
     /// The decisions file already held an identical entry (an earlier resolve
     /// wrote it but failed to update the board), so none was added.
     pub entry_already_present: bool,
+    /// Copies of the item's images that were deleted: nothing names them now.
+    pub removed_images: Vec<String>,
     /// Non-fatal findings about the board; the resolve still happened.
     pub warnings: Vec<String>,
 }
@@ -151,6 +154,17 @@ fn resolve_item_with(
         )
     })?;
 
+    // The archive shows no images, so the copies made for the item go with it.
+    let shown: Vec<&str> = section
+        .images
+        .iter()
+        .chain(&section.expected_image)
+        .chain(&section.actual_image)
+        .chain(&section.diff_image)
+        .map(String::as_str)
+        .collect();
+    let removed_images = remove_unused_copies(handoff_dir, &shown);
+
     Ok(ResolvedItem {
         id: id.to_string(),
         title: span.title.clone(),
@@ -159,6 +173,7 @@ fn resolve_item_with(
         memo: section.memo,
         selected_choices,
         entry_already_present,
+        removed_images,
         warnings: board.warnings,
     })
 }

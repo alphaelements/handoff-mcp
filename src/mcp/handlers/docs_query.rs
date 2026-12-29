@@ -3409,6 +3409,19 @@ pub fn handle_doc_req_impact(ctx: &HandlerContext, arguments: &Value) -> Result<
         {
             out["warnings"] = serde_json::to_value(&[w] as &[Warning])?;
         }
+        if let Some(file) = file_arg {
+            let path = super::resolve_project_path(project_dir, file);
+            if !path.exists() {
+                let missing = json!(format!(
+                    "there is no file {}: 'file' is relative to the project directory",
+                    path.display()
+                ));
+                match out["warnings"].as_array_mut() {
+                    Some(warnings) => warnings.push(missing),
+                    None => out["warnings"] = json!([missing]),
+                }
+            }
+        }
     }
     Ok(to_json(&out))
 }
@@ -6603,12 +6616,14 @@ mod doc_req_impact_tests {
         let warnings = out["warnings"]
             .as_array()
             .expect("doc_req_impact must report a `warnings` array when nothing is found");
-        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings.len(), 2);
         assert_eq!(warnings[0]["code"], "DIAG-R001");
         let msg = warnings[0]["message"].as_str().unwrap();
         assert!(msg.contains('1'));
         let fix_hint = warnings[0]["fix_hint"].as_str().unwrap();
         assert!(fix_hint.contains("handoff-trace") && fix_hint.contains("references/migration.md"));
+        // The file does not exist either, which may be the reason just as well.
+        assert!(warnings[1].as_str().unwrap().contains("there is no file"));
     }
 
     /// A match was found — no layer-unset diagnostic noise even if an

@@ -4,6 +4,8 @@ An MCP server that gives AI coding agents persistent memory across sessions.
 
 When you close a Claude Code session and start a new one, the new session has no idea what the previous one was doing. handoff-mcp solves this by saving session context — tasks, decisions, blockers, and file pointers — to a local `.handoff/` directory that the next session can load automatically.
 
+**New here? Read the [guide in the wiki](https://github.com/alphaelements/handoff-mcp/wiki).** It explains how to manage development with an AI agent, from the idea to the release: [Getting Started](https://github.com/alphaelements/handoff-mcp/wiki/Getting-Started), [Development Flow](https://github.com/alphaelements/handoff-mcp/wiki/Development-Flow), and the reference of all [tools](https://github.com/alphaelements/handoff-mcp/wiki/Reference-Tools), [commands](https://github.com/alphaelements/handoff-mcp/wiki/Reference-CLI) and [settings](https://github.com/alphaelements/handoff-mcp/wiki/Reference-Configuration).
+
 ## The Problem
 
 AI coding sessions are stateless. Every new session starts from zero:
@@ -727,7 +729,7 @@ For a subtask, rename the directory inside its parent's directory the same way.
 |------|---------|
 | `handoff_get_config` | Read project configuration (full TOML as JSON) |
 | `handoff_update_config` | Update config: settings, calendar, assignees, effort budget, gantt view, commands, onboarding; or apply a preset (`preset: "beginner"`) |
-| `handoff_next_step` | Tell which of nine states the project is in (`not_initialized` ... `all_done`) and the one operation to do next. Read-only. Not `handoff_trace_next`, which lists verification items. See [Next step](#next-step) |
+| `handoff_next_step` | Tell which of ten states the project is in (`not_initialized` ... `all_done`) and the one operation to do next. Read-only. Not `handoff_trace_next`, which lists verification items. See [Next step](#next-step) |
 | `handoff_doctor` | Diagnose whether the project is ready for agent-driven work (handoff initialized, MCP registered, `CLAUDE.md` sections filled in, `[commands]` defined and succeeding, no secrets file tracked by Git, dependency audit passing). Never runs commands: returns `commands_to_run` and judges the `results` you report. See [Readiness check](#readiness-check) |
 | `handoff_release_check` | Pre-release check of a milestone: tasks done, no open bugs, requirements verified, tests / smoke / dependency audit passing, no secrets file tracked by Git, and the items a person confirms. Never runs commands: returns `commands_to_run`, judges the `results` you report and records them with the confirmations. See [Release check](#release-check) |
 | `handoff_list_assignees` | List team members with task counts and effort stats |
@@ -815,6 +817,7 @@ way, and the command exits 1:
 | `uncommitted` | Staged changes, or uncommitted changes of files the merge writes, also those hidden by `skip-worktree` or `assume-unchanged` |
 | `branch_uncommitted` | The worktree of the branch has uncommitted or untracked files |
 | `untracked_in_the_way` | Ignored or untracked files, or the files of a submodule, would be overwritten or deleted |
+| `same_name_on_disk` | The merge changes only upper and lower case (or the Unicode form) of a file name, and this disk does not tell the two names apart. Rename in two steps, through a different name |
 | `commit_missing` | The branch does not hold the commit given with `--commit` |
 | `conflict` | The files that conflict |
 | `cannot_compute` | The result cannot be computed beforehand (git older than 2.38, or no common commit) |
@@ -1372,7 +1375,7 @@ description = "Project description"
                               # The old `history_limit` is deprecated and ignored since v0.47.3.
 done_task_limit = 10          # Max completed tasks to show
 compact_task_limit = 40       # Tasks (besides active ones) in handoff_load_context's compact task_tree
-auto_git_summary = true       # Capture git state automatically
+auto_git_summary = true       # Kept for older projects; the server does not read it
 require_estimate_hours = true # Require estimate_hours on leaf tasks (default true)
 multi_session = true          # Allow multiple active sessions (default true for new projects)
 ai_estimate_multiplier = 0.2  # Multiplier turning human estimates into AI-effort hours
@@ -1381,7 +1384,7 @@ ai_estimate_multiplier = 0.2  # Multiplier turning human estimates into AI-effor
 # layer_missing_notice = false  # Stop the DIAG-D001 warning for layer-less spec/design documents (default true)
 timer_provider = "auto"       # "auto" | "vscode" | "mcp" | "off"
 timer_authority_ttl_secs = 30 # Heartbeat freshness TTL for authority.json
-timer_idle_timeout_minutes = 10 # Idle pause threshold for MCP fallback timer
+timer_idle_timeout_minutes = 10 # Idle pause threshold for editors; the server does not read it
 
 [dashboard]
 scan_dirs = ["~/pro/"]     # Directories to scan for dashboard
@@ -1481,9 +1484,10 @@ The states are checked in this order, and the first that applies is returned:
 | 4 | `in_progress` | a task is `in_progress`, or a session is active | resume it |
 | 5 | `no_brainstorm` | no finalized brainstorm report and no requirement item | `/brainstorm-loop` |
 | 6 | `no_requirements` | the requirement layer has no item | `/requirement-loop` |
-| 7 | `ready_tasks` | a `todo` task whose dependencies are all done or skipped | `/session-loop` |
-| 8 | `release_ready` | no unfinished task, and a milestone that is neither released nor cancelled | `handoff_release_check` (see [Release check](#release-check)) |
-| 9 | `all_done` | none of the above | plan what comes next (`/brainstorm-loop`); when unfinished tasks remain that cannot start, clear what blocks them |
+| 7 | `no_tasks` | requirement items exist, but the project has no task | `handoff_trace_tasks(select: {layers: ["requirement"]})` previews the tasks to make; add `mode: "apply"` and `estimate_hours` to create them |
+| 8 | `ready_tasks` | a `todo` task whose dependencies are all done or skipped | `/session-loop` |
+| 9 | `release_ready` | no unfinished task, and a milestone that is neither released nor cancelled | `handoff_release_check` (see [Release check](#release-check)) |
+| 10 | `all_done` | none of the above | plan what comes next (`/brainstorm-loop`); when unfinished tasks remain that cannot start, clear what blocks them |
 
 - `action.command` is a slash command, a tool call or a sentence to act on.
 - `facts` holds the counts the decision looked at (`doctor`, `tasks`,
@@ -1807,7 +1811,8 @@ what the agent intends, call `handoff_memory_query`, and inject the matching mem
 the same memory is **not injected twice in one session** — and an *edited* memory
 (new content hash) is re-injected.
 
-The same hooks also call `handoff_doc_query`, so relevant documents (saved via
+The hooks of the plugin `handoff-mcp-hooks` also call `handoff_doc_query` (those that
+`handoff-mcp setup` installs do not), so relevant documents (saved via
 `handoff_doc_save`) are staged into context alongside memories — outline first,
 then full text as relevance/budget allows.
 
@@ -1989,7 +1994,7 @@ All under `[settings]` in `.handoff/config.toml`, all with safe defaults
 |-----|---------|---------|
 | `memory_enabled` | `true` | Master switch. When `false`, all four memory tools return a benign empty result and write nothing |
 | `memory_dup_threshold` | `0.72` | Jaccard similarity at/above which a save is a near-duplicate conflict and cleanup groups a cluster |
-| `memory_query_min_score` | `0.5` | BM25 relevance floor for `handoff_memory_query` results |
+| `memory_query_min_score` | `2.0` | BM25 relevance floor for `handoff_memory_query` results |
 | `memory_query_limit` | `5` | Max memories returned per query |
 | `memory_stale_days` | `60` | Days since a memory's `updated_at` before `handoff_memory_cleanup` lists it as a review candidate (an age signal only; nothing is deleted) |
 | `memory_injected_gc_days` | `14` | Age at which per-session injection sidecars are garbage-collected; `0` = never delete them |
@@ -2088,7 +2093,7 @@ three commands carry `schedule_stale`.
 
 Run `handoff-mcp --help` to see all groups, or `handoff-mcp <group> --help`
 for actions within a group. See the
-[CLI API Reference](https://github.com/alphaelements/handoff-mcp/wiki/CLI-API-Reference)
+[CLI reference](https://github.com/alphaelements/handoff-mcp/wiki/Reference-CLI)
 on the wiki for the full command list.
 
 ### Holding the documents lock from another program

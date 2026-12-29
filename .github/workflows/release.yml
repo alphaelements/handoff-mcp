@@ -339,9 +339,47 @@ jobs:
             exit 1
           fi
 
+  # The full test suite runs in ci.yml when the commit reaches main, not here.
+  # Nothing is published for a commit whose CI run is red, missing or stopped.
+  ci-passed:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: The CI run of this commit must have passed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 140); do
+            run="$(gh run list --workflow ci.yml --event push --commit "$GITHUB_SHA" --limit 1 \
+              --json status,conclusion,url --jq '.[] | "\(.status) \(.conclusion) \(.url)"' || true)"
+            echo "attempt $attempt: ${run:-no CI run yet}"
+            case "$run" in
+              "completed success "*) exit 0 ;;
+              "completed "*)
+                echo "::error::CI did not pass for $GITHUB_SHA: $run"
+                exit 1
+                ;;
+            esac
+            # The tag can arrive before the run of main is created.
+            if [ -z "$run" ] && [ "$attempt" -ge 15 ]; then
+              echo "::error::no CI run of main for $GITHUB_SHA"
+              exit 1
+            fi
+            sleep 60
+          done
+          echo "::error::CI is still running for $GITHUB_SHA"
+          exit 1
+
   version-check:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [verify-install, pdf-e2e]
+    needs: [verify-install, pdf-e2e, ci-passed]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -642,6 +680,11 @@ jobs:
             tar -czf "$tarballs/$name-$version.tar.gz" -C "$(dirname "$d")" "$name"
           done
           ls -la "$tarballs"
+          # "Re-run all jobs" comes here again after a release was made.
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" --clobber "$tarballs"/*.tar.gz
+            exit 0
+          fi
           gh release create "$GITHUB_REF_NAME" \
             --title "$GITHUB_REF_NAME" \
             --notes "Prebuilt binaries for Linux, macOS, and Windows (x64 and arm64). Install with \`npm install -g handoff-mcp-server\` — no Rust toolchain required. See CHANGELOG.md for changes." \
