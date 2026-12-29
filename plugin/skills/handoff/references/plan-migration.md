@@ -48,7 +48,7 @@ For the heading structure, attribute lines and the plan-vs-requirement-vs-spec r
 
 ## Moving a progress file to a plan document
 
-Use this when a hand-written file (progress notes, a work table, a runbook) says what comes next, and the user wants "continue the plan" to work without reading it. The result is one plan document plus updates of existing tasks. The procedure starts no work, changes a task status only where step 6 says so and the user confirms it, and it must never delete the progress file.
+Use this when a hand-written file (progress notes, a work table, a runbook) says what comes next, and the user wants "continue the plan" to work without reading it. The result is one plan document plus updates of existing tasks. The procedure starts no work, changes a task status only where step 6 says so and the user confirms it, and it must never delete the progress file or its contents.
 
 1. **Read the whole file.** When two parts disagree, follow the file's own rule for which wins (usually the newer instruction); if it has none, ask.
 2. **Read what handoff already holds**: `handoff_doc_list(doc_type="plan")`, `handoff_roadmap(action="status", all=true)` and `handoff_list_tasks`. Match every piece of work still ahead in the file to a task, and create the tasks that are missing, one-off steps such as a merge or a check included. Where the file and a task disagree (done in one, open in the other), report it; the file alone does not change a status. `off_roadmap` in the status lists unfinished tasks on no plan item: give each an item in step 6, or tell the user (two tasks with the same id cannot be addressed until one is renumbered).
@@ -69,7 +69,7 @@ Use this when a hand-written file (progress notes, a work table, a runbook) says
    | approval, running work in parallel, what to do with found bugs and improvements, design decisions, how much checking | the settings of the plan (step 7) |
    | notes for starting a task, where it is worked | `handoff_update_task(task={id, notes_append})` |
 
-   All sections of guidance of an answer share 8 KB (`stop` is never cut). Write each rule as a short line, and put a long procedure in a document of its own that a rule names.
+   All sections of guidance of an answer share 8 KB (`stop` is never cut). The plan takes the place of the file, so no rule may tell anyone to read the file at the start or to update it at the end, even when the file itself says so. Write each rule as a short line, and put a long procedure in a document of its own that a rule names.
 5. **Write and save the plan**, with `doc_type="plan"` and `layer="requirement"`. Where lanes run in parallel, make one plan item per lane, so that each lane can be asked for by its item; otherwise one item per phase. `PL-` numbers are unique in the project: continue after the highest one that `status` listed.
 
    ```markdown
@@ -133,8 +133,16 @@ Use this when a hand-written file (progress notes, a work table, a runbook) says
 
      Name each change of status or new task and let the user confirm it before you make it.
    - **Bugs and improvements**: a task labelled `bug`, `found-during-loop` or `review-followup` that the file already plans is planned work: add the label `mainline` (`labels` replaces the list, so pass the others along). Without it, `next` puts it on the track of newly found issues, and the lane does not begin where the file says.
-7. **Ask for the settings** with [plan-settings.md](plan-settings.md). What the file already says about a setting is the recommendation for that question, with the file as the reason. Record only after the user answers. A plan that is already confirmed is not asked again: where the file says otherwise, report it.
+7. **Ask for the settings** with [plan-settings.md](plan-settings.md). What the file already says about a setting is the recommendation for that question, with the file as the reason. Record only after the user answers. In the same message ask whether the old file may be put away as step 11 describes, and recommend it. A plan that is already confirmed is not asked again: where the file says otherwise, report it.
 8. **Check each lane**: `handoff_roadmap(action="next", selector="PL-001")`. The first of `tracks.main.resume`, or without one of `tracks.main.batch`, must be the next work the file names for that lane. Asked for the whole plan (`selector="<slug>"`), `item_heads` names the same task for every lane, which is what "continue the plan" shows. When it is not, look at `order` and `dependencies`, at the `bugs` track (a missing `mainline`), and at `waiting` and `blocked` (they say why the task cannot start: tell the user). The `remaining.total` of the lanes must add up to the number of tasks you gave a lane item, and `guidance` must hold the rules, the decisions and the stop conditions.
 9. **Check the other plans**: `handoff_roadmap(action="status", all=true)`. An item that lost its tasks shows as complete although their work is open, or, with no finished task, as one that still has to be split into tasks: give those tasks the item back (step 6). Compare with the status of step 2: an item that had no task before is not the doing of this move.
 10. **Record what to go on with**: `handoff_save_context(session_status="active", summary="...", plan_scope=[{doc_id: "<slug>"}])`. A later "continue the plan" that names none then means this plan, also when the project has several.
-11. **Point the old file at the plan** and say that it need not be read: add one line at its top, for example `> Moved to the plan "acme-lanes" (lane A: PL-001, lane B: PL-002). Do not read this file to go on: the order of the work and the rules are in the plan and its tasks, and nothing below applies any more. Ask to "continue PL-001".` Keep the rest of the file as it is. The rules of the plan say the same (step 5). Name the file in no next action, note or context pointer of this session, and where the notes or done criteria of an unfinished task say to follow it, add that the plan replaces it.
+11. **Put the old file away.** An assistant that finds a progress file in the project reads all of it before anything else, whatever its first line says, and then follows the old order. So, when the user agreed in step 7:
+    - move the file, unchanged, to `archive/<its name>` in the same directory (`git mv` when it is tracked; do not commit, and never overwrite a file that is already there);
+    - write a new file at the old path that holds the pointer and nothing else, so that whatever still names the path leads to the plan:
+
+      `> Moved to the plan "acme-lanes" (lane A: PL-001, lane B: PL-002). The order of the work and the rules are in the plan and its tasks: call handoff_roadmap(action="next"), or ask to "continue PL-001". The former contents are kept in archive/ for reference and no longer apply.`
+
+    When the user did not agree, change nothing but the top of the file: add that pointer as its first line, with "Do not read this file to go on: nothing below applies any more." in place of the last sentence.
+
+    Either way name the file in no next action, note or context pointer of this session, and where the notes or done criteria of an unfinished task say to follow it, add that the plan replaces it.

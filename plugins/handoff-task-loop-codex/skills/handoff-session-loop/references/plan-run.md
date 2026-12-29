@@ -5,6 +5,9 @@ The Manager follows this when the run follows a plan: `plan: <selector>`, or no 
 of `todo` tasks and the end of the loop in `SKILL.md`; the developer, tester and reviewer stages
 and the completion of a task are unchanged.
 
+Moving a hand-written progress file to a plan ("from now on just say continue") is a procedure of its
+own: follow `plan-migration.md` of the `handoff` skill before you save the plan.
+
 ## 1. Take over a session that was left open
 
 When `next` has a `waiting` entry (`leased` or `other_session`) whose `session_id`, or a `resume`

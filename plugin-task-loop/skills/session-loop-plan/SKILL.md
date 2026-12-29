@@ -9,6 +9,10 @@ description: How /session-loop runs a plan ("continue the plan", plan selector o
 (which tasks), Step 2e (their order), Step 4b (marking them started) and the goal (when to stop).
 Every other step of `session-loop` applies unchanged: the sections below say where they fit.
 
+**Moving a hand-written progress file to a plan** ("from now on just say continue") is a procedure of
+its own: call `Skill(handoff-mcp:handoff)` and follow its `references/plan-migration.md` before you
+save the plan.
+
 One pass of the loop, after Step 0 (and 0a to 0c):
 
 ```

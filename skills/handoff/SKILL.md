@@ -1,6 +1,6 @@
 ---
 name: handoff
-description: "Session handoff — load context at start, save at end, track tasks during work. Triggers on session start, session end, task tracking, or when the user says 'handoff', 'save context', 'load context', 'what was I working on', 'resume', 'milestone', 'frozen', 'マイルストーン', 'リリーススコープ', 'depends_on', 'milestone report', 'capacity', 'metrics', 'timer', 'report', 'calendar', 'labels', 'bulk_update', 'events', 'continue the plan', 'continue the roadmap', '計画の続き', 'ロードマップの続き', or a wish about how a plan is worked such as 'fix the bugs first' or 'バグは先に直して'."
+description: "Session handoff — load context at start, save at end, track tasks during work. Triggers on session start, session end, task tracking, or when the user says 'handoff', 'save context', 'load context', 'what was I working on', 'resume', 'milestone', 'frozen', 'マイルストーン', 'リリーススコープ', 'depends_on', 'milestone report', 'capacity', 'metrics', 'timer', 'report', 'calendar', 'labels', 'bulk_update', 'events', 'continue the plan', 'continue the roadmap', '計画の続き', 'ロードマップの続き', 'move this progress file to a plan', '進捗ファイルを計画書に移して', or a wish about how a plan is worked such as 'fix the bugs first' or 'バグは先に直して'."
 ---
 
 # Handoff Skill

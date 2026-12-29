@@ -214,6 +214,10 @@ fn fr_rmap_013_progress_file_procedure_says_where_each_section_goes() {
         "handoff_roadmap(action=\"next\"",
         "plan_scope",
         "never delete",
+        "no rule may tell anyone to read the file",
+        "whether the old file may be put away",
+        "to `archive/<its name>`",
+        "When the user did not agree, change nothing but the top of the file",
     ] {
         assert!(
             procedure.contains(needle),
@@ -472,8 +476,9 @@ fn assert_says(where_: &str, text: &str, needles: &[&str]) {
     }
 }
 
-/// The sessions of a moved project went back to the old file: both the rules
-/// they are given and the file itself must tell them not to.
+/// The sessions of a moved project went back to the old file, also when its
+/// first line told them not to: the rules must say that it need not be read,
+/// and with the user's consent only a pointer is left in its place.
 #[test]
 fn fr_rmap_013_the_move_says_that_the_old_file_need_not_be_read() {
     let procedure = progress_procedure();
@@ -481,15 +486,16 @@ fn fr_rmap_013_the_move_says_that_the_old_file_need_not_be_read() {
     assert_says("the rules of the skeleton", &rules, &["need not be read"]);
 
     // The last step of the procedure.
-    let step = &procedure[procedure
-        .find("**Point the old file at the plan**")
-        .expect("step")..];
+    let step = &procedure[procedure.find("**Put the old file away.**").expect("step")..];
     assert_says(
         "the last step",
         step,
         &[
+            "when the user agreed in step 7",
+            "holds the pointer and nothing else",
+            "never overwrite a file that is already there",
+            "The order of the work and the rules are in the plan",
             "Do not read this file to go on",
-            "the order of the work and the rules are in the plan",
         ],
     );
 }

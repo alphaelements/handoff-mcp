@@ -383,3 +383,9 @@ test('the session plan is written to the user right before the launch, also with
     /write the session plan to the user, decision block included .* Neither an approval nor "do not ask me" is a reason to leave the plan out/,
   );
 });
+
+test('a request to move a progress file to a plan leads to its procedure', () => {
+  assert.match(flat(SKILL), /Moving a hand-written progress file to a plan\*\* .*follow its `references\/plan-migration\.md` before you save the plan/);
+  assert.match(flat(CODEX_PLAN), /Moving a hand-written progress file to a plan .*follow `plan-migration\.md` of the `handoff` skill before you save the plan/);
+  assert.match(read(REPO, 'skills', 'handoff', 'SKILL.md').split('\n---')[0], /move this progress file to a plan/);
+});
