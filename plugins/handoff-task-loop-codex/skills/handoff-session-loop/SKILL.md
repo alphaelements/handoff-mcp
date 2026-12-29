@@ -1,6 +1,6 @@
 ---
 name: handoff-session-loop
-description: Run explicitly selected, ready Handoff tasks through a safe Codex-native developer, tester, and reviewer loop. Use when the user invokes `$handoff-session-loop` or asks to run a Handoff task loop in Codex.
+description: Run explicitly selected, ready Handoff tasks, or the next tasks of a plan, through a safe Codex-native developer, tester, and reviewer loop. Use when the user invokes `$handoff-session-loop` or asks to run a Handoff task loop in Codex.
 ---
 
 # Handoff Session Loop
@@ -14,6 +14,10 @@ read the matching role template in `references/` and replace every
 `<placeholder>` with the task-specific facts. The templates define the
 required inputs and report format; the Manager remains accountable for all
 Handoff state changes.
+
+Read `references/decisions.md` too: it says how a choice the spec leaves open
+is handled (`decision_mode: ask|board`, default `board`), what always waits for
+the user, and how answers on the Review Board are reflected at the start.
 
 ## Prerequisites and safety
 
@@ -46,8 +50,13 @@ Handoff state changes.
    close it with `handoff_save_context` before `/clear`. If it asks for an
    active session, immediately call `handoff_save_context` with
    `session_status: "active"`, inherited context, a concrete next action, and
-   a checklist item.
-2. Fetch the candidate tasks. When the user named task ids (for example
+   a checklist item. Then reflect the answered Review Board items and settle
+   the `decision_mode` of the run, as `references/decisions.md` says.
+2. Decide which run this is. With `plan: <selector>`, or with no task ids when
+   `handoff_roadmap(action="next")` answers something other than `no_plan`, read
+   `references/plan-run.md` and follow it: it selects the tasks and ends the
+   loop. Otherwise continue here.
+3. Fetch the candidate tasks. When the user named task ids (for example
    `t75,t78`), call `handoff_list_tasks` with `ids: ["t75","t78"]` and
    `include_descendants: true` and do not fetch every `todo` task; a named
    parent stands for its unfinished subtasks, which the response nests under
@@ -55,13 +64,14 @@ Handoff state changes.
    `status_filter: "todo"`. Select only tasks that are `todo`, have no
    unfinished dependencies, and have a clear, independently writable file
    scope. Inspect each candidate with `handoff_get_task` before choosing it.
-3. If scope, acceptance criteria, required tooling, or file ownership is
+4. If scope, acceptance criteria, required tooling, or file ownership is
    unclear, leave the task `todo` or set it to `review` and ask the user for
    direction. Do not invent requirements.
-4. Form small batches. Concurrent developer work is permitted only when the
+5. Form small batches, and tell the user the batch with the decision block of
+   `references/decisions.md`. Concurrent developer work is permitted only when the
    selected tasks do not share files or generated outputs. Keep one available
    collaboration slot for the Manager; otherwise run work sequentially.
-5. Before delegating a leaf task, update it to `in_progress` with
+6. Before delegating a leaf task, update it to `in_progress` with
    `handoff_update_task`. Supply a positive `schedule.estimate_hours` when
    required by Handoff.
 
@@ -92,7 +102,12 @@ gates, so agents do not inspect a moving shared worktree.
 
 ## Complete task state
 
-Only the Manager may transition a task to `done`:
+Before closing a task, file every issue and open finding found in it, as
+`references/issues.md` says, and every design decision a developer reported, as
+`references/decisions.md` says.
+
+Only the Manager may transition a task to `done`. A task worked in a track worktree of a plan is
+not `done` before the merge (`references/tracks.md`). Otherwise:
 
 1. Confirm every done criterion against the implementation, automated checks,
    and a real execution when the artifact has one.

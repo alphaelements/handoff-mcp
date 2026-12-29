@@ -11,8 +11,8 @@ use serde_json::{json, Value};
 use crate::mcp::handlers;
 
 mod claim;
-mod doc_lock;
 mod flags;
+mod lock_hold;
 
 use flags::parse_flags;
 
@@ -45,11 +45,12 @@ pub fn run(args: &[String]) -> i32 {
     if args.first().map(String::as_str) == Some(RELEASE_CHECK_COMMAND) {
         return crate::release::cli::run(&args[1..]);
     }
-    // `doc lock` runs until its caller lets go and has no MCP tool.
-    if args.first().map(String::as_str) == Some("doc")
-        && args.get(1).map(String::as_str) == Some(doc_lock::ACTION)
-    {
-        return doc_lock::run(&args[2..]);
+    // `doc lock` and `review lock` run until their caller lets go and have no
+    // MCP tool.
+    if let [group, action, rest @ ..] = args {
+        if let Some(target) = lock_hold::Target::of(group, action) {
+            return lock_hold::run(target, rest);
+        }
     }
     let is_trace = args.first().map(String::as_str) == Some("trace");
     let action = args.get(1).map(String::as_str);
@@ -60,10 +61,21 @@ pub fn run(args: &[String]) -> i32 {
     // `trace update` reports a rejected or half-applied batch as a normal
     // response with a `failed` object; the exit code has to say so too.
     let is_trace_update = is_trace && action == Some("update");
-    let result = dispatch(args);
+    // A refused merge is an answer of the tool; a script has to see it too.
+    let is_worktree = args.first().map(String::as_str) == Some("worktree");
+    let mut ambiguous = false;
+    let result = dispatch(args, &mut ambiguous);
     match result {
         Ok(output) if is_trace_lint => print_trace_lint_output(&output),
+        Ok(output) if ambiguous => {
+            println!("{output}");
+            ROADMAP_AMBIGUOUS_EXIT
+        }
         Ok(output) if is_trace_update && trace_update_failed(&output) => {
+            println!("{output}");
+            1
+        }
+        Ok(output) if is_worktree && merge_refused(&output) => {
             println!("{output}");
             1
         }
@@ -86,6 +98,18 @@ pub fn run(args: &[String]) -> i32 {
     }
 }
 
+/// Exit code of `roadmap next` and `roadmap status` when the user has to choose
+/// between scopes.
+const ROADMAP_AMBIGUOUS_EXIT: i32 = 3;
+
+/// Whether a `roadmap` response lists candidates instead of an answer.
+fn is_ambiguous(output: &str) -> bool {
+    serde_json::from_str::<Value>(output)
+        .ok()
+        .and_then(|v| v.get("ambiguous").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
 /// The `release-check` command (see [`crate::release::cli`]).
 const RELEASE_CHECK_COMMAND: &str = "release-check";
 
@@ -100,6 +124,13 @@ fn trace_update_failed(output: &str) -> bool {
         .ok()
         .and_then(|v| v.get("failed").map(|f| !f.is_null()))
         .unwrap_or(false)
+}
+
+/// Whether a `worktree merge` response says that nothing was merged.
+fn merge_refused(output: &str) -> bool {
+    serde_json::from_str::<Value>(output)
+        .ok()
+        .is_some_and(|v| v["status"] == "refused")
 }
 
 /// The `trace tree` output format (`--format json|text`).
@@ -191,7 +222,9 @@ fn print_lint_warnings(response: &Value) {
     }
 }
 
-fn dispatch(args: &[String]) -> anyhow::Result<String> {
+/// Runs the command. `ambiguous` is set when the user has to choose between
+/// scopes of the roadmap, which has an exit code of its own.
+fn dispatch(args: &[String], ambiguous: &mut bool) -> anyhow::Result<String> {
     let group = args.first().map(String::as_str).unwrap_or("");
     let second = args.get(1).map(String::as_str).unwrap_or("");
 
@@ -210,7 +243,7 @@ fn dispatch(args: &[String]) -> anyhow::Result<String> {
 
     let tool_name = resolve_tool_name(group, action)?;
     let mut arguments = parse_flags(flag_args, &tool_name)?;
-    if tool_name == "handoff_report" {
+    if matches!(tool_name.as_str(), "handoff_report" | "handoff_roadmap") {
         arguments["action"] = json!(action);
     }
     // `doc save --body-file <path>`: read the file into `body`.
@@ -234,6 +267,7 @@ fn dispatch(args: &[String]) -> anyhow::Result<String> {
     } else {
         None
     };
+    let markdown = tool_name == "handoff_roadmap" && take_roadmap_format(action, &mut arguments)?;
 
     let agent_id = claim::take_identity(&tool_name, &mut arguments)?;
 
@@ -245,9 +279,30 @@ fn dispatch(args: &[String]) -> anyhow::Result<String> {
     };
     let response = handlers::handle_tool_call(&ctx, &tool_name, &arguments);
     let output = extract_tool_result(response)?;
+    *ambiguous = tool_name == "handoff_roadmap" && is_ambiguous(&output);
     match tree_format {
         Some(TreeFormat::Text) => render_tree_text(&output),
+        _ if markdown => {
+            let response: Value = serde_json::from_str(&output)?;
+            Ok(crate::roadmap::status::render_markdown(&response))
+        }
         _ => Ok(output),
+    }
+}
+
+/// Takes `--format` out of the arguments of `roadmap`: a CLI-only flag of
+/// `status` (the MCP tool always answers JSON). True for Markdown.
+fn take_roadmap_format(action: &str, arguments: &mut Value) -> anyhow::Result<bool> {
+    let Some(format) = arguments.as_object_mut().and_then(|m| m.remove("format")) else {
+        return Ok(false);
+    };
+    if action != "status" {
+        anyhow::bail!("--format belongs to `roadmap status` only");
+    }
+    match format.as_str() {
+        Some("json") => Ok(false),
+        Some("markdown") => Ok(true),
+        _ => anyhow::bail!("--format must be 'json' or 'markdown', got {format}"),
     }
 }
 
@@ -313,6 +368,9 @@ fn resolve_tool_name(group: &str, action: &str) -> anyhow::Result<String> {
     let name = match (group, action) {
         // init (no action needed)
         ("init", "") => "handoff_init",
+
+        // worktree
+        ("worktree", "merge") => "handoff_worktree_merge",
 
         // task
         ("task", "list") => "handoff_list_tasks",
@@ -480,6 +538,9 @@ fn resolve_tool_name(group: &str, action: &str) -> anyhow::Result<String> {
             "handoff_report"
         }
 
+        // roadmap: like `report`, the action word is the tool's `action`.
+        ("roadmap", "configure" | "next" | "status") => "handoff_roadmap",
+
         _ => {
             if action.is_empty() {
                 anyhow::bail!(
@@ -507,6 +568,8 @@ pub const GROUPS: &[(&str, &str)] = &[
         "Session management (load, save, list, get, update)",
     ),
     ("config", "Configuration (get, update)"),
+    ("roadmap", "Plan roadmap (next, status, configure)"),
+    ("worktree", "Git worktrees (merge)"),
     (
         "memory",
         "Project memory (save, query, delete, cleanup, strip-usage-stats)",
@@ -541,6 +604,7 @@ pub const GROUPS: &[(&str, &str)] = &[
         "report",
         "Reports (generate, list, get, submit, approve, reject, publish)",
     ),
+    ("review", "User Review Board (lock)"),
     (
         "trace",
         "V-model trace graph (report, record, slice, history, ingest, scaffold, suspect, impact, lint, propose, tasks, matrix, next, update, test-run, tree)",
@@ -615,7 +679,7 @@ fn group_actions(group: &str) -> Option<&'static [(&'static str, &'static str)]>
         "task" => &[
             ("list", "List tasks (--status-filter, --assignee-filter, --milestone-filter, --priority-filter, --label-filter)"),
             ("get", "Get task detail (--task-id <id>)"),
-            ("update", "Create or update a task (--id, --title, --status, --priority, --assignee, ...; --agent-id <id> renews your claim's lease and warns about someone else's claim)"),
+            ("update", "Create or update a task (--id, --title, --status, --priority, --assignee, ...; --origin-task-id <id> on creation puts it on the plan item of that task; --agent-id <id> renews your claim's lease and warns about someone else's claim)"),
             ("check", "Toggle done_criteria item (--task-id, --criterion-index, --checked)"),
             ("bulk-update", "Bulk update tasks (--updates '[{...}]')"),
             ("log-time", "Log hours worked (--task-id, --hours)"),
@@ -626,11 +690,29 @@ fn group_actions(group: &str) -> Option<&'static [(&'static str, &'static str)]>
         ],
         "session" => &[
             ("load", "Load context at session start (--session-id)"),
-            ("save", "Save context at session end (--summary, --session-status, ...)"),
+            ("save", "Save context at session end (--summary, --session-status, --plan-scope '<JSON>', --plan-approval record|clear, --plan-approval-add <ids>, --track main|bugs|both, ...)"),
             ("list", "List sessions (--status-filter, --limit)"),
             ("get", "Get session detail (--session-id)"),
             ("update", "Update active session (--add-decision '{...}', ...)"),
         ],
+        "roadmap" => &[
+            (
+                "next",
+                "What to do next, read-only (--selector <name>, --session-id, --limit 1-20, --override name=value, repeatable); exit 0 decided, 3 ambiguous, 1 error",
+            ),
+            (
+                "status",
+                "Progress of the plans, read-only (--selector <name> or --all, --session-id, --format json|markdown); exit 0 decided, 3 ambiguous, 1 error",
+            ),
+            (
+                "configure",
+                "Change the settings of a plan document (--doc-id <id|slug>, --set name=value and --reset name, repeatable, --confirmed, --questionnaire, --session-id); --set profile=null stores none",
+            ),
+        ],
+        "worktree" => &[(
+            "merge",
+            "Merge a branch into the branch of the primary worktree (--branch, --into, --commit, --allow-default-branch, --dry-run, --cleanup false); exit 0 merged or would merge, 1 refused or error",
+        )],
         "config" => &[
             ("get", "Read project config"),
             (
@@ -726,8 +808,15 @@ fn group_actions(group: &str) -> Option<&'static [(&'static str, &'static str)]>
             ("export", "Export documents as PDF (--doc-id <id> | --doc-ids a,b,c, --format pdf, --output-dir, --template, --include-toc, --cover-version/--cover-status/--cover-organization, --bundle [--bundle-title <t>] to merge --doc-ids into one PDF, --enrich false for plain output without requirement meta blocks)"),
             ("repair-frontmatter", "Repair document frontmatter (--slug, --dry-run)"),
             ("repair-task-ids", "Repair requirement task_ids and dev_stage (--dry-run previews without writing; --task-id t1,t2 only recomputes the dev_stage of the requirements those tasks link)"),
-            (doc_lock::ACTION, doc_lock::HELP_SUMMARY),
+            (
+                lock_hold::ACTION,
+                lock_hold::DOCUMENTS_HELP,
+            ),
         ],
+        "review" => &[(
+            lock_hold::ACTION,
+            lock_hold::REVIEW_BOARD_HELP,
+        )],
         "trace" => &[
             ("report", "Rebuild and write _trace_report.json, print the result (--layers, --gap-kinds, --limit, --include-items)"),
             ("record", "Record execution results (--results '[{...}]', --task-id, --executor-kind)"),
@@ -949,7 +1038,7 @@ mod tests {
 
     #[test]
     fn empty_requirement_ids_value_is_rejected_instead_of_wiping_links() {
-        // `requirement_ids` REPLACES the whole link set, so an empty value
+        // `requirement_ids` REPLACES the requirement links, so an empty value
         // (shell variable that expanded to nothing, stray comma) must not
         // silently unlink every requirement.
         for raw in ["", "  ", ",", " , "] {
@@ -1004,13 +1093,24 @@ mod tests {
         assert_eq!(flags["dry_run"], Value::Bool(true));
         assert_eq!(flags["action"], "list");
     }
+    #[test]
+    fn the_readme_lists_every_group() {
+        let readme = include_str!("../README.md");
+        let start = readme.find("**Available groups:**").unwrap();
+        let list = readme[start..].split("\n\n").next().unwrap();
+        for (group, _) in GROUPS {
+            assert!(list.contains(&format!("`{group}`")), "{group}: {list}");
+        }
+        assert_eq!(list.matches('`').count(), 2 * GROUPS.len(), "{list}");
+    }
+
     /// Every flag the help names must be one the command accepts, now that an
     /// unknown flag is an error.
     #[test]
     fn every_flag_in_the_help_is_accepted_by_its_command() {
         for (group, _) in GROUPS.iter().filter(|(g, _)| *g != RELEASE_CHECK_COMMAND) {
             for (action, help) in group_actions(group).unwrap() {
-                if *action == doc_lock::ACTION {
+                if *action == lock_hold::ACTION {
                     continue;
                 }
                 let tool = resolve_tool_name(group, action).unwrap();

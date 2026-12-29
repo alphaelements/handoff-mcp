@@ -10,7 +10,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
@@ -31,7 +31,7 @@ struct Server {
 impl Server {
     /// Spawns the server and initializes a fresh project in `dir`.
     fn start(dir: &Path) -> Self {
-        let mut child = Command::new(binary())
+        let mut child = crate::support::binary::command(binary())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

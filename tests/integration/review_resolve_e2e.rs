@@ -1,6 +1,7 @@
 //! `handoff_review_resolve` (RBD-001, RBD-002, SPEC-RBD-001..009) through the
 //! real JSON-RPC dispatch, together with the other review tools.
 
+use crate::support::images::put_png;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
@@ -185,6 +186,7 @@ fn every_item_type_is_stored_and_read_back_by_list_and_read() {
             "item_type": ty, "body": body,
         });
         if ty == "confirmation" {
+            put_png(&p.file("review_board_assets"), "shot.png");
             args["image_paths"] = json!(["review_board_assets/shot.png"]);
         }
         ids.push((

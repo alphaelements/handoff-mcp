@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime};
 use serde_json::{json, Value};
 
 fn binary_command(project: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_handoff-mcp"));
+    let mut command = crate::support::binary::handoff_mcp();
     command
         .current_dir(project)
         // Set inside Claude Code; would redirect calls to another project.
@@ -188,12 +188,6 @@ max_depth = 5
 
 [worktree]
 auto_link = true
-
-[worktree.session_loop]
-auto_assign = false
-merge_strategy = "merge-commit"
-max_concurrent_wts = 4
-auto_cleanup = false
 "#;
 
 // --- tool schemas ---

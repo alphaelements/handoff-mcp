@@ -217,6 +217,31 @@ pub fn write_doc_with_body(handoff_dir: &Path, doc: &DocMetadata, body: &str) ->
     Ok(path)
 }
 
+/// Replaces the `roadmap` key in a document's frontmatter and dates the
+/// change. Everything else is written back as stored, including the body and
+/// `content_hash`: [`write_doc`] would recompute the hash from a body that may
+/// have been edited by hand, and so hide that edit from drift checks.
+///
+/// The document must be in the frontmatter format, as any read through
+/// [`read_doc`] leaves it.
+pub fn write_doc_roadmap(
+    handoff_dir: &Path,
+    slug: &str,
+    roadmap: Option<serde_json::Value>,
+    now: &str,
+) -> Result<()> {
+    let path = doc_body_path(handoff_dir, slug);
+    let (mut doc, body) = frontmatter::read_frontmatter_doc(&path, slug)?
+        .ok_or_else(|| anyhow::anyhow!("document '{slug}' has no frontmatter"))?;
+    backfill_missing_timestamps_from_mtime(&mut doc, &path);
+    doc.roadmap = roadmap;
+    doc.updated_at = now.to_string();
+    frontmatter::write_frontmatter_doc(&path, &doc, &body)?;
+    invalidate_doc_cache(&path);
+    invalidate_trusted_hash(&path);
+    Ok(())
+}
+
 /// Computes a whole-document `content_hash` for `body` via the section-hash
 /// composition scheme (t370.15, PR-4: see [`split::compose_doc_hash`]'s doc
 /// comment) — the fallback [`write_doc_with_body`] uses when its caller
@@ -1066,6 +1091,10 @@ fn scan_all_docs(
     handoff_dir: &Path,
     need_hash: bool,
 ) -> Result<(Vec<DocMetadata>, Vec<UnreadableDoc>)> {
+    #[cfg(test)]
+    doc_set_io_counts::record(handoff_dir, |c| {
+        c.corpus_reads += 1;
+    });
     let mut docs = Vec::new();
     let mut unreadable = Vec::new();
     for slug in list_doc_slugs(handoff_dir)? {
@@ -1156,13 +1185,19 @@ fn rebuild_doc_id_index(handoff_dir: &Path) -> Result<Vec<DocMetadata>> {
     }
 
     let docs = read_all_docs(handoff_dir)?;
+    remember_doc_ids(handoff_dir, &docs);
+    Ok(docs)
+}
+
+/// Replaces the id -> slug index of `handoff_dir` with what `docs`, the whole
+/// corpus, says.
+pub(crate) fn remember_doc_ids(handoff_dir: &Path, docs: &[DocMetadata]) {
     let mut by_dir = doc_id_index().lock().expect("doc id index poisoned");
     let index = by_dir.entry(handoff_dir.to_path_buf()).or_default();
     index.clear();
-    for doc in &docs {
+    for doc in docs {
         index.insert(doc.id.clone(), doc.slug.clone());
     }
-    Ok(docs)
 }
 
 /// Find a document by its stable `id` (not its file-naming `slug`). Used for
@@ -1179,6 +1214,16 @@ fn rebuild_doc_id_index(handoff_dir: &Path) -> Result<Vec<DocMetadata>> {
 /// first lookup for a given id (or the first lookup after a doc is deleted
 /// or newly created) pays the full-scan cost.
 pub fn find_doc_by_id(handoff_dir: &Path, doc_id: &str) -> Result<Option<DocMetadata>> {
+    if let Some(doc) = find_indexed_doc(handoff_dir, doc_id)? {
+        return Ok(Some(doc));
+    }
+    let docs = rebuild_doc_id_index(handoff_dir)?;
+    Ok(docs.into_iter().find(|d| d.id == doc_id))
+}
+
+/// The document with the id `doc_id` when the index knows its slug and the
+/// file still says so: no other document is read.
+pub(crate) fn find_indexed_doc(handoff_dir: &Path, doc_id: &str) -> Result<Option<DocMetadata>> {
     let cached_slug = doc_id_index()
         .lock()
         .expect("doc id index poisoned")
@@ -1191,10 +1236,9 @@ pub fn find_doc_by_id(handoff_dir: &Path, doc_id: &str) -> Result<Option<DocMeta
                 return Ok(Some(doc));
             }
         }
-        // Stale entry — fall through to a full rebuild below.
+        // Stale entry: the caller falls back to the whole corpus.
     }
-    let docs = rebuild_doc_id_index(handoff_dir)?;
-    Ok(docs.into_iter().find(|d| d.id == doc_id))
+    Ok(None)
 }
 
 /// [`find_doc_by_id`] that parses the file again even when the cached copy
@@ -1208,8 +1252,14 @@ pub(crate) fn find_doc_by_id_fresh(
     let Some(cached) = find_doc_by_id(handoff_dir, doc_id)? else {
         return Ok(None);
     };
-    invalidate_doc_cache(&doc_body_path(handoff_dir, &cached.slug));
-    Ok(read_doc(handoff_dir, &cached.slug)?.filter(|doc| doc.id == doc_id))
+    parse_again(handoff_dir, &cached)
+}
+
+/// `doc` as its file says now, parsed again even when the cached copy still
+/// looks current; `None` when the file holds another document by now.
+pub(crate) fn parse_again(handoff_dir: &Path, doc: &DocMetadata) -> Result<Option<DocMetadata>> {
+    invalidate_doc_cache(&doc_body_path(handoff_dir, &doc.slug));
+    Ok(read_doc(handoff_dir, &doc.slug)?.filter(|read| read.id == doc.id))
 }
 
 /// Resolve every `link_type == "doc"` entry in `task_links` to its

@@ -367,11 +367,16 @@ test('AC5: the tables session-execute.js runs with are the ones lib/ exports', a
 // SPEC-ELITE-093 AC5 — a multi-agent result gains no elite-only key
 // ============================================================
 
-/** Result keys of each workflow before `elite` existed, in the order they are returned. */
+/**
+ * Result keys of each workflow before `elite` existed, in the order they are
+ * returned. session-execute has since gained `decision_mode` and
+ * `design_decisions` under every profile.
+ */
 const PRE_ELITE_RESULT_KEYS = {
   'session-execute': [
     'session_id', 'profile', 'trace_profile', 'stages_run', 'integration_expected', 'response_language', 'passed',
-    'rounds', 'review_rework_rounds', 'task_ids', 'dev_reports', 'test_reports', 'integration_report', 'review_report',
+    'rounds', 'review_rework_rounds', 'task_ids', 'dev_reports', 'decision_mode', 'design_decisions', 'test_reports',
+    'integration_report', 'review_report',
     'spec_prep_report', 'spec_reconcile_report', 'closer_report', 'closer_failed_tasks', 'warnings', 'pending_followups',
     'session_log', 'stage_telemetry', 'gate_ledger', 'gate_stats', 'observer_log_path', 'timing',
   ],

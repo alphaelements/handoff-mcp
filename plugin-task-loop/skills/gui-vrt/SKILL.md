@@ -308,6 +308,25 @@ strict (fonts, antialiasing, dynamic data), when no golden exists, or to explain
      without it is not acceptable. No `similarity_pct` / `threshold` (there is no
      number to claim).
 
+### Asking the user to compare
+
+A result the user has to judge goes on the User Review Board with its images. Paths
+are relative to the project root, or absolute; the server copies images from outside
+`.handoff/` and refuses one that does not exist:
+
+```
+handoff_review_add(title="Compare the dashboard with the approved design",
+  category="テスト確認", item_type="confirmation",
+  body="Correct: same fields, nothing overlaps.",
+  expected_image="design/dashboard.png", actual_image="out/dashboard.png",
+  diff_image="out/dashboard-diff.png", similarity_pct=97.2, threshold=99)
+```
+
+`similarity_pct` and `threshold` are both in percent. When the user has to choose
+between designs instead, file an item with `item_type="decision"`: one unticked choice
+per design, `recommended` for the one you advise, and `provisional=true` only when the
+work goes on with it.
+
 ## 7. Rules
 
 - Never promote a golden without explicit user approval; never overwrite a golden

@@ -11,11 +11,11 @@ CLAUDE.md
 .claude/
 .mcp.json
 
-# Handoff data (project-local, never publish)
-.handoff/
+# Handoff data (project-local, never publish). No trailing slash: in a linked
+# worktree .handoff is a symbolic link, which a directory rule does not match.
+/.handoff
 
-# Internal specs — managed in GitLab wiki
-/docs/
+# Frozen design records (see CONTRIBUTING.md); new specs are handoff documents
 /wiki/
 
 # Editor

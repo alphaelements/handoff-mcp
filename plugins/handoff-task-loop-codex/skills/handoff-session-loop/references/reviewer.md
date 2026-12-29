@@ -25,4 +25,6 @@ Report exactly:
 2. Criteria evidence
 3. Required changes, ordered by severity, with reproduction or rationale
 4. Verification gaps and residual risks
+5. Problems outside this task: kind (bug, improvement or spec), location
+   (file:line), and whether the task cannot be finished without it
 ```

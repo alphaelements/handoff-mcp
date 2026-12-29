@@ -203,7 +203,7 @@ fn intermediate_parent_of_a_lock_holder() {
     let Ok(project) = std::env::var(PARENT_PROJECT_VAR) else {
         return;
     };
-    let mut holder = Command::new(env!("CARGO_BIN_EXE_handoff-mcp"))
+    let mut holder = crate::support::binary::handoff_mcp()
         .args(["doc", "lock", "--hold", "--max-hold-ms", LONG_HOLD])
         .args(["--project-dir", &project])
         .stdin(Stdio::piped())

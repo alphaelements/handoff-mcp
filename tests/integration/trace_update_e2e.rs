@@ -5,7 +5,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
@@ -16,7 +16,7 @@ fn binary() -> PathBuf {
 }
 
 fn run_cli(args: &[&str]) -> (String, String, i32) {
-    let output = Command::new(binary())
+    let output = crate::support::binary::command(binary())
         .args(args)
         .output()
         .expect("failed to run binary");
@@ -36,7 +36,7 @@ struct Server {
 
 impl Server {
     fn spawn() -> Self {
-        let mut cmd = Command::new(binary());
+        let mut cmd = crate::support::binary::command(binary());
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -389,7 +389,7 @@ fn approval_lifecycle_draft_review_approved_then_auto_rollback_on_body_change() 
         json!({
             "project_dir": dir.path().to_string_lossy(),
             "executor_kind": "human",
-            "executor_id": "ryoma",
+            "executor_id": "erika",
             "ops": [{"op": "set", "item": "REQ-001", "approval": "approved"}],
         }),
     );
@@ -419,7 +419,7 @@ fn approval_lifecycle_draft_review_approved_then_auto_rollback_on_body_change() 
     let record: Value =
         serde_json::from_str(&std::fs::read_to_string(entries[0].path()).unwrap()).unwrap();
     assert_eq!(record["executor"]["kind"], "human", "{record}");
-    assert_eq!(record["executor"]["id"], "ryoma", "{record}");
+    assert_eq!(record["executor"]["id"], "erika", "{record}");
     assert_eq!(record["items"][0]["id"], "REQ-001", "{record}");
     assert_eq!(record["items"][0]["from_approval"], "review", "{record}");
     assert_eq!(record["items"][0]["to_approval"], "approved", "{record}");

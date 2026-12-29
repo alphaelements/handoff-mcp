@@ -1,6 +1,6 @@
 ---
 name: handoff
-description: "Session handoff — load context at start, save at end, track tasks during work. Triggers on session start, session end, task tracking, or when the user says 'handoff', 'save context', 'load context', 'what was I working on', 'resume', 'milestone', 'frozen', 'マイルストーン', 'リリーススコープ', 'depends_on', 'milestone report', 'capacity', 'metrics', 'timer', 'report', 'calendar', 'labels', 'bulk_update', or 'events'."
+description: "Session handoff — load context at start, save at end, track tasks during work. Triggers on session start, session end, task tracking, or when the user says 'handoff', 'save context', 'load context', 'what was I working on', 'resume', 'milestone', 'frozen', 'マイルストーン', 'リリーススコープ', 'depends_on', 'milestone report', 'capacity', 'metrics', 'timer', 'report', 'calendar', 'labels', 'bulk_update', 'events', 'continue the plan', 'continue the roadmap', '計画の続き', 'ロードマップの続き', 'move this progress file to a plan', '進捗ファイルを計画書に移して', or a wish about how a plan is worked such as 'fix the bugs first' or 'バグは先に直して'."
 ---
 
 # Handoff Skill
@@ -26,8 +26,7 @@ description: "Session handoff — load context at start, save at end, track task
 3. If `paused_sessions` are returned, show them to the user (ID, summary,
    branch). To resume: `handoff_load_context(session_id: "s-...")`.
    To discard: `handoff_save_context(close_session_id: "s-...")` — a paused
-   (or open) session may be closed even when another agent owns it (a
-   `session.foreign_close` event is logged).
+   (or open) session may be closed even when another agent owns it (`session.foreign_close` is logged).
    **Sessions owned by another agent** (another window) are never picked
    implicitly. They appear in `adoptable_sessions` (ID, summary, branch,
    `updated_at`; no body). If one is yours — after a restart, `--continue` or
@@ -51,10 +50,10 @@ description: "Session handoff — load context at start, save at end, track task
    - `checklist`: at minimum, one item noting session establishment
    This ensures that if the conversation is interrupted, the session state
    (what was being worked on, inherited decisions, file pointers) survives.
-5. **Reflect answered Review Board items** — when `review_board.answered_items`
-   is non-empty, apply each answer to its target by `item_type`, then
-   `handoff_review_resolve` it and pass the returned decision to `add_decision`;
-   on failure do NOT call `handoff_review_resolve` and record a `caution` note.
+5. **Reflect answered Review Board items** — when `review_board.answered_count`
+   is above 0 (`answered_items` can be empty even then), apply each answer to its
+   target by `item_type`, then `handoff_review_resolve` it and pass the decision to
+   `add_decision`; on failure do NOT call `handoff_review_resolve`, add a `caution` note.
    Procedure: [references/review-board.md](references/review-board.md#reflecting-answered-items).
 6. Review the returned context:
    - **Suggestions first**: `suggestion` handoff_notes (from current session
@@ -76,6 +75,8 @@ description: "Session handoff — load context at start, save at end, track task
      "First-time setup" if the user wants it.
 7. Briefly summarize the current state to the user and start working
    immediately from the suggestion — do not repeat completed verification.
+8. **Asked to continue a plan or the roadmap?** Follow
+   [references/continue-plan.md](references/continue-plan.md) instead of the suggestion.
 
 ## During Work
 
@@ -145,6 +146,7 @@ missing `estimate_hours` is refused, costing a round trip.
 - [ ] `priority` — `low` / `medium` / `high`
 - [ ] `labels` — at least one, so the task is findable by filter
 - [ ] `assignee` — matches a key in `config.toml [assignees.<key>]`
+- [ ] `plan_items` — the `PL-` item(s) of the plan the task belongs to, when the project has a plan; without it the task is not on the roadmap. It is set separately from `requirement_ids`
 - [ ] `requirement_ids` — the requirement(s) the task implements, or the label `no-trace`; without either, a project with layer documents answers with `Info [REQUIREMENT_LINK_MISSING]` and a `handoff_trace_propose` hint ([references/requirement-links.md](references/requirement-links.md))
 
 A minimal accepted payload:
@@ -326,7 +328,7 @@ Before assigning dates to tasks, check available capacity:
 
 #### Dashboard milestones, Roadmap gap and workflow
 
-The dashboard `milestones` rows, the Roadmap visibility gap and the 7-step milestone workflow (create as `planning`, set `depends_on`, `active`, `frozen`, release check, auto-schedule, report): [references/milestones.md](references/milestones.md); migrating an existing milestone and its tasks to a plan document: [references/plan-migration.md](references/plan-migration.md).
+The dashboard `milestones` rows, the Roadmap visibility gap and the 7-step milestone workflow (create as `planning`, set `depends_on`, `active`, `frozen`, release check, auto-schedule, report): [references/milestones.md](references/milestones.md); migrating existing milestones and tasks, or a hand-written progress file, to a plan document: [references/plan-migration.md](references/plan-migration.md). Asking how a plan is to be worked, and applying a later wish such as "fix the bugs first": [references/plan-settings.md](references/plan-settings.md).
 
 ### Project Calendar, Labels & Start
 
@@ -363,7 +365,7 @@ working on it so two agents don't pick the same one:
 
 | tool | use |
 |---|---|
-| `handoff_claim_task(task_id, session_id?, lease_ttl?)` | exclusive claim with a lease (a todo/blocked task moves to in_progress); fails if another agent holds a live lease, takes over an expired one; warns (never blocks) when `scope_paths` overlap another active task |
+| `handoff_claim_task(task_id, session_id?, lease_ttl?)` | exclusive claim with a lease (a todo/blocked task moves to in_progress); fails if another agent holds a live lease, takes over an expired one or one whose session is closed. The claim ends when the task leaves in_progress or its session closes, and goes to the new owner when that session is adopted or force-merged; warns (never blocks) when `scope_paths` overlap another active task |
 | `handoff_release_task(task_id, reason?, revert_status?)` | release your own live claim (refused if nobody holds the task); `review` / `done` pass the same guards as `update_task` |
 | `handoff_reclaim_task(task_id, reason?)` | management override: force-release anyone's claim, task back to todo, event recorded |
 | `handoff_list_agents(status?, include_tasks?)` | registered agents across worktrees with active/stale/disconnected status |
@@ -371,7 +373,7 @@ working on it so two agents don't pick the same one:
 | `handoff_events(since?, task_id?, agent_id?, event_type?, limit?)` | lifecycle log: `task.claimed` / `released` / `expired` / `reclaimed`, `agent.registered`, `session.created` / `closed` |
 
 Shell or hook (no MCP): `handoff-mcp task claim|release|reclaim --task-id <id>`;
-`claim` / `release` require `--agent-id <id>` (one per worker; only it can release; `task update` takes it to renew the lease).
+`claim` / `release` require `--agent-id <id>` (one per worker; only it can release; `task update` takes it to renew the lease). `handoff_worktree_merge(branch, into, dry_run?)` merges the branch of a worktree without overwriting files git does not track; never merge or remove worktrees by hand.
 
 `handoff_dashboard(scan_dirs?, max_depth?, exclude_patterns?, include_completed?)`
 summarizes every handoff project under the configured scan directories
@@ -383,7 +385,7 @@ Use `handoff_bulk_update_tasks` for:
 - Applying auto-schedule results to multiple tasks.
 - Batch status changes (e.g., closing all review tasks).
 - Batch assignee changes (e.g., reassigning a team member's tasks).
-- Each task update is independent — failures on one task don't roll back others.
+- Each task update is independent — failures on one task don't roll back others (an unknown field refuses the whole call).
 - The `estimate_hours` rule applies here too: an update leaving a leaf task in
   `in_progress`/`review`/`done` without `schedule.estimate_hours` is rejected and
   reported in `errors[]`. Supply the estimate in the same update when moving a
@@ -416,10 +418,9 @@ link: the document gains a `task_ids` entry and each linked task gains a
 whole set; use `add_task_ids` / `remove_task_ids` to change single links without
 dropping one that another process added. Look it up from either side with
 `handoff_doc_list(task_id: ...)` (docs linked to a task) or
-`handoff_get_task(id: ...)` (inspect `task_links` on the task record).
-Note: this is a **document-level** link. To link tasks to individual
-requirements (SubItems), use `requirement_ids` on `handoff_update_task` —
-see the `handoff-docs` skill for the distinction. For V-model layer documents
+`handoff_get_task(task_id: ...)` (inspect `task_links` on the task record).
+Note: this is a **document-level** link. To link tasks to individual requirements or plan items, use `requirement_ids` / `plan_items` on
+`handoff_update_task` (each replaces only its own kind of link; see the `handoff-docs` skill). For V-model layer documents
 (requirements → specs → tests) see the `handoff-trace` skill; to move
 `doc_req_import` requirements into one, see its `references/migration.md`.
 
@@ -466,7 +467,7 @@ When the user ends the session (or says "save context", "handoff", etc.):
 
 3. Call `handoff_save_context` with:
    - `summary`: one sentence describing what was accomplished.
-   - `decisions`: key decisions made, each with `reason` and `confidence`.
+   - `decisions`: key decisions made, each with `reason` and `confidence` (the server warns if empty).
    - `blockers`: anything preventing progress.
    - `checklist`: items for the next session or user to verify. Mark
      completed items as `checked: true` before saving. The server warns
@@ -480,7 +481,6 @@ When the user ends the session (or says "save context", "handoff", etc.):
      not files that are already complete. If a file was changed and is done,
      mention it in a `context` handoff_note instead.
      The server warns if empty.
-   - `decisions`: the server warns if empty.
    - `references`: relevant docs, issues, MRs. The server warns if empty.
 
    By default, `save_context` writes the handoff data into the active

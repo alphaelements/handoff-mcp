@@ -17,7 +17,6 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const PLUGIN = join(HERE, '..', '..');
 const REPO = join(PLUGIN, '..');
 const body = readFileSync(join(PLUGIN, 'commands', 'session-loop.md'), 'utf8');
-const multiWt = readFileSync(join(PLUGIN, 'commands', 'session-loop-multi-wt.md'), 'utf8');
 const configSrc = readFileSync(join(REPO, 'src', 'storage', 'config.rs'), 'utf8');
 const doctorSrc = readFileSync(join(REPO, 'src', 'setup', 'doctor.rs'), 'utf8');
 
@@ -330,16 +329,4 @@ test('the Rules forbid launching a Workflow after a failed preflight or smoke ch
 test('Step 8 repeats Steps 0b and 0c at the top of every iteration', () => {
   const step8 = flat(section('### 8. Next session', '## Task selector'));
   assert.match(step8, /Steps 0b and 0c/);
-});
-
-// --- multi-WT ---
-
-test('multi-WT: Steps 0b and 0c run once in the primary worktree, before any multi-WT step', () => {
-  const intro = flat(multiWt.slice(0, multiWt.indexOf('\n## Step 1b.')));
-  assert.match(intro, /Steps 0b \(Preflight\) and 0c \(Smoke check\)/);
-  assert.match(intro, /before Step 1/);
-  assert.match(intro, /once, in the primary worktree/);
-  assert.match(intro, /none of the steps in this file runs/);
-  assert.match(intro, /no worktree is created/);
-  assert.match(intro, /do not repeat them/);
 });

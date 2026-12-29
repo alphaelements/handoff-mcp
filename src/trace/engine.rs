@@ -361,9 +361,17 @@ impl TraceGraph {
             })
             .collect();
 
+        // Items of plan documents stay in the graph (states, tree, links)
+        // but are planned work: they are asked for no verification or
+        // refinement and count in no coverage.
+        let judged_items: HashSet<String> = in_scope_items
+            .difference(&input.plan_item_ids)
+            .cloned()
+            .collect();
+
         push_unverified_unrefined_orphan_gaps(
             &items,
-            &in_scope_items,
+            &judged_items,
             &coverage_status,
             &effective_layers,
             &input.layer_registry,
@@ -388,7 +396,7 @@ impl TraceGraph {
         });
 
         let mut coverage =
-            aggregate_layer_coverage(&items, &in_scope_items, &coverage_status, &states);
+            aggregate_layer_coverage(&items, &judged_items, &coverage_status, &states);
 
         // M2 §3.2 (M2-05): suspects are derived "グラフ構築のついでに" from
         // the same per-request data — folded into the per-layer aggregate
@@ -397,7 +405,13 @@ impl TraceGraph {
         // one function every existing M1/M2-03 test already exercises in
         // isolation).
         let suspect_derivation = suspect::compute(input, &states);
-        aggregate_suspect_counts(&items, &suspect_derivation.suspects, &mut coverage);
+        let judged_suspects: Vec<Suspect> = suspect_derivation
+            .suspects
+            .iter()
+            .filter(|s| !input.plan_item_ids.contains(&s.item))
+            .cloned()
+            .collect();
+        aggregate_suspect_counts(&items, &judged_suspects, &mut coverage);
 
         let own_states: HashMap<String, ItemState> = items
             .keys()

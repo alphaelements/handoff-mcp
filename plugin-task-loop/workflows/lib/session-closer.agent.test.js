@@ -231,3 +231,39 @@ test('the workflow verifier prompt asks for orphan', () => {
   assert.ok(p.includes('orphan'));
   assert.ok(p.includes('--include-orphan true'));
 });
+
+// ------------------------------------------------------------
+// dev_isolation: worktree (SPEC-RMAP-017) — a task whose branch is not merged
+// ------------------------------------------------------------
+const UNMERGED_SECTION = '## Unmerged branches (`dev_isolation: worktree`)';
+
+test('the closer leaves an unmerged task in review with the label, in one call, with the blocker', () => {
+  const s = flat(step(parse().body, UNMERGED_SECTION));
+  assert.ok(s.includes('handoff_update_task(task={id, status: "review", labels: [<the task\'s labels>, "awaiting-merge"], notes_append: '), s);
+  assert.match(s, /`labels` replaces the list/);
+  assert.match(s, /`status_set: "review"` and `awaiting_merge: true`/);
+  assert.match(s, /never `done`/i);
+  assert.match(s, /branch/);
+});
+
+test('a merged task is closed as usual and loses a stale label; without the section nothing changes', () => {
+  const s = flat(step(parse().body, UNMERGED_SECTION));
+  assert.match(s, /merged[^.]*Step 4[^.]*remove/i);
+  assert.match(s, /without such a section[^.]*ignore/i);
+  assert.doesNotMatch(parse().body, /close_as|[Tt]rack worktree/);
+});
+
+test('setting a task to review files no board item when it awaits the merge', () => {
+  assert.match(flat(parse().body), /labelled `awaiting-merge`[^.]*no item/);
+});
+
+test('the output lists awaiting_merge', () => {
+  const { body } = parse();
+  assert.ok(flat(body.slice(body.indexOf('## Output'))).includes('`awaiting_merge`'));
+});
+
+test('the verifier reports the label when the prompt asks for it', () => {
+  const f = flat(readFileSync(VERIFIER, 'utf8'));
+  assert.match(f, /`awaiting_merge`[^.]*`labels`[^.]*`awaiting-merge`/);
+  assert.match(f, /only when the prompt asks/i);
+});

@@ -47,7 +47,7 @@ shown; a flat flag for a nested field can be silently dropped by some actions.
 | `handoff_get_task` | `handoff-mcp task get --task-id <id> --include-orphan true --project-dir .` | read-only; adds `orphan` (`true` or `false`) to the output, for the requirement-link check (Step 4) |
 | `handoff_check_criterion` | `handoff-mcp task check --task-id <id> --criterion-index <n> --checked true --project-dir .` | `<n>` is the 0-based index |
 | `handoff_update_task` | `handoff-mcp task update --task '{"id":"<id>","status":"done"}' --project-dir .` | status; the `schedule_stale` / `plan_update_needed` lines are printed after the `Updated task …` line (the output is not a JSON echo) |
-| `handoff_update_task` | `handoff-mcp task update --task '{"id":"<id>","requirement_ids":["<stable_id>"]}' --project-dir .` | `requirement_ids` REPLACES the whole link set: pass the already-linked ids plus the new ones |
+| `handoff_update_task` | `handoff-mcp task update --task '{"id":"<id>","requirement_ids":["<stable_id>"]}' --project-dir .` | `requirement_ids` REPLACES the links to requirements: pass the already-linked ids plus the new ones. Links to plan items (`PL-`) stay when you name none; do not pass them |
 | `handoff_log_time` | `handoff-mcp task log-time --task-id <id> --hours <h> --project-dir .` | `<h>` is a decimal number of hours (e.g. `0.2`); appends to `.handoff/time_log.jsonl` and adds to the task's `actual_hours` |
 | `handoff_trace_update` | `handoff-mcp trace update --task-id <id> --ops '[{"op":"link","item":"<stable_id>","role":"implements"},{"op":"set","item":"<stable_id>","dev_stage":"implemented"}]' --project-dir .` | exits with exit code 1 when any op `failed` (see below) |
 | `handoff_doc_verify` | `handoff-mcp doc verify --doc-id <doc_id> --action set_dev_stage --sub-item-id <stable_id> --dev-stage <stage> --project-dir .` | plan SubItem stage (Step 5) |
@@ -84,7 +84,8 @@ The manager's prompt gives you, per task:
 and, for the whole session:
 
 - the integration verdict, the review verdict (full profile only), and any pending
-  follow-ups (unresolved findings).
+  follow-ups (unresolved findings),
+- with `dev_isolation: worktree`, which tasks are merged and which are not (see "Unmerged branches").
 
 ## Procedure — run for each task independently
 
@@ -121,7 +122,8 @@ call — leave `trace_updated: false`.
 ### 3. Requirement links
 
 Call `handoff_update_task(task={id, requirement_ids: [...]})` with the extracted stable_ids
-plus any already linked (do not drop existing links). Record the resulting list in
+plus the requirements already linked (do not drop existing links). Leave out plan items (`PL-` ids):
+they stay linked, and naming one would replace them all. Record the resulting list in
 `requirement_ids_linked`. Skip this step when there is nothing to link.
 
 ### 4. Set the task status
@@ -159,7 +161,10 @@ verdict on whether the task sits outside requirement traceability, by the rule t
   with op `orphan_check` (`{op: "orphan_check", error}`) and leave `requirement_link_missing`
   unset.
 
-Then call `handoff_update_task(task={id, status})`:
+A task that the prompt lists as waiting for a design decision is left in progress: set no status
+for it and report `status_set: "in_progress"`. The manager files the decision and blocks the task.
+
+For every other task call `handoff_update_task(task={id, status})`:
 
 - `done` — only when **all** of these hold: `orphan` is not `true`; the integration verdict is
   `PASS` or `PASS_WITH_NITS`; the review verdict (when one is shown) is `APPROVE`; no pending
@@ -179,9 +184,10 @@ Record the value you set in `status_set`.
   task as `closer_failed`.
 
 > **Review Board auto-sync**: setting a task to `review` automatically creates a Review Board
-> item. No explicit `handoff_review_add` call is needed for the task itself. If you have
-> additional user-confirmation items (design decisions needing approval, spec ambiguities),
-> register them with `handoff_review_add`.
+> item, except for a task labelled `awaiting-merge`, which gets no item. No explicit `handoff_review_add` call is needed for the task itself. If you have
+> additional user-confirmation items (spec ambiguities), register them with
+> `handoff_review_add`. Design decisions are not yours to file: the manager files them from the
+> developer reports, so that each is filed once.
 
 ### 4b. Log actual time
 
@@ -228,6 +234,32 @@ left out on purpose.
 - If the response carried `schedule_stale: true`, set `schedule_stale: true` on the task's
   entry. Do **not** run `handoff_auto_schedule` yourself; the manager does that once at
   session end (Step 7).
+
+## Unmerged branches (`dev_isolation: worktree`)
+
+The developers of such a session committed in worktrees of their own, and the prompt has a section
+that says what became of their branches. Without such a section, ignore this one.
+
+- A task the section lists as unmerged is not done, whatever its criteria say: its work is not in
+  the integration branch. Close it with one call that sets the status, the label and a note
+  together:
+  `handoff_update_task(task={id, status: "review", labels: [<the task's labels>, "awaiting-merge"], notes_append: "<the branch> is not merged: <what blocked it>"})`
+  (`labels` replaces the list: take the task's labels from the read of Step 4; on the CLI, the same
+  keys in `--task`). Report `status_set: "review"` and `awaiting_merge: true`. Never `done` for such
+  a task, so Step 5 has nothing to apply to it; the manager sets `done` after the merge. A task that
+  waits for a design decision stays in progress instead.
+- Every task that was merged is closed as Step 4 says, and when it still carries `awaiting-merge`
+  from an earlier session, remove that label in the same call.
+
+## Issues and links are not yours to file or move
+
+You file no task. The manager files the pending follow-ups and the discovered issues of the
+reports, each with its `origin_task_id` (`_bug-report-protocol.md`). A problem you notice yourself
+goes into `warnings` as `<task_id>: issue: <location>: <problem>`, so that the manager files it.
+
+Adding links never needs replacing them: the `link` op of `handoff_trace_update` (Step 2) only adds.
+`requirement_ids` replaces the requirement links (Step 3 passes the existing ones too) and the
+server keeps the plan items; a task's place on the roadmap is `plan_items`, which you do not set.
 
 ## Milestone scope (reference)
 
@@ -282,6 +314,6 @@ too, so report only what you wrote or read back.
 
 Return the structured result: `tasks_processed` (one entry per task, with `task_id`,
 `status_set`, `hours_logged`, `criteria_checked`, `trace_updated`, `requirement_ids_linked`,
-`requirement_link_missing`, `plan_updates`, `schedule_stale`, `ops_failed`, `unexecuted_ops`, `notes`),
+`requirement_link_missing`, `awaiting_merge` (only for an unmerged task), `plan_updates`, `schedule_stale`, `ops_failed`, `unexecuted_ops`, `notes`),
 `warnings`, and `error` when applicable. Report only what you actually did — an entry for a
 call you did not make is worse than a warning.

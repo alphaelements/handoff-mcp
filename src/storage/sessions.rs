@@ -5,6 +5,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::roadmap::approval::{union, Approval, SessionRoadmap};
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionData {
     pub version: u32,
@@ -88,6 +90,12 @@ pub struct SessionData {
     /// and a container.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_key: Option<String>,
+    /// Plan scope, approval and track
+    /// ([`crate::roadmap::approval::SessionRoadmap`]). Kept as raw JSON, so a
+    /// hand-edited value cannot make the session unreadable. Absent when
+    /// there is nothing to record. In an update, `Some(Null)` removes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roadmap: Option<Value>,
 }
 
 impl SessionData {
@@ -571,6 +579,42 @@ pub fn read_recent_closed_sessions(sessions_dir: &Path, limit: usize) -> Result<
     Ok(read_named_leniently(sessions_dir, &names))
 }
 
+/// The closed sessions that carry a `roadmap` record, newest file first, each
+/// read only when asked for: retention is unlimited, and a caller that needs
+/// the newest few stops early. A file that cannot be read or parsed is given
+/// as a [`SkippedSession`].
+pub fn closed_sessions_with_roadmap(
+    sessions_dir: &Path,
+) -> Result<impl Iterator<Item = std::result::Result<SessionData, SkippedSession>> + '_> {
+    let mut names: Vec<String> = match std::fs::read_dir(sessions_dir) {
+        Ok(entries) => entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".closed.json"))
+            .collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("Failed to read session dir: {}", sessions_dir.display()))
+        }
+    };
+    names.sort_unstable_by(|a, b| b.cmp(a));
+    Ok(names.into_iter().filter_map(move |name| {
+        let path = sessions_dir.join(&name);
+        // Parsing every closed session is slow, and only some have a record.
+        // A file that cannot be read goes on, to be reported.
+        let without_record =
+            std::fs::read_to_string(&path).is_ok_and(|content| !content.contains("\"roadmap\""));
+        if without_record {
+            return None;
+        }
+        Some(read_session_file(&path, &name).map_err(|e| SkippedSession {
+            file: name,
+            reason: format!("{e:#}"),
+        }))
+    }))
+}
+
 /// When a session last ended: the parsed `ended_at`, else the time embedded in
 /// its id (a session closed by id keeps whatever `ended_at` it had, possibly
 /// none). `None` sorts as the oldest. Pruning and head detection share this so
@@ -688,6 +732,9 @@ fn apply_replacing(data: &mut SessionData, updates: &SessionData, provided_keys:
     }
     if was_provided("related_task_ids") && !updates.related_task_ids.is_empty() {
         data.related_task_ids = updates.related_task_ids.clone();
+    }
+    if let Some(roadmap) = &updates.roadmap {
+        data.roadmap = (!roadmap.is_null()).then(|| roadmap.clone());
     }
 }
 
@@ -1152,6 +1199,42 @@ pub fn update_active_session(
     find_and_update_active_session(sessions_dir, session_id, updates, None, provided_keys)
 }
 
+/// Whether the session with exactly this id has ended. False when it is in any
+/// other status, cannot be found, or cannot be read.
+pub fn is_closed_session(sessions_dir: &Path, session_id: &str) -> bool {
+    closed_session_matching(sessions_dir, session_id, |id| id == session_id)
+}
+
+/// Whether a session whose id starts with `prefix` has ended, for callers that
+/// accept the first part of an id.
+pub fn is_closed_session_prefix(sessions_dir: &Path, prefix: &str) -> bool {
+    closed_session_matching(sessions_dir, prefix, |id| id.starts_with(prefix))
+}
+
+/// Whether a closed session has an id that `is_match`, which holds only for ids
+/// containing `text`.
+fn closed_session_matching(
+    sessions_dir: &Path,
+    text: &str,
+    is_match: impl Fn(&str) -> bool,
+) -> bool {
+    let Ok(files) = std::fs::read_dir(sessions_dir) else {
+        return false;
+    };
+    files.filter_map(|e| e.ok()).any(|file| {
+        let name = file.file_name().to_string_lossy().to_string();
+        if !name.ends_with(".closed.json") {
+            return false;
+        }
+        std::fs::read_to_string(file.path())
+            .ok()
+            // Parsing every closed session is slow, and few can match.
+            .filter(|content| content.contains(text))
+            .and_then(|content| serde_json::from_str::<SessionData>(&content).ok())
+            .is_some_and(|data| data.id.as_deref().is_some_and(&is_match))
+    })
+}
+
 pub fn read_session_by_id(sessions_dir: &Path, session_id: &str) -> Result<Option<SessionData>> {
     if !sessions_dir.exists() {
         return Ok(None);
@@ -1266,6 +1349,14 @@ pub fn fork_session(
         continues: Some(vec![source_id.to_string()]),
         lineage_end: None,
         worktree_key: crate::storage::worktree_key(Path::new(owner.worktree)),
+        // The fork works on the same plans; an approval is not copied.
+        roadmap: stored_roadmap(source).and_then(|source| {
+            SessionRoadmap {
+                scope: source.scope,
+                ..SessionRoadmap::default()
+            }
+            .to_value()
+        }),
     };
 
     for field in inherit {
@@ -1397,6 +1488,8 @@ pub fn merge_sessions(
             .get_or_insert(crate::storage::lineage::LINEAGE_V);
     }
 
+    let dropped_approval = merge_roadmaps(&mut target, &sources);
+
     // The merge target is an existing session, not a new one: its owner is
     // only ever filled in, never replaced (FR-V0473-008 AC3).
     if crate::storage::session_target::effective_owner(&target).is_none() {
@@ -1408,15 +1501,79 @@ pub fn merge_sessions(
 
     update_session_in_place(sessions_dir, &target_actual_id, &target)?;
 
+    let merged_owner = crate::storage::session_target::effective_owner(&target).map(String::from);
     Ok(MergeResult {
         merged_session_id: target_actual_id,
+        merged_owner,
         merged_decisions,
         merged_notes,
         merged_references,
         merged_context_pointers,
         conflicts,
         closed_sessions,
+        dropped_approval,
     })
+}
+
+/// The record of a session, when it has a readable one. An unreadable one has
+/// nothing to hand on; `load_context` reports it for the session that holds it.
+fn stored_roadmap(data: &SessionData) -> Option<SessionRoadmap> {
+    let stored = data.roadmap.as_ref()?;
+    SessionRoadmap::parse(Some(stored)).ok()
+}
+
+/// Unites the plan scopes of `sources` into `target`'s. No approval survives
+/// a merge: nobody approved the united scope. Returns the one that was
+/// dropped from the target.
+fn merge_roadmaps(target: &mut SessionData, sources: &[SessionData]) -> Option<Approval> {
+    let target_id = target.id.clone();
+    // An unreadable record of the target is left as it is.
+    let mut merged = match SessionRoadmap::parse(target.roadmap.as_ref()) {
+        Ok(record) => record,
+        Err(_) => return None,
+    };
+    let others: Vec<SessionRoadmap> = sources
+        .iter()
+        .filter(|s| s.id != target_id)
+        .filter_map(stored_roadmap)
+        .collect();
+    merged.scope = union(
+        std::iter::once(&merged.scope)
+            .chain(others.iter().map(|r| &r.scope))
+            .flatten(),
+    );
+    let dropped = merged.approval.take();
+    target.roadmap = merged.to_value();
+    dropped
+}
+
+/// The `roadmap` value of each of the sessions `ids`, whatever their status,
+/// in the order of `ids`. A session without one, or that cannot be found or
+/// read, has no entry: it has nothing to hand on.
+pub fn read_session_roadmaps(
+    sessions_dir: &Path,
+    entries: &[SessionEntry],
+    ids: &[String],
+) -> Vec<Value> {
+    let closed = |id: &str| -> Option<SessionData> {
+        std::fs::read_dir(sessions_dir)
+            .ok()?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".closed.json"))
+            // Parsing every closed session is slow, and only one has the id.
+            .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+            .filter(|content| content.contains(id))
+            .filter_map(|content| serde_json::from_str::<SessionData>(&content).ok())
+            .find(|data| data.id.as_deref() == Some(id))
+    };
+    ids.iter()
+        .filter_map(
+            |id| match entries.iter().find(|e| e.data.id.as_deref() == Some(id)) {
+                Some(entry) => entry.data.roadmap.clone(),
+                None => closed(id)?.roadmap,
+            },
+        )
+        .collect()
 }
 
 fn update_session_in_place(
@@ -1480,12 +1637,16 @@ pub struct MergeConflict {
 #[derive(Debug)]
 pub struct MergeResult {
     pub merged_session_id: String,
+    /// The owner of the merged session, when it has a known one.
+    pub merged_owner: Option<String>,
     pub merged_decisions: usize,
     pub merged_notes: usize,
     pub merged_references: usize,
     pub merged_context_pointers: usize,
     pub conflicts: Vec<MergeConflict>,
     pub closed_sessions: Vec<String>,
+    /// The approval the target held before the merge.
+    pub dropped_approval: Option<Approval>,
 }
 
 /// One closed session removed by [`prune_closed_sessions`].

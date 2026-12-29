@@ -1,6 +1,6 @@
 [package]
 name = "handoff-mcp"
-version = "0.51.4"
+version = "0.52.0"
 edition = "2021"
 description = "MCP server that gives AI coding agents persistent memory across sessions"
 license = "MIT"
@@ -10,7 +10,7 @@ readme = "README.md"
 keywords = ["mcp", "ai", "claude", "handoff", "context"]
 categories = ["command-line-utilities", "development-tools"]
 rust-version = "1.86"
-exclude = ["lefthook.yml", "tmp/", "wiki/", ".claude/", ".vscode/"]
+exclude = ["lefthook.yml", "tmp/", "wiki/", "docs/", ".claude/", ".vscode/"]
 
 # Tuned for the prebuilt binaries published to npm. strip = "debuginfo" (not
 # "symbols") on purpose: users of the npm package cannot rebuild with symbols,
@@ -103,6 +103,8 @@ unicode-normalization = "0.1"
 # whole-file hashing needs collision resistance FNV-1a does not give.
 sha2 = "0.10"
 handlebars = "6.4.4"
+# "Did you mean ...?" for a misspelled argument or configuration key.
+strsim = "0.11"
 # Embedded Typst compiler (feature `bundled-typst`). The typst-* crates are
 # released in lockstep: keep all of them on the same minor version. `typst` and
 # `typst-layout` are direct dependencies because the compile call needs the
@@ -120,10 +122,18 @@ typst-layout = { version = "0.15", optional = true }
 typst-pdf = { version = "0.15", optional = true }
 typst-kit = { version = "0.15", optional = true, default-features = false, features = ["scan-fonts", "embedded-fonts"] }
 
+# `malloc_trim`, which only glibc has (src/context/mod.rs).
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 serde_json = "1"
 tempfile = "3.27.0"
 criterion = "0.5"
+
+# Thread CPU time, for timing checks that must not depend on the machine's load.
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
 
 # Tier 2 perf bench (NFR-009, wiki/240-performance-design.md §7). Manual/
 # nightly only — `cargo bench --bench docs_read`, not part of `cargo test`.
@@ -136,4 +146,10 @@ harness = false
 # `cargo bench --bench trace_tree`.
 [[bench]]
 name = "trace_tree"
+harness = false
+
+# Cost of putting a new task on the roadmap (NFR-RMAP-001). Manual only —
+# `cargo bench --bench placement`.
+[[bench]]
+name = "placement"
 harness = false

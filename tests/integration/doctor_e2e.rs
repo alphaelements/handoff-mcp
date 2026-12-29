@@ -82,7 +82,7 @@ impl Sandbox {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_handoff-mcp"));
+        let mut command = crate::support::binary::handoff_mcp();
         command
             .current_dir(&self.project)
             .env("HOME", &self.home)

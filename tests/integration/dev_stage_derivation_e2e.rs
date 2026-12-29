@@ -6,7 +6,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
@@ -36,7 +36,7 @@ impl Project {
         let dir = tmp.path().join("proj");
         std::fs::create_dir_all(&dir).unwrap();
 
-        let mut child = Command::new(binary())
+        let mut child = crate::support::binary::command(binary())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

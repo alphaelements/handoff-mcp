@@ -3510,7 +3510,7 @@ mod tests {
             &handle_trace_update(
                 &c,
                 &json!({"ops": [{"op": "set", "item": "REQ-001", "approval": "approved"}],
-                    "executor_kind": "human", "executor_id": "ryoma"}),
+                    "executor_kind": "human", "executor_id": "erika"}),
             )
             .unwrap(),
         )
@@ -3522,7 +3522,7 @@ mod tests {
         let sub = find_sub_item(&doc, "REQ-001").clone();
         assert_eq!(sub.approval.as_deref(), Some("approved"));
         assert_eq!(sub.approved_hash, sub.def_hash);
-        assert_eq!(sub.approved_by.as_deref(), Some("ryoma"));
+        assert_eq!(sub.approved_by.as_deref(), Some("erika"));
         assert!(sub.approved_at.is_some());
 
         // audit file written under .handoff/trace/approvals/
@@ -3540,7 +3540,7 @@ mod tests {
         assert_eq!(record.items[0].from_approval, "review");
         assert_eq!(record.items[0].to_approval, "approved");
         assert_eq!(record.executor.kind, "human");
-        assert_eq!(record.executor.id.as_deref(), Some("ryoma"));
+        assert_eq!(record.executor.id.as_deref(), Some("erika"));
     }
 
     /// wiki/270-vmodel-m3-design.md §2.3: `draft -> approved` directly

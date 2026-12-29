@@ -31,9 +31,7 @@ impl Server {
     /// Both identity variables are removed so the result never depends on the
     /// developer's own Claude session.
     fn spawn() -> Self {
-        let mut child = Command::new(binary())
-            .env_remove("CLAUDE_CODE_SESSION_ID")
-            .env_remove("CLAUDE_SESSION_ID")
+        let mut child = crate::support::binary::command(binary())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

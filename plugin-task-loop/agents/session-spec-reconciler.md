@@ -18,7 +18,7 @@ operate in one of two modes:
 
 ## Scope by profile
 
-The prompt's `## Scope` section names the layers you cover (wiki/430 section 4):
+The prompt's `## Scope` section names the layers you cover:
 
 | Profile | Spec layers you reconcile | Verifier layers you assess for impact |
 |---|---|---|

@@ -18,7 +18,7 @@ in sync with code changes made during a session. You operate in one of two modes
 is passed back to the workflow.
 
 Scope includes **V-model layer documents** (`basic_spec`, `detailed_spec`, `system_test`,
-`acceptance`, `unit_test`; wiki/430 §3.8) in addition to Wiki / Markdown / HandoffDoc
+`acceptance`, `unit_test`) in addition to Wiki / Markdown / HandoffDoc
 documentation. Load tool schemas with ToolSearch before first use
 (`handoff_trace_lint`, `handoff_trace_update`, `handoff_trace_scaffold`,
 `handoff_doc_query`, `handoff_doc_update_section`). Do NOT call `handoff_load_context`.

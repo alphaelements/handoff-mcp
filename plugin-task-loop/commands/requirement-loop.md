@@ -23,7 +23,7 @@ Phase 1  Architecture design         (coordinator + user)   -> Gate #1  system c
 Phase 2  Shared contracts (NFR)      (coordinator + user)   -> Gate #2  NFR checklist result
 Phase 3  Basic requirements          (Workflow: DRAFT+CHECK)-> Gate #3  tree + coverage + lint
 Phase 4  Adversarial verification    (Workflow: REVIEW loop)-> Gate #4  final requirements + quality
-Phase 5  Roadmap                     (coordinator)          -> Gate #5  tasks + schedule + plan
+Phase 5  Roadmap                     (coordinator)          -> Gate #5  tasks + schedule + plan + settings
 Phase 6  Baseline and handoff        (coordinator)          -> /session-loop
 ```
 
@@ -673,10 +673,15 @@ After the run returns, read `review_report`, `pending_followups`, `requirement_l
 - **Always** check `pending_followups`, even when `passed: true`: unresolved MAJOR findings are
   demoted to follow-ups, not failures.
 
-File each follow-up (duplicate-check against `handoff_list_tasks` first) with
-`handoff_update_task` (omit `id`): title `[req-followup] <message>`, `labels: ["found-during-loop", "req-followup"]`,
-priority `high` for BLOCKER, `medium` for MAJOR, notes with scope, item, source stage and
-the run id. Follow `agents/_bug-report-protocol.md` for any other issue you discover.
+File each follow-up, and any other issue you discover, by
+`agents/_bug-report-protocol.md` (duplicate-check against `handoff_list_tasks` first) with
+`handoff_update_task` (omit `id`): title `[req-followup] <message>`, `origin_task_id` = the
+`reqflow` `parent_task_id`, `labels: ["found-during-loop", "req-followup", "<kind>"]` with the
+kind `bug` for a defect, else `improvement` or `spec`, `triage` as the protocol says, priority
+`high` for BLOCKER, `medium` for MAJOR, notes with scope, item, source stage and the run id, and
+`requirement_ids` of the item it is about (or the label `no-trace`, or `needs a requirement:` in
+the notes). Settle the `roadmap_placement` answer: set `plan_items`, or label it `no-roadmap`
+with the reason in the notes.
 
 **Gate #4 — preflight "Gate 4 to 5"** (detailed requirements and verification design).
 Apply it according to the project profile: for `minimal`/`bugfix`, acceptance criteria already
@@ -800,10 +805,12 @@ Phase 3 applies unchanged: independently verify the trees and lint counts yourse
    did this when `registered: true`):
    - Read the trace profile: `handoff_get_config` → `[trace] profile`.
    - **`minimal`/`bugfix`**: skip scaffolding entirely (AC items are the verification items).
-   - **`standard`/`full`**: for each approved requirement document, scaffold into both layers:
+   - **`standard`/`full`**: for each approved requirement document, scaffold into both layers
+     (`target_doc` is an existing document of that layer: save one with `handoff_doc_save` and
+     `layer` first when there is none):
      ```
-     handoff_trace_scaffold(doc=<doc_id>, target_layer="acceptance", mode="apply")
-     handoff_trace_scaffold(doc=<doc_id>, target_layer="system_test", mode="apply")
+     handoff_trace_scaffold(doc=<doc_id>, target_doc=<acceptance document>, mode="apply")
+     handoff_trace_scaffold(doc=<doc_id>, target_doc=<system_test document>, mode="apply")
      ```
    - Run the test-spec-worker pattern: for each scaffolded document, complete `(TBD)`
      placeholders in the generated items (preconditions, steps, environment) — or file a
@@ -880,21 +887,36 @@ Phase 3 applies unchanged: independently verify the trees and lint counts yourse
    not body attributes. Pass `layer="requirement"` so the Roadmap can read the `PL-` items (a
    layer inferred from `plan_default_layer` is `detailed_spec`); a `DIAG-D004` warning in the response
    names items still missing `order` or a milestone — fix them before Gate #5.
-   **Never hard-code the task count.** Fetch it with `handoff_list_tasks(parent_id=<parent_task_id>)` and
+   **Never hard-code the task count.** Fetch it with `handoff_list_tasks(ids=["<parent_task_id>"], include_descendants=true)` and
    write it into the plan document as `Auto-computed: N tasks total (X todo, Y done)`. A hand-typed
    number drifts from the real task list and causes inconsistencies.
 
    Contents: milestones, task ordering rationale, a Mermaid `gantt` of the scheduled tasks, the
    dependency list, and the open follow-ups from Phase 4. Add a SubItem per task and link it
    (task order/priority is propagated from the plan's SubItem order by `auto_schedule`).
+   A bug fix planned from the start gets the label `mainline` (beside `bug`; `labels` replaces the
+   list), so that it is worked in the order of the plan and not as a newly found issue.
+
+6. **Plan settings** - before asking for the approval, ask the user how this plan is to be worked.
+   A plan that is already confirmed (a resumed flow) is not asked again. Do these in order:
+   1. **Load the questionnaire now**: `Skill(handoff-task-loop:plan-settings)`. It is this plugin's
+      copy of the `handoff` skill's `references/plan-settings.md`. Loading it is a step of its own:
+      never ask from memory, however well you think you know the questions.
+   2. Read what its section 2 lists and work out each recommendation as it says.
+   3. Send the questionnaire of its section 3 as a message of its own, in plain text, with every
+      question, choice and consequence: not through `AskUserQuestion`, and not folded into the
+      Gate #5 question. Wait for the reply.
+   4. Record the reply as its section 6 says (`handoff_roadmap(action="configure", ...,
+      confirmed=true, questionnaire=true)`). Without a reply, record nothing and leave the question
+      open for the first `/session-loop` run.
 
 **Gate #5 — preflight "Gate 5"** except the baseline row (taken in Phase 6): plan document
 exists, every requirement that needs implementation has a task, schedule computed after the
 last task change.
 
-`AskUserQuestion`: show the task list with priorities, the Gantt chart and the plan document id;
-options "Approve and baseline / Adjust roadmap / Suspend / Stop". Record the approval in the plan document
-or the session decisions.
+`AskUserQuestion`: show the task list with priorities, the Gantt chart, the plan document id and
+the plan settings in force, in plain words; options "Approve and baseline / Adjust roadmap /
+Suspend / Stop". Record the approval in the plan document or the session decisions.
 
 Save `reqflow_state` (`completed_phases: [0..5]`, `current_phase: 6`).
 
@@ -908,8 +930,9 @@ Save `reqflow_state` (`completed_phases: [0..5]`, `current_phase: 6`).
 2. `handoff_trace_baseline(action="list")` — if a baseline tagged `reqflow-<project>-v1` already
    exists (a resumed Phase 6), reuse it; otherwise
    `handoff_trace_baseline(action="create", tag="reqflow-<project>-v1")` and list again to confirm.
-3. Mark the `reqflow` parent task `done` (its children stay `todo` for `/session-loop`), with
-   `notes_append` listing the baseline id and plan doc id.
+3. Add the baseline id and the plan doc id to the `reqflow` parent task (`notes_append`) and set it
+   back to `todo`. It cannot be `done` while its children are open; `/session-loop` closes it after
+   the last one.
 4. Close the session so `/session-loop` can pick up cleanly:
 
    ```

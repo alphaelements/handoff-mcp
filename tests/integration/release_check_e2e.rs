@@ -303,7 +303,7 @@ fn requests_that_cannot_be_honored_are_errors_and_record_nothing() {
         ),
         (
             json!({ "milestone": "v1", "results": [{ "id": "cmd_test", "command": "npm test", "exit_code": 0 }] }),
-            "is not a command check",
+            "'results[0].id' must be one of tests_pass, ",
         ),
         (
             json!({ "milestone": "v1", "confirm": ["manual:nope"] }),

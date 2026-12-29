@@ -217,3 +217,24 @@ fn approval_str_unrecognized_value_is_treated_as_absent() {
     assert_eq!(approval_str(Some("bogus"), "verified"), "approved");
     assert_eq!(approval_str(Some("bogus"), "pending"), "draft");
 }
+
+#[test]
+fn an_item_is_a_plan_item_only_when_no_other_document_defines_it() {
+    let doc = |id: &str, doc_type: &str, items: &[&str]| {
+        let mut doc = doc_with_items(
+            id,
+            Some("requirement"),
+            items.iter().map(|i| sub_item(i, None)).collect(),
+        );
+        doc.doc_type = doc_type.to_string();
+        doc
+    };
+    let docs = [
+        doc("plan", "plan", &["PL-001", "REQ-001"]),
+        doc("reqs", "spec", &["REQ-001", "REQ-002"]),
+    ];
+    assert_eq!(
+        collect_plan_item_ids(&docs),
+        std::collections::HashSet::from(["PL-001".to_string()])
+    );
+}

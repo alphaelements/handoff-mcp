@@ -1,16 +1,24 @@
 //! Automatic Review Board sync for task status changes (FR-RB-001, FR-RB-002).
 //!
 //! `handoff_update_task` calls [`on_status_change`] after a task's status has
-//! been written:
+//! been written, and so does every other operation that moves a task into
+//! `review` or creates one there (`handoff_import_context` included):
 //!
-//! - a change **to** `review` adds one item to the [`AUTO_CATEGORY`] section
-//!   of `review_board.md` (creating the board when it is missing), carrying a
+//! - a change **to** `review` of a task labelled [`AWAITING_MERGE_LABEL`] adds
+//!   nothing: its work is finished and only waits to be merged;
+//! - any other change **to** `review` adds one item to the [`AUTO_CATEGORY`]
+//!   section of `review_board.md` (creating the board when it is missing), carrying a
 //!   `- task_id:` attribute and a rich body (FR-RB-101): the task's notes,
 //!   `done_criteria` checklist, linked requirements and changed files, plus
 //!   the VRT images of the linked requirements' latest visual evidence;
 //! - a change **away from** `review` resolves that item into the decisions
 //!   archive: `done` -> `approved`, `in_progress` -> `rework`, anything else ->
 //!   `superseded`.
+//!
+//! A task that stays in `review` follows the label too
+//! ([`on_merge_wait_change`]): adding it resolves the pending item (`approved`
+//! when the user had ticked its confirmation box, else `superseded`), removing
+//! it files an item again.
 //!
 //! The item is found by its `task_id` attribute inside [`AUTO_CATEGORY`], so a
 //! second move to `review` never duplicates a pending item, and an item the
@@ -23,18 +31,24 @@ use std::path::Path;
 use anyhow::Result;
 use chrono::NaiveDate;
 
-use super::docs::DocSet;
+use super::docs::{DocMetadata, DocSet};
 use super::review_board::{add_item, board_path, read_optional, NewReviewItem};
 use super::review_board_items::parse_items;
 use super::review_decisions::resolve_item;
-use super::tasks::{DoneCriterion, TaskData};
+use super::review_images::{ImageCopy, ImageResolver};
+use super::tasks::{DoneCriterion, TaskData, TaskLink};
 use super::test_runs::{list_test_runs, VrtEvidence};
+use crate::roadmap::is_plan_link;
 
 /// Category of the items this module creates and resolves.
 pub const AUTO_CATEGORY: &str = "Task Review";
 
 /// The status the Review Board follows.
 const REVIEW_STATUS: &str = "review";
+
+/// Label of a task in `review` that is finished on a branch not merged yet
+/// (SPEC-RMAP-017). Nothing of it is up for review.
+pub const AWAITING_MERGE_LABEL: &str = "awaiting-merge";
 
 /// `link_type` of a task link that points at a requirement `SubItem`.
 const REQUIREMENT_LINK_TYPE: &str = "requirement";
@@ -45,6 +59,11 @@ pub const MAX_NOTE_LINES: usize = 20;
 
 /// How many of the newest test runs are searched for VRT evidence.
 const VRT_TEST_RUN_WINDOW: usize = 50;
+
+/// Whether `data` carries [`AWAITING_MERGE_LABEL`].
+pub fn is_awaiting_merge(data: &TaskData) -> bool {
+    data.labels.iter().any(|l| l == AWAITING_MERGE_LABEL)
+}
 
 /// A requirement a task is linked to, for the item body.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +81,8 @@ pub struct VrtImages {
     pub diff: Option<String>,
     pub similarity_pct: Option<f64>,
     pub threshold: Option<f64>,
+    /// The files the paths need in `.handoff/`.
+    pub copies: Vec<ImageCopy>,
 }
 
 impl VrtImages {
@@ -75,7 +96,36 @@ impl VrtImages {
             diff: vrt.diff_path.clone(),
             similarity_pct: vrt.similarity_pct,
             threshold: vrt.threshold,
+            copies: Vec::new(),
         })
+    }
+
+    /// Turns the paths of the evidence, relative to the project directory, into
+    /// the ones the board stores. An image that cannot be used is left out: it
+    /// never stops the change of status, and the returned warnings name it.
+    fn resolve(&mut self, project_dir: &Path, handoff_dir: &Path) -> Vec<String> {
+        let resolver = ImageResolver::new(project_dir, handoff_dir);
+        let mut warnings = Vec::new();
+        for (field, slot) in [
+            ("expected_image", &mut self.expected),
+            ("actual_image", &mut self.actual),
+            ("diff_image", &mut self.diff),
+        ] {
+            let Some(given) = slot.take() else {
+                continue;
+            };
+            match resolver.resolve(field, &given) {
+                Ok(image) => {
+                    *slot = Some(image.written);
+                    self.copies.extend(image.copy);
+                    warnings.extend(image.warning);
+                }
+                Err(e) => warnings.push(format!(
+                    "the image {given:?} of the visual evidence was left out of the item: {e:#}"
+                )),
+            }
+        }
+        warnings
     }
 }
 
@@ -90,6 +140,8 @@ pub struct ReviewTask {
     pub requirements: Vec<RequirementRef>,
     pub scope_paths: Vec<String>,
     pub vrt: Option<VrtImages>,
+    /// It carries [`AWAITING_MERGE_LABEL`].
+    pub awaiting_merge: bool,
 }
 
 impl ReviewTask {
@@ -100,16 +152,43 @@ impl ReviewTask {
     /// The lookups are best-effort enrichment: when documents or test runs
     /// cannot be read the item is still created, without the titles or
     /// images, and the reason comes back as a warning for the caller to show.
-    pub fn from_task(handoff_dir: &Path, data: &TaskData) -> (Self, Vec<String>) {
+    /// `docs` are the documents when the caller has read them; the images are
+    /// looked up in `project_dir`.
+    pub fn from_task(
+        project_dir: &Path,
+        handoff_dir: &Path,
+        data: &TaskData,
+        docs: Option<&DocSet>,
+    ) -> (Self, Vec<String>) {
+        // No item is filed for it, so there is nothing to look up.
+        if is_awaiting_merge(data) {
+            let task = Self {
+                id: data.id.clone(),
+                title: data.title.clone(),
+                awaiting_merge: true,
+                ..Self::default()
+            };
+            return (task, Vec::new());
+        }
         let mut warnings = Vec::new();
-        let ids = requirement_ids(data);
-        let titles = match requirement_titles(handoff_dir, &ids) {
-            Ok(titles) => titles,
-            Err(e) => {
-                warnings.push(format!("requirement titles unavailable: {e:#}"));
-                Vec::new()
-            }
+        let own_docs;
+        let docs: &[DocMetadata] = match docs {
+            Some(loaded) => loaded.docs(),
+            // Nothing to look up in them.
+            None if !data.task_links.iter().any(is_requirement_link) => &[],
+            None => match DocSet::load(handoff_dir) {
+                Ok(loaded) => {
+                    own_docs = loaded;
+                    own_docs.docs()
+                }
+                Err(e) => {
+                    warnings.push(format!("requirement titles unavailable: {e:#}"));
+                    &[]
+                }
+            },
         };
+        let ids = requirement_ids(docs, data);
+        let titles = requirement_titles(docs, &ids);
         let requirements = ids
             .iter()
             .map(|id| RequirementRef {
@@ -120,13 +199,16 @@ impl ReviewTask {
                     .map(|(_, title)| title.clone()),
             })
             .collect();
-        let vrt = match latest_vrt(handoff_dir, &ids) {
+        let mut vrt = match latest_vrt(handoff_dir, &ids) {
             Ok(vrt) => vrt,
             Err(e) => {
                 warnings.push(format!("VRT evidence unavailable: {e:#}"));
                 None
             }
         };
+        if let Some(vrt) = &mut vrt {
+            warnings.extend(vrt.resolve(project_dir, handoff_dir));
+        }
         let task = Self {
             id: data.id.clone(),
             title: data.title.clone(),
@@ -135,19 +217,26 @@ impl ReviewTask {
             requirements,
             scope_paths: data.scope_paths.clone(),
             vrt,
+            awaiting_merge: false,
         };
         (task, warnings)
     }
 }
 
+fn is_requirement_link(link: &TaskLink) -> bool {
+    link.link_type == REQUIREMENT_LINK_TYPE
+}
+
 /// Stable ids of the requirements `data` links to, first-seen order, no
-/// duplicates. A link's `label` is the id; `target` stands in without one.
-fn requirement_ids(data: &TaskData) -> Vec<String> {
+/// duplicates. A link's `label` is the id; `target` stands in without one. A
+/// plan item is linked the same way and is not a requirement: it says when the
+/// work is done, not what it has to meet.
+fn requirement_ids(docs: &[DocMetadata], data: &TaskData) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();
     for link in data
         .task_links
         .iter()
-        .filter(|l| l.link_type == REQUIREMENT_LINK_TYPE)
+        .filter(|l| is_requirement_link(l) && !is_plan_link(docs, l))
     {
         let id = link.label.as_deref().unwrap_or(&link.target).trim();
         if !id.is_empty() && !ids.iter().any(|i| i == id) {
@@ -157,16 +246,10 @@ fn requirement_ids(data: &TaskData) -> Vec<String> {
     ids
 }
 
-/// `(stable_id, description)` of every requested id some document defines.
-/// No document is loaded when `ids` is empty.
-fn requirement_titles(handoff_dir: &Path, ids: &[String]) -> Result<Vec<(String, String)>> {
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let doc_set = DocSet::load(handoff_dir)?;
+/// `(stable_id, description)` of every requested id one of `docs` defines.
+fn requirement_titles(docs: &[DocMetadata], ids: &[String]) -> Vec<(String, String)> {
     let mut found: Vec<(String, String)> = Vec::new();
-    for sub in doc_set
-        .docs()
+    for sub in docs
         .iter()
         .filter_map(|d| d.verification.as_ref())
         .flat_map(|v| v.items.iter())
@@ -179,7 +262,7 @@ fn requirement_titles(handoff_dir: &Path, ids: &[String]) -> Result<Vec<(String,
             found.push((sid.to_string(), sub.description.clone()));
         }
     }
-    Ok(found)
+    found
 }
 
 /// The VRT images of the newest test run that holds visual evidence for one
@@ -238,30 +321,51 @@ pub fn on_status_change(
         return Ok(SyncOutcome::default());
     }
     if to == REVIEW_STATUS {
+        if task.awaiting_merge {
+            return Ok(SyncOutcome::default());
+        }
         return add_for_task(handoff_dir, task, date);
     }
     if from == REVIEW_STATUS {
-        return resolve_for_task(handoff_dir, &task.id, to, date);
+        let cause = format!("{from} -> {to}");
+        let resolution = |_confirmed| resolution_for(to);
+        return resolve_for_task(handoff_dir, &task.id, resolution, &cause, date);
     }
     Ok(SyncOutcome::default())
 }
 
-/// Ids of the pending auto items of `task_id` on the board (none when the
-/// board does not exist).
-fn pending_item_ids(handoff_dir: &Path, task_id: &str) -> Result<Vec<String>> {
+/// Syncs the board after [`AWAITING_MERGE_LABEL`] was added to or removed
+/// from `task` while it stayed in `review`; `task.awaiting_merge` says which.
+pub fn on_merge_wait_change(
+    handoff_dir: &Path,
+    task: &ReviewTask,
+    date: NaiveDate,
+) -> Result<SyncOutcome> {
+    if task.awaiting_merge {
+        let cause = format!("labelled {AWAITING_MERGE_LABEL}");
+        // An item the user confirmed has had its review (SPEC-RMAP-017).
+        let resolution = |confirmed| if confirmed { "approved" } else { "superseded" };
+        return resolve_for_task(handoff_dir, &task.id, resolution, &cause, date);
+    }
+    add_for_task(handoff_dir, task, date)
+}
+
+/// The pending auto items of `task_id` on the board (none when the board does
+/// not exist): each id, and whether its confirmation box is ticked.
+fn pending_items(handoff_dir: &Path, task_id: &str) -> Result<Vec<(String, bool)>> {
     let text = read_optional(&board_path(handoff_dir))?;
     Ok(parse_items(&text)
         .into_iter()
         .filter(|i| i.category.as_deref() == Some(AUTO_CATEGORY))
         .filter(|i| i.task_id.as_deref() == Some(task_id))
-        .filter_map(|i| i.id)
+        .filter_map(|i| i.id.map(|id| (id, i.checkbox_checked)))
         .collect())
 }
 
 fn add_for_task(handoff_dir: &Path, task: &ReviewTask, date: NaiveDate) -> Result<SyncOutcome> {
     let task_id = task.id.as_str();
-    let existing = pending_item_ids(handoff_dir, task_id)?;
-    if let Some(id) = existing.first() {
+    let existing = pending_items(handoff_dir, task_id)?;
+    if let Some((id, _)) = existing.first() {
         return Ok(SyncOutcome {
             notes: vec![format!(
                 "review_board: {id} already tracks {task_id}; no item added"
@@ -285,6 +389,7 @@ fn add_for_task(handoff_dir: &Path, task: &ReviewTask, date: NaiveDate) -> Resul
             diff_image: vrt.diff.as_deref(),
             similarity_pct: vrt.similarity_pct,
             threshold: vrt.threshold,
+            image_copies: &vrt.copies,
             ..Default::default()
         },
         date,
@@ -299,17 +404,20 @@ fn add_for_task(handoff_dir: &Path, task: &ReviewTask, date: NaiveDate) -> Resul
     })
 }
 
+/// Resolves every pending item of `task_id`; `resolution` is asked per item,
+/// with whether its confirmation box is ticked.
 fn resolve_for_task(
     handoff_dir: &Path,
     task_id: &str,
-    to: &str,
+    resolution: impl Fn(bool) -> &'static str,
+    cause: &str,
     date: NaiveDate,
 ) -> Result<SyncOutcome> {
-    let resolution = resolution_for(to);
-    let decision = format!("resolution: {resolution} (task {task_id}: review -> {to})");
     let mut notes = Vec::new();
     let mut warnings = Vec::new();
-    for id in pending_item_ids(handoff_dir, task_id)? {
+    for (id, confirmed) in pending_items(handoff_dir, task_id)? {
+        let resolution = resolution(confirmed);
+        let decision = format!("resolution: {resolution} (task {task_id}: {cause})");
         let resolved = resolve_item(handoff_dir, &id, &decision, date)?;
         notes.push(format!(
             "review_board: resolved {} as {resolution}",
@@ -627,6 +735,43 @@ mod tests {
     }
 
     #[test]
+    fn a_task_waiting_for_its_merge_gets_no_item() {
+        let (_d, h) = setup();
+        let mut waiting = task("t1", &[]);
+        waiting.awaiting_merge = true;
+        let outcome = on_status_change(&h, &waiting, "in_progress", "review", date()).unwrap();
+        assert!(outcome.warnings.is_empty());
+        assert!(!board_path(&h).exists());
+        // Another task of the same project still gets one.
+        to_review(&h, "t2", &[]);
+        assert!(board(&h).contains("task_id: t2"));
+        assert!(!board(&h).contains("task_id: t1"));
+    }
+
+    /// SPEC-RMAP-017: an item the user had confirmed counts as approved when
+    /// the task then waits for its merge; any other is superseded.
+    #[test]
+    fn waiting_for_a_merge_approves_a_confirmed_item_and_supersedes_another() {
+        for (confirmed, resolution) in [(true, "approved"), (false, "superseded")] {
+            let (_d, h) = setup();
+            to_review(&h, "t1", &[]);
+            if confirmed {
+                let text = board(&h).replace("- [ ] 確認済み", "- [x] 確認済み");
+                std::fs::write(board_path(&h), text).unwrap();
+            }
+            let mut waiting = task("t1", &[]);
+            waiting.awaiting_merge = true;
+            on_merge_wait_change(&h, &waiting, date()).unwrap();
+            assert!(!board(&h).contains("task_id: t1"), "{confirmed}");
+            let dec = decisions(&h);
+            assert!(
+                dec.contains(&format!("resolution: {resolution}")),
+                "{confirmed}: {dec}"
+            );
+        }
+    }
+
+    #[test]
     fn transitions_not_involving_review_do_nothing() {
         let (_d, h) = setup();
         for (from, to) in [
@@ -681,6 +826,7 @@ mod tests {
             ],
             scope_paths: vec!["src/a.rs".to_string(), "tests/b.rs".to_string()],
             vrt: None,
+            awaiting_merge: false,
         }
     }
 
@@ -776,6 +922,7 @@ mod tests {
             diff: Some("out/diff.png".to_string()),
             similarity_pct: Some(99.5),
             threshold: Some(98.0),
+            copies: Vec::new(),
         });
         on_status_change(&h, &t, "todo", "review", date()).unwrap();
         let text = board(&h);
@@ -794,7 +941,6 @@ mod tests {
 
     #[test]
     fn from_task_reads_notes_scope_requirement_links_and_titles() {
-        use crate::storage::tasks::{TaskData, TaskLink};
         let (_d, h) = setup();
         let data = TaskData {
             id: "t1".to_string(),
@@ -819,7 +965,7 @@ mod tests {
             ],
             ..serde_json::from_str(r#"{"id":"t1","title":"T"}"#).unwrap()
         };
-        let (task, warnings) = ReviewTask::from_task(&h, &data);
+        let (task, warnings) = ReviewTask::from_task(_d.path(), &h, &data, None);
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(task.notes.as_deref(), Some("n"));
         assert_eq!(task.scope_paths, vec!["src/x.rs"]);

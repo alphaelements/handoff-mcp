@@ -25,11 +25,13 @@ mod perf_fixture;
 
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use perf_fixture::{generate, FixtureOpts, Lang};
+use std::collections::HashMap;
 
 use handoff_mcp::mcp::handlers::docs::aggregate_requirements_bench_metrics;
+use handoff_mcp::roadmap::{Roadmap, PLAN_DOC_TYPE};
 use handoff_mcp::storage::docs::frontmatter::{deserialize_frontmatter, serialize_frontmatter};
 use handoff_mcp::storage::docs::{read_all_docs, read_all_docs_hashed, DocMetadata};
-use handoff_mcp::storage::tasks::{build_task_index, find_task_dir_by_id};
+use handoff_mcp::storage::tasks::{build_task_index, find_task_dir_by_id, TaskIndex};
 
 /// M-scale fixture (1,000 tasks / 100 docs / 2,500 SubItems, wiki/240 §2) —
 /// large enough that the C1/C5/C6 hot spots dominate, small enough to keep
@@ -179,8 +181,58 @@ fn bench_aggregate_requirements(c: &mut Criterion) {
     });
 }
 
+/// The roadmap judgement every tool shares (NFR-RMAP-001: 200 documents, 1,200
+/// tasks). The first bench is what a call pays that has the documents and the
+/// task tree in memory anyway; the second is one that has neither.
+fn bench_roadmap(c: &mut Criterion) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let proj = tmp.path().join("proj");
+    let opts = FixtureOpts {
+        tasks: 1_200,
+        docs: 200,
+        ..FixtureOpts::m()
+    };
+    generate(&proj, &opts).expect("generate roadmap fixture");
+    let handoff_dir = proj.join(".handoff");
+    let tasks_dir = handoff_dir.join("tasks");
+    let load_docs = || {
+        let mut docs = read_all_docs(&handoff_dir).expect("read_all_docs");
+        for doc in docs.iter_mut().filter(|d| d.verification.is_some()) {
+            doc.doc_type = PLAN_DOC_TYPE.to_string();
+        }
+        docs
+    };
+    let load_tasks = || {
+        // Judging needs the finished tasks too.
+        build_task_index(&tasks_dir, u32::MAX)
+            .expect("build_task_index")
+            .0
+    };
+    let judge = |docs: &[DocMetadata], tasks: &[TaskIndex]| {
+        let milestones = HashMap::new();
+        Roadmap::build(docs, &milestones, || Ok::<_, ()>(tasks)).expect("judge")
+    };
+
+    let (docs, tasks) = (load_docs(), load_tasks());
+    let roadmap = judge(&docs, &tasks);
+    assert!(roadmap.tasks.len() >= 1_200, "{}", roadmap.tasks.len());
+    println!(
+        "roadmap fixture: {} plans, {} items, {} tasks",
+        roadmap.plans.len(),
+        roadmap.items.len(),
+        roadmap.tasks.len()
+    );
+    c.bench_function("roadmap judgement (200 docs, 1200 tasks)", |b| {
+        b.iter(|| black_box(judge(black_box(&docs), black_box(&tasks))))
+    });
+    c.bench_function("roadmap judgement from disk (200 docs, 1200 tasks)", |b| {
+        b.iter(|| black_box(judge(&load_docs(), &load_tasks())))
+    });
+}
+
 criterion_group!(
     benches,
+    bench_roadmap,
     bench_read_all_docs,
     bench_frontmatter_round_trip,
     bench_content_hash,

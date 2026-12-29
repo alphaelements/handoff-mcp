@@ -228,3 +228,71 @@ test('a status mismatch and a requirement-link mismatch are both reported', () =
   );
   assert.deepEqual(mismatches.map((m) => m.kind), ['status', 'requirement_link']);
 });
+
+// ------------------------------------------------------------
+// dev_isolation (SPEC-RMAP-017): an unmerged task is left in review with the
+// label awaiting-merge, never done; a merged task carries no such label.
+// ------------------------------------------------------------
+const UNMERGED = { unmerged: ['t1'] };
+const MERGED = { unmerged: [] };
+const merging = (task_id, status, awaiting_merge, extra = {}) => ({
+  task_id,
+  status,
+  checked_indices: [0],
+  awaiting_merge,
+  ...extra,
+});
+const claim = (extra) => ({ task_id: 't1', status_set: 'review', criteria_checked: [0], ...extra });
+const kinds = (claims, observed, options) => compareCloserClaimsWithDisk(claims, observed, options).map((x) => x.kind);
+
+test('unmerged: review with the label on disk matches the claim', () => {
+  assert.deepEqual(kinds([claim({ awaiting_merge: true })], [merging('t1', 'review', true)], UNMERGED), []);
+});
+
+test('unmerged: a task claimed done is a mismatch even when the disk says done', () => {
+  const m = compareCloserClaimsWithDisk([claim({ status_set: 'done' })], [merging('t1', 'done', false)], UNMERGED);
+  assert.deepEqual(m.map((x) => x.kind), ['awaiting_merge']);
+  assert.match(m[0].message, /must not be done before the merge/);
+});
+
+test('unmerged: a claimed label that is not on disk, or a review without it, is a mismatch', () => {
+  const missing = compareCloserClaimsWithDisk([claim({ awaiting_merge: true })], [merging('t1', 'review', false)], UNMERGED);
+  assert.match(missing[0].message, /label awaiting-merge claimed but not on disk/);
+  const unclaimed = compareCloserClaimsWithDisk([claim({})], [merging('t1', 'review', false)], UNMERGED);
+  assert.match(unclaimed[0].message, /needs the label awaiting-merge/);
+});
+
+test('unmerged: the label claim needs status_set review, and waiting for a decision is fine', () => {
+  assert.deepEqual(
+    kinds([claim({ status_set: 'in_progress', awaiting_merge: true })], [merging('t1', 'in_progress', true)], UNMERGED),
+    ['awaiting_merge'],
+  );
+  assert.deepEqual(kinds([claim({ status_set: 'in_progress' })], [merging('t1', 'in_progress', false)], UNMERGED), []);
+});
+
+test('unmerged: a task missing its requirement link carries the label too', () => {
+  assert.deepEqual(
+    kinds([claim({ awaiting_merge: true, requirement_link_missing: true })], [merging('t1', 'review', true, { orphan: true })], UNMERGED),
+    [],
+  );
+});
+
+test('unmerged: an observation without the label value cannot verify the claim', () => {
+  assert.deepEqual(
+    kinds([claim({ awaiting_merge: true })], [{ task_id: 't1', status: 'review', checked_indices: [0] }], UNMERGED),
+    ['unverified'],
+  );
+});
+
+test('merged: done without the label is accepted, a label left or claimed is a mismatch', () => {
+  assert.deepEqual(kinds([claim({ status_set: 'done' })], [merging('t1', 'done', false)], MERGED), []);
+  assert.deepEqual(kinds([claim({})], [merging('t1', 'review', false)], MERGED), []);
+  assert.deepEqual(kinds([claim({ status_set: 'done' })], [merging('t1', 'done', true)], MERGED), ['awaiting_merge']);
+  assert.deepEqual(kinds([claim({ awaiting_merge: true })], [merging('t1', 'review', true)], MERGED), ['awaiting_merge']);
+});
+
+test('without isolation nothing about the label is judged', () => {
+  for (const options of [undefined, {}, { unmerged: null }]) {
+    assert.deepEqual(kinds([claim({ status_set: 'done' })], [merging('t1', 'done', true)], options), []);
+  }
+});

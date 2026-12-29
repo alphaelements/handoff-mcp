@@ -23,7 +23,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
@@ -100,7 +100,7 @@ fn assert_cli_output_matches_fixture(version: &str, file_name: &str) {
     let tmp = tempfile::tempdir().expect("temp dir");
     let proj = setup_project(tmp.path(), version);
 
-    let output = Command::new(binary())
+    let output = crate::support::binary::command(binary())
         .args(["trace", "report", "--project-dir", proj.to_str().unwrap()])
         .output()
         .expect("failed to run binary");
@@ -289,7 +289,7 @@ struct Server {
 
 impl Server {
     fn spawn() -> Self {
-        let mut cmd = Command::new(binary());
+        let mut cmd = crate::support::binary::command(binary());
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

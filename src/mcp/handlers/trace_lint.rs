@@ -39,6 +39,7 @@ use super::trace_readonly::{
 };
 use super::tree_guard::collect_item_tree_text;
 use super::HandlerContext;
+use crate::roadmap::health::off_roadmap_tasks;
 use crate::storage::config::{read_config, TraceLintConfig};
 use crate::storage::docs::layer::LayerRegistry;
 use crate::storage::docs::layer_parse::{default_prefix_table, parse_layer_body};
@@ -47,7 +48,7 @@ use crate::storage::orphan_tasks::load_orphan_tasks_with_docs;
 use crate::trace::adapter::approval_str;
 use crate::trace::lint::{
     builtin_rule_is_active, evaluate, is_known_rule_id, validate_lint_config, ItemLintMeta,
-    LintContext, LintFinding, Severity, TASK_ORPHAN_RULE,
+    LintContext, LintFinding, Severity, TASK_OFF_ROADMAP_RULE, TASK_ORPHAN_RULE,
 };
 use crate::trace::quality::{
     classify_nfr_item, NfrCategory, QualityAspect, ALL_ASPECTS, ALL_NFR_CATEGORIES,
@@ -102,6 +103,9 @@ fn finding_json(f: &LintFinding) -> Value {
         out["task_id"] = json!(f.task);
         out["title"] = json!(detail.title);
         out["suggested_action"] = json!(detail.suggested_action);
+        if let Some(reason) = detail.reason {
+            out["reason"] = json!(reason);
+        }
     }
     out
 }
@@ -336,6 +340,19 @@ fn handle_lint(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             Vec::new()
         };
 
+    // The roadmap of the documents as this run sees them. Also skipped when the
+    // rule cannot report anything.
+    let roadmap =
+        if builtin_rule_is_active(TASK_OFF_ROADMAP_RULE, &trace_config, rules_filter.as_ref()) {
+            Some(super::roadmap_health::read_roadmap(
+                handoff,
+                &read_only.loaded.docs,
+            )?)
+        } else {
+            None
+        };
+    let off_roadmap = roadmap.as_ref().map(off_roadmap_tasks).unwrap_or_default();
+
     let lint_ctx = LintContext {
         docs: &read_only.loaded.docs,
         item_meta: &item_meta,
@@ -346,6 +363,7 @@ fn handle_lint(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         resynced_doc_slugs: &read_only.resynced_doc_slugs,
         tree_text: &tree_text,
         orphan_tasks: &orphan_tasks,
+        off_roadmap: &off_roadmap,
     };
 
     let mut findings = evaluate(

@@ -469,7 +469,7 @@ fn not_ready_action(readiness: &Readiness) -> Action {
 
 /// The `todo` tasks whose dependencies are all done or skipped. A dependency
 /// that names no task is not resolved: nothing can finish it.
-fn ready_tasks(tasks: &[TaskFact]) -> Vec<&TaskFact> {
+pub(crate) fn ready_tasks(tasks: &[TaskFact]) -> Vec<&TaskFact> {
     let finished = |id: &str| {
         tasks
             .iter()
@@ -494,7 +494,7 @@ fn one_line(text: &str) -> String {
 
 /// Orders ids the way a person reads them: runs of digits compare as
 /// numbers, so `t2` comes before `t10` and `t1.2` before `t1.10`.
-fn natural_order(a: &str, b: &str) -> Ordering {
+pub(crate) fn natural_order(a: &str, b: &str) -> Ordering {
     let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
     loop {
         match (a.peek().copied(), b.peek().copied()) {

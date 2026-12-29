@@ -2,17 +2,22 @@ use std::collections::HashMap;
 
 use anyhow::{Context, Result};
 use chrono::Utc;
-use fs2::FileExt;
 use serde_json::Value;
 
+use super::auto_place::{self, check_origin_argument, reject_origin_on_update, stamp_origin};
 use super::milestones::{
     frozen_assignment_warning, requested_task_milestone, unknown_milestone_warnings,
 };
+use super::requested_links::{changes_links, requested_links};
+use super::roadmap_health::DetachWatch;
+use super::session_roadmap::{caller_session_id, stamp_created_by};
 use super::HandlerContext;
 use crate::mcp::handlers::docs::{
-    apply_requirement_diff_and_propagate, plan_link_change, LinkDiff, LinkPlan, TaskScan,
+    apply_requirement_diff_and_propagate, plan_link_change_from, LinkDiff, LinkPlan, TaskScan,
 };
 use crate::storage::config::read_config;
+use crate::storage::docs::DocSet;
+use crate::storage::review_autosync::is_awaiting_merge;
 use crate::storage::tasks::*;
 
 /// wiki/260-vmodel-m2-design.md §3.4 (M2-13): `[trace] done_guard`
@@ -36,6 +41,15 @@ pub(super) fn resolve_require_estimate_hours(handoff_dir: &std::path::Path) -> b
         .unwrap_or(true)
 }
 
+/// What one call has read of the project, shared by the tasks it creates and
+/// by what follows their creation, so that the documents and the tasks are read
+/// once however many there are (SPEC-RMAP-018).
+#[derive(Default)]
+pub(super) struct CallReads {
+    pub(super) scan: Option<TaskScan>,
+    pub(super) docs: Option<DocSet>,
+}
+
 pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let handoff = &ctx.handoff_dir;
     let tasks_dir = handoff.join("tasks");
@@ -55,6 +69,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         anyhow::bail!("'task' must be an object (got {task_val})");
     }
     check_list_arguments(task_val)?;
+    check_origin_argument(task_val)?;
     for field in ["task", "parent_id", "move_to", "force"] {
         super::arg_check::reject_undeclared("handoff_update_task", field, arguments)?;
     }
@@ -73,22 +88,26 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         check_move_only(&tasks_dir, task_val, arguments)?;
     }
 
-    // A link change (`requirement_ids`; roles alone change nothing) writes the
+    // A link change (`requirement_ids`, `plan_items`; roles alone change nothing) writes the
     // task and documents, so the document lock is taken before anything is
     // written (a lock timeout then changes nothing) and before the task lock
     // (`storage::docs::lock`). A status-only update takes it after the task is
     // saved, and reports a timeout as a warning.
-    let _docs_lock = task_val
-        .get("requirement_ids")
-        .is_some()
+    let _docs_lock = changes_links(task_val)
         .then(|| crate::storage::docs::lock_documents(handoff))
         .transpose()?;
+    let mut reads = CallReads::default();
 
     if let Some(existing_id) = task_id {
         if let Some(new_parent_id) = move_to {
-            return handle_move(&tasks_dir, existing_id, new_parent_id);
+            return warning_when_detached(handoff, &mut reads, |_| {
+                handle_move(&tasks_dir, existing_id, new_parent_id)
+            });
         }
-        let update = || {
+        // Only a status change records the session.
+        let session_id = task_val.get("status").and_then(|_| caller_session_id(ctx));
+        let update = |reads: &mut CallReads| {
+            reject_origin_on_update(task_val)?;
             check_parent_of_existing(&tasks_dir, existing_id, arguments)?;
             handle_update(
                 &tasks_dir,
@@ -96,19 +115,35 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
                 task_val,
                 require_estimate_hours,
                 ctx.agent_id.as_deref(),
+                session_id.as_deref(),
+                &ctx.project_dir,
                 handoff,
                 &done_guard,
                 force,
+                &mut reads.docs,
             )
         };
+        // An emptied `plan_items` asks for the task to leave the plan.
+        let watched = changes_links(task_val)
+            && !task_val
+                .get("plan_items")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty);
+        let update = |reads: &mut CallReads| {
+            if watched {
+                warning_when_detached(handoff, reads, update)
+            } else {
+                update(reads)
+            }
+        };
         if find_task_dir_by_id(&tasks_dir, existing_id)?.is_some() {
-            return update();
+            return update(&mut reads);
         }
         let creation = lock_task_creation(&tasks_dir)?;
         // Another process may have created it before the lock was taken.
         if find_task_dir_by_id(&tasks_dir, existing_id)?.is_some() {
             drop(creation);
-            return update();
+            return update(&mut reads);
         }
         return handle_upsert_create(
             creation,
@@ -117,11 +152,15 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             task_val,
             arguments,
             require_estimate_hours,
+            &ctx.project_dir,
             handoff,
             &done_guard,
             force,
+            &mut reads,
+            caller_session_id(ctx).as_deref(),
         )
-        .map(|msg| with_creation_guidance(handoff, existing_id, task_val, msg));
+        .map(|msg| with_creation_guidance(handoff, existing_id, task_val, &mut reads.docs, msg))
+        .map(|msg| with_roadmap_placement(ctx, existing_id, &mut reads.docs, msg));
     }
 
     let title = task_val
@@ -135,12 +174,41 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         task_val,
         arguments,
         require_estimate_hours,
+        &ctx.project_dir,
         handoff,
         &done_guard,
         force,
-        &mut None,
+        &mut reads,
+        caller_session_id(ctx).as_deref(),
     )
-    .map(|(new_id, msg)| with_creation_guidance(handoff, &new_id, task_val, msg))
+    .map(|(new_id, msg)| {
+        let msg = with_creation_guidance(handoff, &new_id, task_val, &mut reads.docs, msg);
+        with_roadmap_placement(ctx, &new_id, &mut reads.docs, msg)
+    })
+}
+
+/// Runs a change of an existing task that moves it or changes its links, and
+/// adds `ROADMAP_DETACHED` when it takes unfinished tasks off the plan
+/// (SPEC-RMAP-006). The check never fails the change.
+fn warning_when_detached(
+    handoff: &std::path::Path,
+    reads: &mut CallReads,
+    change: impl FnOnce(&mut CallReads) -> Result<String>,
+) -> Result<String> {
+    let watch = DetachWatch::start(handoff, &mut reads.docs);
+    let mut msg = change(reads)?;
+    let warning = watch.and_then(|watch| match watch {
+        Some(watch) => watch.warning(handoff),
+        None => Ok(None),
+    });
+    match warning {
+        Ok(None) => {}
+        Ok(Some(line)) => msg.push_str(&format!("\n{line}")),
+        Err(e) => msg.push_str(&format!(
+            "\nWarning: could not check which tasks left the roadmap: {e:#}"
+        )),
+    }
+    Ok(msg)
 }
 
 /// Rejects a list field of another shape. Each of these replaces the stored
@@ -153,6 +221,7 @@ fn check_list_arguments(task_val: &Value) -> Result<()> {
         "scope_paths",
         "dependencies",
         "requirement_ids",
+        "plan_items",
     ] {
         let Some(value) = task_val.get(key) else {
             continue;
@@ -254,6 +323,7 @@ fn with_creation_guidance(
     handoff_dir: &std::path::Path,
     task_id: &str,
     task_val: &Value,
+    docs: &mut Option<DocSet>,
     mut msg: String,
 ) -> String {
     let labels = extract_string_array(task_val, "labels");
@@ -267,14 +337,59 @@ fn with_creation_guidance(
                 .and_then(|v| v.as_str())
                 .unwrap_or(DEFAULT_NEW_TASK_STATUS),
             labels: &labels,
-            names_requirement_ids: !extract_string_array(task_val, "requirement_ids").is_empty(),
+            requirement_ids: &extract_string_array(task_val, "requirement_ids"),
         },
+        docs,
     );
     for line in lines {
         msg.push('\n');
         msg.push_str(&line);
     }
     msg
+}
+
+/// Puts the task `handoff_update_task` has created on the roadmap and appends
+/// what came of it (SPEC-RMAP-005). Like [`with_creation_guidance`], applied at
+/// the tool's own entry point: the other creating tools place their tasks in
+/// bulk.
+fn with_roadmap_placement(
+    ctx: &HandlerContext,
+    task_id: &str,
+    docs: &mut Option<DocSet>,
+    mut msg: String,
+) -> String {
+    for line in auto_place::lines_for_created_task(ctx, task_id, docs) {
+        msg.push('\n');
+        msg.push_str(&line);
+    }
+    msg
+}
+
+/// What to tell a caller whose update lands on a task claimed by someone else:
+/// that it may be in the way, or that it ended the claim (a status other than
+/// `in_progress` does). A caller without an identity only hears of the latter.
+pub(super) fn foreign_claim_notice(
+    task_id: &str,
+    lock: Option<&TaskLock>,
+    caller: Option<&str>,
+    from: &str,
+    to: Option<&str>,
+) -> Option<String> {
+    let owner = &lock
+        .filter(|l| Some(l.agent_id.as_str()) != caller)?
+        .agent_id;
+    let to = to.unwrap_or(from);
+    if to != from && to != "in_progress" {
+        return Some(format!(
+            "Advisory: Task {task_id} was claimed by agent {owner}. Your update set it to {to}, \
+             which ended that claim."
+        ));
+    }
+    caller?;
+    Some(format!(
+        "Advisory: Task {task_id} is claimed by agent {owner}. Your update was applied but \
+         may conflict with the claiming agent's work."
+    ))
 }
 
 /// Status of a task created without one.
@@ -287,7 +402,7 @@ const DEFAULT_NEW_TASK_STATUS: &str = "todo";
 struct NewTaskLinks {
     plan: LinkPlan,
     roles: HashMap<String, String>,
-    /// Warnings about `requirement_roles`, for the response.
+    /// Warnings about the ids and roles asked for, for the response.
     role_warnings: String,
 }
 
@@ -296,15 +411,17 @@ struct NewTaskLinks {
 fn plan_new_task_links(
     handoff_dir: &std::path::Path,
     task_val: &Value,
-    scan: &mut Option<TaskScan>,
+    reads: &mut CallReads,
 ) -> Result<NewTaskLinks> {
-    let stable_ids = extract_string_array(task_val, "requirement_ids");
-    if stable_ids.is_empty() {
+    let Some(requested) = requested_links(handoff_dir, task_val, &[], &mut reads.docs)? else {
         return Ok(NewTaskLinks::default());
-    }
-    let mut role_warnings = String::new();
+    };
+    let stable_ids = requested.ids();
+    let mut role_warnings = requested.notes;
     let roles = extract_requirement_roles(task_val, &mut role_warnings);
-    let plan = plan_link_change(handoff_dir, &[], &stable_ids, &[], &roles, scan)?;
+    let docs = reads.docs.take();
+    let scan = &mut reads.scan;
+    let plan = plan_link_change_from(handoff_dir, docs, &[], &stable_ids, &[], &roles, scan)?;
     Ok(NewTaskLinks {
         plan,
         roles,
@@ -322,7 +439,7 @@ fn append_requirement_link_warnings(
     handoff_dir: &std::path::Path,
     task_id: &str,
     links: NewTaskLinks,
-    scan: &mut Option<TaskScan>,
+    reads: &mut CallReads,
     msg: &mut String,
 ) -> Result<()> {
     let NewTaskLinks {
@@ -331,14 +448,31 @@ fn append_requirement_link_warnings(
         role_warnings,
     } = links;
     msg.push_str(&role_warnings);
+    let ids: Vec<String> = plan.added.iter().filter_map(|l| l.label.clone()).collect();
     let diff = LinkDiff {
         plan,
         roles: &roles,
         role_changes: &[],
         also_recompute: &[],
     };
-    let applied = apply_requirement_diff_and_propagate(handoff_dir, task_id, diff, scan)?;
-    for warning in &applied.warnings {
+    let applied =
+        apply_requirement_diff_and_propagate(handoff_dir, task_id, None, diff, &mut reads.scan);
+    let warnings = match applied {
+        Ok(applied) => {
+            reads.docs = applied.doc_set;
+            applied.warnings
+        }
+        Err(e) if ids.is_empty() => return Err(e),
+        // The task is written: the documents must not keep a link its file
+        // does not have.
+        Err(e) => {
+            reads.scan = None;
+            reads.docs = None;
+            auto_place::settle_failed_link(handoff_dir, task_id, &ids, e)
+                .unwrap_or_else(|e| vec![format!("Warning: {e:#}")])
+        }
+    };
+    for warning in &warnings {
         msg.push_str(&format!("\n{warning}"));
     }
     Ok(())
@@ -369,7 +503,7 @@ fn extract_requirement_roles(val: &Value, msg: &mut String) -> HashMap<String, S
     roles
 }
 
-/// Pure result of diffing a `handoff_update_task(requirement_ids=[...],
+/// Pure result of diffing a `handoff_update_task(task.requirement_ids,
 /// requirement_roles={...})` request against a task's currently-linked
 /// requirement stable_ids — no I/O. What of it can be written is decided by
 /// [`plan_requirement_change`].
@@ -390,22 +524,17 @@ struct RequirementDiff {
     unchanged_role_none: Vec<String>,
 }
 
-/// Computes [`RequirementDiff`] for an existing task, or `None` when
-/// `task_val` carries no `requirement_ids` at all (this update doesn't touch
-/// requirement links, matching the pre-t370.10 early-return behavior of
-/// `apply_requirement_ids_diff`). `task.requirement_roles` is only consulted
-/// (and only warned about, via `msg`, on an invalid value) when
-/// `requirement_ids` is also present — mirrors the previous behavior exactly.
+/// Computes [`RequirementDiff`] for an existing task that is to link to
+/// `requested` ([`requested_links`]). `task.requirement_roles` is only
+/// consulted (and only warned about, via `msg`, on an invalid value) in a call
+/// that sets links.
 fn compute_requirement_diff(
     task_val: &Value,
+    requested: Vec<String>,
     existing_task_links: &[TaskLink],
     msg: &mut String,
-) -> Option<RequirementDiff> {
-    task_val.get("requirement_ids")?;
-    let new_ids: std::collections::HashSet<String> =
-        extract_string_array(task_val, "requirement_ids")
-            .into_iter()
-            .collect();
+) -> RequirementDiff {
+    let new_ids: std::collections::HashSet<String> = requested.into_iter().collect();
 
     let old_ids: std::collections::HashSet<String> = existing_task_links
         .iter()
@@ -454,13 +583,13 @@ fn compute_requirement_diff(
         .cloned()
         .collect();
 
-    Some(RequirementDiff {
+    RequirementDiff {
         to_add,
         to_remove,
         roles,
         role_changes,
         unchanged_role_none,
-    })
+    }
 }
 
 /// What one update of an existing task does to its requirement links: what the
@@ -469,7 +598,7 @@ fn compute_requirement_diff(
 pub(super) struct RequirementChange {
     diff: RequirementDiff,
     plan: LinkPlan,
-    /// Warnings about `requirement_roles`, for the response.
+    /// Warnings about the ids and roles asked for, for the response.
     role_warnings: String,
 }
 
@@ -492,26 +621,45 @@ impl RequirementChange {
     }
 }
 
-/// `None` when `task_val` carries no `requirement_ids`. Call it under the
+/// `None` when `task_val` sets no links. Call it under the
 /// document lock, and keep the lock until the change is written.
 fn plan_requirement_change(
     handoff_dir: &std::path::Path,
     task_val: &Value,
     existing_task_links: &[TaskLink],
+    docs: &mut Option<DocSet>,
 ) -> Result<Option<RequirementChange>> {
-    let mut role_warnings = String::new();
-    let Some(diff) = compute_requirement_diff(task_val, existing_task_links, &mut role_warnings)
+    let Some(mut requested) = requested_links(handoff_dir, task_val, existing_task_links, docs)?
     else {
         return Ok(None);
     };
-    let plan = plan_link_change(
-        handoff_dir,
-        existing_task_links,
-        &diff.to_add,
-        &diff.to_remove,
-        &diff.roles,
-        &mut None,
-    )?;
+    let decide = |ids: Vec<String>, role_warnings: &mut String, loaded| -> Result<_> {
+        let diff = compute_requirement_diff(task_val, ids, existing_task_links, role_warnings);
+        let plan = plan_link_change_from(
+            handoff_dir,
+            loaded,
+            existing_task_links,
+            &diff.to_add,
+            &diff.to_remove,
+            &diff.roles,
+            &mut None,
+        )?;
+        Ok((diff, plan))
+    };
+    let mut role_warnings = String::new();
+    let (mut diff, mut plan) = decide(requested.ids(), &mut role_warnings, docs.take())?;
+    // Only now is it known which ids get a link.
+    let added: Vec<&str> = plan
+        .added
+        .iter()
+        .filter_map(|link| link.label.as_deref())
+        .collect();
+    if requested.keep_what_is_not_replaced(&added) {
+        role_warnings.clear();
+        let loaded = plan.doc_set.take();
+        (diff, plan) = decide(requested.ids(), &mut role_warnings, loaded)?;
+    }
+    role_warnings.insert_str(0, &requested.notes);
     Ok(Some(RequirementChange {
         diff,
         plan,
@@ -538,9 +686,10 @@ fn plan_requirement_change(
 fn apply_requirement_ids_diff(
     handoff_dir: &std::path::Path,
     task_id: &str,
+    flock: Option<&TaskFlock>,
     change: RequirementChange,
     msg: &mut String,
-) -> Result<()> {
+) -> Result<Option<DocSet>> {
     let RequirementChange {
         diff,
         plan,
@@ -552,6 +701,7 @@ fn apply_requirement_ids_diff(
         crate::mcp::handlers::docs::backfill_missing_requirement_link_roles(
             handoff_dir,
             task_id,
+            flock,
             &diff.unchanged_role_none,
             &diff.roles,
         )?;
@@ -563,13 +713,13 @@ fn apply_requirement_ids_diff(
         role_changes: &diff.role_changes,
         also_recompute: &[],
     };
-    let warnings =
-        apply_requirement_diff_and_propagate(handoff_dir, task_id, link_diff, &mut None)?.warnings;
-    for warning in &warnings {
+    let applied =
+        apply_requirement_diff_and_propagate(handoff_dir, task_id, flock, link_diff, &mut None)?;
+    for warning in &applied.warnings {
         msg.push_str(&format!("\n{warning}"));
     }
 
-    Ok(())
+    Ok(applied.doc_set)
 }
 
 /// The stable_ids named by `role_changes`: their `dev_stage` has to be
@@ -608,11 +758,10 @@ fn apply_role_changes_in_memory(
 /// dev_stage propagation happen for an existing-task update. Its
 /// `requirement_ids`-diffing side (`apply_requirement_ids_diff` /
 /// `apply_requirement_diff_and_propagate`) *does* mutate the task's own
-/// `task_links` — through `apply_requirement_reverse_links`'s call to
-/// `read_modify_write_task` (optimistic-retry, not this task's flock) — so
-/// it must run *inside* `handle_update`'s flock whenever `task_val` carries
+/// `task_links`, under the `flock` that `handle_update` passes down — and
+/// it must run *inside* that flock whenever `task_val` carries
 /// `requirement_ids` (round-3 rework, review round 2 MAJOR): otherwise two
-/// concurrent `handoff_update_task(requirement_ids=...)` calls on the same
+/// concurrent `handoff_update_task(task.requirement_ids)` calls on the same
 /// task can each diff against the same stale pre-lock snapshot and silently
 /// lose one side's add/remove (see
 /// `concurrent_requirement_ids_updates_do_not_lose_writes`). A `status`-only
@@ -634,6 +783,7 @@ fn apply_role_changes_in_memory(
 fn apply_requirement_updates_and_propagate(
     handoff_dir: &std::path::Path,
     task_id: &str,
+    flock: Option<&TaskFlock>,
     change: Option<RequirementChange>,
     existing_task_links: &[TaskLink],
     status_changed: bool,
@@ -641,7 +791,7 @@ fn apply_requirement_updates_and_propagate(
     transitioning_to_guarded_status: bool,
     preloaded_doc_set: Option<crate::storage::docs::DocSet>,
     msg: &mut String,
-) -> Result<Option<TaskScan>> {
+) -> Result<Propagated> {
     // Status unchanged this call: delegate wholesale to the (single-DocSet,
     // no-propagate) diff-only path — no combined pass is needed since there
     // is nothing to combine it with. `transitioning_to_guarded_status` is
@@ -650,10 +800,11 @@ fn apply_requirement_updates_and_propagate(
     // be `Some` when transitioning, see `handle_update_locked`) is simply
     // dropped unused.
     if !status_changed {
+        let mut propagated = Propagated::default();
         if let Some(change) = change {
-            apply_requirement_ids_diff(handoff_dir, task_id, change, msg)?;
+            propagated.docs = apply_requirement_ids_diff(handoff_dir, task_id, flock, change, msg)?;
         }
-        return Ok(None);
+        return Ok(propagated);
     }
 
     let warn_on_blockers = done_guard == "warn" && transitioning_to_guarded_status;
@@ -672,7 +823,7 @@ fn apply_requirement_updates_and_propagate(
             warn_on_blockers,
             msg,
         );
-        return Ok(scan_or_warn(propagated, msg));
+        return Ok(propagated_or_warn(propagated, msg));
     };
     msg.push_str(&role_warnings);
 
@@ -680,6 +831,7 @@ fn apply_requirement_updates_and_propagate(
         crate::mcp::handlers::docs::backfill_missing_requirement_link_roles(
             handoff_dir,
             task_id,
+            flock,
             &diff.unchanged_role_none,
             &diff.roles,
         )?;
@@ -696,6 +848,7 @@ fn apply_requirement_updates_and_propagate(
         crate::mcp::handlers::docs::apply_requirement_role_changes(
             handoff_dir,
             task_id,
+            flock,
             &diff.role_changes,
         )?;
         let effective_links = apply_role_changes_in_memory(existing_task_links, &diff.role_changes);
@@ -704,11 +857,13 @@ fn apply_requirement_updates_and_propagate(
             task_id,
             &effective_links,
             &role_changed_ids(&diff.role_changes),
-            preloaded_doc_set,
+            // The documents the change was decided from. The done guard loads
+            // none of its own when there is a change.
+            plan.doc_set,
             warn_on_blockers,
             msg,
         );
-        return Ok(scan_or_warn(propagated, msg));
+        return Ok(propagated_or_warn(propagated, msg));
     }
 
     // Both a link diff and a status change in the same call: single combined
@@ -736,22 +891,16 @@ fn apply_requirement_updates_and_propagate(
         also_recompute: &retained_requirement_stable_ids,
     };
     let mut scan = None;
-    let warnings =
-        apply_requirement_diff_and_propagate(handoff_dir, task_id, link_diff, &mut scan)?.warnings;
-    for warning in &warnings {
+    let applied =
+        apply_requirement_diff_and_propagate(handoff_dir, task_id, flock, link_diff, &mut scan)?;
+    for warning in &applied.warnings {
         msg.push_str(&format!("\n{warning}"));
     }
 
-    // M2-13 done guard `warn` mode: this combined link-diff+status-change
-    // path (the least common of the three — a `requirement_ids` add/remove
-    // in the *same* call as the status transition) doesn't plumb a
-    // preloaded `DocSet` into `apply_requirement_diff_and_propagate` above
-    // (`preloaded_doc_set`, loaded from this task's *pre*-diff links, would
-    // no longer reflect the links this diff just changed) — it re-reads
-    // this task's own file once (cheap: one task file, not the project
-    // corpus) to get the post-diff `task_links`, then pays its own
-    // `DocSet::load` inside `append_done_guard_warning`. `preloaded_doc_set`
-    // is intentionally left unused on this path.
+    // M2-13 done guard `warn` mode on this combined link-diff+status-change
+    // path: it judges the post-diff `task_links`, read back from the task file
+    // (one file, not the project corpus), over the documents as the write
+    // above left them.
     if warn_on_blockers {
         let post_diff_links = find_task_dir_by_id(&handoff_dir.join("tasks"), task_id)
             .ok()
@@ -762,24 +911,37 @@ fn apply_requirement_updates_and_propagate(
         // The task/link write above has already committed: a failure to
         // *compute* the advisory warning (e.g. an unreadable run file) must
         // not turn this call into an error after the fact.
-        if let Err(e) = append_done_guard_warning(handoff_dir, task_id, &post_diff_links, None, msg)
+        let docs = applied.doc_set.as_ref();
+        if let Err(e) = append_done_guard_warning(handoff_dir, task_id, &post_diff_links, docs, msg)
         {
             msg.push_str(&format!("\nWarning: done_guard check failed: {e}"));
         }
     }
 
-    Ok(scan)
+    Ok(Propagated {
+        scan,
+        docs: applied.doc_set,
+    })
 }
 
-/// The scan of a propagation that followed a committed task write; its failure
-/// is reported, not returned.
-fn scan_or_warn(propagated: Result<Option<TaskScan>>, msg: &mut String) -> Option<TaskScan> {
+/// What writing the requirement side of a change leaves for what follows it.
+#[derive(Default)]
+pub(super) struct Propagated {
+    /// The task scan of the dev_stage recompute, when there was one.
+    pub scan: Option<TaskScan>,
+    /// The documents as the call left them, when it read them.
+    pub docs: Option<DocSet>,
+}
+
+/// The result of a propagation that followed a committed task write; its
+/// failure is reported, not returned.
+pub(super) fn propagated_or_warn(propagated: Result<Propagated>, msg: &mut String) -> Propagated {
     propagated.unwrap_or_else(|e| {
         msg.push_str(&format!(
             "\n{}",
             crate::mcp::handlers::docs::propagation_failed_warning(&e)
         ));
-        None
+        Propagated::default()
     })
 }
 
@@ -832,10 +994,9 @@ fn check_create_orphan_guard(
             status,
             labels: &data.labels,
             task_dir: None,
+            docs: plan.doc_set.as_ref(),
         },
-        crate::trace::orphan::has_requirement_link(&plan.added),
-        // Every link the task will have is counted above.
-        |_docs| false,
+        &plan.added,
     )
 }
 
@@ -854,10 +1015,12 @@ pub(super) fn handle_create(
     task_val: &Value,
     arguments: &Value,
     require_estimate_hours: bool,
+    project_dir: &std::path::Path,
     handoff_dir: &std::path::Path,
     done_guard: &str,
     force: bool,
-    scan: &mut Option<TaskScan>,
+    reads: &mut CallReads,
+    created_by_session: Option<&str>,
 ) -> Result<(String, String)> {
     let parent_id = arguments.get("parent_id").and_then(|v| v.as_str());
 
@@ -899,7 +1062,7 @@ pub(super) fn handle_create(
         validate_dependencies(tasks_dir, &new_id, &dependencies)?
     };
 
-    let data = TaskData {
+    let mut data = TaskData {
         id: new_id.clone(),
         title: title.to_string(),
         notes: task_val
@@ -928,6 +1091,8 @@ pub(super) fn handle_create(
         scope_paths: extract_string_array(task_val, "scope_paths"),
         extra: HashMap::new(),
     };
+    stamp_created_by(&mut data.extra, created_by_session);
+    let origin_warning = stamp_origin(tasks_dir, task_val, &mut data.extra)?;
 
     // A newly created task is always a leaf (no children yet).
     validate_estimate_required(
@@ -940,7 +1105,7 @@ pub(super) fn handle_create(
         data.schedule.as_ref(),
     )?;
 
-    let links = plan_new_task_links(handoff_dir, task_val, scan)?;
+    let links = plan_new_task_links(handoff_dir, task_val, reads)?;
 
     // M2-13 rework (review round 2 MAJOR): gate a create-straight-into-
     // review/done call the same way `handle_update_locked` gates an
@@ -977,8 +1142,10 @@ pub(super) fn handle_create(
     // `write_task` above so the task file exists before
     // `link_requirements_to_task` resolves and reverse-links it.
     let mut msg = format!("Created task {new_id}: {title} [{status}]");
+    let board_change = ReviewTransition::of_created(status, &data);
     append_dangling_dependency_warnings(&dangling_dependencies, &mut msg);
-    append_requirement_link_warnings(handoff_dir, &new_id, links, scan, &mut msg)?;
+    append_origin_warning(origin_warning, &mut msg);
+    append_requirement_link_warnings(handoff_dir, &new_id, links, reads, &mut msg)?;
     append_milestone_warnings(
         handoff_dir,
         None,
@@ -989,8 +1156,25 @@ pub(super) fn handle_create(
     if let Some(warning) = orphan_warning {
         msg.push_str(&format!("\n{warning}"));
     }
+    // After the links are written: the board item lists them.
+    append_review_board_sync(
+        project_dir,
+        handoff_dir,
+        tasks_dir,
+        &new_id,
+        board_change,
+        reads.docs.as_ref(),
+        &mut msg,
+    );
 
     Ok((new_id, msg))
+}
+
+fn append_origin_warning(warning: Option<String>, msg: &mut String) {
+    if let Some(warning) = warning {
+        msg.push('\n');
+        msg.push_str(&warning);
+    }
 }
 
 /// A task created straight as `done` was completed when it was created.
@@ -1006,9 +1190,12 @@ fn handle_upsert_create(
     task_val: &Value,
     arguments: &Value,
     require_estimate_hours: bool,
+    project_dir: &std::path::Path,
     handoff_dir: &std::path::Path,
     done_guard: &str,
     force: bool,
+    reads: &mut CallReads,
+    created_by_session: Option<&str>,
 ) -> Result<String> {
     let title = task_val
         .get("title")
@@ -1045,7 +1232,7 @@ fn handle_upsert_create(
         validate_dependencies(tasks_dir, task_id, &dependencies)?
     };
 
-    let data = TaskData {
+    let mut data = TaskData {
         id: task_id.to_string(),
         title: title.to_string(),
         notes: task_val
@@ -1074,6 +1261,8 @@ fn handle_upsert_create(
         scope_paths: extract_string_array(task_val, "scope_paths"),
         extra: HashMap::new(),
     };
+    stamp_created_by(&mut data.extra, created_by_session);
+    let origin_warning = stamp_origin(tasks_dir, task_val, &mut data.extra)?;
 
     // Upsert-create: a brand-new task is a leaf.
     validate_estimate_required(
@@ -1086,7 +1275,7 @@ fn handle_upsert_create(
         data.schedule.as_ref(),
     )?;
 
-    let links = plan_new_task_links(handoff_dir, task_val, &mut None)?;
+    let links = plan_new_task_links(handoff_dir, task_val, reads)?;
 
     // M2-13 rework (review round 2 MAJOR): same gate as `handle_create` —
     // see its own comment for the rationale.
@@ -1117,8 +1306,10 @@ fn handle_upsert_create(
     // `handle_create` above — upsert-create is a create path too and must
     // honor `requirement_ids` in the same call.
     let mut msg = format!("Created task {task_id}: {title} [{status}]");
+    let board_change = ReviewTransition::of_created(status, &data);
     append_dangling_dependency_warnings(&dangling_dependencies, &mut msg);
-    append_requirement_link_warnings(handoff_dir, task_id, links, &mut None, &mut msg)?;
+    append_origin_warning(origin_warning, &mut msg);
+    append_requirement_link_warnings(handoff_dir, task_id, links, reads, &mut msg)?;
     append_milestone_warnings(
         handoff_dir,
         None,
@@ -1129,6 +1320,15 @@ fn handle_upsert_create(
     if let Some(warning) = orphan_warning {
         msg.push_str(&format!("\n{warning}"));
     }
+    append_review_board_sync(
+        project_dir,
+        handoff_dir,
+        tasks_dir,
+        task_id,
+        board_change,
+        reads.docs.as_ref(),
+        &mut msg,
+    );
 
     Ok(msg)
 }
@@ -1184,17 +1384,17 @@ fn handle_update(
     task_val: &Value,
     require_estimate_hours: bool,
     agent_id: Option<&str>,
+    session_id: Option<&str>,
+    project_dir: &std::path::Path,
     handoff_dir: &std::path::Path,
     done_guard: &str,
     force: bool,
+    docs: &mut Option<DocSet>,
 ) -> Result<String> {
     let task_dir = find_task_dir_by_id(tasks_dir, task_id)?
         .ok_or_else(|| anyhow::anyhow!("{}", suggest_task_id(tasks_dir, task_id)))?;
 
-    let lock_file = crate::storage::tasks::open_lock_file(&task_dir)?;
-    lock_file
-        .lock_exclusive()
-        .with_context(|| format!("Failed to acquire flock on {}", task_dir.display()))?;
+    let flock = crate::storage::tasks::lock_task(&task_dir)?;
 
     // M2-13 (wiki/260 §3.4): whether this call is changing `status` to
     // `review`/`done` at all — computed from the *request*, not the result,
@@ -1214,9 +1414,11 @@ fn handle_update(
         task_val,
         require_estimate_hours,
         agent_id,
+        session_id,
         handoff_dir,
         done_guard,
         force,
+        docs,
     );
 
     // Round-3 rework (review round 2 MAJOR): `requirement_ids` is a
@@ -1235,7 +1437,7 @@ fn handle_update(
     // only a `status`-only update still defers to after unlock, since that
     // path never touches this task's own `task_links`
     // (`propagate_dev_stage_runs_after_task_flock_is_released`).
-    if task_val.get("requirement_ids").is_some() {
+    if changes_links(task_val) {
         let outcome = (|| -> Result<String> {
             let UpdateLockedResult {
                 mut msg,
@@ -1246,9 +1448,10 @@ fn handle_update(
                 preloaded_doc_set,
                 review_transition,
             } = result?;
-            let scan = apply_requirement_updates_and_propagate(
+            let propagated = apply_requirement_updates_and_propagate(
                 handoff_dir,
                 task_id,
+                Some(&flock),
                 change,
                 &existing_task_links,
                 status_changed,
@@ -1260,13 +1463,14 @@ fn handle_update(
             let followups = StatusFollowups {
                 schedule_stale,
                 entered_done: status_changed && requested_status == Some("done"),
-                scan: scan.as_ref(),
+                scan: propagated.scan.as_ref(),
                 review_transition,
+                docs: propagated.docs.as_ref(),
             };
-            followups.append(handoff_dir, tasks_dir, task_id, &mut msg);
+            followups.append(project_dir, handoff_dir, tasks_dir, task_id, &mut msg);
             Ok(msg)
         })();
-        let _ = fs2::FileExt::unlock(&lock_file);
+        drop(flock);
         return outcome;
     }
 
@@ -1279,7 +1483,7 @@ fn handle_update(
     // `handoff_update_task`, `handoff_claim_task`, lease-expiry scan)
     // previously had to wait out the full propagation pass for no
     // correctness reason.
-    let _ = fs2::FileExt::unlock(&lock_file);
+    drop(flock);
 
     let UpdateLockedResult {
         mut msg,
@@ -1291,9 +1495,10 @@ fn handle_update(
         review_transition,
     } = result?;
 
-    let scan = apply_requirement_updates_and_propagate(
+    let propagated = apply_requirement_updates_and_propagate(
         handoff_dir,
         task_id,
+        None,
         change,
         &existing_task_links,
         status_changed,
@@ -1305,10 +1510,11 @@ fn handle_update(
     let followups = StatusFollowups {
         schedule_stale,
         entered_done: status_changed && requested_status == Some("done"),
-        scan: scan.as_ref(),
+        scan: propagated.scan.as_ref(),
         review_transition,
+        docs: propagated.docs.as_ref(),
     };
-    followups.append(handoff_dir, tasks_dir, task_id, &mut msg);
+    followups.append(project_dir, handoff_dir, tasks_dir, task_id, &mut msg);
 
     Ok(msg)
 }
@@ -1322,13 +1528,16 @@ pub(super) struct StatusFollowups<'a> {
     pub entered_done: bool,
     /// The task scan of the dev_stage propagation, when there was one.
     pub scan: Option<&'a TaskScan>,
-    /// The status change, when it touches `review`.
+    /// The change the Review Board follows, if any.
     pub review_transition: Option<ReviewTransition>,
+    /// The documents as this call left them, when it has read them.
+    pub docs: Option<&'a DocSet>,
 }
 
 impl StatusFollowups<'_> {
     pub(super) fn append(
         self,
+        project_dir: &std::path::Path,
         handoff_dir: &std::path::Path,
         tasks_dir: &std::path::Path,
         task_id: &str,
@@ -1341,38 +1550,54 @@ impl StatusFollowups<'_> {
             task_id,
             self.entered_done,
             self.scan,
+            self.docs,
             msg,
         );
-        append_review_board_sync(handoff_dir, tasks_dir, task_id, self.review_transition, msg);
+        append_review_board_sync(
+            project_dir,
+            handoff_dir,
+            tasks_dir,
+            task_id,
+            self.review_transition,
+            self.docs,
+            msg,
+        );
     }
 }
 
-/// FR-RB-001/002: keeps the Review Board in step with a status change into or
-/// out of `review` (see [`crate::storage::review_autosync`]). A successful sync
-/// adds nothing to the reply; only warnings are shown. Best-effort: the
-/// status change is already committed, so a board failure becomes a warning
-/// line instead of failing (and inviting a retry of) the update.
-fn append_review_board_sync(
+/// FR-RB-001/002: keeps the Review Board in step with a task created in
+/// `review`, a status change into or out of it, or with `awaiting-merge`
+/// changing on a task in `review`
+/// (see [`crate::storage::review_autosync`]). A successful sync adds nothing to
+/// the reply; only warnings are shown. Best-effort: the change is already
+/// committed, so a board failure becomes a warning line instead of failing (and
+/// inviting a retry of) the update. `docs` are the documents when the caller
+/// has read them. Shared with `handoff_bulk_update_tasks` and
+/// `handoff_import_context`.
+pub(super) fn append_review_board_sync(
+    project_dir: &std::path::Path,
     handoff_dir: &std::path::Path,
     tasks_dir: &std::path::Path,
     task_id: &str,
     transition: Option<ReviewTransition>,
+    docs: Option<&DocSet>,
     msg: &mut String,
 ) {
     let Some(t) = transition else {
         return;
     };
-    let (task, enrich_warnings) = review_task_for(handoff_dir, tasks_dir, task_id, &t);
+    let (task, enrich_warnings) =
+        review_task_for(project_dir, handoff_dir, tasks_dir, task_id, &t, docs);
     for warning in &enrich_warnings {
         msg.push_str(&format!("\nWarning: review board: {warning}"));
     }
-    match crate::storage::review_autosync::on_status_change(
-        handoff_dir,
-        &task,
-        &t.from,
-        &t.to,
-        Utc::now().date_naive(),
-    ) {
+    let today = Utc::now().date_naive();
+    let synced = if t.from == t.to {
+        crate::storage::review_autosync::on_merge_wait_change(handoff_dir, &task, today)
+    } else {
+        crate::storage::review_autosync::on_status_change(handoff_dir, &task, &t.from, &t.to, today)
+    };
+    match synced {
         Ok(outcome) => {
             for warning in outcome.warnings {
                 msg.push_str(&format!("\nWarning: review board: {warning}"));
@@ -1388,16 +1613,19 @@ fn append_review_board_sync(
 /// under the task lock still make a (less rich) item, with a warning. A task
 /// leaving `review` only needs its id.
 fn review_task_for(
+    project_dir: &std::path::Path,
     handoff_dir: &std::path::Path,
     tasks_dir: &std::path::Path,
     task_id: &str,
     t: &ReviewTransition,
+    docs: Option<&DocSet>,
 ) -> (crate::storage::review_autosync::ReviewTask, Vec<String>) {
     use crate::storage::review_autosync::ReviewTask;
     let captured = || ReviewTask {
         id: task_id.to_string(),
         title: t.title.clone(),
         done_criteria: t.done_criteria.clone(),
+        awaiting_merge: t.awaiting_merge,
         ..Default::default()
     };
     if t.to != "review" {
@@ -1407,7 +1635,7 @@ fn review_task_for(
         .and_then(|dir| dir.map(|d| read_task(&d)).transpose())
         .map(Option::flatten);
     match read {
-        Ok(Some((data, _))) => ReviewTask::from_task(handoff_dir, &data),
+        Ok(Some((data, _))) => ReviewTask::from_task(project_dir, handoff_dir, &data, docs),
         Ok(None) => (
             captured(),
             vec![format!(
@@ -1446,6 +1674,7 @@ fn append_plan_update_needed(
     task_id: &str,
     transitioned_to_done: bool,
     scan: Option<&TaskScan>,
+    docs: Option<&DocSet>,
     msg: &mut String,
 ) {
     if !transitioned_to_done {
@@ -1456,7 +1685,8 @@ fn append_plan_update_needed(
             .ok_or_else(|| anyhow::anyhow!("task {task_id} not found"))?;
         let (data, _) = read_task(&task_dir)?
             .ok_or_else(|| anyhow::anyhow!("task {task_id} has no task file"))?;
-        crate::mcp::handlers::plan_links::plan_update_needed(handoff_dir, &data.task_links, scan)
+        let links = &data.task_links;
+        crate::mcp::handlers::plan_links::plan_update_needed(handoff_dir, links, scan, docs)
     })();
     match needed {
         Ok((entries, unjudged)) => {
@@ -1530,29 +1760,53 @@ struct UpdateLockedResult {
     /// `None` under `warn`/`off`, when this call isn't transitioning into
     /// `review`/`done`, or when the task has no requirement link at all.
     preloaded_doc_set: Option<crate::storage::docs::DocSet>,
-    /// FR-RB-001/002: the task as it stood after a status change into or out
-    /// of `review`, for the Review Board sync. `None` for every other update.
+    /// FR-RB-001/002: the task as it stood after a change the Review Board
+    /// follows (see [`ReviewTransition`]). `None` for every other update.
     review_transition: Option<ReviewTransition>,
 }
 
-/// A committed status change that touches `review`, with what the Review
-/// Board item needs from the task (captured under the task flock).
+/// A committed change that the Review Board follows: a task created in
+/// `review`, a status change that touches `review`, or `awaiting-merge` added to or removed from a task that
+/// stays in `review` (`from == to`). Carries what the board item needs from
+/// the task (captured under the task flock).
 pub(super) struct ReviewTransition {
     from: String,
     to: String,
     title: String,
     done_criteria: Vec<crate::storage::tasks::DoneCriterion>,
+    awaiting_merge: bool,
 }
 
 impl ReviewTransition {
     /// `None` when the change does not touch `review`.
     pub(super) fn of(from: &str, to: &str, data: &TaskData) -> Option<Self> {
-        (from != to && (from == "review" || to == "review")).then(|| ReviewTransition {
+        (from != to && (from == "review" || to == "review")).then(|| Self::capture(from, to, data))
+    }
+
+    /// For a task that has just been created in `status`: there is none it
+    /// comes from, and it is filed like one that was moved to `review`.
+    pub(super) fn of_created(status: &str, data: &TaskData) -> Option<Self> {
+        Self::of("", status, data)
+    }
+
+    /// [`Self::of`] for a call that may also replace the labels;
+    /// `was_awaiting_merge` is what the task carried before it.
+    fn of_update(from: &str, to: &str, was_awaiting_merge: bool, data: &TaskData) -> Option<Self> {
+        if from == "review" && to == "review" {
+            return (was_awaiting_merge != is_awaiting_merge(data))
+                .then(|| Self::capture(from, to, data));
+        }
+        Self::of(from, to, data)
+    }
+
+    fn capture(from: &str, to: &str, data: &TaskData) -> Self {
+        ReviewTransition {
             from: from.to_string(),
             to: to.to_string(),
             title: data.title.clone(),
             done_criteria: data.done_criteria.clone(),
-        })
+            awaiting_merge: is_awaiting_merge(data),
+        }
     }
 }
 
@@ -1651,10 +1905,11 @@ pub(super) fn check_status_transition(
                 status: new_status,
                 labels: &data.labels,
                 task_dir: Some(task_dir),
+                docs: change
+                    .and_then(|c| c.plan.doc_set.as_ref())
+                    .or(preloaded_doc_set.as_ref()),
             },
-            crate::trace::orphan::has_requirement_link(&links_after),
-            // Every link the task will have is counted above.
-            |_docs| false,
+            &links_after,
         )?
     } else {
         None
@@ -1701,9 +1956,11 @@ fn handle_update_locked(
     task_val: &Value,
     require_estimate_hours: bool,
     agent_id: Option<&str>,
+    session_id: Option<&str>,
     handoff_dir: &std::path::Path,
     done_guard: &str,
     force: bool,
+    docs: &mut Option<DocSet>,
 ) -> Result<UpdateLockedResult> {
     let (mut data, current_status) = read_task(task_dir)?
         .ok_or_else(|| anyhow::anyhow!("Task file not found in {}", task_dir.display()))?;
@@ -1711,16 +1968,14 @@ fn handle_update_locked(
     // Advisory warning (spec 3.3.5, 7.2): the caller's write is never
     // rejected over a claim held by another agent — only flagged, so the
     // claiming agent can be told a concurrent edit landed on their task.
-    // Captured from the lock as read, before any mutation below (including
-    // the done-transition's own `data.lock = None`) can change it.
-    let advisory_warning = match (agent_id, data.lock.as_ref()) {
-        (Some(caller), Some(lock)) if lock.agent_id != caller => Some(format!(
-            "Advisory: Task {task_id} is claimed by agent {}. Your update was applied but \
-             may conflict with the claiming agent's work.",
-            lock.agent_id
-        )),
-        _ => None,
-    };
+    // Captured from the lock as read, before any mutation below can change it.
+    let advisory_warning = foreign_claim_notice(
+        task_id,
+        data.lock.as_ref(),
+        agent_id,
+        &current_status,
+        task_val.get("status").and_then(|v| v.as_str()),
+    );
 
     // REQ-PLA-005: the schedule-relevant inputs as they stood before this
     // update, compared against the result below to decide `schedule_stale`.
@@ -1731,6 +1986,8 @@ fn handle_update_locked(
     // Milestone as stored before this patch, to tell a move into a frozen
     // milestone from a re-send of the unchanged name.
     let milestone_before = data.schedule.as_ref().and_then(|s| s.milestone.clone());
+
+    let was_awaiting_merge = is_awaiting_merge(&data);
 
     // Captured before the patch is applied, while `data` still holds what
     // the overwrite would destroy.
@@ -1831,7 +2088,7 @@ fn handle_update_locked(
         anyhow::bail!("Invalid status: {new_status}");
     }
 
-    let change = plan_requirement_change(handoff_dir, task_val, &data.task_links)?;
+    let change = plan_requirement_change(handoff_dir, task_val, &data.task_links, docs)?;
 
     let TransitionCheck {
         orphan_warning,
@@ -1851,31 +2108,9 @@ fn handle_update_locked(
     let now = Utc::now().to_rfc3339();
     crate::storage::tasks::record_completion(&mut data, &current_status, new_status, &now);
 
-    if new_status == "done" && current_status != "done" {
-        // Moving to done always releases any outstanding claim lease: a
-        // finished task has nothing left to protect from concurrent work.
-        // Record a task.released event, mirroring handoff_release_task, so
-        // the event log reflects the lease being given up here too.
-        if let Some(lock) = data.lock.take() {
-            let _ = crate::storage::events::append_event(
-                handoff_dir,
-                crate::storage::events::EventRecord {
-                    ts: Utc::now().to_rfc3339(),
-                    event: "task.released".to_string(),
-                    task_id: Some(task_id.to_string()),
-                    agent_id: Some(lock.agent_id.clone()),
-                    session_id: Some(lock.session_id),
-                    detail: Some("revert_status=done".to_string()),
-                },
-            );
-            // Same bookkeeping as handoff_release_task (t250.6, FR-2.6): the
-            // lock owner's AgentRecord.claimed_tasks must drop this task too,
-            // since a done task can no longer be "claimed". Best-effort, same
-            // rationale as the event log above.
-            let _ =
-                crate::storage::agents::remove_claimed_task(handoff_dir, &lock.agent_id, task_id);
-        }
-    }
+    // A lease protects work in progress; a task that waits, is done or goes
+    // back to the backlog has nothing left to protect.
+    let given_up = crate::storage::tasks::give_up_lease(&mut data, &current_status, new_status);
 
     // Lease auto-extension (spec: update_task keeps a claim alive while its
     // owning agent keeps working the task). Only extends when the caller's
@@ -1899,6 +2134,14 @@ fn handle_update_locked(
     // t374/t375: write-then-remove, never remove-then-write — see
     // `write_task_transition`'s doc comment (src/storage/tasks.rs) for why.
     write_task_transition(task_dir, &current_status, new_status, &data)?;
+    if let Some(lock) = given_up {
+        crate::storage::tasks::record_lease_given_up(
+            handoff_dir,
+            task_id,
+            &lock,
+            format!("revert_status={new_status}"),
+        );
+    }
 
     // FR-502: record the committed transition. Best-effort (same rationale as
     // the lease events above): the write already landed, so a log failure
@@ -1909,6 +2152,7 @@ fn handle_update_locked(
         &current_status,
         new_status,
         agent_id,
+        session_id,
     );
 
     // Requirements-traceability: `handle_update` diffs `existing_task_links`
@@ -1947,7 +2191,8 @@ fn handle_update_locked(
     }
 
     let status_changed = new_status != current_status;
-    let review_transition = ReviewTransition::of(&current_status, new_status, &data);
+    let review_transition =
+        ReviewTransition::of_update(&current_status, new_status, was_awaiting_merge, &data);
     Ok(UpdateLockedResult {
         msg,
         change,
@@ -1980,8 +2225,12 @@ pub(super) const DONE_TASK_OVERWRITE_CODE: &str = "DONE_TASK_OVERWRITE";
 ///   is silent, while reopening a finished task under a new title is not,
 /// - the value sent equals the stored one, or there are no notes / list
 ///   entries to replace: nothing is lost,
+/// - `labels` keeps every stored label and only adds some (or reorders them),
 /// - the patch uses `notes_append`, which adds to the notes and is how a
 ///   finished task is meant to be annotated.
+///
+/// For a task in any other status, a replaced `done_criteria` list that loses a
+/// checked item is reported instead ([`checked_criteria_lost`]).
 ///
 /// `before` must be the task as read, before `patch` is applied. Shared with
 /// `handoff_bulk_update_tasks`.
@@ -1992,8 +2241,13 @@ pub(super) fn done_task_overwrite_warnings(
     patch: &Value,
     force: bool,
 ) -> Vec<String> {
-    if force || !matches!(current_status, "done" | "review") {
+    if force {
         return Vec::new();
+    }
+    if !matches!(current_status, "done" | "review") {
+        return checked_criteria_lost(task_id, before, patch)
+            .into_iter()
+            .collect();
     }
     let mut warnings = Vec::new();
     if let Some(title) = patch.get("title").and_then(|v| v.as_str()) {
@@ -2045,10 +2299,43 @@ pub(super) fn done_task_overwrite_warnings(
     ] {
         if patch.get(field).is_some() {
             let sent = extract_string_array(patch, field);
-            list_overwrite(field, !stored.is_empty() && &sent != stored);
+            // Labels are a set that marks the task: adding one loses nothing.
+            let lost = if field == "labels" {
+                stored.iter().any(|label| !sent.contains(label))
+            } else {
+                &sent != stored
+            };
+            list_overwrite(field, !stored.is_empty() && lost);
         }
     }
     warnings
+}
+
+/// Stable code of the warning for a checked criterion that an update dropped.
+const CHECKED_CRITERION_LOST_CODE: &str = "CHECKED_CRITERION_LOST";
+
+/// The warning when the `done_criteria` of `patch`, which replace the stored
+/// list whole, leave out a criterion that was checked, or give it without
+/// `checked`. A criterion sent with `checked: false` is unchecked on purpose.
+fn checked_criteria_lost(task_id: &str, before: &TaskData, patch: &Value) -> Option<String> {
+    let sent = patch.get("done_criteria")?.as_array()?;
+    let kept = |item: &str| {
+        sent.iter()
+            .any(|c| c["item"].as_str() == Some(item) && c["checked"].is_boolean())
+    };
+    let lost: Vec<&str> = before
+        .done_criteria
+        .iter()
+        .filter(|c| c.checked && !kept(&c.item))
+        .map(|c| c.item.as_str())
+        .collect();
+    (!lost.is_empty()).then(|| {
+        format!(
+            "Warning [{CHECKED_CRITERION_LOST_CODE}]: done_criteria replaces the whole list, so \
+             task {task_id} lost checked items: {lost:?}. Send every item with its `checked` \
+             value, and tick one with handoff_check_criterion."
+        )
+    })
 }
 
 /// Records a direct `schedule.actual_hours` change (`before` -> `after`) in
@@ -2154,14 +2441,14 @@ fn append_done_guard_warning(
     handoff_dir: &std::path::Path,
     task_id: &str,
     task_links: &[TaskLink],
-    propagated_doc_set: Option<crate::storage::docs::DocSet>,
+    propagated_doc_set: Option<&DocSet>,
     msg: &mut String,
 ) -> Result<()> {
     if !task_links.iter().any(|l| l.link_type == "requirement") {
         return Ok(());
     }
     let owned_doc_set;
-    let docs: &[crate::storage::docs::DocMetadata] = match &propagated_doc_set {
+    let docs: &[crate::storage::docs::DocMetadata] = match propagated_doc_set {
         Some(doc_set) => doc_set.docs(),
         None => {
             owned_doc_set = crate::storage::docs::DocSet::load(handoff_dir)?;
@@ -2191,7 +2478,7 @@ pub(super) fn propagate_and_check_done_guard(
     preloaded: Option<crate::storage::docs::DocSet>,
     warn_on_blockers: bool,
     msg: &mut String,
-) -> Result<Option<TaskScan>> {
+) -> Result<Propagated> {
     let mut affected = crate::mcp::handlers::docs::status_dependent_requirement_links(task_links);
     affected.extend(
         task_links
@@ -2221,12 +2508,15 @@ pub(super) fn propagate_and_check_done_guard(
     if warn_on_blockers {
         // Reported under its own label, not folded into the caller's
         // "dev_stage propagation failed" warning.
-        if let Err(e) = append_done_guard_warning(handoff_dir, task_id, task_links, propagated, msg)
-        {
+        let docs = propagated.as_ref();
+        if let Err(e) = append_done_guard_warning(handoff_dir, task_id, task_links, docs, msg) {
             msg.push_str(&format!("\nWarning: done_guard check failed: {e}"));
         }
     }
-    outcome
+    outcome.map(|scan| Propagated {
+        scan,
+        docs: propagated,
+    })
 }
 
 fn handle_move(tasks_dir: &std::path::Path, task_id: &str, new_parent_id: &str) -> Result<String> {
@@ -2295,7 +2585,7 @@ fn append_milestone_warnings(
     }
 }
 
-fn extract_string_array(val: &Value, key: &str) -> Vec<String> {
+pub(super) fn extract_string_array(val: &Value, key: &str) -> Vec<String> {
     val.get(key)
         .and_then(|v| v.as_array())
         .map(|arr| {
@@ -2361,6 +2651,48 @@ pub(super) fn extract_schedule(val: &Value) -> Option<Schedule> {
 /// sentinel of the schedule's text fields).
 pub(super) fn non_empty(s: &str) -> Option<String> {
     (!s.is_empty()).then(|| s.to_string())
+}
+
+#[cfg(test)]
+mod review_transition_tests {
+    use super::*;
+
+    fn task(labels: &[&str]) -> TaskData {
+        serde_json::from_value(serde_json::json!({
+            "id": "t1", "title": "T", "labels": labels
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_task_staying_in_review_is_followed_only_when_awaiting_merge_flips() {
+        let followed = |was: bool, labels: &[&str]| {
+            ReviewTransition::of_update("review", "review", was, &task(labels)).is_some()
+        };
+        assert!(followed(false, &["awaiting-merge"]));
+        assert!(followed(true, &[]));
+        assert!(!followed(false, &["ux"]));
+        assert!(!followed(true, &["awaiting-merge"]));
+        let waiting = task(&["awaiting-merge"]);
+        assert!(ReviewTransition::of_update("todo", "todo", false, &waiting).is_none());
+    }
+
+    #[test]
+    fn a_task_that_cannot_be_read_back_still_counts_as_awaiting_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let waiting = task(&["awaiting-merge"]);
+        let t = ReviewTransition::of("in_progress", "review", &waiting).unwrap();
+        let (item, warnings) = review_task_for(
+            dir.path(),
+            dir.path(),
+            &dir.path().join("tasks"),
+            "t1",
+            &t,
+            None,
+        );
+        assert!(item.awaiting_merge);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+    }
 }
 
 #[cfg(test)]
@@ -2494,7 +2826,34 @@ mod done_task_overwrite_tests {
                 )]
             );
             assert!(warn("done", &before, json!({ field: [] }), true).is_empty());
-            assert!(warn("todo", &before, json!({ field: [] }), false).is_empty());
+            // Of a task still being worked on, only checked criteria are missed.
+            let open = warn("todo", &before, json!({ field: [] }), false);
+            if field == "done_criteria" {
+                assert_eq!(open.len(), 1, "{open:?}");
+                assert!(open[0].contains(CHECKED_CRITERION_LOST_CODE), "{open:?}");
+            } else {
+                assert!(open.is_empty(), "{open:?}");
+            }
+        }
+    }
+
+    /// Labels are added to mark a finished task (`awaiting-merge`): only a
+    /// label that goes away is lost.
+    #[test]
+    fn only_a_removed_label_is_an_overwrite() {
+        let mut before = task("Ship the parser", None);
+        before.labels = vec!["a".into(), "b".into()];
+        for kept in [
+            json!(["a", "b", "awaiting-merge"]),
+            json!(["new", "b", "a"]),
+        ] {
+            let w = warn("review", &before, json!({ "labels": kept }), false);
+            assert!(w.is_empty(), "{kept}: {w:?}");
+        }
+        for lost in [json!(["a"]), json!(["a", "c"]), json!([])] {
+            let w = warn("done", &before, json!({ "labels": lost }), false);
+            assert_eq!(w.len(), 1, "{lost}: {w:?}");
+            assert!(w[0].contains("Overwriting labels of done task"), "{w:?}");
         }
     }
 
@@ -2574,9 +2933,12 @@ mod lease_tests {
             &serde_json::json!({ "notes": "still working" }),
             false,
             Some("agent-1"),
+            None,
+            tmp.path(),
             tmp.path(),
             "warn",
             false,
+            &mut None,
         )
         .unwrap();
 
@@ -2608,9 +2970,12 @@ mod lease_tests {
             &serde_json::json!({ "notes": "someone else editing" }),
             false,
             Some("agent-2"),
+            None,
+            tmp.path(),
             tmp.path(),
             "warn",
             false,
+            &mut None,
         )
         .unwrap();
 
@@ -2636,9 +3001,12 @@ mod lease_tests {
             &serde_json::json!({ "notes": "someone else editing" }),
             false,
             Some("agent-2"),
+            None,
+            tmp.path(),
             tmp.path(),
             "warn",
             false,
+            &mut None,
         )
         .unwrap();
 
@@ -2668,9 +3036,12 @@ mod lease_tests {
             &serde_json::json!({ "notes": "still working" }),
             false,
             Some("agent-1"),
+            None,
+            tmp.path(),
             tmp.path(),
             "warn",
             false,
+            &mut None,
         )
         .unwrap();
 
@@ -2693,9 +3064,12 @@ mod lease_tests {
             &serde_json::json!({ "notes": "no lock here" }),
             false,
             Some("agent-2"),
+            None,
+            tmp.path(),
             tmp.path(),
             "warn",
             false,
+            &mut None,
         )
         .unwrap();
 
@@ -2718,9 +3092,12 @@ mod lease_tests {
             &serde_json::json!({ "status": "done" }),
             false,
             Some("agent-1"),
+            None,
+            tmp.path(),
             tmp.path(),
             "warn",
             false,
+            &mut None,
         )
         .unwrap();
 
@@ -2745,9 +3122,12 @@ mod lease_tests {
             &serde_json::json!({ "status": "done" }),
             false,
             Some("agent-1"),
+            None,
+            tmp.path(),
             tmp.path(),
             "warn",
             false,
+            &mut None,
         )
         .unwrap();
 
@@ -2805,9 +3185,12 @@ mod lease_tests {
                     &serde_json::json!({ "notes": "concurrent notes update" }),
                     false,
                     Some("agent-updater"),
+                    None,
+                    &tmp_path,
                     &tmp_path,
                     "warn",
                     false,
+                    &mut None,
                 )
                 .unwrap();
             }
@@ -2861,9 +3244,12 @@ mod lease_tests {
             &serde_json::json!({ "dependencies": ["t99"] }),
             false,
             None,
+            None,
+            tmp.path(),
             tmp.path(),
             "warn",
             false,
+            &mut None,
         )
         .unwrap();
 
@@ -2889,9 +3275,12 @@ mod lease_tests {
             &serde_json::json!({ "dependencies": ["t2"] }),
             false,
             None,
+            None,
+            tmp.path(),
             tmp.path(),
             "warn",
             false,
+            &mut None,
         )
         .unwrap();
 
@@ -2910,9 +3299,12 @@ mod lease_tests {
             &serde_json::json!({ "dependencies": ["t1"] }),
             false,
             None,
+            None,
+            tmp.path(),
             tmp.path(),
             "warn",
             false,
+            &mut None,
         )
         .unwrap();
 
@@ -2922,9 +3314,12 @@ mod lease_tests {
             &serde_json::json!({ "dependencies": ["t2"] }),
             false,
             None,
+            None,
+            tmp.path(),
             tmp.path(),
             "warn",
             false,
+            &mut None,
         )
         .unwrap_err();
         assert!(err.to_string().contains("Circular dependency"), "{err}");
@@ -2943,9 +3338,11 @@ mod lease_tests {
             &serde_json::json!({}),
             false,
             tmp.path(),
+            tmp.path(),
             "warn",
             false,
-            &mut None,
+            &mut CallReads::default(),
+            None,
         )
         .unwrap();
 
@@ -2969,8 +3366,11 @@ mod lease_tests {
             &serde_json::json!({}),
             false,
             tmp.path(),
+            tmp.path(),
             "warn",
             false,
+            &mut CallReads::default(),
+            None,
         )
         .unwrap();
 
@@ -3077,10 +3477,11 @@ mod requirement_ids_diff_tests {
             &handoff,
             &serde_json::json!({ "requirement_ids": ["REQ-A"] }),
             &existing,
+            &mut None,
         )
         .unwrap()
         .expect("requirement_ids given");
-        apply_requirement_ids_diff(&handoff, "t1", change, &mut msg).unwrap();
+        apply_requirement_ids_diff(&handoff, "t1", None, change, &mut msg).unwrap();
 
         assert_eq!(
             crate::storage::tasks::task_file_write_count(&task_dir) - writes_before,
@@ -3108,6 +3509,7 @@ mod requirement_ids_diff_tests {
 mod flock_released_before_propagate_tests {
     use super::*;
     use crate::storage::docs::{write_doc, DocMetadata, SubItem, Verification, VerificationItem};
+    use fs2::FileExt;
 
     /// Writes `count` small requirement documents (`doc-0`..`doc-{count-1}`),
     /// each with one `SubItem`; `doc-0`'s `REQ-0` is linked to the test's task.
@@ -3222,9 +3624,12 @@ mod flock_released_before_propagate_tests {
                 &serde_json::json!({ "status": "in_progress" }),
                 false,
                 None,
+                None,
+                &worker_handoff,
                 &worker_handoff,
                 "warn",
                 false,
+                &mut None,
             )
         });
 
@@ -3264,7 +3669,7 @@ mod flock_released_before_propagate_tests {
 
 /// Round-3 rework (review round 2 MAJOR): `requirement_ids` is a
 /// REPLACE-the-set operation over `TaskData.task_links` (D3, the source of
-/// truth) — two concurrent `handoff_update_task(requirement_ids=...)` calls
+/// truth) — two concurrent `handoff_update_task(task.requirement_ids)` calls
 /// on the same task must not each diff against the same stale pre-lock
 /// snapshot, or one side's add/remove is silently lost (see
 /// `handle_update`'s doc comment on why the diff+apply now runs *inside* the
@@ -3273,6 +3678,7 @@ mod flock_released_before_propagate_tests {
 mod concurrent_requirement_ids_tests {
     use super::*;
     use crate::storage::docs::{write_doc, DocMetadata, SubItem, Verification, VerificationItem};
+    use fs2::FileExt;
 
     /// Writes `count` small requirement documents (`doc-0`..`doc-{count-1}`),
     /// each with one `SubItem` (`REQ-0`..`REQ-{count-1}`). Only `REQ-0` starts
@@ -3429,9 +3835,12 @@ mod concurrent_requirement_ids_tests {
                 &serde_json::json!({ "requirement_ids": ["REQ-0", "REQ-1"] }),
                 false,
                 None,
+                None,
+                &worker_handoff,
                 &worker_handoff,
                 "warn",
                 false,
+                &mut None,
             )
             .unwrap()
         });
@@ -3464,9 +3873,12 @@ mod concurrent_requirement_ids_tests {
                 &serde_json::json!({ "requirement_ids": [] }),
                 false,
                 None,
+                None,
+                &waiter_handoff,
                 &waiter_handoff,
                 "warn",
                 false,
+                &mut None,
             )
             .unwrap()
         });
@@ -3668,9 +4080,12 @@ mod done_guard_tests {
             &serde_json::json!({ "status": "review" }),
             false,
             None,
+            None,
+            &handoff,
             &handoff,
             "warn",
             false,
+            &mut None,
         )
         .unwrap();
 
@@ -3695,9 +4110,12 @@ mod done_guard_tests {
             &serde_json::json!({ "status": "review" }),
             false,
             None,
+            None,
+            &handoff,
             &handoff,
             "warn",
             false,
+            &mut None,
         )
         .unwrap();
 
@@ -3722,9 +4140,12 @@ mod done_guard_tests {
             &serde_json::json!({ "status": "review" }),
             false,
             None,
+            None,
+            &handoff,
             &handoff,
             "block",
             false,
+            &mut None,
         )
         .unwrap_err();
 
@@ -3748,9 +4169,12 @@ mod done_guard_tests {
             &serde_json::json!({ "status": "review" }),
             false,
             None,
+            None,
+            &handoff,
             &handoff,
             "off",
             false,
+            &mut None,
         )
         .unwrap();
 
@@ -3796,9 +4220,12 @@ mod done_guard_tests {
             &serde_json::json!({ "status": "review" }),
             false,
             None,
+            None,
+            &handoff,
             &handoff,
             "warn",
             false,
+            &mut None,
         )
         .unwrap();
 
@@ -3818,9 +4245,12 @@ mod done_guard_tests {
             &serde_json::json!({ "status": "review" }),
             false,
             None,
+            None,
+            &handoff,
             &handoff,
             "block",
             false,
+            &mut None,
         )
         .unwrap_err();
 
@@ -3843,9 +4273,12 @@ mod done_guard_tests {
             &serde_json::json!({ "status": "review" }),
             false,
             None,
+            None,
+            &handoff,
             &handoff,
             "block",
             true,
+            &mut None,
         )
         .unwrap();
         assert!(result.contains("Updated task t1"));
@@ -3864,9 +4297,12 @@ mod done_guard_tests {
             &serde_json::json!({ "status": "review" }),
             false,
             None,
+            None,
+            &handoff,
             &handoff,
             "off",
             false,
+            &mut None,
         )
         .unwrap();
 
@@ -3909,9 +4345,12 @@ mod done_guard_tests {
             }),
             false,
             None,
+            None,
+            &handoff,
             &handoff,
             "warn",
             false,
+            &mut None,
         )
         .expect("the write committed; the advisory failure must not become an error");
 
@@ -3963,9 +4402,12 @@ mod done_guard_tests {
             &serde_json::json!({ "status": "review" }),
             false,
             None,
+            None,
+            &handoff,
             &handoff,
             "block",
             false,
+            &mut None,
         )
         .unwrap();
 
@@ -4054,9 +4496,12 @@ mod done_guard_tests {
             }),
             false,
             None,
+            None,
+            &handoff,
             &handoff,
             "block",
             false,
+            &mut None,
         )
         .unwrap_err();
 
@@ -4092,9 +4537,12 @@ mod done_guard_tests {
             }),
             false,
             None,
+            None,
+            &handoff,
             &handoff,
             "block",
             false,
+            &mut None,
         )
         .unwrap();
         assert!(result.contains("Updated task t1"), "{result}");
@@ -4150,9 +4598,12 @@ mod done_guard_tests {
             &serde_json::json!({ "status": "review" }),
             false,
             None,
+            None,
+            &handoff,
             &handoff,
             "block",
             false,
+            &mut None,
         )
         .unwrap();
         assert!(!result.contains("done_guard"), "{result}");
@@ -4261,9 +4712,12 @@ mod done_guard_tests {
             &serde_json::json!({ "status": "review" }),
             false,
             None,
+            None,
+            handoff,
             handoff,
             mode,
             false,
+            &mut None,
         )
     }
 
@@ -4374,6 +4828,25 @@ mod done_guard_tests {
         assert!(!out.contains("done_guard"), "{out}");
     }
 
+    /// The same drift on an item of a plan document: a link to a plan item is
+    /// judged by no check of the guard (SPEC-RMAP-013).
+    #[test]
+    fn code_drift_of_a_plan_item_does_not_block() {
+        let (_tmp, tasks_dir, handoff) = setup_project_with_code_drift();
+        let mut doc = crate::storage::docs::read_doc(&handoff, "req-doc")
+            .unwrap()
+            .unwrap();
+        doc.doc_type = crate::roadmap::PLAN_DOC_TYPE.to_string();
+        write_doc(&handoff, &doc).unwrap();
+        let task_dir = tasks_dir.join("t1");
+        let (mut task, status) = read_task(&task_dir).unwrap().unwrap();
+        task.task_links[0].target = doc.id;
+        write_task(&task_dir, &status, &task).unwrap();
+        write_trace_config(&handoff, "[trace.done_guard]\nmode = \"block\"\n");
+        let out = move_to_review(&tasks_dir, &handoff, "block").unwrap();
+        assert!(!out.contains("done_guard"), "{out}");
+    }
+
     #[test]
     fn code_drift_of_an_unlinked_item_does_not_block() {
         let (_tmp, tasks_dir, handoff) = setup_project_with_code_drift();
@@ -4392,9 +4865,12 @@ mod done_guard_tests {
             &serde_json::json!({ "status": "review" }),
             false,
             None,
+            None,
+            &handoff,
             &handoff,
             "block",
             false,
+            &mut None,
         )
         .unwrap();
         assert!(!out.contains("done_guard"), "{out}");
@@ -4438,9 +4914,12 @@ mod baseline_schedule_tests {
             &serde_json::json!({ "schedule": schedule }),
             false,
             None,
+            None,
+            tmp,
             tmp,
             "warn",
             false,
+            &mut None,
         )
         .unwrap();
     }
@@ -4638,9 +5117,12 @@ mod review_board_sync_tests {
             &serde_json::json!({ "status": status }),
             false,
             None,
+            None,
+            tmp,
             tmp,
             "off",
             true,
+            &mut None,
         )
         .unwrap()
     }
@@ -4763,5 +5245,174 @@ mod review_board_sync_tests {
             .unwrap()
             .unwrap();
         assert_eq!(status, "review");
+    }
+}
+
+/// An update of the status and the links of a task hands the documents it has
+/// read to the orphan guard, the review board and `plan_update_needed`.
+#[cfg(test)]
+mod one_document_read_tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::storage::docs::doc_set_io_counts;
+
+    /// A task `t1` in progress, a plan item `PL-1` and a requirement `FR-1`.
+    fn project(config: &str) -> (tempfile::TempDir, HandlerContext) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let handoff = tmp.path().join(".handoff");
+        std::fs::create_dir_all(handoff.join("tasks")).expect("tasks dir");
+        std::fs::write(
+            handoff.join("config.toml"),
+            format!("[project]\nname = \"t\"\n{config}"),
+        )
+        .expect("config");
+        let ctx = HandlerContext {
+            agent_id: None,
+            project_dir: tmp.path().to_path_buf(),
+            handoff_dir: handoff,
+        };
+        for (slug, doc_type, body) in [
+            ("plan", "plan", "# Plan\n\n## PL-1 One\n\nBody.\n"),
+            ("reqs", "spec", "# Reqs\n\n### FR-1 Item\n\nBody.\n"),
+        ] {
+            crate::mcp::handlers::docs::handle_doc_save(
+                &ctx,
+                &json!({ "slug": slug, "title": slug, "doc_type": doc_type,
+                         "layer": "requirement", "body": body }),
+            )
+            .expect("document");
+        }
+        handle(
+            &ctx,
+            &json!({ "task": { "id": "t1", "title": "a", "status": "in_progress",
+                               "plan_items": ["PL-1"],
+                               "schedule": { "estimate_hours": 1.0 } } }),
+        )
+        .expect("create");
+        (tmp, ctx)
+    }
+
+    fn reads_of(ctx: &HandlerContext, task: Value) -> (usize, String) {
+        let before = doc_set_io_counts::of(&ctx.handoff_dir).corpus_reads;
+        let msg = handle(ctx, &json!({ "task": task })).expect("update");
+        let after = doc_set_io_counts::of(&ctx.handoff_dir).corpus_reads;
+        (after - before, msg)
+    }
+
+    #[test]
+    fn a_status_and_link_update_reads_the_documents_once() {
+        for status in ["done", "review"] {
+            for guard in ["warn", "off"] {
+                let (_tmp, ctx) = project(&format!("[trace]\ndone_guard = \"{guard}\"\n"));
+                let (reads, msg) = reads_of(
+                    &ctx,
+                    json!({ "id": "t1", "status": status, "plan_items": ["PL-1"],
+                            "requirement_ids": ["FR-1"] }),
+                );
+                assert!(msg.contains(&format!("[{status}]")), "{msg}");
+                assert_eq!(reads, 1, "{status} {guard}: {msg}");
+                assert_eq!(
+                    msg.contains("plan_update_needed: "),
+                    status == "done",
+                    "{msg}"
+                );
+            }
+        }
+    }
+
+    /// Naming the links the task already has changes none of them, so the
+    /// documents read to tell that are the ones everything after it uses.
+    #[test]
+    fn a_status_update_with_the_links_it_has_reads_the_documents_once() {
+        for status in ["done", "review"] {
+            for guard in ["warn", "off", "block"] {
+                let (_tmp, ctx) = project(&format!("[trace]\ndone_guard = \"{guard}\"\n"));
+                let links = json!({ "id": "t1", "plan_items": ["PL-1"],
+                                    "requirement_ids": ["FR-1"] });
+                reads_of(&ctx, links.clone());
+                let mut update = links;
+                update["status"] = json!(status);
+                if guard == "block" {
+                    // A draft requirement would refuse the change.
+                    crate::mcp::handlers::trace_update::handle_trace_update(
+                        &ctx,
+                        &json!({ "ops": [{ "op": "set", "item": "FR-1",
+                                            "approval": "approved" }] }),
+                    )
+                    .expect("approve");
+                }
+                let (reads, msg) = reads_of(&ctx, update);
+                assert!(msg.contains(&format!("[{status}]")), "{msg}");
+                assert_eq!(reads, 1, "{status} {guard}: {msg}");
+            }
+        }
+    }
+
+    /// Without a link in the call, what the done guard or the dev_stage
+    /// recompute has read is used again.
+    #[test]
+    fn a_status_update_reads_the_documents_at_most_twice() {
+        let (_tmp, ctx) = project("");
+        let (reads, msg) = reads_of(&ctx, json!({ "id": "t1", "status": "done" }));
+        assert!(msg.contains("plan_update_needed: "), "{msg}");
+        assert!(reads <= 2, "{reads}: {msg}");
+    }
+}
+
+#[cfg(test)]
+mod new_task_link_failure_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// The task file cannot take the link after the plan document did: the item
+    /// must not keep a task that does not link to it.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_a_new_task_file_cannot_take_is_withdrawn_from_the_item() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let handoff = tmp.path().join(".handoff");
+        std::fs::create_dir_all(handoff.join("tasks")).expect("tasks dir");
+        let ctx = HandlerContext {
+            agent_id: None,
+            project_dir: tmp.path().to_path_buf(),
+            handoff_dir: handoff.clone(),
+        };
+        crate::mcp::handlers::docs::handle_doc_save(
+            &ctx,
+            &json!({ "slug": "plan", "title": "plan", "doc_type": "plan",
+                     "layer": "requirement", "body": "# Plan\n\n## PL-1 One\n\nBody.\n" }),
+        )
+        .expect("plan");
+        handle(&ctx, &json!({ "task": { "id": "t1", "title": "a" } })).expect("create");
+        let dir = find_task_dir_by_id(&handoff.join("tasks"), "t1")
+            .expect("lookup")
+            .expect("task");
+        let mut reads = CallReads::default();
+        let links = plan_new_task_links(&handoff, &json!({ "plan_items": ["PL-1"] }), &mut reads)
+            .expect("plan links");
+        let mode = |bits| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(bits));
+        mode(0o555).expect("read-only");
+
+        let mut msg = String::new();
+        let appended =
+            append_requirement_link_warnings(&handoff, "t1", links, &mut reads, &mut msg);
+        mode(0o755).expect("writable");
+
+        appended.expect("the task is created, so the link is only a warning");
+        assert!(
+            msg.contains("its link to PL-1 could not be written"),
+            "{msg}"
+        );
+        let docs = crate::storage::docs::read_all_docs(&handoff).expect("docs");
+        let listed = docs
+            .iter()
+            .flat_map(|d| d.verification.iter().flat_map(|v| &v.items))
+            .flat_map(|i| &i.sub_items)
+            .any(|s| !s.task_ids.is_empty());
+        assert!(!listed, "{msg}");
     }
 }

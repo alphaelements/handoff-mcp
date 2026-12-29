@@ -16,7 +16,10 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use serde_json::Value;
 
+use super::session_roadmap::caller_session_id;
 use super::{update_task, HandlerContext};
+use crate::storage::session_target::{caller_session, Caller, CallerSession};
+use crate::storage::sessions::{is_closed_session_prefix, read_session_entries};
 use crate::storage::tasks::{ExpiredLease, TaskData, TaskLink, UNKNOWN_IDENTITY};
 
 /// Default lease TTL (seconds) applied when `lease_ttl` is omitted: 30 minutes.
@@ -49,17 +52,15 @@ pub fn handle_claim(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         .unwrap_or(DEFAULT_LEASE_TTL_SECONDS);
 
     let agent_id = ctx.agent_id.as_deref().unwrap_or(UNKNOWN_IDENTITY);
-    let session_id = arguments
-        .get("session_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or(UNKNOWN_IDENTITY);
+    let (session_id, session_warning) =
+        claiming_session(ctx, arguments.get("session_id").and_then(|v| v.as_str()));
 
     let task_dir = crate::storage::tasks::find_task_dir(&tasks_dir, task_id)?;
 
     let (data, status_changed) = crate::storage::tasks::claim_task(
         &task_dir,
         agent_id,
-        session_id,
+        &session_id,
         lease_ttl,
         &ctx.handoff_dir,
     )?;
@@ -70,13 +71,18 @@ pub fn handle_claim(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     // a transient I/O error while walking `tasks_dir`) must not undo an
     // already-committed claim, so it degrades to "no warnings" rather than
     // failing the whole call.
-    let warnings =
+    let mut warnings: Vec<Value> =
         crate::storage::tasks::detect_scope_conflicts(&tasks_dir, task_id, &data.scope_paths)
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<std::result::Result<_, _>>()?;
+    warnings.extend(session_warning);
+    warnings.extend(missing_estimate_warning(&ctx.handoff_dir, &task_dir, &data));
 
     let mut response = serde_json::to_value(&data)?;
     if !warnings.is_empty() {
-        response["warnings"] = serde_json::to_value(&warnings)?;
+        response["warnings"] = Value::Array(warnings);
     }
     if !lease_warnings.is_empty() {
         response["lease_warnings"] = serde_json::to_value(&lease_warnings)?;
@@ -92,6 +98,134 @@ pub fn handle_claim(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     }
 
     serde_json::to_string_pretty(&response).map_err(Into::into)
+}
+
+/// A warning (`{level, message}`) when the claimed task is a leaf without the
+/// estimate the project requires: it is claimed all the same, but every change
+/// of it is refused until it has one. Best-effort, like the other warnings of
+/// a committed claim.
+fn missing_estimate_warning(
+    handoff_dir: &std::path::Path,
+    task_dir: &std::path::Path,
+    data: &TaskData,
+) -> Option<Value> {
+    let (_, status) = crate::storage::tasks::read_task(task_dir).ok()??;
+    let has_children = crate::storage::tasks::task_has_children(task_dir).ok()?;
+    let refused = crate::storage::tasks::validate_estimate_required(
+        update_task::resolve_require_estimate_hours(handoff_dir),
+        &data.id,
+        &data.title,
+        &status,
+        has_children,
+        false,
+        data.schedule.as_ref(),
+    )
+    .is_err();
+    refused.then(|| {
+        let id = &data.id;
+        serde_json::json!({
+            "level": "warn",
+            "message": format!(
+                "[CLAIM_NO_ESTIMATE] Task {id} has no schedule.estimate_hours. It is claimed, \
+                 but handoff_update_task refuses to change it until the estimate is set: \
+                 handoff_update_task(task: {{id: \"{id}\", schedule: {{estimate_hours: <hours>}}}})."
+            ),
+        })
+    })
+}
+
+/// The session to record on a claim, and a warning (`{level, message}`) when it
+/// is not the one the caller may expect. A closed session is not recorded,
+/// because a claim ends with its session.
+fn claiming_session(ctx: &HandlerContext, given: Option<&str>) -> (String, Option<Value>) {
+    let unknown = || UNKNOWN_IDENTITY.to_string();
+    let warning = |level: &str, message: String| {
+        Some(serde_json::json!({ "level": level, "message": message }))
+    };
+    let sessions_dir = ctx.handoff_dir.join("sessions");
+    let entries = match read_session_entries(&sessions_dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            // Whether a given session is closed cannot be told either.
+            return (
+                unknown(),
+                warning(
+                    "warn",
+                    format!(
+                        "[CLAIM_SESSION_UNKNOWN] The claim names no session, because the \
+                         sessions could not be read ({e:#}). It holds until its lease expires."
+                    ),
+                ),
+            );
+        }
+    };
+
+    let Some(given) = given.filter(|id| !id.is_empty() && *id != UNKNOWN_IDENTITY) else {
+        let worktree = ctx.project_dir.to_string_lossy();
+        let caller = Caller {
+            agent_id: ctx.agent_id.as_deref(),
+            worktree: &worktree,
+        };
+        return match caller_session(&entries, &caller) {
+            CallerSession::One(id) => (id, None),
+            CallerSession::Ambiguous(ids) => (
+                unknown(),
+                warning(
+                    "info",
+                    format!(
+                        "[ROADMAP_SESSION_AMBIGUOUS] {} of your sessions are active in this \
+                         worktree ({}), so the claim names none of them. Pass session_id to \
+                         choose one.",
+                        ids.len(),
+                        ids.join(", ")
+                    ),
+                ),
+            ),
+            CallerSession::None => (unknown(), None),
+        };
+    };
+
+    // The other session tools take the first part of an id too.
+    let open: Vec<&str> = entries
+        .iter()
+        .filter_map(|e| e.data.id.as_deref())
+        .filter(|id| id.starts_with(given))
+        .collect();
+    if let Some(id) = open.iter().find(|id| **id == given) {
+        return (id.to_string(), None);
+    }
+    if let [only] = open.as_slice() {
+        return (only.to_string(), None);
+    }
+    if !open.is_empty() {
+        return (
+            unknown(),
+            warning(
+                "info",
+                format!(
+                    "[ROADMAP_SESSION_AMBIGUOUS] {} open sessions have an id that starts with \
+                     {given} ({}), so the claim names none of them. Pass the whole session_id to \
+                     choose one.",
+                    open.len(),
+                    open.join(", ")
+                ),
+            ),
+        );
+    }
+    if is_closed_session_prefix(&sessions_dir, given) {
+        return (
+            unknown(),
+            warning(
+                "warn",
+                format!(
+                    "[CLAIM_SESSION_CLOSED] Session {given} is closed, so the claim does not name \
+                     it. It holds until its lease expires; open a session with \
+                     handoff_save_context(session_status: \"active\") before claiming."
+                ),
+            ),
+        );
+    }
+    (given.to_string(), None)
 }
 
 pub fn handle_release(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
@@ -168,9 +302,10 @@ pub fn handle_release(ctx: &HandlerContext, arguments: &Value) -> Result<String>
             &from,
             revert_status,
             Some(agent_id),
+            caller_session_id(ctx).as_deref(),
         );
         let entering_guarded = matches!(revert_status, "review" | "done");
-        let propagation = update_task::propagate_and_check_done_guard(
+        let propagated = update_task::propagate_and_check_done_guard(
             &ctx.handoff_dir,
             task_id,
             &data.task_links,
@@ -179,23 +314,24 @@ pub fn handle_release(ctx: &HandlerContext, arguments: &Value) -> Result<String>
             done_guard == "warn" && entering_guarded,
             &mut msg,
         );
-        let scan = propagation.unwrap_or_else(|e| {
-            msg.push_str(&format!(
-                "\n{}",
-                super::docs::propagation_failed_warning(&e)
-            ));
-            None
-        });
+        let propagated = update_task::propagated_or_warn(propagated, &mut msg);
         if let Some(warning) = checked.orphan_warning {
             msg.push_str(&format!("\n{warning}"));
         }
         let followups = update_task::StatusFollowups {
             schedule_stale: true,
             entered_done: revert_status == "done",
-            scan: scan.as_ref(),
+            scan: propagated.scan.as_ref(),
             review_transition: update_task::ReviewTransition::of(&from, revert_status, &data),
+            docs: propagated.docs.as_ref(),
         };
-        followups.append(&ctx.handoff_dir, &tasks_dir, task_id, &mut msg);
+        followups.append(
+            &ctx.project_dir,
+            &ctx.handoff_dir,
+            &tasks_dir,
+            task_id,
+            &mut msg,
+        );
     }
     for warning in lease_warnings {
         msg.push_str(&format!("\nWarning: {warning}"));
@@ -289,11 +425,18 @@ pub fn handle_reclaim(ctx: &HandlerContext, arguments: &Value) -> Result<String>
             &from,
             "todo",
             Some(reclaimer_agent_id),
+            caller_session_id(ctx).as_deref(),
         );
         for warning in propagate_dev_stage(&ctx.handoff_dir, &data.task_links) {
             msg.push_str(&format!("\n{warning}"));
         }
-        back_to_todo(&from, &data).append(&ctx.handoff_dir, &tasks_dir, task_id, &mut msg);
+        back_to_todo(&from, &data).append(
+            &ctx.project_dir,
+            &ctx.handoff_dir,
+            &tasks_dir,
+            task_id,
+            &mut msg,
+        );
     }
     Ok(msg)
 }
@@ -306,6 +449,7 @@ fn back_to_todo(from: &str, data: &TaskData) -> update_task::StatusFollowups<'st
         entered_done: false,
         scan: None,
         review_transition: update_task::ReviewTransition::of(from, "todo", data),
+        docs: None,
     }
 }
 
@@ -342,7 +486,7 @@ pub(crate) fn follow_up_expired_leases(
     expired: &[ExpiredLease],
     deadline: Instant,
 ) -> Vec<String> {
-    let changed: Vec<&ExpiredLease> = expired.iter().filter(|e| e.from != "todo").collect();
+    let changed: Vec<&ExpiredLease> = expired.iter().filter(|e| e.from != e.to).collect();
     if changed.is_empty() {
         return Vec::new();
     }
@@ -355,6 +499,8 @@ pub(crate) fn follow_up_expired_leases(
             &lease.from,
             "todo",
             None,
+            // An expiry is nobody's change.
+            None,
         );
         links.extend(lease.data.task_links.iter().cloned());
         let followups = update_task::StatusFollowups {
@@ -362,6 +508,8 @@ pub(crate) fn follow_up_expired_leases(
             ..back_to_todo(&lease.from, &lease.data)
         };
         followups.append(
+            // Back to `todo`: no item is filed, so no image is looked up.
+            handoff_dir.parent().unwrap_or(handoff_dir),
             handoff_dir,
             &handoff_dir.join("tasks"),
             &lease.task_id,
@@ -679,5 +827,75 @@ mod tests {
         let c = ctx(handoff_dir, Some("admin"));
         let err = handle_reclaim(&c, &serde_json::json!({"task_id": "t1"})).unwrap_err();
         assert!(err.to_string().contains("not locked"));
+    }
+
+    fn claim_warnings(c: &HandlerContext, id: &str) -> Vec<String> {
+        let out: Value =
+            serde_json::from_str(&handle_claim(c, &serde_json::json!({ "task_id": id })).unwrap())
+                .unwrap();
+        assert_eq!(out["lock"]["agent_id"], "agent-1", "claimed: {out}");
+        out["warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|w| w["message"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    /// A leaf task without an estimate is claimed, but every later change of
+    /// it is refused, so the claim says so.
+    #[test]
+    fn claiming_a_leaf_task_without_an_estimate_warns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let handoff_dir = tmp.path().join(".handoff");
+        let tasks_dir = handoff_dir.join("tasks");
+        write_todo_task(&tasks_dir, "t1", "t1-test");
+        // A parent needs no estimate.
+        write_todo_task(&tasks_dir, "t2", "t2-test");
+        write_todo_task(&tasks_dir.join("t2-test"), "t2.1", "t2.1-test");
+        let c = ctx(handoff_dir, Some("agent-1"));
+
+        let warnings = claim_warnings(&c, "t1");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("[CLAIM_NO_ESTIMATE] Task t1 "),
+            "{warnings:?}"
+        );
+        assert!(warnings[0].contains("estimate_hours"), "{warnings:?}");
+        assert!(claim_warnings(&c, "t2").is_empty());
+    }
+
+    #[test]
+    fn claiming_warns_about_no_estimate_only_when_one_is_required() {
+        let tmp = tempfile::tempdir().unwrap();
+        let handoff_dir = tmp.path().join(".handoff");
+        let tasks_dir = handoff_dir.join("tasks");
+        write_todo_task(&tasks_dir, "t1", "t1-test");
+        std::fs::write(
+            handoff_dir.join("config.toml"),
+            "[project]\nname = \"t\"\n[settings]\nrequire_estimate_hours = false\n",
+        )
+        .unwrap();
+        let c = ctx(handoff_dir, Some("agent-1"));
+        assert!(claim_warnings(&c, "t1").is_empty());
+    }
+
+    #[test]
+    fn claiming_a_task_with_an_estimate_warns_about_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let handoff_dir = tmp.path().join(".handoff");
+        let tasks_dir = handoff_dir.join("tasks");
+        write_todo_task(&tasks_dir, "t1", "t1-test");
+        let task_dir = tasks_dir.join("t1-test");
+        let (mut data, status) = crate::storage::tasks::read_task(&task_dir)
+            .unwrap()
+            .unwrap();
+        data.schedule = Some(crate::storage::tasks::Schedule {
+            estimate_hours: Some(1.0),
+            ..Default::default()
+        });
+        crate::storage::tasks::write_task(&task_dir, &status, &data).unwrap();
+        let c = ctx(handoff_dir, Some("agent-1"));
+        assert!(claim_warnings(&c, "t1").is_empty());
     }
 }

@@ -234,6 +234,19 @@ fn traceability_is_in_use_once_one_document_declares_a_layer() {
     assert!(traceability_in_use(&[plain, layered]));
 }
 
+#[test]
+fn a_layered_plan_document_alone_does_not_put_traceability_in_use() {
+    let mut plan = DocMetadata::new(
+        "doc-plan".to_string(),
+        "plan".to_string(),
+        "Plan".to_string(),
+        "plan".to_string(),
+        "2026-01-01T00:00:00Z".to_string(),
+    );
+    plan.layer = Some("requirement".to_string());
+    assert!(!traceability_in_use(&[plan]));
+}
+
 // --- is_orphan: the single-task form the guard uses ---
 
 #[test]
@@ -280,14 +293,49 @@ fn is_orphan_agrees_with_orphan_tasks_for_every_task_of_a_tree() {
 
 #[test]
 fn only_a_requirement_type_link_counts_as_a_requirement_link() {
-    assert!(!has_requirement_link(&[]));
-    assert!(!has_requirement_link(&[
-        link("doc"),
-        link("url"),
-        link("file"),
-        link("task")
-    ]));
-    assert!(has_requirement_link(&[link("doc"), link("requirement")]));
+    assert!(!has_requirement_link(&[], &[]));
+    assert!(!has_requirement_link(
+        &[],
+        &[link("doc"), link("url"), link("file"), link("task")]
+    ));
+    assert!(has_requirement_link(
+        &[],
+        &[link("doc"), link("requirement")]
+    ));
+}
+
+/// A link into a plan document, or one left over from a plan item whose
+/// document is gone, says nothing about requirements.
+#[test]
+fn a_link_to_a_plan_item_is_not_a_requirement_link() {
+    let plan = DocMetadata::new(
+        "doc-1".to_string(),
+        "plan".to_string(),
+        "Plan".to_string(),
+        "plan".to_string(),
+        "2026-01-01T00:00:00Z".to_string(),
+    );
+    assert!(!has_requirement_link(
+        std::slice::from_ref(&plan),
+        &[link("requirement")]
+    ));
+    let gone = TaskLink {
+        target: "doc-gone".to_string(),
+        label: Some("PL-001".to_string()),
+        ..link("requirement")
+    };
+    assert!(!has_requirement_link(&[], std::slice::from_ref(&gone)));
+    assert!(has_requirement_link(
+        std::slice::from_ref(&plan),
+        &[
+            link("requirement"),
+            gone,
+            TaskLink {
+                target: "doc-reqs".to_string(),
+                ..link("requirement")
+            }
+        ]
+    ));
 }
 
 // --- suggested action (AC6) ---

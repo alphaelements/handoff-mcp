@@ -11,7 +11,7 @@
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
 use serde_json::{json, Value};
 
@@ -27,7 +27,7 @@ struct Client {
 
 impl Client {
     fn spawn(project_dir: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_handoff-mcp"))
+        let mut child = crate::support::binary::handoff_mcp()
             .current_dir(project_dir)
             .env("HANDOFF_MCP_REQUEST_TIMEOUT_SECS", "900")
             .stdin(Stdio::piped())

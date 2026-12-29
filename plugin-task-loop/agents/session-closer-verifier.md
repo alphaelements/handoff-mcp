@@ -43,6 +43,9 @@ For every task id in the prompt, one entry in `tasks`:
   whether the task has no requirement link. When the response has no `orphan` key (an older
   server, or the fallback read above), leave `orphan` out; never work it out yourself from
   `task_links` or `labels`.
+- `awaiting_merge` — only when the prompt asks for it: `true` when the task's `labels` include
+  `awaiting-merge`, else `false`. A task in `review` with that label is finished on a branch that is
+  not merged yet.
 
 A task in `review` is not something to explain or correct. The closer leaves a task in `review`
 when it has no requirement link, and for the Workflow a `review` task with `orphan: true` is an

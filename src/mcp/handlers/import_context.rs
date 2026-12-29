@@ -4,51 +4,103 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use serde_json::Value;
 
+use super::auto_place::{self, check_origin, stamp_origin, Created};
 use super::milestones::{requested_task_milestone, unknown_milestone_warnings};
 use super::save_context::{
     append_session_event, prune_sessions_per_config, transition_group_member,
 };
-use super::update_task::extract_schedule;
+use super::session_roadmap::{self, caller_session_id, stamp_created_by, LazyProject};
+use super::update_task::{append_review_board_sync, extract_schedule, ReviewTransition};
 use super::{lineage, HandlerContext};
 use crate::storage::config::read_config;
+use crate::storage::docs::DocSet;
 use crate::storage::git::capture_git_state;
 use crate::storage::session_target::{own_active_group, Caller, OWNER_V};
 use crate::storage::sessions::{
-    generate_session_id, read_session_entries, write_open_session, SessionData,
+    find_active_primary_session_id, generate_session_id, read_session_entries, write_open_session,
+    SessionData, SessionEntry,
 };
 use crate::storage::tasks::*;
 
+/// The caller's own active session an import is written over or beside.
+enum OwnActive {
+    /// Closed by this import, which takes its place.
+    Replaced(String),
+    /// Left open (`skip_session_close`); the import is added beside it.
+    Beside(String),
+    None,
+}
+
 /// Write an imported session as `open` and record its `session.created`
 /// event (carrying the caller's `agent_id`). The id is assigned here so the
-/// event can name the session the writer creates.
+/// event can name the session the writer creates. It takes over the roadmap
+/// record of the caller's own active session, else of the session it continues;
+/// returns the warnings about that and about the choice of that session.
 fn write_imported_session(
     ctx: &HandlerContext,
     sessions_dir: &Path,
     mut data: SessionData,
-    closed_active: Option<String>,
-) -> Result<()> {
+    own_active: OwnActive,
+    docs: Option<&DocSet>,
+) -> Result<Vec<String>> {
     let session_id = data.id.get_or_insert_with(generate_session_id).clone();
+    let (replaced, beside) = match own_active {
+        OwnActive::Replaced(id) => (Some(id), None),
+        OwnActive::Beside(id) => (None, Some(id)),
+        OwnActive::None => (None, None),
+    };
     // The import replaces the caller's own active session, so it continues
     // that one; with none to replace it decides like any other creation.
-    let continues = match closed_active {
+    let (continues, uncertain, mut warnings) = match replaced {
         Some(id) => {
             lineage::forget(&ctx.handoff_dir, &ctx.project_dir.to_string_lossy());
-            vec![id]
+            (vec![id], false, Vec::new())
         }
         None => {
             let entries = read_session_entries(sessions_dir)?;
-            lineage::continues_for_new(&lineage::NewSessionLineage {
+            let scope = crate::storage::detect_session_scope(&ctx.project_dir);
+            // As a session `save_context` creates: with none of the caller's to
+            // go on from, one of a linked worktree hangs off the primary's, whose
+            // plan `load_context` shows there.
+            if beside.is_none() && scope == "worktree" {
+                data.parent_session_id =
+                    find_active_primary_session_id(sessions_dir, ctx.agent_id.as_deref())?;
+            }
+            let found = lineage::continues_for_new(&lineage::NewSessionLineage {
                 ctx,
                 sessions_dir,
                 entries: &entries,
                 explicit: None,
                 token: None,
-                parent: None,
-                scope: crate::storage::detect_session_scope(&ctx.project_dir),
-            })?
-            .continues
+                parent: data.parent_session_id.as_deref(),
+                scope,
+            })?;
+            (found.continues, found.uncertain, found.warnings)
         }
     };
+    // Beside an active session the work in hand is that session's, whatever
+    // the import continues, so its plan scope is taken. The approval is not:
+    // the user gave it to that session, which goes on.
+    let (source, uncertain) = match &beside {
+        Some(id) => (std::slice::from_ref(id), false),
+        None => (continues.as_slice(), uncertain),
+    };
+    let mut roadmap = session_roadmap::inherited(
+        sessions_dir,
+        &read_session_entries(sessions_dir)?,
+        source,
+        uncertain,
+        &mut LazyProject::over(&ctx.handoff_dir, docs),
+        &mut warnings,
+    );
+    if beside.is_some() && roadmap.approval.take().is_some() {
+        warnings.push(
+            "Warning: the approval of the active session was not taken over; it stays with \
+             that session."
+                .to_string(),
+        );
+    }
+    data.roadmap = roadmap.to_value();
     lineage::stamp_new(&mut data, continues, &ctx.project_dir);
     write_open_session(sessions_dir, &data)?;
     append_session_event(
@@ -57,7 +109,7 @@ fn write_imported_session(
         Some(&session_id),
         ctx.agent_id.as_deref(),
     );
-    Ok(())
+    Ok(warnings)
 }
 
 /// Close the caller's own active sessions (and ownerless ones) before an
@@ -76,7 +128,7 @@ fn close_own_active_sessions(
         worktree: &worktree,
     };
     let entries = read_session_entries(sessions_dir)?;
-    let mut latest: Option<(Option<&str>, &str)> = None;
+    let mut closed = Vec::new();
     for entry in own_active_group(&entries, &caller) {
         if !transition_group_member(ctx, sessions_dir, entry, &caller, "closed", notes)? {
             continue;
@@ -88,13 +140,45 @@ fn close_own_active_sessions(
             ctx.agent_id.as_deref(),
         );
         if let Some(id) = entry.data.id.as_deref() {
-            let key = (entry.data.ended_at.as_deref(), id);
-            if latest.is_none_or(|l| key > l) {
-                latest = Some(key);
-            }
+            notes.extend(super::save_context::end_session_claims(
+                &ctx.handoff_dir,
+                id,
+            ));
+            closed.push(entry);
         }
     }
-    Ok(latest.map(|(_, id)| id.to_string()))
+    Ok(latest_id(closed))
+}
+
+/// The id of the most recently updated of `entries`.
+fn latest_id<'a>(entries: impl IntoIterator<Item = &'a SessionEntry>) -> Option<String> {
+    entries
+        .into_iter()
+        .filter_map(|e| Some((e.data.ended_at.as_deref(), e.data.id.as_deref()?)))
+        .max()
+        .map(|(_, id)| id.to_string())
+}
+
+/// Close the caller's own active sessions, or with `keep` find the one that
+/// stays beside the import.
+fn settle_own_active(
+    ctx: &HandlerContext,
+    sessions_dir: &Path,
+    keep: bool,
+    notes: &mut Vec<String>,
+) -> Result<OwnActive> {
+    if !keep {
+        let closed = close_own_active_sessions(ctx, sessions_dir, notes)?;
+        return Ok(closed.map_or(OwnActive::None, OwnActive::Replaced));
+    }
+    let worktree = ctx.project_dir.to_string_lossy();
+    let caller = Caller {
+        agent_id: ctx.agent_id.as_deref(),
+        worktree: &worktree,
+    };
+    let entries = read_session_entries(sessions_dir)?;
+    let kept = latest_id(own_active_group(&entries, &caller));
+    Ok(kept.map_or(OwnActive::None, OwnActive::Beside))
 }
 
 /// Ownership of a session written by this call: the caller's identity (none
@@ -129,6 +213,21 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         .and_then(|v| v.as_str())
         .unwrap_or("other");
 
+    // Checked before any task is written: a call rejected for its session must
+    // leave nothing behind.
+    let session = arguments
+        .get("session")
+        .map(|session| {
+            session
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .map(|summary| (session, summary))
+                .ok_or_else(|| {
+                    anyhow::anyhow!("'session.summary' is required when session is provided")
+                })
+        })
+        .transpose()?;
+
     let require_estimate_hours = read_config(&config_path)
         .map(|c| c.settings.require_estimate_hours)
         .unwrap_or(true);
@@ -137,6 +236,11 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let mut top_level_count: u32 = 0;
     let mut nested_count: u32 = 0;
     let mut created_top_level_ids: Vec<String> = Vec::new();
+    // Every task written, parents before their children, as the payload gave it.
+    let mut imported: Vec<(String, &Value)> = Vec::new();
+    let mut origin_warnings: Vec<String> = Vec::new();
+    // The tasks written straight into `review`, for the Review Board.
+    let mut board_changes: Vec<(String, ReviewTransition)> = Vec::new();
 
     super::arg_check::reject_undeclared("handoff_import_context", "tasks", arguments)?;
     if let Some(tasks) = arguments.get("tasks").and_then(|v| v.as_array()) {
@@ -158,6 +262,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         for (i, task_val) in tasks.iter().enumerate() {
             let projected_id = format!("t{}", first_n + i as u32);
             validate_task_recursive(
+                &tasks_dir,
                 &projected_id,
                 task_val,
                 require_estimate_hours,
@@ -170,16 +275,51 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         // sibling still unwritten and miss a cycle confined to the payload.
         validate_dependencies_batch(&tasks_dir, &pending_deps)?;
 
+        let created_by_session = caller_session_id(ctx);
         for task_val in tasks {
             let title = task_title(task_val)?;
 
             let task_id = next_top_level_id(&tasks_dir)?;
-            let count = create_task_recursive(&tasks_dir, &task_id, None, title, task_val)?;
+            let mut written = Written {
+                tasks: &mut imported,
+                warnings: &mut origin_warnings,
+                board_changes: &mut board_changes,
+                created_by_session: created_by_session.as_deref(),
+            };
+            let count =
+                create_task_recursive(&tasks_dir, &task_id, None, title, task_val, &mut written)?;
             tasks_created += count;
             top_level_count += 1;
             nested_count += count - 1;
             created_top_level_ids.push(task_id);
         }
+    }
+
+    // Before the session is settled: the scope of the caller's session, which
+    // the import may close, says where the new tasks go.
+    let mut docs = None;
+    let created: Vec<Created> = imported
+        .iter()
+        .map(|(id, task_val)| Created {
+            id,
+            payload: Some(task_val),
+        })
+        .collect();
+    let (roadmap, roadmap_warnings) =
+        auto_place::place_created(ctx, &created, &mut docs).into_bulk();
+
+    // After the placement, so that an item lists the links it wrote.
+    let mut board_warnings = String::new();
+    for (task_id, change) in board_changes {
+        append_review_board_sync(
+            &ctx.project_dir,
+            handoff,
+            &tasks_dir,
+            &task_id,
+            Some(change),
+            docs.as_ref(),
+            &mut board_warnings,
+        );
     }
 
     let skip_session_close = arguments
@@ -190,19 +330,9 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let mut session_saved = false;
     let mut prune_lines: Vec<String> = Vec::new();
     let mut close_notes: Vec<String> = Vec::new();
-    if let Some(session) = arguments.get("session") {
-        let summary = session
-            .get("summary")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                anyhow::anyhow!("'session.summary' is required when session is provided")
-            })?;
-
-        let closed_active = if skip_session_close {
-            None
-        } else {
-            close_own_active_sessions(ctx, &sessions_dir, &mut close_notes)?
-        };
+    if let Some((session, summary)) = session {
+        let own_active =
+            settle_own_active(ctx, &sessions_dir, skip_session_close, &mut close_notes)?;
         let git_state = capture_git_state(project_dir)?;
         let now = Utc::now().to_rfc3339();
 
@@ -258,18 +388,21 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             ..Default::default()
         };
 
-        write_imported_session(ctx, &sessions_dir, data, closed_active)?;
+        close_notes.extend(write_imported_session(
+            ctx,
+            &sessions_dir,
+            data,
+            own_active,
+            docs.as_ref(),
+        )?);
 
         prune_lines.extend(prune_sessions_per_config(handoff, ctx.agent_id.as_deref())?);
 
         session_saved = true;
     } else if let Some(raw_notes) = arguments.get("raw_notes").and_then(|v| v.as_str()) {
         if !raw_notes.is_empty() {
-            let closed_active = if skip_session_close {
-                None
-            } else {
-                close_own_active_sessions(ctx, &sessions_dir, &mut close_notes)?
-            };
+            let own_active =
+                settle_own_active(ctx, &sessions_dir, skip_session_close, &mut close_notes)?;
             let git_state = capture_git_state(project_dir)?;
             let now = Utc::now().to_rfc3339();
 
@@ -308,7 +441,13 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
                 ..Default::default()
             };
 
-            write_imported_session(ctx, &sessions_dir, data, closed_active)?;
+            close_notes.extend(write_imported_session(
+                ctx,
+                &sessions_dir,
+                data,
+                own_active,
+                docs.as_ref(),
+            )?);
 
             prune_lines.extend(prune_sessions_per_config(handoff, ctx.agent_id.as_deref())?);
 
@@ -328,6 +467,11 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
 
     if session_saved {
         msg.push_str("\n  Session saved: yes");
+    }
+    let board_lines = board_warnings.lines().filter(|line| !line.is_empty());
+    for line in board_lines {
+        msg.push_str("\n  ");
+        msg.push_str(line);
     }
     for line in prune_lines.iter().chain(&close_notes) {
         msg.push_str("\n  ");
@@ -362,7 +506,9 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     // tasks, so it names the ones that ended up as orphans, in one line for
     // the whole import. The tasks are already written, so a failure to work
     // the list out is reported instead of failing the import.
-    match super::creation_guidance::summary_for_import(handoff, &created_top_level_ids) {
+    let guidance =
+        super::creation_guidance::summary_for_import(handoff, &created_top_level_ids, &mut docs);
+    match guidance {
         Ok(Some(line)) => {
             msg.push_str("\n  ");
             msg.push_str(&line);
@@ -371,6 +517,20 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         Err(e) => msg.push_str(&format!(
             "\n  Warning: requirement-link guidance check failed: {e:#}"
         )),
+    }
+
+    // The placement and the session both read the plans, and both say when
+    // one of them cannot be read: told once.
+    let new_warnings = roadmap_warnings
+        .iter()
+        .filter(|warning| !close_notes.contains(warning));
+    for warning in origin_warnings.iter().chain(new_warnings) {
+        msg.push_str("\n  ");
+        msg.push_str(warning);
+    }
+    if let Some(roadmap) = roadmap {
+        msg.push_str("\n  roadmap: ");
+        msg.push_str(&serde_json::to_string(&roadmap)?);
     }
 
     Ok(msg)
@@ -415,6 +575,7 @@ fn task_children(task_val: &Value) -> Option<&Vec<Value>> {
 /// child directories do not exist, so a filesystem probe would call every parent
 /// a leaf and demand an estimate it is exempt from.
 fn validate_task_recursive(
+    tasks_dir: &Path,
     task_id: &str,
     task_val: &Value,
     require_estimate_hours: bool,
@@ -428,6 +589,7 @@ fn validate_task_recursive(
     }
 
     validate_priority(task_val.get("priority").and_then(|v| v.as_str()))?;
+    check_origin(tasks_dir, task_val)?;
 
     let children = task_children(task_val);
     // An empty `children` array creates no child tasks, so such a task is a leaf
@@ -456,19 +618,34 @@ fn validate_task_recursive(
     if let Some(children) = children {
         for (i, child_val) in children.iter().enumerate() {
             let child_id = format!("{task_id}.{}", i + 1);
-            validate_task_recursive(&child_id, child_val, require_estimate_hours, pending_deps)?;
+            validate_task_recursive(
+                tasks_dir,
+                &child_id,
+                child_val,
+                require_estimate_hours,
+                pending_deps,
+            )?;
         }
     }
 
     Ok(())
 }
 
-fn create_task_recursive(
+/// What the writing pass records about the tasks it writes.
+struct Written<'w, 'p> {
+    tasks: &'w mut Vec<(String, &'p Value)>,
+    warnings: &'w mut Vec<String>,
+    board_changes: &'w mut Vec<(String, ReviewTransition)>,
+    created_by_session: Option<&'w str>,
+}
+
+fn create_task_recursive<'p>(
     tasks_dir: &std::path::Path,
     task_id: &str,
     parent_dir: Option<&std::path::Path>,
     title: &str,
-    task_val: &Value,
+    task_val: &'p Value,
+    written: &mut Written<'_, 'p>,
 ) -> Result<u32> {
     let slug = title_to_slug(title);
     let dir_name = format!("{task_id}-{slug}");
@@ -497,7 +674,7 @@ fn create_task_recursive(
         None
     };
 
-    let data = TaskData {
+    let mut data = TaskData {
         id: task_id.to_string(),
         title: title.to_string(),
         notes: task_val
@@ -526,8 +703,15 @@ fn create_task_recursive(
         scope_paths: extract_string_array_from(task_val, "scope_paths"),
         extra: std::collections::HashMap::new(),
     };
+    stamp_created_by(&mut data.extra, written.created_by_session);
+    let origin_warning = stamp_origin(tasks_dir, task_val, &mut data.extra)?;
 
     write_task(&task_dir, status, &data)?;
+    written.tasks.push((task_id.to_string(), task_val));
+    written.warnings.extend(origin_warning);
+    if let Some(change) = ReviewTransition::of_created(status, &data) {
+        written.board_changes.push((task_id.to_string(), change));
+    }
 
     let mut count: u32 = 1;
 
@@ -542,6 +726,7 @@ fn create_task_recursive(
                 Some(&task_dir),
                 child_title,
                 child_val,
+                written,
             )?;
         }
     }

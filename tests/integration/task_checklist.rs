@@ -165,7 +165,7 @@ fn task_checklist_generate_action_falls_into_unknown_action_catch_all() {
     assert!(is_error(&resp));
     let text = payload_text(&resp);
     assert!(
-        text.contains("Unknown action 'generate'") && text.contains("expected 'view'"),
+        text.contains("'action' must be one of view (got \"generate\")"),
         "{text}"
     );
 }

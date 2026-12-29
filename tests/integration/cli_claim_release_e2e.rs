@@ -272,7 +272,7 @@ fn a_bad_lease_length_or_revert_status_is_refused() {
     p.ok(&claim("A"));
     let mut args = release("A").to_vec();
     args.extend(["--revert-status", "finished"]);
-    p.refused(&args, "Invalid status");
+    p.refused(&args, "'revert_status' must be one of todo, ");
     let mut args = release("A").to_vec();
     args.push("--revert-status");
     p.refused(&args, "--revert-status");
@@ -327,18 +327,17 @@ fn an_mcp_caller_cannot_pass_an_identity() {
     command.env("CLAUDE_CODE_SESSION_ID", "server-1");
     let mut server = Server::start(command, &p.sandbox.project);
 
-    server.ok(
+    let error = server.err(
         "handoff_claim_task",
         json!({ "task_id": "t1", "agent_id": "spoofed" }),
     );
+    assert!(error.contains("unknown argument(s): agent_id"), "{error}");
+    server.ok("handoff_claim_task", json!({ "task_id": "t1" }));
     assert_eq!(p.lock()["agent_id"], "server-1");
 
     p.ok(&["task", "reclaim", "--task-id", "t1"]);
     p.ok(&claim("A"));
-    let error = server.err(
-        "handoff_release_task",
-        json!({ "task_id": "t1", "agent_id": "A" }),
-    );
+    let error = server.err("handoff_release_task", json!({ "task_id": "t1" }));
     assert!(
         error.contains("claimed by agent A, not server-1"),
         "{error}"
@@ -738,6 +737,8 @@ fn a_release_out_of_review_takes_the_item_off_the_review_board() {
     let p = guarded_project("[trace]\norphan_guard = \"off\"\ndone_guard = \"off\"\n");
     p.ok(&update_to("linked", "review"));
     assert!(review_board(&p).contains("linked"), "{}", review_board(&p));
+    // Entering review ended the claim; this one is made to take it out again.
+    p.ok(&["task", "claim", "--task-id", "linked", "--agent-id", "A"]);
 
     p.ok(&release_to("linked", "todo"));
 

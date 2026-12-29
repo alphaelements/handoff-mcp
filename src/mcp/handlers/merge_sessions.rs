@@ -2,11 +2,13 @@ use anyhow::Result;
 use serde_json::{json, Value};
 
 use super::save_context::{ambiguous_message, record_ownership_event};
+use super::session_roadmap::record_approval_events;
 use super::HandlerContext;
 use crate::storage::session_target::{
-    resolve_session_target, Caller, Resolution, Target, TargetOp,
+    effective_owner, resolve_session_target, Caller, Resolution, Target, TargetOp,
 };
-use crate::storage::sessions::{merge_sessions, read_session_entries};
+use crate::storage::sessions::{is_closed_session, merge_sessions, read_session_entries};
+use crate::storage::tasks::Heir;
 
 pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let handoff = &ctx.handoff_dir;
@@ -104,6 +106,55 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         ctx.agent_id.as_deref(),
     )?;
 
+    // The work goes on in the merged session, unless that one is closed too: a
+    // claim ends with its session.
+    let survives = !is_closed_session(&sessions_dir, &result.merged_session_id);
+    let mut claim_lines = Vec::new();
+    for source in &result.closed_sessions {
+        // As the source was before the merge closed it.
+        let previous_owner = entries
+            .iter()
+            .find(|e| e.data.id.as_deref() == Some(source.as_str()))
+            .and_then(|e| effective_owner(&e.data));
+        let heir = survives.then_some(Heir {
+            session_id: &result.merged_session_id,
+            owner: result.merged_owner.as_deref(),
+            previous_owner,
+        });
+        match crate::storage::tasks::settle_session_leases(handoff, source, heir) {
+            Ok((moved, problems)) => {
+                if !moved.is_empty() {
+                    let ids = moved.join(", ");
+                    claim_lines.push(match heir {
+                        Some(_) => format!("Moved the claim on {ids} along."),
+                        None => format!("Ended the claim on {ids}: the merged session is closed."),
+                    });
+                }
+                claim_lines.extend(
+                    problems
+                        .iter()
+                        .map(|p| format!("Warning: could not move the claim on {p}")),
+                );
+            }
+            Err(e) => claim_lines.push(format!(
+                "Warning: could not look for the claims of {source}: {e:#}"
+            )),
+        }
+    }
+
+    if let Some(approval) = &result.dropped_approval {
+        claim_lines.push(
+            "The approval of the plan scope was cleared: nobody approved the united scope."
+                .to_string(),
+        );
+        claim_lines.extend(record_approval_events(
+            ctx,
+            &result.merged_session_id,
+            &[json!({ "action": "merge", "approved_at": approval.approved_at })],
+            &chrono::Utc::now().to_rfc3339(),
+        ));
+    }
+
     let conflicts_json: Vec<Value> = result
         .conflicts
         .iter()
@@ -143,6 +194,10 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         for c in &result.conflicts {
             output.push_str(&format!("\n  - {}: {}", c.conflict_type, c.description));
         }
+    }
+
+    for line in &claim_lines {
+        output.push_str(&format!("\n{line}"));
     }
 
     if !result.closed_sessions.is_empty() {

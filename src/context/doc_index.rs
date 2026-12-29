@@ -691,8 +691,8 @@ pub(crate) fn query_limits() -> Option<QueryLimits> {
 
 /// A document with its index.
 pub(crate) struct IndexedDoc {
-    /// `content_hash` is set, on the document and on its sections, unless the
-    /// index is not ready.
+    /// `content_hash` is set on every section the index covers, and on the
+    /// document when it covers them all. A document without it is pending.
     pub doc: DocMetadata,
     pub body: String,
     /// One per section; `None` when it is not indexed yet.
@@ -848,47 +848,65 @@ pub(crate) fn indexed_docs(handoff: &Path, budget: Option<Duration>) -> Result<I
         computed: computed.load(Ordering::Relaxed),
     };
     for (source, index) in sources.into_iter().zip(indexes) {
-        let complete = index.is_some();
-        let index = index.or_else(|| lock(&project.ready).get(&source.doc.slug).cloned());
-        let mut doc = source.doc.clone();
-        let mut sections = vec![None; doc.sections.len()];
-        if let Some(index) = index {
-            let by_key: HashMap<Digest16, usize> = index
-                .entries
-                .iter()
-                .enumerate()
-                .map(|(i, e)| (e.key, i))
-                .collect();
-            if !source.unsplit {
-                for (section, key) in sections.iter_mut().zip(&source.keys) {
-                    *section = by_key.get(key).map(|entry| IndexedSection {
-                        index: Arc::clone(&index),
-                        entry: *entry,
-                    });
-                }
-            }
-            for (section, indexed) in doc.sections.iter_mut().zip(&sections) {
-                section.content_hash = indexed.as_ref().map(|s| s.content_hash().to_string());
-            }
-            doc.content_hash = complete.then(|| {
-                if source.unsplit {
-                    index.entries[0].content_hash.clone()
-                } else {
-                    compose_doc_hash(&doc.sections)
-                }
-            });
-        }
-        if !complete {
-            doc.content_hash = None;
-            result.pending += 1;
-        }
-        result.docs.push(IndexedDoc {
-            doc,
-            body: source.body.clone(),
-            sections,
-        });
+        let (doc, pending) = assemble(&project, &source, index);
+        result.pending += usize::from(pending);
+        result.docs.push(doc);
     }
     Ok(result)
+}
+
+/// One document of the answer, from what the wait ended with. `true` when it is
+/// pending: some of it is in no index yet.
+///
+/// Builders may finish at any moment, so the index is picked once and
+/// everything, the document hash and the pending state included, follows from
+/// that one.
+fn assemble(
+    project: &ProjectIndex,
+    source: &Source,
+    found: Option<Arc<DocIndex>>,
+) -> (IndexedDoc, bool) {
+    // Without a matching index, an older or a just finished one will do.
+    let index = found.or_else(|| lock(&project.ready).get(&source.doc.slug).cloned());
+    let mut doc = source.doc.clone();
+    let mut sections = vec![None; doc.sections.len()];
+    let mut complete = false;
+    if let Some(index) = index {
+        let by_key: HashMap<Digest16, usize> = index
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.key, i))
+            .collect();
+        complete = source.keys.iter().all(|key| by_key.contains_key(key));
+        if !source.unsplit {
+            for (section, key) in sections.iter_mut().zip(&source.keys) {
+                *section = by_key.get(key).map(|entry| IndexedSection {
+                    index: Arc::clone(&index),
+                    entry: *entry,
+                });
+            }
+        }
+        for (section, indexed) in doc.sections.iter_mut().zip(&sections) {
+            section.content_hash = indexed.as_ref().map(|s| s.content_hash().to_string());
+        }
+        doc.content_hash = complete.then(|| {
+            if source.unsplit {
+                index.entries[by_key[&source.keys[0]]].content_hash.clone()
+            } else {
+                compose_doc_hash(&doc.sections)
+            }
+        });
+    }
+    if !complete {
+        doc.content_hash = None;
+    }
+    let doc = IndexedDoc {
+        doc,
+        body: source.body.clone(),
+        sections,
+    };
+    (doc, !complete)
 }
 
 #[cfg(test)]

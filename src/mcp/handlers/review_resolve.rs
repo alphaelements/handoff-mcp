@@ -5,14 +5,17 @@
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
+use super::auto_place::{self, Created};
 use super::review_session_decision;
+use super::session_roadmap::caller_session_id;
+use super::task_reader::ORIGIN_TASK_ID;
 use super::update_task;
 use super::HandlerContext;
 use crate::storage::review_board::DECISIONS_FILE;
 use crate::storage::review_board_items::section_choices;
 use crate::storage::review_decisions::{prepare_decision, resolve_item};
 use crate::storage::review_section::{read_item, ReviewSection, SectionRef};
-use crate::storage::tasks::is_valid_priority;
+use crate::storage::tasks::{find_task_dir_by_id, is_valid_priority};
 
 /// Label of the task an escalated item becomes: work only the user can do.
 const ESCALATION_LABEL: &str = "user-action";
@@ -65,8 +68,20 @@ fn escalation_notes(section: &ReviewSection, id: &str, reason: &str) -> String {
     notes
 }
 
-/// Creates the `user-action` task for the item `id` and returns its id.
-fn create_escalation_task(ctx: &HandlerContext, id: &str, reason: &str) -> Result<String> {
+/// The task an escalated item became.
+struct Escalation {
+    task_id: String,
+    /// Warnings about its creation and about putting it on the roadmap.
+    warnings: Vec<String>,
+    /// Its `roadmap_placement`, when there is something to tell.
+    placement: Option<Value>,
+}
+
+/// Creates the `user-action` task for the item `id` and puts it on the
+/// roadmap, with the task the item is about as its origin (SPEC-RMAP-005).
+fn create_escalation_task(ctx: &HandlerContext, id: &str, reason: &str) -> Result<Escalation> {
+    let tasks_dir = ctx.handoff_dir.join("tasks");
+    let mut warnings = Vec::new();
     let section = read_item(&ctx.handoff_dir, SectionRef::Id(id))?;
     let mut task = json!({
         "title": section.title,
@@ -77,23 +92,50 @@ fn create_escalation_task(ctx: &HandlerContext, id: &str, reason: &str) -> Resul
     if let Some(priority) = section.priority.as_deref().filter(|p| is_valid_priority(p)) {
         task["priority"] = json!(priority);
     }
+    if let Some(origin) = section.task_id.as_deref() {
+        // The user asked for the escalation, not for the origin: a task that
+        // cannot be read must not stop it.
+        match find_task_dir_by_id(&tasks_dir, origin) {
+            Ok(_) => task[ORIGIN_TASK_ID] = json!(origin),
+            Err(e) => warnings.push(format!(
+                "Warning: {ORIGIN_TASK_ID} '{origin}' cannot be looked up, so the task was \
+                 created without an origin: {e:#}"
+            )),
+        }
+    }
     let config = crate::storage::config::read_config(&ctx.handoff_dir.join("config.toml"));
     let require_estimate = config
         .as_ref()
         .map(|c| c.settings.require_estimate_hours)
         .unwrap_or(true);
-    let (task_id, _message) = update_task::handle_create(
-        &ctx.handoff_dir.join("tasks"),
+    let mut reads = update_task::CallReads::default();
+    let (task_id, message) = update_task::handle_create(
+        &tasks_dir,
         &section.title,
         &task,
         &json!({}),
         require_estimate,
+        &ctx.project_dir,
         &ctx.handoff_dir,
         &update_task::resolve_done_guard(&ctx.handoff_dir),
         false,
-        &mut None,
+        &mut reads,
+        caller_session_id(ctx).as_deref(),
     )?;
-    Ok(task_id)
+    // The lines after the confirmation are warnings.
+    let told = message.lines().skip(1).filter(|line| !line.is_empty());
+    warnings.extend(told.map(str::to_string));
+    let created = Created {
+        id: &task_id,
+        payload: None,
+    };
+    let (report, lines) = auto_place::place_created(ctx, &[created], &mut reads.docs).into_single();
+    warnings.extend(lines);
+    Ok(Escalation {
+        placement: report.map(serde_json::to_value).transpose()?,
+        task_id,
+        warnings,
+    })
 }
 
 pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
@@ -107,19 +149,21 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     // NFR-RB-102 AC2: the task is created first so the archive entry can name
     // it; the decision text is validated up front so the archive write that
     // follows cannot be refused for it and leave an orphan task behind.
-    let (decision, escalated_task_id) = if escalate {
+    let (decision, escalation) = if escalate {
         prepare_decision(decision)?;
-        let task_id = create_escalation_task(ctx, id, decision)?;
+        let escalation = create_escalation_task(ctx, id, decision)?;
         (
             format!(
-                "Escalated to {ESCALATION_LABEL} task {task_id}: {}",
+                "Escalated to {ESCALATION_LABEL} task {}: {}",
+                escalation.task_id,
                 decision.trim()
             ),
-            Some(task_id),
+            Some(escalation),
         )
     } else {
         (decision.to_string(), None)
     };
+    let escalated_task_id = escalation.as_ref().map(|e| e.task_id.clone());
     let decision = decision.as_str();
 
     let resolved = resolve_item(
@@ -139,6 +183,11 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         None => e,
     })?;
     let mut warnings = resolved.warnings;
+    let mut placement = None;
+    if let Some(escalation) = escalation {
+        warnings.extend(escalation.warnings);
+        placement = escalation.placement;
+    }
     // RBD-003: the resolve is already done; a missing session is only a warning.
     if record_session_decision {
         warnings.extend(review_session_decision::record(
@@ -148,7 +197,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             decision,
         ));
     }
-    let result = json!({
+    let mut result = json!({
         "id": resolved.id,
         "title": resolved.title,
         "task_id": resolved.task_id,
@@ -162,6 +211,9 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         "decisions_path": format!(".handoff/{DECISIONS_FILE}"),
         "warnings": warnings,
     });
+    if let Some(placement) = placement {
+        result["roadmap_placement"] = placement;
+    }
     serde_json::to_string_pretty(&result).map_err(Into::into)
 }
 

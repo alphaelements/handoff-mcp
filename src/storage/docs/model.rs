@@ -142,6 +142,14 @@ pub struct DocMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub milestone: Option<String>,
 
+    /// Roadmap settings of a plan document (SPEC-RMAP-010), as written in the
+    /// frontmatter. Read and changed through `crate::roadmap::settings`, and
+    /// only by `handoff_roadmap(action="configure")`. Kept raw, so that a bad
+    /// hand-edited value leaves the document readable and keys this version
+    /// does not know survive a rewrite. Never written when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roadmap: Option<Value>,
+
     /// Source tracking for reversibility (spec §4.1 / §8).
     #[serde(default)]
     pub source: DocSource,
@@ -268,6 +276,7 @@ impl DocMetadata {
             layer: None,
             trace_profile: None,
             milestone: None,
+            roadmap: None,
             source: DocSource::default(),
             has_bom: false,
             line_ending: default_line_ending(),
@@ -1632,12 +1641,12 @@ mod tests {
             index: 0,
             description: "REQ-003".to_string(),
             stable_id: Some("REQ-003".to_string()),
-            assignee: Some("ryoma".to_string()),
+            assignee: Some("erika".to_string()),
             ..Default::default()
         };
         let json = serde_json::to_string(&sub).unwrap();
         let back: SubItem = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.assignee.as_deref(), Some("ryoma"));
+        assert_eq!(back.assignee.as_deref(), Some("erika"));
         assert!(
             !back.reserved_attrs.contains_key("assignee"),
             "assignee must not also appear in reserved_attrs: {json}"
@@ -1713,7 +1722,7 @@ mod tests {
             stable_id: Some("REQ-003".to_string()),
             approval: Some("approved".to_string()),
             approved_hash: Some("a1b2c3d4".to_string()),
-            approved_by: Some("ryoma".to_string()),
+            approved_by: Some("erika".to_string()),
             approved_at: Some("2026-10-05T14:15:00.123Z".to_string()),
             ..Default::default()
         };
@@ -1721,7 +1730,7 @@ mod tests {
         let back: SubItem = serde_json::from_str(&json).unwrap();
         assert_eq!(back.approval.as_deref(), Some("approved"));
         assert_eq!(back.approved_hash.as_deref(), Some("a1b2c3d4"));
-        assert_eq!(back.approved_by.as_deref(), Some("ryoma"));
+        assert_eq!(back.approved_by.as_deref(), Some("erika"));
         assert_eq!(
             back.approved_at.as_deref(),
             Some("2026-10-05T14:15:00.123Z")

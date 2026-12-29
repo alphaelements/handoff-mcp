@@ -236,6 +236,8 @@ mod tests {
             ok: items.iter().all(|item| item.status == CheckStatus::Pass),
             items,
             commands_to_run: Vec::new(),
+            pending_decisions: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 

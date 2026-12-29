@@ -15,6 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::roadmap::is_plan_link;
 use crate::storage::config::{DoneGuardConfig, TraceConfig};
 use crate::storage::docs::code_hash;
 use crate::storage::docs::layer::LayerRegistry;
@@ -54,7 +55,8 @@ impl DoneGuardFindings {
 }
 
 /// Computes `task_id`'s findings against `links` (the post-diff requirement
-/// link set), or `None` when it has no requirement link at all.
+/// link set), or `None` when it has no requirement link at all. Links to plan
+/// items are not requirement links and are judged by no check.
 pub(crate) fn compute_findings(
     docs: &[DocMetadata],
     registry: &LayerRegistry,
@@ -64,6 +66,12 @@ pub(crate) fn compute_findings(
     task_id: &str,
     links: &[TaskLink],
 ) -> Option<DoneGuardFindings> {
+    let links: Vec<TaskLink> = links
+        .iter()
+        .filter(|l| !is_plan_link(docs, l))
+        .cloned()
+        .collect();
+    let links = links.as_slice();
     let view =
         compute_task_blockers_for_task(docs, registry, trace_config, runs_cache, task_id, links)?;
     let settings = &trace_config.done_guard;
@@ -148,6 +156,7 @@ fn missing_profile_layer_items(
         resynced_doc_slugs: &resynced,
         tree_text: &tree_text,
         orphan_tasks: &[],
+        off_roadmap: &[],
     };
     let only: HashSet<String> = [MISSING_PROFILE_LAYER_RULE.to_string()].into();
     let mut items: Vec<String> =

@@ -1,6 +1,6 @@
 ---
 description: Bug-fix loop — reproduce one bug with a failing test, show what the fix touches, get approval, fix it, and prove the fix with the same test and the full test suite. Triggers - bugfix-loop, fix a bug, バグ修正, 不具合修正.
-argument-hint: '<symptom> | task: <bug task id> [delegate]   e.g. add returns 3 for -1 and -2 | task: t12 | task: t12 delegate'
+argument-hint: '<symptom> | task: <bug task id> [delegate] [decision_mode: ask|board]   e.g. add returns 3 for -1 and -2 | task: t12 | task: t12 delegate'
 ---
 
 # Bug-fix Loop (Bug-fix Coordinator)
@@ -39,9 +39,21 @@ touched until the Gate is passed, or skipped with `delegate`.
 | `<symptom>` | What goes wrong, in the user's words. A new bug task is created for it | `/bugfix-loop add returns 3 for -1 and -2` |
 | `task: <id>` | Work on an existing bug task, for example the `[smoke]` task filed by `/session-loop` | `/bugfix-loop task: t12` |
 | `delegate` | Do not ask at the Gate: go from Impact straight to Fix. Combines with either form | `/bugfix-loop task: t12 delegate` |
+| `decision_mode: ask\|board` | How design decisions are handled in this run. An unknown value is an error that names `board` and `ask`. Combines with either form | `/bugfix-loop task: t12 decision_mode: ask` |
 
 With neither a symptom nor `task:`, ask the user what goes wrong before anything else. Do
 not start from a guess.
+
+## Design decisions
+
+A fix can need a choice that no requirement or spec settles. Call
+`Skill(handoff-task-loop:design-decisions)` in step 0: it gives `decision_mode` and its source
+(for a task on a plan item, the plan's setting), how to reflect the answers that are waiting on
+the Review Board, and how to file new ones. `board` (default): a choice seen in the diagnosis is
+filed before Stage 5 and the fix goes on with the recommendation. `ask`: it is asked at the Gate
+(with `delegate`, ask it on its own). `delegate` skips the Gate only: a stop-list operation of the
+skill always waits for the user. The Gate presentation states the mode, its source and how to
+change it, as the decision block of section 1 of the skill.
 
 ## How commands are run and recorded
 
@@ -105,6 +117,9 @@ in a terminal), close the session and end. Create no task and no document.
        ]
      })
      ```
+
+   With a plan, a creation that answers `ROADMAP_UNPLACED` leaves the task off the roadmap:
+   settle its place as `_bug-report-protocol.md` says (a plan item, or `no-roadmap` with the reason).
 
 2. **The `bugfixes` document.** A project has exactly one, and every bug adds its items to
    it. `handoff_doc_get(doc_id="bugfixes", format="meta")`; only when it does not exist,
@@ -233,7 +248,7 @@ Before the Gate, find out what else the fix touches.
 
 ### 4. Gate
 
-Present all five, in this order:
+Present all six, in this order:
 
 1. **Reproduction steps** — how to trigger the bug (`REQ-BUG-<nnn>`).
 2. **Failing test** — its command, its exit code and the lines that show the symptom.
@@ -241,6 +256,8 @@ Present all five, in this order:
 4. **Files expected to change** — the product files of Stage 3.
 5. **Impact scope** — the requirement ids, the verification item ids and the related
    tests of Stage 3, or the sentence that none was found.
+6. **Design decisions** — the decision block of `Skill(handoff-task-loop:design-decisions)`
+   section 1: the mode, what set it, how to change it, and the open provisional decisions.
 
 Then:
 
@@ -277,7 +294,24 @@ brief:
   cause.";
 - "**Do not edit, weaken, skip or delete the reproduction test.** Add further tests where
   the fix needs them.";
-- what to report: every file changed, and why.
+- the `decision_mode` of this run, and: "Never go on with a recommendation for a stop-list
+  operation; report every design decision under `### Design decisions`.";
+- what to report: every file changed, why, and the decisions.
+
+No workflow reads this report, so build the items with the script of the plugin, for every developer
+report of this run that names a decision: save the report as it is to a file outside the work tree
+and run
+
+```bash
+node "${CLAUDE_PLUGIN_ROOT}/scripts/design-decision-items.mjs" --mode <board|ask> --task <task id> --language <response language> < <file with the report>
+```
+
+Act on its `warnings`, and file as section 4 of the `design-decisions` skill says: pass each entry's
+`review_item` as it is to `handoff_review_add`. For a null one that has to be filed,
+`review_item_missing` names what to complete first (section 4 also has the shape, and what to do
+when the script cannot be run). Put the `R-nnn` into the
+task notes and the commit message of Stage 7. A fix that needs a stop-list operation waits: set the
+task `blocked` with `waiting for R-nnn` and go to "Close the session".
 
 If the fix changed a product file that was not shown at the Gate, run Stage 3 for that
 file, add its related tests to the run set of Stage 6, and name the file in your final
@@ -367,8 +401,11 @@ handoff_save_context(session_status="closed",
 
 Then report to the user: the outcome, the task id and its status, the `REQ-BUG-` and
 `AT-BUG-` items, the files changed, and the recorded results. File anything else you or
-the agents found on the way as its own task (`_bug-report-protocol.md`); do not fix a
-second bug in this run.
+the agents found on the way, and every finding left open, as its own task by
+`_bug-report-protocol.md`: this bug task as `origin_task_id`, its kind label, `triage` by the
+plan's settings, `scope_paths`, a requirement link or `no-trace`, and its place on the plan. A
+finding this fix cannot do without becomes a dependency of the bug task. Name each filed task
+and its plan item in the report; do not fix a second bug in this run.
 
 ## How a run ends
 
@@ -399,4 +436,5 @@ A run that fixes the bug leaves these entries in the task notes, in this order:
   not write the test or the fix yourself.
 - **Never swallow discovered issues.** Follow `_bug-report-protocol.md`.
 - `.handoff/` direct editing is forbidden. Use `handoff_*` MCP tools only.
-- **Do not push.** Stop at commit.
+- **Do not push.** Stop at commit. Before asking the user to approve a push or publishing, and in
+  the final report, list the open provisional decisions (count and titles).

@@ -2,7 +2,10 @@
 
 `$handoff-session-loop` is an explicitly started, Handoff-backed task loop for
 Codex. It selects ready tasks, delegates only independent work to Codex child
-agents, and keeps task state and the session handoff current.
+agents, and keeps task state and the session handoff current. With
+`$handoff-session-loop plan: <selector>`, or in a project with an active plan,
+it takes the next tasks of that plan instead. Issues found on the way are filed
+as tasks and put on the plan.
 
 It is a Codex-native plugin. It does not execute or modify the Claude Code
 `/session-loop`, `/research-loop`, `commands/`, `agents/`, or `workflows/`

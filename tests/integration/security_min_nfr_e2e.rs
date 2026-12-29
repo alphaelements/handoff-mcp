@@ -276,7 +276,10 @@ fn ac2_an_item_without_a_decision_fails_the_gate_check() {
         "handoff_trace_lint",
         json!({ "action": "nfr_check", "review": { "security": "undecided" } }),
     );
-    assert!(error.contains("invalid status"), "{error}");
+    assert!(
+        error.contains("'review.security' must be one of "),
+        "{error}"
+    );
 }
 
 #[test]

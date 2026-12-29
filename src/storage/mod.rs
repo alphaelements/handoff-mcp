@@ -22,6 +22,7 @@ pub mod review_autosync;
 pub mod review_board;
 pub mod review_board_items;
 pub mod review_decisions;
+pub mod review_images;
 pub mod review_lock;
 pub mod review_scan;
 pub mod review_section;
@@ -377,28 +378,31 @@ fn create_dir_symlink(_target: &Path, _link: &Path) -> std::io::Result<()> {
     ))
 }
 
-/// Best-effort split-brain guard (spec §3.1.4): read the *target*
-/// `.handoff/config.toml`'s project name and compare it against
-/// `project_dir`'s own directory name as a cheap heuristic. A mismatch is
-/// surfaced as a warning string (never an error) — the caller still
-/// proceeds with linking, since a false positive here (e.g. a repo
-/// intentionally renamed) must not block normal operation.
-fn split_brain_warning(primary_handoff: &Path, project_dir: &Path) -> Option<String> {
-    let config_path = primary_handoff.join("config.toml");
-    let config = config::read_config(&config_path).ok()?;
-
-    let dir_name = project_dir.file_name()?.to_str()?;
-    if config.project.name == dir_name {
+/// Best-effort split-brain guard (spec §3.1.4): a `[worktree] handoff_root` can
+/// point a repository at the state of another project. That is reported when
+/// the project name of the shared state differs from the one in the
+/// repository's own config. A worktree of the repository itself shares its own
+/// state, whatever its directory is called, and is not reported (SPEC-RMAP-017).
+/// A warning only: a false positive (a renamed project) must not block work.
+fn split_brain_warning(shared_handoff: &Path, repository_handoff: &Path) -> Option<String> {
+    if shared_handoff == repository_handoff {
+        return None;
+    }
+    // A config that cannot be read names no project to compare.
+    let name = |handoff: &Path| {
+        let config = config::read_config(&handoff.join("config.toml")).ok()?;
+        Some(config.project.name)
+    };
+    let (shared, own) = (name(shared_handoff)?, name(repository_handoff)?);
+    if shared == own {
         return None;
     }
 
     Some(format!(
         "handoff-mcp: split-brain warning — the shared .handoff/ at {} belongs to project \
-         '{}', but this worktree is named '{}'. If these are different projects, set \
+         '{shared}', but this repository is '{own}'. If these are different projects, set \
          [worktree] handoff_root or auto_link = false in config.toml to stop sharing state.",
-        primary_handoff.display(),
-        config.project.name,
-        dir_name
+        shared_handoff.display()
     ))
 }
 
@@ -409,7 +413,7 @@ fn split_brain_warning(primary_handoff: &Path, project_dir: &Path) -> Option<Str
 /// working `primary_handoff` path to return, so a permissions or platform
 /// issue here should degrade to "no local symlink" rather than blocking
 /// resolution.
-fn auto_link_symlink(project_dir: &Path, primary_handoff: &Path) {
+fn auto_link_symlink(project_dir: &Path, primary_handoff: &Path, repository_handoff: &Path) {
     let auto_link = config::read_config(&primary_handoff.join("config.toml"))
         .map(|c| c.worktree.auto_link)
         .unwrap_or(true);
@@ -417,7 +421,7 @@ fn auto_link_symlink(project_dir: &Path, primary_handoff: &Path) {
         return;
     }
 
-    if let Some(warning) = split_brain_warning(primary_handoff, project_dir) {
+    if let Some(warning) = split_brain_warning(primary_handoff, repository_handoff) {
         eprintln!("{warning}");
     }
 
@@ -495,10 +499,10 @@ pub fn resolve_handoff_dir(project_dir: &Path) -> Result<PathBuf> {
             // network share or a path outside any worktree's default
             // layout) instead of `<primary>/.handoff` itself.
             if let Some(root) = worktree_handoff_root_override(&primary_handoff) {
-                auto_link_symlink(project_dir, &root);
+                auto_link_symlink(project_dir, &root, &primary_handoff);
                 return Ok(root);
             }
-            auto_link_symlink(project_dir, &primary_handoff);
+            auto_link_symlink(project_dir, &primary_handoff, &primary_handoff);
             return Ok(primary_handoff);
         }
         anyhow::bail!(

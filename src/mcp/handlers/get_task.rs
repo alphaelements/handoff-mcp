@@ -156,11 +156,11 @@ fn stored_task_is_orphan(
             title: data.title.clone(),
             status: status.to_string(),
             labels: data.labels.clone(),
-            has_requirement_link: crate::trace::orphan::has_requirement_link(&data.task_links),
+            has_requirement_link: false,
             children: Vec::new(),
         },
+        &data.task_links,
         Some(task_dir),
-        // Nothing is pending: the task is judged as stored.
-        |_docs| false,
+        None,
     )
 }

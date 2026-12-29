@@ -464,7 +464,7 @@ fn invalid_priority_rejected_on_create() {
     );
 
     assert!(is_error(&resp), "should reject invalid priority");
-    assert!(get_text(&resp).contains("Invalid priority"));
+    assert!(get_text(&resp).contains("priority' must be one of low, medium, high"));
 }
 
 #[test]
@@ -514,7 +514,7 @@ fn invalid_priority_rejected_on_update() {
     );
 
     assert!(is_error(&resp), "should reject invalid priority on update");
-    assert!(get_text(&resp).contains("Invalid priority"));
+    assert!(get_text(&resp).contains("priority' must be one of low, medium, high"));
 }
 
 #[test]

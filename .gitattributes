@@ -5,5 +5,8 @@
 *.bin binary
 *.png binary
 
+# Sample boards with CRLF and mixed line endings on purpose.
+*.board.md -text
+
 # Third-party texts keep their original line endings.
 THIRD_PARTY_LICENSES.md -text

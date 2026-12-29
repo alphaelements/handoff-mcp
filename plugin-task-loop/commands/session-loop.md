@@ -1,6 +1,6 @@
 ---
 description: Automated task consumption loop — parallel TDD implementation, testing, and review per session (session manager procedure)
-argument-hint: '[task selector] [profile: name] e.g. t1,t2,t3 | t5- | t5-t9 | goal: condition | t1,t2 profile: elite'
+argument-hint: '[task selector | plan: <selector>] [profile: name] [decision_mode: ask|board] e.g. t1,t2,t3 | t5- | t5-t9 | goal: condition | plan: P0 | t1,t2 profile: elite'
 ---
 
 # Session-based Task Loop (Session Manager)
@@ -49,12 +49,11 @@ Session N:
   +-- Session handoff -> next session
 ```
 
-> **Multi-WT mode (opt-in, off by default).** When `config.toml`
-> `[worktree.session_loop] auto_assign = true`, call
-> `Skill(handoff-task-loop:session-loop-multi-wt)` **before Step 2** and follow
-> its additional steps (1b–1d for WT grouping/setup, 5-wt for per-WT dispatch,
-> Step 9 for merge orchestration, Step 10 for cleanup). When `auto_assign = false`
-> (the default) or absent, ignore multi-WT entirely — the flow above runs unchanged.
+> **Parallel work in worktrees.** Only a plan run with `track_mode: worktree` uses git worktrees:
+> the agent runtime makes one for each developer (`dev_isolation`: `worktree`), as "Tracks" of
+> `session-loop-plan` says, and everything else runs in the current working tree. Their branches are
+> merged with `handoff_worktree_merge` only: never write `git merge`, `git worktree remove` or
+> `git reset` by hand. A `[worktree.session_loop]` section in `config.toml` is no longer used.
 
 > **Onboarding checks (opt-in, off by default).** Two checks can run right after the
 > session is established, before any task is fetched: `[onboarding] preflight`
@@ -150,13 +149,18 @@ notes below land in it.
    compact list holds at most 3 items with cut text; when `answered_count` is larger than the
    list, or any entry has `truncated: true`, fetch all of them with
    `handoff_review_list(status_filter="answered")` and `handoff_review_read(id=...)` per item.
-   Nothing answered: skip this step.
+   `answered_count` is 0: skip this step. The compact list is also empty when nothing is pending,
+   so never skip because the list is.
 2. For each answered item, route by `item_type` and reflect the answer (the `selected` choices
    and the `memo`) into its target:
-   - `decision`: apply the selected choice to the target named by `task_id` / `doc_id` or by the
+   - `decision`: first read "Reflect the answers" of `Skill(handoff-task-loop:design-decisions)`
+     (memo before ticks; a `provisional` item with only the confirmation box ticked is an approval;
+     another choice than the one in use is a rework task; `waiting for R-nnn` tasks go back to
+     `todo`). Then apply the selected choice to the target named by `task_id` / `doc_id` or by the
      item body. A task: `handoff_update_task` (notes, status, criteria). A document:
-     `handoff_doc_update_section`. A setting: `handoff_update_config`. When no choice is
-     selected and the memo does not settle it, that is a failure (see below), not a guess.
+     `handoff_doc_update_section`. A setting: `handoff_update_config`. Outside that provisional
+     approval, when no choice is selected and the memo does not settle it, that is a failure
+     (see below), not a guess.
    - `confirmation`: OK (checkbox ticked, no objection in the memo) means proceed; record it
      and continue. NG (objection or change request in the memo) means create a rework task with
      `handoff_update_task` that quotes the memo and links the item's `task_id`.
@@ -311,7 +315,8 @@ work on top of it would only hide the failure. Instead:
 
    Do not add the command or anything else to the title: the title is how the next run
    finds this task, so the project has at most one open `[smoke]` bug task however many
-   times the loop is started while the smoke check fails.
+   times the loop is started while the smoke check fails. It has no origin task; settle its
+   place on the plan and its requirement link as `_bug-report-protocol.md` says.
 3. Tell the user what failed (the command, the exit code or reason, the last lines of
    output), name the bug task (say whether it was filed now or already existed), and
    propose the next command: `/bugfix-loop task: <id>`.
@@ -320,6 +325,18 @@ work on top of it would only hide the failure. Instead:
    and end the loop. Do not start fixing the failure in this session.
 
 ### 1. Fetch tasks and split into sessions
+
+**Which run is this?** Decide before fetching any task.
+
+| Arguments | Run |
+|---|---|
+| task ids, a range, `t5-`, `goal:` | task run: the rest of this step |
+| `plan: <selector>` | plan run |
+| none, or only `profile:` / `decision_mode:` | call `handoff_roadmap(action="next")` without `selector`: with `no_plan` (no active plan, or a server without the tool) a task run, with any other answer a plan run |
+
+For a **plan run** call `Skill(handoff-task-loop:session-loop-plan)` now. It takes over this step,
+Step 2e, Step 4b and the goal, and says where the other steps fit. With `plan:` and `no_plan` or an
+error, report it and stop. When both task ids and `plan:` are given, ask which is meant.
 
 ```
 # Tasks were specified (`/session-loop t75,t78`, or a closed range `t5-t9` expanded to
@@ -339,7 +356,8 @@ handoff_list_tasks(status_filter="todo")
 - **1 session = 1-5 tasks** (adjust based on scale)
   - Group tasks in the same functional area (avoid file conflicts between developers)
   - Tasks with dependencies go to earlier sessions
-- **Present the full session plan to the user for approval**
+- **Present the full session plan to the user for approval**, with the decision block of
+  `Skill(handoff-task-loop:design-decisions)` section 1
 
 ### 2. Plan session implementation
 
@@ -364,7 +382,14 @@ For each task in the session:
    - Any ambiguous spec points?
    - Any decisions that need user input?
    - Any cross-session implications?
-6. **Batch all uncertainties and confirm with the user** (goal: zero questions during implementation)
+6. **Settle design decisions** as `decision_mode` says. Call
+   `Skill(handoff-task-loop:design-decisions)` once per session: it gives the mode and its source.
+   - `board` (default): do not ask about a choice the spec leaves open; take the recommended one and
+     file it on the Review Board before the Workflow (Step 5) starts.
+   - `ask`: batch those choices and confirm with the user, with the other uncertainties.
+   In both modes, batch what no recommendation can answer and confirm with the user. The session
+   plan states the mode, its source and how to change it, and the decisions still waiting: write the
+   **decision block** of section 1 of that skill, all four lines, every time.
 7. Start execution only after user approval
 
 #### Milestone and GUI (VRT) checks during planning
@@ -419,6 +444,8 @@ Stop at the first source that gives a profile:
    ```
    When it is set and non-empty, use it as is and skip the mechanical rules:
    task labels and estimates do not replace a configured profile.
+   In a plan run the configured default is instead the `settings` value of `profile` for the
+   plan of the batch (the plan's own value, else `config.toml`); absent means none.
 3. **Mechanical rules** — neither of the above (no `session_loop` key, or an
    empty `profile`): apply the rules below. They choose `express`, `standard` or
    `full`, and `standard` when nothing else matches.
@@ -527,6 +554,8 @@ applies in that case:
 
 ### 2e. Consult the roadmap (plan document, if one exists)
 
+A plan run skips this step: `handoff_roadmap(action="next")` has already ordered the work.
+
 The plan document (`doc_type: "plan"`) is created by `/requirement-loop` (Phase 5, roadmap) or by
 hand following the `handoff` skill's `references/milestones.md`; its `PL-` SubItem `order` is the
 intended implementation sequence. Use it as a tie-breaker for task priority. The plan is optional:
@@ -559,8 +588,11 @@ Projects on a `standard`/`full` trace profile need `basic_spec`/`system_test` (a
 the workflow's Stage 0 (Spec-Prep, `session-spec-writer`) has anything to generate.
 
 1. `handoff_get_config` -> read `[trace] profile`.
-2. **`minimal` / `bugfix` / unset -> skip this step entirely** (no `trace_profile` in `args`,
-   Stage 0 has nothing to derive; passing `minimal`/`bugfix` explicitly also switches Stage 0 off).
+2. **`minimal` / `bugfix`** -> skip item 3: there is nothing to derive. Pass it as `trace_profile`
+   in the `args`, which switches Stage 0 off. **Unset** -> skip item 3 as well: there is no tier
+   to pass, and leaving `trace_profile` out does not switch Stage 0 off, so under pipeline
+   `profile` `standard`/`full`/`elite` it still runs and may write specs (pass
+   `trace_profile: 'minimal'` to run without it).
 3. **`standard` / `full`** -> `trace_lint(action="lint", rules=["missing_profile_layer"])`
    and look for findings on the requirements of this session's tasks.
    - Findings present -> set `trace_profile: '<standard|full>'` in the `session-execute` `args`
@@ -571,8 +603,10 @@ the workflow's Stage 0 (Spec-Prep, `session-spec-writer`) has anything to genera
      returns a `warnings` entry saying Stage 0 was not run).
    - No findings -> still pass `trace_profile` (so the workflow and the spec-writer know the
      project's tier); Stage 0 skips requirements that already have specs, so it is a cheap no-op.
-4. Mention the result in the session plan ("Spec gate: N requirements missing
-   basic_spec/system_test -> Stage 0 will generate them", or "Spec gate: skipped (minimal)").
+4. Mention the result in the session plan, matching what the launch will do ("Spec gate: N
+   requirements missing basic_spec/system_test -> Stage 0 will generate them", "Spec gate: no
+   trace profile, Stage 0 runs and may write specs", or "Spec gate: off (minimal)"). Never say that
+   no specs are generated while the launch leaves Stage 0 on.
 
 ### 2g. Check pending Review Board items
 
@@ -581,6 +615,7 @@ Before planning, check if the user has unresolved Review Board items:
 - Surface them in the session plan: "N items await user review on the Review Board"
 - If any are blockers for this session's tasks, note it in the plan
 - Do not resolve them on the user's behalf
+- Name the count and titles of the `provisional` ones (the work goes on with their recommendation)
 
 ### 3. Assign developers
 
@@ -631,6 +666,8 @@ Before launching the Workflow, update every task in this session's scope to `in_
 handoff_update_task(task={ id, status: "in_progress" })  // once per task ID
 ```
 
+A plan run claims the tasks instead (`session-loop-plan`, "Claim the tasks").
+
 Do this **outside** the Workflow, not inside it — concurrent writes from parallel
 developers to the same task record is exactly the failure mode this avoids.
 For a bundled `t1+t2`, update `t1` and `t2` individually.
@@ -643,6 +680,26 @@ Inline scripts bypass agent definitions (session-developer = Sonnet, session-rev
 
 > **Resuming a Workflow run**: `resumeFromRunId` does NOT auto-inherit `args`.
 > Always pass the same `args` object again explicitly when resuming.
+
+**Show the session plan first, as text in the same message as the `Workflow()` call.** The user
+sees neither your reasoning nor the `args`, so a plan you only worked out was not shown. This
+holds for every session, also when an approval of the plan covers it, and also when the user said
+to go on without asking: that saves the question, not the plan. Pass the same text as `session_plan`:
+the workflow does not start without it. Then call `Workflow()` without waiting. In the user's language, one line each, leaving out what does not apply:
+
+```
+Session plan
+- Tasks: <id title, id title>
+- Side by side: <A: t1 (plan) | B: t2 (bug)>, each in a worktree of its own   (or: one after the other)
+- Merged into: <branch>                                                       (worktrees only)
+- Checks: <profile>, set by <source>
+- Stops when: <stop conditions of the plan, or none>
+- Not in this session: <issues put off, tasks waiting and for whom, tasks on no plan>
+<the decision block of design-decisions section 1: all four lines>
+```
+
+The third line of that block names the other mode as the user can type it, `decision_mode: ask` or
+`decision_mode: board`. Keep it in that form in every language: the workflow looks for it.
 
 **Elite cost warning (`elite` only).** When the profile resolved in step 2b is
 `elite`, show the user this warning before calling `Workflow()`:
@@ -664,6 +721,9 @@ Workflow({
     session_id: '<id>',
     profile: 'standard',        // express | standard | full | elite — as resolved in step 2b
     integration_expected: true,  // see step 2c
+    session_plan: 'Session plan\n- Tasks: ...\nTo change: this run, `decision_mode: ask`; ...', // the text you just wrote to the user
+    decision_mode: 'board',      // 'board' | 'ask' — as resolved in step 2 (item 6)
+    // dev_isolation: 'worktree', base_sha: '<sha>', // parallel tracks: session-loop-plan, Tracks
     trace_profile: 'standard',   // see step 2f (omit for minimal/bugfix)
     tasks: [
       {
@@ -722,6 +782,12 @@ The workflow returns:
 | `passed` | boolean | `true` = converged or `max_rounds` reached (remainder → `pending_followups`). `false` = developer crashed with no report (under `elite`: the elite-developer crashed, or its report has no `## dev result` block for some task), or the tester or the reviewer crashed or twice returned a rejection without content |
 | `profile` | string | resolved profile |
 | `stages_run` | object | `{ specPrep, implement, test, integrate, review, reconcile }` |
+| `decision_mode` | string | `board` or `ask`, the mode the agents worked under |
+| `dev_isolation` | string | `worktree`, present only when it was passed (and the profile is not `elite`), with the three fields below |
+| `unmerged_tasks` | object[] | `{ task_id, branches[], reason, files[] }`: the tasks whose branch is not merged into the integration branch: see "Unmerged tasks" |
+| `merge_report` | object[] | Per round the merger's answers: `{ round, results[{ branch, status, reason, files, message, before, after, worktree_removed, kept_files }], error? }` |
+| `merged_head` | string | Commit of the integration branch after the last merge |
+| `design_decisions` | object[] | Every design decision the developer reports carry: `{ task_id, title, context?, options[{label, pros, cons}], recommended, switch_cost, files[], implemented, stop, review_item, review_item_missing? }`; `review_item` holds the arguments of `handoff_review_add`, ready to file. File them: see "Design decisions of the reports" |
 | `dev_reports` | (string\|null)[] | One per `dev_assignments` entry; `null` = developer crashed. Under `elite`: one per **task**, in `tasks` order — that task's `## dev result` block cut from the elite-developer's report; `null` = the report has no block for it |
 | `integration_report` | object\|null | `{ verdict, findings[], report }`. `null` under `express` or crash. Under `elite` it is derived from each block's `#### full_suite` (PASS only if every task's suite passed) and also carries `derived_from: 'elite-developer'` and `missing_sections[]` |
 | `review_report` | object\|null | `{ verdict, findings[], report }`. `null` unless `full` ran. Under `elite` it is derived from each block's `#### review`, `#### fix_loop` and `### pendingFollowups`: APPROVE only if nothing is left open, with one finding per open item; same two extra fields |
@@ -729,7 +795,7 @@ The workflow returns:
 | `spec_reconcile_report` | object\|null | Stage 3.5 (Spec-Reconcile, `standard`/`full`/`elite`) result: `{ mode: audit\|apply, reconciled[], contract_ambiguities[], trace_updates[], verification_impacts[], error? }`. Each `contract_ambiguity` is also appended to `pending_followups` (source `spec-reconciler`) and each `verification_impact` to `warnings`. `null` under `express` or when `passed: false` |
 | `closer_report` | object\|null | Close stage result: `{ tasks_processed[{ task_id, status_set, criteria_checked, hours_logged, trace_updated, requirement_ids_linked, requirement_link_missing, plan_updates[{ doc_id, stable_id, dev_stage, applied }], schedule_stale, ops_failed[{ op, error }], unexecuted_ops[{ op, reason }], notes }], warnings[], error? }`. `requirement_link_missing: true` = the closer left the task in `review` because it has no requirement link (see below). `null` under `express` or when `passed: false` |
 | `closer_failed_tasks` | string[] | Task ids whose close-out the closer reported as failed or incomplete (`ops_failed` / `unexecuted_ops` non-empty), session tasks missing from `closer_report.tasks_processed` (the closer reported no error but skipped them), or every session task when the closer itself failed (`closer_report.error`). A reported-failed/incomplete task has a `closer_failed:` entry in `warnings`; a skipped task has a `Closer did not report on task …` entry. A task whose `status_set` is `unchanged` (the closer could not process it) is always included. Also included: a task whose claimed `status_set` or `criteria_checked` the workflow could not confirm on disk — after the closer, a read-only `session-closer-verifier` reads every claimed task back (`handoff_get_task`) and the workflow compares status and checked criteria deterministically; a mismatch (`status expected done got todo`, `criterion index N claimed checked but unchecked on disk`) or a task/verifier that could not be read back (fail closed) gets a `closer_failed:` warning naming what differs. Criteria checked on disk but not claimed are not a mismatch. `time_log` is not verified here. Close these by hand; never trust their `status_set`. Not included: a task the closer left in `review` because it has no requirement link (`requirement_link_missing: true`), once the verifier has read `orphan: true` for it back from disk — that is a finished close-out, reported under `warnings`. Included: a missing-link claim the disk does not bear out (the task is not an orphan, or its `orphan` value could not be read back), and a task closed as `done` although it is an orphan on disk. Empty when the closer ran clean or did not run |
-| `warnings` | string[] | Close-stage problems (closer crashed, a task not processed, per-task errors). A non-empty list means Step 6 was NOT fully automated, except for two kinds of entry. A `requirement_link_missing:` line names a task the closer closed as `review` on purpose because it has no requirement link (see "Tasks left in review for a missing requirement link"). An `empty_rejection:` line says that the tester or the reviewer rejected without a finding or a usable report and was asked once more (not counted in `rounds`), and how that ended: its second verdict was used, or it counts as crashed and the session did not pass. The line quotes the discarded report and names files the reviewer had edited. In `stage_telemetry` the second request has the label `tester:retry` / `reviewer:retry` |
+| `warnings` | string[] | Close-stage problems (closer crashed, a task not processed, per-task errors). A non-empty list means Step 6 was NOT fully automated, except for three kinds of entry. A `design_decisions:` line says that a report's decision section could not be read, or that a report contradicts the decision rules (read the report; never commit a stop-list operation before the user answers). A `requirement_link_missing:` line names a task the closer closed as `review` on purpose because it has no requirement link (see "Tasks left in review for a missing requirement link"). An `empty_rejection:` line says that the tester or the reviewer rejected without a finding or a usable report and was asked once more (not counted in `rounds`), and how that ended: its second verdict was used, or it counts as crashed and the session did not pass. The line quotes the discarded report and names files the reviewer had edited. In `stage_telemetry` the second request has the label `tester:retry` / `reviewer:retry` |
 | `pending_followups` | object[] | `{ source, task_id, severity, location, problem, crashed }`. Empty when converged. Under `elite` the `source` is `elite-developer` |
 | `elite_report` | string\|null | `elite` only (absent otherwise): the last elite-developer report as returned, before it was cut into `dev_reports`. Read it when a `dev_reports` entry is `null` |
 | `model` | string | `elite` only (absent otherwise): the model the elite-developer ran on (`elite_model`, default `fable`). Name it when you report what the session cost |
@@ -752,7 +818,7 @@ The workflow returns:
 > runs `trace_update` / `requirement_ids` linking, sets each task to `done` (fully verified
 > and linked to a requirement) or `review`, and logs the developer-reported actual hours with `log_time` (`hours_logged`; do not log them again by hand). Read `closer_report` and **verify rather than repeat** it: the workflow already read every claimed task's status and checked criteria back from disk (a mismatch lands in `closer_failed_tasks`), so spot-check rather than re-verify everything. Do the
 > manual procedure below only for what it did not cover: when `warnings` holds anything but
-> `requirement_link_missing:` / `empty_rejection:` lines or
+> `requirement_link_missing:` / `empty_rejection:` / `design_decisions:` lines or
 > `closer_report.error` is set, for any task listed in `closer_failed_tasks` (this includes a
 > task missing from `closer_report.tasks_processed`),
 > and under `express` / `passed: false` where no closer runs. Surface every closer warning to
@@ -767,6 +833,21 @@ handoff_check_criterion(task_id, criterion_index, checked=true)
 ```
 
 Do this **before** branching on `passed`. Partial progress should not wait for a session-wide pass.
+
+#### Design decisions of the reports
+
+Before marking tasks done or committing, handle `design_decisions` (under `express`, or when the
+workflow returned none, read the `### Design decisions` sections of `dev_reports`) as sections 3 to
+5 of `Skill(handoff-task-loop:design-decisions)` say:
+
+- File each on the Review Board (under `ask` only the stop-list ones: the others are asked, not
+  filed); no second item for a decision already filed. Pass the entry's `review_item` to
+  `handoff_review_add` as it is; when it is null for an entry that has to be filed, complete what
+  `review_item_missing` names and write the item in the shape of section 4.
+- Write its `R-nnn` into the task notes and the commit message, one commit per decision where the
+  files allow it.
+- A task with a decision that waits for the user (`"implemented": false`) is not `done`: set it
+  `blocked` with `waiting for R-nnn` (`board`, or a stop-list operation), or ask now (`ask`).
 
 #### Update requirement state from developer reports
 
@@ -807,12 +888,12 @@ handoff_trace_update(task_id="<task_id>", ops: [
   doesn't silently eat the rest of the task's valid updates.
 - **Partial-failure retry**: if `failed` is present, retry **only** the ops not in
   `applied` on the next call — resending the whole array double-records `record`/
-  `clear_suspect` audit entries (§4.8 of wiki/260). Retry at most once per session round;
+  `clear_suspect` audit entries. Retry at most once per session round;
   if it still fails, leave it for the next round's rework notes rather than looping.
 - **Never add a `waive-verify`/`waive-refine`/`derived` op yourself.** If `applied`
   contains a `waiver_added` warning triggered by a developer's own `upsert_item`, surface
   it to the user for confirmation before relying on it — do not pre-approve one in the
-  manager's own `ops` array (E4 of wiki/260).
+  manager's own `ops` array.
 
 **Per session, once — `handoff_trace_ingest`:**
 
@@ -887,37 +968,48 @@ When you close tasks yourself (under `express`, on `passed: false`, or for a tas
 
 #### Review Board auto-sync
 
-Since v0.49.1, `handoff_update_task(status: "review")` automatically creates a Review Board
-item with the task's unchecked done_criteria. When the task later moves to `done`, the item
-is auto-resolved as `approved`; moving back to `in_progress` resolves it as `rework`.
+Since v0.49.1, `handoff_update_task(task={id, status: "review"})` automatically creates a Review Board
+item with the task's unchecked done_criteria. A task labelled `awaiting-merge` (finished on a
+branch that is not merged yet) is the exception and gets no item. When the task later moves to
+`done`, the item is auto-resolved as `approved`; moving back to `in_progress` resolves it as
+`rework`.
 
-If the session produces **additional user-confirmation items** beyond the task's done_criteria
-(design decisions, spec choices, deployment approvals), register them manually:
-`handoff_review_add(title="...", category="User Decision", body="...")` — these are
-not covered by the automatic sync.
+What the automatic sync does not cover is registered once each:
+
+- design decisions, spec choices and every operation that waits for the user (push, publishing,
+  deploy and the rest of the stop list): as "Design decisions of the reports" and
+  `Skill(handoff-task-loop:design-decisions)` say, with `item_type="decision"`, choices as
+  checkboxes, and `recommended` with `provisional` where the work goes on;
+- something the user has to do or check by hand, such as a manual verification:
+  `handoff_review_add(title="...", category="...", item_type="action", task_id="<task>",
+  body="...")`, or `item_type="confirmation"` when the user only has to say yes or no.
+
+#### Unmerged tasks (`dev_isolation`)
+
+A task of `unmerged_tasks` is not `done`: its work is not in the integration branch. The closer
+leaves it in `review` with the label `awaiting-merge` and notes the branch and what blocked the
+merge. Wherever you close such a task yourself (under `express`, where no closer runs; on
+`passed: false`; for a task of `closer_failed_tasks` or one a closer warning names), set
+`status: "review"` and the label `awaiting-merge` together in one `handoff_update_task` call,
+keeping its other labels, with `notes_append` naming the branch. Show the user the reason and the
+files; never move or delete them. The merge and `done` follow "Merging waiting branches" of
+`session-loop-plan`. Commit nothing of the developers' work yourself: it is already on the branches.
 
 #### On success (passed: true, pending_followups empty)
 
 1. (done_criteria already checked off above)
 2. Mark tasks done: `handoff_update_task(task={ id, status: "done", notes_append: "..." })`
    (not a task that is still an orphan: see "Tasks left in review for a missing requirement
-   link" above)
-3. **File discovered issues** (follow `_bug-report-protocol.md`):
+   link" above; not a task of `unmerged_tasks`: see "Unmerged tasks")
+3. **File discovered issues**, every one, as `_bug-report-protocol.md` says:
    - Collect `### Discovered issues` from `dev_reports`, `integration_report`, `review_report`
    - Duplicate-check via `handoff_list_tasks`
-   - Create via `handoff_update_task` (omit `id`): title `[bug]`/`[improvement]`/`[spec]`,
-     `labels: ["found-during-loop", "<type>"]`, priority matching severity
-   - In a project with layer documents the creation answers with
-     `Info [REQUIREMENT_LINK_MISSING]`. When you know which requirement the issue concerns
-     (a bug belongs to the requirement it violates), pass `requirement_ids` on creation;
-     otherwise leave the link for planning — the task is listed by the `task_orphan` lint
-     rule until it has one
-   - **Roadmap suggestion (advisory)**: if Step 2e found a plan document, tell the user for
-     each newly created task: "New task `<id>` is not on the roadmap. Consider adding it to
-     the plan document and re-running `handoff_auto_schedule`." Do **not** edit the plan
-     automatically. No plan document → say nothing.
+   - Create each with `origin_task_id`, a kind label and `found-during-loop`, `triage` when the
+     plan's setting for its kind is `ask`, `scope_paths`, and `requirement_ids` or `no-trace`
+   - Settle its place on the roadmap (`roadmap_placement`), and make a task that cannot be
+     finished without a filed bug depend on it
 4. Persist durable findings via `handoff_doc_save` / `handoff_memory_save` if warranted
-5. Run quality gates, then commit
+5. Run quality gates, then commit (with the `R-nnn` of the design decisions, see above)
 
 #### Parent task completion check
 
@@ -957,15 +1049,20 @@ nothing to do.
 Same as above, plus **before commit**:
 
 1. Duplicate-check each followup against `handoff_list_tasks`
-2. Create follow-up tasks via `handoff_update_task` (omit `id`):
+2. Create follow-up tasks via `handoff_update_task` (omit `id`), as `_bug-report-protocol.md`
+   says (`origin_task_id` = the followup's task, `triage`, `scope_paths`, requirement link or
+   `no-trace`, place on the roadmap), with:
    - Title: `[review-followup]` prefix (add `[agent-crashed]` if `crashed: true`)
    - Status: `todo` (backlog)
    - Priority: `high` for BLOCKER / `crashed: true`, `medium` for MAJOR, `low` for MINOR/NIT
-   - Labels: `["found-during-loop", "review-followup"]` (add `"agent-crash"` when `crashed: true`)
+   - Labels: `["found-during-loop", "review-followup"]` plus its kind, `bug` / `improvement` / `spec`
+     (add `"agent-crash"` when `crashed: true`)
    - Notes: problem, location, source stage, originating task_id, session ID
 3. Write a doc via `handoff_doc_save` for the batch — what's unresolved, recommended fix, open questions
 4. Tell the user explicitly — this is not a silent pass. If any `crashed: true`, call it out.
-5. Mark original tasks `done` — followups are separate backlog items
+5. Mark original tasks `done` (not those of `unmerged_tasks`) — once filed, the followups are
+   separate backlog items. The closer had left a task with a followup in `review`, because nothing
+   was filed yet; a task with a BLOCKER or `crashed: true` followup stays there
 
 #### On failure (passed: false: a developer, the tester or the reviewer crashed or returned nothing usable)
 
@@ -1006,6 +1103,10 @@ handoff_save_context(
 )
 ```
 
+A closing save that warns `ROADMAP_UNPLACED_IN_SESSION` names tasks still without a place on the
+roadmap: settle them (`_bug-report-protocol.md`). Then tell the user the tasks filed in this
+session, each with its plan item (or why it has none).
+
 **handoff_notes must include:**
 
 - `suggestion` (required): What's done + next action. Read at step 0 of the next session.
@@ -1015,6 +1116,8 @@ handoff_save_context(
 ### 8. Next session
 
 - If the goal is not yet met, `/loop` triggers the next iteration
+- A plan run goes on by itself or stops, by the state it asked for before closing
+  (`session-loop-plan`, "Go on or stop")
 - **Step 0 runs at the top of each iteration**, loading the handoff from step 7
 - This ensures "Session N completion -> Session N+1 start" is properly chained
 - Steps 0b and 0c follow Step 0 in every iteration, when their `[onboarding]` keys
@@ -1033,12 +1136,20 @@ only when they are not).
 | `t5-` | All todo from t5 onward | `/session-loop t5-` |
 | `t5-t9` | Range (inclusive) | `/session-loop t5-t9` |
 | `goal: <cond>` | Natural language stop condition | `/session-loop goal: ...` |
+| `plan: <selector>` | Run a plan: a plan's slug or id, a plan item, a milestone, or a word of a title or priority (Step 1) | `/session-loop plan: P0` |
 | `profile: <name>` | Pipeline profile for this run (step 2b); combines with any selector | `/session-loop t1,t2 profile: elite` |
-| (no args) | All todo tasks | `/session-loop` |
+| `decision_mode: ask\|board` | How design decisions are handled in this run (step 2, item 6); combines with any selector. An unknown value is an error that names `board` and `ask` | `/session-loop t1 decision_mode: ask` |
+| (no args) | The plan, when one decides (Step 1); else all todo tasks | `/session-loop` |
 
 - Tasks with non-`todo` status are skipped (reported to user). A named parent that is
   not `todo` (for example `in_progress`) is not skipped as a whole: its `todo` subtasks
   are the work to run, and the parent itself is only reported.
+- A session that stopped leaves its unfinished tasks `in_progress`, where no `todo` list shows
+  them. Without task ids, fetch `handoff_list_tasks(status_filter="in_progress")` as well, once
+  at the start and once before the completion procedure. Of the tasks without children, name
+  those without a live claim (`lock` is absent or its lease has expired) and not started by
+  this run. Another session may still be working on them, since not every session claims its
+  tasks: ask the user whether to continue them in this run or leave them.
 - Open-ended ranges (`t5-`) include all todo tasks with IDs >= t5.
 - Mixed formats (`t1,t3-t5`) are supported.
 - `profile: <name>` is not a task selector: it selects no tasks and can follow any of the
@@ -1047,7 +1158,9 @@ only when they are not).
 ## Goal (stop condition)
 
 With task selector: Stop when all specified tasks are done.
-Without args (default): **Stop when zero todo tasks remain in handoff.**
+Without args, no plan (default): **Stop when zero todo tasks remain in handoff.**
+Plan run: the `state` of `next` decides (`session-loop-plan`, "Go on or stop"); the checks below do
+not apply.
 
 Each iteration checks the target tasks:
 - With a task selector naming ids:
@@ -1062,11 +1175,14 @@ If target tasks remain, continue. If zero, run completion procedure.
 ## Completion (when goal is met)
 
 1. `handoff_save_context` with final summary
-2. Report to user and end the loop
+2. Report to user and end the loop, with the count and titles of the unanswered `provisional`
+   decisions
 
 ## Rules
 
-- **Do not start implementation without user approval** (session plan + uncertainties first)
+- **Do not start implementation without user approval** (session plan + uncertainties first).
+  In a plan run a recorded approval that covers the batch (`approval.batch_covered`, the
+  `session-loop-plan` skill) is that approval.
 - **Never launch the Workflow after a failed preflight (Step 0b) or smoke check (Step 0c).**
   A failed check ends the session; it is not a warning to plan around.
 - **Never fake a completion report.** If the reviewer says FAIL, don't close the task.
@@ -1078,6 +1194,10 @@ If target tasks remain, continue. If zero, run completion procedure.
   session to pass to record that.
 - `.handoff/` direct editing is forbidden. Use `handoff_*` MCP tools only.
 - **Do not push.** Stop at commit.
+- **Before asking the user to approve a push or publishing**, list the open provisional decisions
+  (count and titles) of the Review Board.
+- **A stop-list operation never goes on with a recommendation**, whatever `decision_mode` says
+  (`design-decisions` skill, section 3).
 - **Always use `name: "handoff-task-loop:session-execute"` for the Workflow.** Never write inline scripts.
   Inline scripts bypass agent definitions (agentType routing) and model settings.
   All customization goes through `args`.

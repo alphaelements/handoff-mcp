@@ -12,7 +12,7 @@ fn binary() -> PathBuf {
 }
 
 fn run(args: &[&str]) -> (String, String, i32) {
-    let output = Command::new(binary())
+    let output = crate::support::binary::command(binary())
         .args(args)
         .output()
         .expect("failed to run binary");
@@ -47,7 +47,7 @@ fn save_requirement_doc_over_stdio(project_dir: &str) {
     use std::io::{BufRead, BufReader, Write};
     use std::process::Stdio;
 
-    let mut child = Command::new(binary())
+    let mut child = crate::support::binary::command(binary())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

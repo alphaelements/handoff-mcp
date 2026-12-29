@@ -13,6 +13,17 @@ use serde_json::{json, Map, Value};
 const UPDATE_TASK: &str = "handoff_update_task";
 const TRACE_TREE: &str = "handoff_trace_tree";
 const TRACE_TASKS: &str = "handoff_trace_tasks";
+const ROADMAP: &str = "handoff_roadmap";
+
+/// Flags given as `name=value`, as often as needed, that fill one object
+/// argument: (tool, flag, argument). The value `null` is JSON null.
+const PAIR_FLAGS: &[(&str, &str, &str)] = &[
+    (ROADMAP, "set", "settings"),
+    (ROADMAP, "override", "overrides"),
+];
+
+/// List flags that may be repeated, each time adding to the list.
+const REPEATABLE_LISTS: &[(&str, &str)] = &[(ROADMAP, "reset")];
 
 /// Free-text flags whose value is always the next argument, even when it
 /// starts with `--`.
@@ -26,7 +37,7 @@ fn is_cli_only(tool_name: &str, key: &str) -> bool {
         "project_dir" => true,
         "agent_id" => super::claim::takes_identity(tool_name),
         "body_file" => tool_name == "handoff_doc_save",
-        "format" => tool_name == TRACE_TREE,
+        "format" => tool_name == TRACE_TREE || tool_name == ROADMAP,
         _ => false,
     }
 }
@@ -88,6 +99,7 @@ pub(super) fn parse_flags(args: &[String], tool_name: &str) -> Result<Value> {
             );
         };
         let value = match raw {
+            Some(raw) if is_pair_flag(tool_name, &key) => parse_pair(raw, name)?,
             Some(raw) => parse_value(raw, name, &target.schema)?,
             None if target.accepts("boolean") => Value::Bool(true),
             None => {
@@ -105,7 +117,12 @@ pub(super) fn parse_flags(args: &[String], tool_name: &str) -> Result<Value> {
                  Pass '[]' to clear it on purpose."
             );
         }
-        insert(&mut map, &target, name, value)?;
+        if REPEATABLE_LISTS.contains(&(tool_name, key.as_str())) {
+            let list = append_to(map.get(&target.key), value);
+            map.insert(target.key, list);
+        } else {
+            insert(&mut map, &target, name, value)?;
+        }
     }
     Ok(Value::Object(map))
 }
@@ -151,8 +168,44 @@ fn nested_objects(tool_name: &str) -> &'static [&'static [&'static str]] {
     }
 }
 
+fn is_pair_flag(tool_name: &str, key: &str) -> bool {
+    PAIR_FLAGS
+        .iter()
+        .any(|(tool, flag, _)| (*tool, *flag) == (tool_name, key))
+}
+
+/// `name=value` as a one-entry object.
+fn parse_pair(raw: &str, name: &str) -> Result<Value> {
+    match raw.split_once('=') {
+        Some((key, value)) if !key.is_empty() => {
+            let value = match value {
+                "null" => Value::Null,
+                text => json!(text),
+            };
+            Ok(Value::Object(Map::from_iter([(key.to_string(), value)])))
+        }
+        _ => bail!("--{name} needs name=value (got {raw:?})"),
+    }
+}
+
+/// The list `added` behind what is already `there`.
+fn append_to(there: Option<&Value>, added: Value) -> Value {
+    match (there, added) {
+        (Some(Value::Array(there)), Value::Array(added)) => {
+            Value::Array(there.iter().cloned().chain(added).collect())
+        }
+        (_, added) => added,
+    }
+}
+
 /// The argument name behind a flag that is spelled differently.
 fn argument_name<'a>(tool_name: &str, key: &'a str) -> &'a str {
+    if let Some((.., argument)) = PAIR_FLAGS
+        .iter()
+        .find(|(tool, flag, _)| (*tool, *flag) == (tool_name, key))
+    {
+        return argument;
+    }
     match (tool_name, key) {
         // `task get` and the others name the task with `--task-id`.
         (UPDATE_TASK, "task_id") => "id",

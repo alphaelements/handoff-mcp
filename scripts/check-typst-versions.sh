@@ -40,7 +40,7 @@ versions="$(printf '%s' "$metadata" \
 count="$(printf '%s' "$versions" | wc -w | tr -d ' ')"
 if [ "$count" -gt 1 ]; then
   echo "ERROR: typst crate versions are not aligned: $versions" >&2
-  echo "All typst* compiler crates must resolve to the same version (wiki/390 §6)." >&2
+  echo "All typst* compiler crates must resolve to the same version." >&2
   exit 1
 fi
 echo "typst crate versions aligned (${versions:-none in tree})."

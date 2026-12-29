@@ -5,12 +5,16 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use serde_json::{json, Value};
 
+use super::auto_place::unreadable_plans_warning;
 use super::dashboard::roadmap_summary;
+use super::metrics_plans::Plans;
+use super::task_reader::Tasks;
 use super::HandlerContext;
+use crate::roadmap::is_plan_link;
 use crate::storage::atomic_write;
 use crate::storage::config::read_config;
 use crate::storage::docs::model::DocMetadata;
-use crate::storage::docs::{find_doc_by_id, read_all_docs, read_doc};
+use crate::storage::docs::{find_doc_by_id, read_all_docs_with_unreadable, read_doc};
 use crate::storage::metrics_snapshots::{flatten_tasks, get_snapshot_at, SNAPSHOT_DIR};
 use crate::storage::tasks::{build_task_index, is_terminal_status, TaskIndex};
 
@@ -87,7 +91,7 @@ struct MilestoneAcc {
     estimate_hours: f64,
     actual_hours: f64,
     /// Distinct requirement `stable_id`s linked (`link_type = "requirement"`)
-    /// from this milestone's tasks.
+    /// from this milestone's tasks. Links to plan items are not requirements.
     requirement_ids: HashSet<String>,
 }
 
@@ -140,8 +144,15 @@ fn compute_metrics(
         assignee: assignee_filter,
         plan_task_ids: plan_id.map(|id| plan_task_ids(handoff, id)).transpose()?,
     };
+    // Documents that cannot be read do not fail the metrics: a link into one is
+    // then told as a plan link by the id of its item, and that plan is left off
+    // the roadmap, which `warnings` says further down.
+    let (docs, unreadable_docs, docs_error) = match read_all_docs_with_unreadable(handoff) {
+        Ok((docs, unreadable)) => (docs, unreadable, None),
+        Err(e) => (Vec::new(), Vec::new(), Some(e)),
+    };
     let mut acc = Acc::default();
-    collect_metrics(&tree, &filter, false, &today, &mut acc);
+    collect_metrics(&tree, &docs, &filter, false, &today, &mut acc);
 
     let done_count = *acc.by_status.get("done").unwrap_or(&0);
     let skipped_count = *acc.by_status.get("skipped").unwrap_or(&0);
@@ -181,13 +192,23 @@ fn compute_metrics(
         })
         .collect();
 
-    let roadmap = config.as_ref().and_then(|cfg| {
-        if cfg.milestones.is_empty() {
-            return None;
+    // Only the roadmap can be misread without a document: the tasks of an unread
+    // plan look like tasks on no plan.
+    let mut warnings: Vec<String> = Vec::new();
+    let roadmap = match config.as_ref().filter(|c| !c.milestones.is_empty()) {
+        Some(cfg) => {
+            warnings.extend(docs_error.map(|e| {
+                format!(
+                    "Warning: could not read documents, so the roadmap was judged without any \
+                     plan: {e:#}"
+                )
+            }));
+            warnings.extend(unreadable_plans_warning(handoff, &unreadable_docs));
+            let plans = Plans::build(&docs, &cfg.milestones, || Tasks::read(&tasks_dir))?;
+            roadmap_summary(cfg, &tree, &docs, Some(&plans))
         }
-        let docs: Vec<DocMetadata> = read_all_docs(handoff).unwrap_or_default();
-        roadmap_summary(cfg, &tree, &docs)
-    });
+        None => None,
+    };
 
     let mut result = json!({
         "total": acc.total,
@@ -205,6 +226,9 @@ fn compute_metrics(
     });
     if let Some(roadmap) = roadmap {
         result["roadmap"] = roadmap;
+    }
+    if !warnings.is_empty() {
+        result["warnings"] = json!(warnings);
     }
     Ok(result)
 }
@@ -287,6 +311,7 @@ fn requirement_coverage(ids: &HashSet<String>, dev_stages: &HashMap<String, Stri
 /// counted.
 fn collect_metrics(
     tree: &[TaskIndex],
+    docs: &[DocMetadata],
     filter: &Filter<'_>,
     in_plan: bool,
     today: &str,
@@ -348,14 +373,14 @@ fn collect_metrics(
                     entry.requirement_ids.extend(
                         node.task_links
                             .iter()
-                            .filter(|l| l.link_type == "requirement")
+                            .filter(|l| l.link_type == "requirement" && !is_plan_link(docs, l))
                             .filter_map(|l| l.label.clone()),
                     );
                 }
             }
         }
 
-        collect_metrics(&node.children, filter, node_in_plan, today, acc);
+        collect_metrics(&node.children, docs, filter, node_in_plan, today, acc);
     }
 }
 

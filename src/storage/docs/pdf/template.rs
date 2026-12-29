@@ -933,7 +933,7 @@ mod tests {
         let meta = CoverMeta {
             title: "設計書".into(),
             subtitle: None,
-            author: Some("Ryoma".into()),
+            author: Some("Erika".into()),
             date: Some("2026-10-27".into()),
             ..CoverMeta::default()
         };
@@ -943,7 +943,7 @@ mod tests {
         assert!(out.starts_with("#import \"/.handoff/templates/default.typ\": conf\n"));
         assert!(out.contains("#show: conf.with("));
         assert!(out.contains("title: \"設計書\","));
-        assert!(out.contains("author: \"Ryoma\","));
+        assert!(out.contains("author: \"Erika\","));
         assert!(out.contains("date: \"2026-10-27\","));
         assert!(out.contains("font-sans: (\"Noto Sans CJK JP\", ),"));
         assert!(out.contains("font-serif: (\"IPAMincho\", ),"));

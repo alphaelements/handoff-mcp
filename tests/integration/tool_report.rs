@@ -30,9 +30,6 @@ fn is_error(resp: &Value) -> bool {
 }
 
 fn setup() -> (TempDir, String) {
-    // Chart requests fail instantly (no VSCode running) instead of waiting out
-    // the 30s default; same value as the report_*_e2e modules, so idempotent.
-    std::env::set_var("HANDOFF_CHART_TIMEOUT_MS", "0");
     let dir = tempfile::tempdir().unwrap();
     let pd = dir.path().to_string_lossy().to_string();
     let resp = call(

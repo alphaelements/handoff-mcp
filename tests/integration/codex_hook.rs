@@ -30,7 +30,7 @@ fn hook_script() -> PathBuf {
 fn run_hook(payload: &str) -> (String, String, i32) {
     use std::io::Write;
 
-    let mut child = Command::new(hook_script())
+    let mut child = crate::support::binary::command(hook_script())
         // Point the hook at the freshly built binary rather than whatever
         // handoff-mcp happens to be on the developer's PATH.
         .env("HANDOFF_MCP_BIN", binary())
@@ -63,7 +63,7 @@ fn parse_json(s: &str) -> serde_json::Value {
 
 #[cfg(unix)]
 fn init_project(dir: &std::path::Path) {
-    let status = Command::new(binary())
+    let status = crate::support::binary::command(binary())
         .args([
             "init",
             "--project-dir",
@@ -78,7 +78,7 @@ fn init_project(dir: &std::path::Path) {
 
 #[cfg(unix)]
 fn save_memory(dir: &std::path::Path, text: &str) {
-    let out = Command::new(binary())
+    let out = crate::support::binary::command(binary())
         .args([
             "memory",
             "save",
@@ -223,7 +223,7 @@ fn injection_respects_memory_limit() {
         dir.path().display()
     );
 
-    let mut child = Command::new(hook_script())
+    let mut child = crate::support::binary::command(hook_script())
         .env("HANDOFF_MCP_BIN", binary())
         .env("HANDOFF_MEMORY_LIMIT", "2")
         .stdin(Stdio::piped())
@@ -271,7 +271,7 @@ fn missing_binary_still_exits_zero_with_valid_json() {
         dir.path().display()
     );
 
-    let mut child = Command::new(hook_script())
+    let mut child = crate::support::binary::command(hook_script())
         .env("HANDOFF_MCP_BIN", "handoff-mcp-does-not-exist-xyz")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -321,7 +321,7 @@ fn query_failure_still_exits_zero_with_valid_json() {
         dir.path().display()
     );
 
-    let mut child = Command::new(hook_script())
+    let mut child = crate::support::binary::command(hook_script())
         .env("HANDOFF_MCP_BIN", &failing)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -377,7 +377,7 @@ fn hung_query_is_bounded_by_internal_timeout() {
     );
 
     let started = Instant::now();
-    let mut child = Command::new(hook_script())
+    let mut child = crate::support::binary::command(hook_script())
         .env("HANDOFF_MCP_BIN", &hang)
         .env("HANDOFF_MEMORY_TIMEOUT", "2")
         .stdin(Stdio::piped())
@@ -428,7 +428,7 @@ fn run_hook_without_timeout(
     }
 
     let started = std::time::Instant::now();
-    let mut child = Command::new(hook_script())
+    let mut child = crate::support::binary::command(hook_script())
         .env("HANDOFF_MCP_BIN", bin)
         .env("HANDOFF_MEMORY_TIMEOUT", seconds)
         .env("PATH", tools.path())
@@ -578,7 +578,7 @@ fn run_hook_without_jq(payload: &str) -> (String, String, i32) {
         None => std::ffi::OsString::from(&path),
     };
 
-    let mut child = Command::new(hook_script())
+    let mut child = crate::support::binary::command(hook_script())
         .env("HANDOFF_MCP_BIN", binary())
         .env("PATH", &new_path)
         .stdin(Stdio::piped())

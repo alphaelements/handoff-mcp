@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use super::HandlerContext;
 use crate::storage::tasks::{
-    find_task_dir_by_id, read_task, suggest_task_id, write_task_transition,
+    find_task_dir_by_id, lock_task, read_task, suggest_task_id, write_task_transition,
 };
 
 pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
@@ -30,6 +30,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let task_dir = find_task_dir_by_id(&tasks_dir, task_id)?
         .ok_or_else(|| anyhow::anyhow!("{}", suggest_task_id(&tasks_dir, task_id)))?;
 
+    let _lock = lock_task(&task_dir)?;
     let (mut data, status) = read_task(&task_dir)?
         .ok_or_else(|| anyhow::anyhow!("Task file not found in {}", task_dir.display()))?;
 

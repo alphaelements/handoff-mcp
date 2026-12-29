@@ -1,6 +1,8 @@
 //! Image comparison metadata and assignee validation of the review board
 //! (RB-011, RB-012 / SPEC-RB-031..039) through the real JSON-RPC dispatch.
 
+use crate::support::images::put_png;
+
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
@@ -42,6 +44,10 @@ impl Project {
             json!({ "project_dir": path, "project_name": "review-vrt" }),
         );
         assert!(!is_error(&init), "{init}");
+        for name in ["golden", "actual", "diff"] {
+            let image = format!(".handoff/review_board_assets/{name}.png");
+            put_png(dir.path(), &image);
+        }
         Self { dir, path }
     }
 
@@ -126,12 +132,18 @@ fn add_writes_all_five_comparison_lines_in_order_before_the_body() {
         "{board}"
     );
     assert!(board.find("- threshold: 99").unwrap() < board.find("Looks off").unwrap());
-    // Attribute paths are neither copied nor turned into image links.
+    // Attribute paths are not turned into image links, and an image that is in
+    // `.handoff/` already is used as it is.
     assert!(!board.contains("!["));
-    assert!(!p.dir.path().join(".handoff/review_board_assets").exists());
-    let gitignore =
-        std::fs::read_to_string(p.dir.path().join(".handoff/.gitignore")).unwrap_or_default();
-    assert!(!gitignore.contains("review_board_assets"));
+    let assets = p.dir.path().join(".handoff/review_board_assets");
+    assert_eq!(std::fs::read_dir(assets).unwrap().count(), 3);
+    let copied: Vec<bool> = out["images"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["copied"].as_bool().unwrap())
+        .collect();
+    assert_eq!(copied, [false, false, false]);
 }
 
 #[test]
@@ -242,13 +254,13 @@ fn list_carries_comparison_values_equal_to_read_and_has_comparison() {
     let p = Project::new();
     p.add(json!({
         "title": "Full",
-        "expected_image": "e.png",
-        "actual_image": "a.png",
-        "diff_image": "d.png",
+        "expected_image": "review_board_assets/golden.png",
+        "actual_image": "review_board_assets/actual.png",
+        "diff_image": "review_board_assets/diff.png",
         "similarity_pct": 98.5,
         "threshold": 99
     }));
-    p.add(json!({ "title": "Expected only", "expected_image": "e.png" }));
+    p.add(json!({ "title": "Expected only", "expected_image": "review_board_assets/golden.png" }));
     p.add(json!({ "title": "Numbers only", "similarity_pct": 90, "threshold": 95 }));
     p.add(json!({ "title": "Plain" }));
     let listed = p.list(json!({}));
@@ -274,8 +286,8 @@ fn list_carries_comparison_values_equal_to_read_and_has_comparison() {
 fn comparison_lines_survive_update_and_a_user_edit_is_read_back() {
     let p = Project::new();
     p.add(json!({
-        "expected_image": "e.png",
-        "actual_image": "a.png",
+        "expected_image": "review_board_assets/golden.png",
+        "actual_image": "review_board_assets/actual.png",
         "similarity_pct": 97.2,
         "threshold": 99
     }));
@@ -325,16 +337,16 @@ fn assignee_warnings(v: &Value) -> Vec<String> {
 #[test]
 fn a_roster_assignee_gets_no_warning() {
     let p = Project::new();
-    p.write_config("[assignees.ryoma]\ndisplay_name = \"Ryoma\"\n");
-    let out = p.add(json!({ "assignee": "ryoma" }));
+    p.write_config("[assignees.erika]\ndisplay_name = \"Erika\"\n");
+    let out = p.add(json!({ "assignee": "erika" }));
     assert!(warnings(&out).is_empty(), "{out}");
-    assert!(p.board().contains("- assignee: ryoma\n"));
+    assert!(p.board().contains("- assignee: erika\n"));
 }
 
 #[test]
 fn an_unknown_assignee_is_written_with_a_warning_naming_the_key() {
     let p = Project::new();
-    p.write_config("[assignees.ryoma]\ndisplay_name = \"Ryoma\"\n");
+    p.write_config("[assignees.erika]\ndisplay_name = \"Erika\"\n");
     let out = p.add(json!({ "assignee": "nobody" }));
     let w = assignee_warnings(&out);
     assert_eq!(w.len(), 1, "{out}");
@@ -345,8 +357,8 @@ fn an_unknown_assignee_is_written_with_a_warning_naming_the_key() {
 #[test]
 fn assignee_keys_are_case_sensitive() {
     let p = Project::new();
-    p.write_config("[assignees.ryoma]\n");
-    let out = p.add(json!({ "assignee": "Ryoma" }));
+    p.write_config("[assignees.erika]\n");
+    let out = p.add(json!({ "assignee": "Erika" }));
     assert_eq!(assignee_warnings(&out).len(), 1, "{out}");
 }
 
@@ -354,12 +366,12 @@ fn assignee_keys_are_case_sensitive() {
 fn a_missing_roster_or_config_makes_every_key_unknown_but_the_write_succeeds() {
     let p = Project::new();
     // The config `handoff_init` wrote has no `[assignees]` table.
-    let out = p.add(json!({ "assignee": "ryoma" }));
+    let out = p.add(json!({ "assignee": "erika" }));
     assert_eq!(assignee_warnings(&out).len(), 1, "{out}");
-    assert!(p.board().contains("- assignee: ryoma\n"));
+    assert!(p.board().contains("- assignee: erika\n"));
 
     std::fs::remove_file(p.dir.path().join(".handoff/config.toml")).unwrap();
-    let out = p.add(json!({ "assignee": "ryoma" }));
+    let out = p.add(json!({ "assignee": "erika" }));
     assert_eq!(
         warnings(&out).len(),
         1,
@@ -372,15 +384,15 @@ fn a_missing_roster_or_config_makes_every_key_unknown_but_the_write_succeeds() {
 fn an_unreadable_config_never_turns_a_write_into_an_error() {
     let p = Project::new();
     p.replace_config("this is = = not toml [[[");
-    let out = p.add(json!({ "assignee": "ryoma" }));
-    assert!(p.board().contains("- assignee: ryoma\n"));
-    assert!(assignee_warnings(&out).iter().any(|w| w.contains("ryoma")));
+    let out = p.add(json!({ "assignee": "erika" }));
+    assert!(p.board().contains("- assignee: erika\n"));
+    assert!(assignee_warnings(&out).iter().any(|w| w.contains("erika")));
 }
 
 #[test]
 fn add_without_or_with_an_empty_assignee_returns_no_assignee_warning() {
     let p = Project::new();
-    p.write_config("[assignees.ryoma]\n");
+    p.write_config("[assignees.erika]\n");
     assert!(assignee_warnings(&p.add(json!({}))).is_empty());
     assert!(assignee_warnings(&p.add(json!({ "assignee": "" }))).is_empty());
     assert!(assignee_warnings(&p.add(json!({ "assignee": "   " }))).is_empty());
@@ -389,8 +401,8 @@ fn add_without_or_with_an_empty_assignee_returns_no_assignee_warning() {
 #[test]
 fn update_validates_the_assignee_and_empty_removal_is_not_validated() {
     let p = Project::new();
-    p.write_config("[assignees.ryoma]\n");
-    p.add(json!({ "assignee": "ryoma" }));
+    p.write_config("[assignees.erika]\n");
+    p.add(json!({ "assignee": "erika" }));
     let update = |assignee: &str| {
         let hash = p.read("R-001")["content_hash"]
             .as_str()
@@ -401,7 +413,7 @@ fn update_validates_the_assignee_and_empty_removal_is_not_validated() {
             json!({"id": "R-001", "expected_hash": hash, "updates": {"assignee": assignee}}),
         ))
     };
-    let known = update("ryoma");
+    let known = update("erika");
     assert!(assignee_warnings(&known).is_empty(), "{known}");
     let unknown = update("nobody");
     assert_eq!(assignee_warnings(&unknown).len(), 1, "{unknown}");
@@ -429,7 +441,7 @@ fn update_validates_the_assignee_and_empty_removal_is_not_validated() {
 #[test]
 fn read_and_list_do_not_warn_about_an_assignee_outside_the_roster() {
     let p = Project::new();
-    p.write_config("[assignees.ryoma]\n");
+    p.write_config("[assignees.erika]\n");
     p.add(json!({ "assignee": "nobody" }));
     assert!(assignee_warnings(&p.read("R-001")).is_empty());
     assert!(assignee_warnings(&p.list(json!({}))).is_empty());
@@ -438,11 +450,11 @@ fn read_and_list_do_not_warn_about_an_assignee_outside_the_roster() {
 #[test]
 fn assignee_filter_matches_exactly_combines_with_and_and_never_writes() {
     let p = Project::new();
-    p.write_config("[assignees.ryoma]\n[assignees.alice]\n");
-    p.add(json!({ "title": "A", "assignee": "ryoma" }));
+    p.write_config("[assignees.erika]\n[assignees.alice]\n");
+    p.add(json!({ "title": "A", "assignee": "erika" }));
     p.add(json!({ "title": "B", "assignee": "alice" }));
     p.add(json!({ "title": "C" }));
-    p.add(json!({ "title": "D", "assignee": "ryoma" }));
+    p.add(json!({ "title": "D", "assignee": "erika" }));
     let hash = p.read("R-004")["content_hash"]
         .as_str()
         .unwrap()
@@ -461,12 +473,12 @@ fn assignee_filter_matches_exactly_combines_with_and_and_never_writes() {
             .map(|i| i["id"].as_str().unwrap().to_string())
             .collect()
     };
-    let ryoma = p.list(json!({ "assignee_filter": "ryoma" }));
-    assert_eq!(ids(&ryoma), ["R-001", "R-004"]);
-    let both = p.list(json!({ "assignee_filter": "ryoma", "status_filter": "answered" }));
+    let erika = p.list(json!({ "assignee_filter": "erika" }));
+    assert_eq!(ids(&erika), ["R-001", "R-004"]);
+    let both = p.list(json!({ "assignee_filter": "erika", "status_filter": "answered" }));
     assert_eq!(ids(&both), ["R-004"]);
     // Unassigned items never match, nor does a different case or an unknown key.
-    for filter in ["Ryoma", "nobody", ""] {
+    for filter in ["Erika", "nobody", ""] {
         let none = p.list(json!({ "assignee_filter": filter }));
         assert_eq!(
             none["summary"],

@@ -48,8 +48,6 @@ fn ok(name: &str, arguments: Value) -> Value {
 }
 
 fn setup() -> (TempDir, String) {
-    // Set timeout to 0 so chart requests fail instantly (no VSCode running).
-    std::env::set_var("HANDOFF_CHART_TIMEOUT_MS", "0");
     let dir = tempfile::tempdir().unwrap();
     let pd = dir.path().to_string_lossy().to_string();
     ok(

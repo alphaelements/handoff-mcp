@@ -48,7 +48,7 @@ struct Session {
 
 impl Session {
     fn spawn() -> Self {
-        let mut child = Command::new(BINARY)
+        let mut child = crate::support::binary::command(BINARY)
             // A PDF export runs mmdc and Chrome; on a loaded machine that can
             // exceed the server's 30s default request timeout.
             .env("HANDOFF_MCP_REQUEST_TIMEOUT_SECS", "900")

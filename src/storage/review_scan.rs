@@ -14,15 +14,19 @@
 //! - Attribute (`- key: value`), checkbox (`- [ ] ...`) and memo (`メモ:`)
 //!   lines start at column 0; the attribute block is the contiguous run of
 //!   attribute lines directly under the item heading.
-//! - The item's checkbox is the last checkbox line (outside a fence) that has
-//!   a memo line after it, so a task list in the body or in the memo is not
-//!   mistaken for it. Without a checkbox the memo is the last memo line.
+//! - The item's checkbox is the last checkbox line labelled
+//!   [`CONFIRMATION_LABEL`] (outside a fence) that has a memo line after it, so
+//!   a task list in the body or in the memo is not mistaken for it, also when
+//!   the box was deleted by hand. Without one the memo is the last memo line.
 
 use std::borrow::Cow;
 use std::ops::Range;
 
 /// Marker inside the heading's HTML comment that introduces the stable id.
 pub const RB_ID_MARKER: &str = "rb-id:";
+
+/// Label of the confirmation checkbox every item ends with.
+pub const CONFIRMATION_LABEL: &str = "確認済み";
 
 /// Prefixes that start the memo line. The full-width colon is what a
 /// Japanese IME produces, so both spellings are accepted when reading.
@@ -297,6 +301,38 @@ pub fn checkbox_state(line: &str) -> Option<bool> {
     }
 }
 
+/// `(checked, text)` of a task-list line of any form Markdown knows: nested,
+/// and with any list marker (`-`, `*`, `+`, `1.`, `1)`).
+pub fn task_list_line(line: &str) -> Option<(bool, &str)> {
+    let line = line.trim_start();
+    let digits = line.chars().take_while(char::is_ascii_digit).count();
+    let after_marker = if digits > 0 {
+        line[digits..].strip_prefix(['.', ')'])?
+    } else {
+        line.strip_prefix(['-', '*', '+'])?
+    };
+    let bracket = after_marker.trim_start();
+    // A marker without a space after it starts no list.
+    if bracket.len() == after_marker.len() {
+        return None;
+    }
+    let rest = bracket.strip_prefix('[')?;
+    let checked = match rest.chars().next()? {
+        ' ' => false,
+        'x' | 'X' => true,
+        _ => return None,
+    };
+    // The mark is one ASCII byte.
+    Some((checked, rest[1..].strip_prefix(']')?.trim()))
+}
+
+/// `true` for the checkbox line an item is confirmed with. Any other checkbox
+/// line belongs to the text around it.
+fn is_confirmation_checkbox(line: &str) -> bool {
+    // "- [x]" is 5 ASCII bytes, so a checkbox line can be cut there.
+    checkbox_state(line).is_some() && line[5..].trim() == CONFIRMATION_LABEL
+}
+
 /// Text after the memo prefix when `line` is the memo line.
 pub fn memo_rest(line: &str) -> Option<&str> {
     MEMO_PREFIXES
@@ -334,7 +370,7 @@ pub fn find_footer(lines: &[&str], fenced: &[bool], range: Range<usize>) -> Foot
     let checkboxes: Vec<usize> = range
         .clone()
         .filter(usable)
-        .filter(|&i| checkbox_state(lines[i]).is_some())
+        .filter(|&i| is_confirmation_checkbox(lines[i]))
         .collect();
     for &cb in checkboxes.iter().rev() {
         if let Some(memo) = memo_after(cb) {
@@ -439,6 +475,28 @@ body quoting rb-id: R-9999
                 memo: Some(3)
             }
         );
+    }
+
+    #[test]
+    fn footer_checkbox_is_only_the_confirmation_line() {
+        for (line, found) in [
+            ("- [ ] 確認済み", true),
+            ("- [X] 確認済み  ", true),
+            ("- [x] B: the other option", false),
+            ("- [x] 確認済みにしない", false),
+            ("- [ ]", false),
+        ] {
+            let lines = ["### T", line, "メモ:"];
+            let fenced = fenced_flags(&lines);
+            assert_eq!(
+                find_footer(&lines, &fenced, 1..lines.len()),
+                Footer {
+                    checkbox: found.then_some(1),
+                    memo: Some(2)
+                },
+                "{line}"
+            );
+        }
     }
 
     #[test]

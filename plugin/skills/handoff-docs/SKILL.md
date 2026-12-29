@@ -150,7 +150,7 @@ gives an ordered root-to-leaf chain.
   task that cannot be read or written fails the save before anything changes.
 - `task_ids`, `tags` and `scope_paths` of `doc_save` must be arrays of strings
   (omit to keep, `[]` to clear); any other value, `null` included, is rejected.
-- `requirement_ids` on an existing task **replaces the set**: new ids are
+- `requirement_ids` on an existing task **replaces its requirements** (`plan_items` its plan items): new ids are
   linked, missing ones unlinked (both sides).
 - Role `implements` (default for definition items) moves the item's
   `dev_stage` with the task's status; `executes` (inferred for verification
@@ -183,7 +183,7 @@ returns suggestion fields — nothing is applied automatically:
 | field | returned by | meaning | do |
 |---|---|---|---|
 | `DIAG-D004` (structured warning) | `doc_save` (plan documents) | a `PL-` item has no `order`, or no milestone (own or document-level); `affected_items` lists the ids | add the missing attribute line; the save is never blocked |
-| `scaffold_suggestions` | `doc_save` (plan documents) | requirement items no task links to yet, `[{stable_id, title}]` | link an existing task or create one with `requirement_ids` |
+| `scaffold_suggestions` | `doc_save` (plan documents) | requirement items no task links to yet, `[{stable_id, title}]` | link an existing task or create one with `plan_items` |
 | `schedule_stale` | `doc_save` (task links changed), `update_task` (status, dependencies, dates changed) | dates should be recomputed | `handoff_auto_schedule(dry_run: true)`, then apply |
 | `orphaned_tasks` | `doc_save` that removed requirement items | tasks that lost all requirement links, `[{task_id, title}]` | re-link, or close/skip if the requirement was dropped on purpose |
 | `baseline_suggestions` | `trace_suspect(action: "clear")` | cleared tasks whose schedule baseline is missing or stale (`set_recommended` / `update_recommended` / `manual_baseline_detected`) | `handoff_update_task(task: {id, schedule: {baseline_start, baseline_due}})`; flag `manual_baseline_detected` to the user |

@@ -1098,21 +1098,13 @@ fn walk_tmp(dir: &std::path::Path) -> Vec<String> {
 fn worktree_session_loop_config_roundtrips_through_mcp_tools() {
     let dir = setup_project();
 
-    // handoff_get_config on a freshly-init'd project must default the
-    // session_loop sub-section per spec §3.6 (auto_assign=false,
-    // merge_strategy="merge-commit", max_concurrent_wts=4, auto_cleanup=false).
+    // The section is retired: a new project does not get it.
     let resp = call(&dir, "handoff_get_config", json!({}));
     assert!(!is_error(&resp), "get_config failed: {}", text(&resp));
     let cfg: Value = serde_json::from_str(&text(&resp)).unwrap();
-    assert_eq!(cfg["worktree"]["session_loop"]["auto_assign"], false);
-    assert_eq!(
-        cfg["worktree"]["session_loop"]["merge_strategy"],
-        "merge-commit"
-    );
-    assert_eq!(cfg["worktree"]["session_loop"]["max_concurrent_wts"], 4);
-    assert_eq!(cfg["worktree"]["session_loop"]["auto_cleanup"], false);
+    assert!(cfg["worktree"].get("session_loop").is_none(), "{cfg}");
 
-    // handoff_update_config must be able to set nested session_loop keys.
+    // Its keys can still be set, and stay as they are written.
     let resp = call(
         &dir,
         "handoff_update_config",
@@ -1285,7 +1277,7 @@ fn log_time_via_rmw_detects_stale_snapshot() {
     // White-box test of the optimistic-concurrency helper: a concurrent write
     // performed *inside* the mutate closure changes updated_at, so the commit
     // must retry rather than silently overwrite the concurrent change.
-    use handoff_mcp::storage::tasks::{read_modify_write_task, read_task, write_task};
+    use handoff_mcp::storage::tasks::{lock_task, read_modify_write_task, read_task, write_task};
 
     let dir = setup_project();
     call(
@@ -1298,7 +1290,8 @@ fn log_time_via_rmw_detects_stale_snapshot() {
     let td = task_dir.as_path();
 
     let injected = std::cell::Cell::new(false);
-    read_modify_write_task(td, |data, status| {
+    let flock = lock_task(td).unwrap();
+    read_modify_write_task(&flock, |data, status| {
         let sched = data.schedule.get_or_insert_with(Default::default);
         sched.actual_hours = Some(sched.actual_hours.unwrap_or(0.0) + 1.0);
         data.updated_at = Some("2999-01-01T00:00:00Z".to_string());

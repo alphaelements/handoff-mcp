@@ -694,7 +694,7 @@ const RESULT_DOCS = {
   'brainstorm-execute': ['skills', 'brainstorm-execute', 'SKILL.md'],
   'requirement-execute': ['commands', 'requirement-loop.md'],
   'research-execute': ['commands', 'research-loop.md'],
-  'spec-execute': ['skills', 'spec-execute', 'SKILL.md'],
+  'spec-execute': ['skills', 'spec-execute', 'references', 'elite-generation.md'],
 };
 
 for (const workflow of WORKFLOW_NAMES) {

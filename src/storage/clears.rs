@@ -172,7 +172,7 @@ mod tests {
             cleared_at: "2026-09-30T10:15:00.123Z".to_string(),
             executor: ClearExecutor {
                 kind: "human".to_string(),
-                id: Some("ryoma".to_string()),
+                id: Some("erika".to_string()),
             },
             reason: "text edit only, meaning unchanged".to_string(),
             evidence: ClearEvidence {

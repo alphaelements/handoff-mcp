@@ -330,7 +330,7 @@ mod tests {
             created_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             executor: BaselineExecutor {
                 kind: "human".to_string(),
-                id: Some("ryoma".to_string()),
+                id: Some("erika".to_string()),
             },
             tag: Some("v1.0.0".to_string()),
             commit: Some("a1b2c3d".to_string()),

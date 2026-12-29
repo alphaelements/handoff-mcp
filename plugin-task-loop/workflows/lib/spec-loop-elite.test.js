@@ -1,5 +1,6 @@
 // Contract check for the elite wiring of /spec-loop (SPEC-ELITE-081 / 082,
-// FR-ELITE-007-1/-2/-4): commands/spec-loop.md and skills/spec-execute/SKILL.md.
+// FR-ELITE-007-1/-2/-4): commands/spec-loop.md, skills/spec-execute/SKILL.md and
+// the reference its section 7 sends the coordinator to.
 //
 // The coordinator is the only caller of the spec-execute workflow, so the elite
 // branch is reachable only if the command says where the profile comes from,
@@ -17,6 +18,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, '..', '..');
 const CMD = readFileSync(join(ROOT, 'commands', 'spec-loop.md'), 'utf8');
 const SKILL = readFileSync(join(ROOT, 'skills', 'spec-execute', 'SKILL.md'), 'utf8');
+const ELITE_REFERENCE = readFileSync(join(ROOT, 'skills', 'spec-execute', 'references', 'elite-generation.md'), 'utf8');
 const SESSION_LOOP = readFileSync(join(ROOT, 'commands', 'session-loop.md'), 'utf8');
 const WORKFLOW = readFileSync(join(ROOT, 'workflows', 'spec-execute.js'), 'utf8');
 
@@ -41,7 +43,7 @@ function section(text, re, where) {
 }
 
 const prose = (text) => text.replace(/\s+/g, ' ');
-const skillElite = () => section(SKILL, /Elite profile/, 'SKILL.md');
+const skillElite = () => section(ELITE_REFERENCE, /Elite profile/, 'elite-generation.md');
 const cmdElite = () => section(CMD, /Under the `elite` profile/, 'spec-loop.md');
 
 /** Arg names the workflow destructures from `args`. */
@@ -124,8 +126,14 @@ test('command: the rule that every phase ends at a user gate is not weakened', (
 });
 
 // ============================================================
-// skills/spec-execute/SKILL.md
+// skills/spec-execute/SKILL.md and references/elite-generation.md
 // ============================================================
+
+test('skill: section 7 sends an elite run to the whole reference', () => {
+  const s = prose(section(SKILL, /Elite profile/, 'SKILL.md'));
+  assert.match(s, /\]\(references\/elite-generation\.md\)/);
+  assert.match(s, /\*\*whole\*\* before you launch/);
+});
 
 test('skill: the elite section documents every arg the workflow reads', () => {
   const s = skillElite();

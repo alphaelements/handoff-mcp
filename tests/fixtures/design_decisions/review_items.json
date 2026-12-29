@@ -1,0 +1,111 @@
+[
+  {
+    "name": "a provisional decision in English, the recommended option listed second in the report",
+    "language": "English",
+    "mode": "board",
+    "entry": {
+      "task_id": "t1",
+      "title": "Sort order of the list",
+      "options": [
+        { "label": "By date", "pros": "new entries come first", "cons": "the list moves around" },
+        { "label": "By name", "pros": "stable", "cons": "new entries are hard to find" }
+      ],
+      "recommended": "By name",
+      "switch_cost": "one comparator, about 0.5h",
+      "files": ["src/list.js: sortItems", "test/list.test.js: sorting by name"],
+      "implemented": true,
+      "stop": false
+    },
+    "args": {
+      "title": "Sort order of the list",
+      "category": "設計判断",
+      "item_type": "decision",
+      "task_id": "t1",
+      "recommended": "By name (recommended; the work goes on with this)",
+      "provisional": true,
+      "body": "To decide: Sort order of the list\n\n- [ ] By name (recommended; the work goes on with this)\n- [ ] By date\n\n**By name**: good: stable / bad: new entries are hard to find\n\n**By date**: good: new entries come first / bad: the list moves around\n\nTo switch: one comparator, about 0.5h\n\nChanges of this decision: src/list.js: sortItems, test/list.test.js: sorting by name"
+    }
+  },
+  {
+    "name": "a provisional decision in Japanese with its context, one label the start of the other",
+    "language": "Japanese",
+    "mode": "board",
+    "entry": {
+      "task_id": "t2",
+      "title": "税の端数の扱い",
+      "context": "仕様に端数の指定がありません。",
+      "options": [
+        { "label": "切り捨て", "pros": "店に不利にならない表示", "cons": "合計とずれることがある" },
+        { "label": "切り捨て（明細ごと）", "pros": "明細が合う", "cons": "合計の税額が小さくなる" }
+      ],
+      "recommended": "切り捨て",
+      "switch_cost": "withTax とそのテスト、約10分",
+      "files": ["src/receipt.js: withTax"],
+      "implemented": true,
+      "stop": false
+    },
+    "args": {
+      "title": "税の端数の扱い",
+      "category": "設計判断",
+      "item_type": "decision",
+      "task_id": "t2",
+      "recommended": "切り捨て (推奨。この案で進めています)",
+      "provisional": true,
+      "body": "決めること: 仕様に端数の指定がありません。\n\n- [ ] 切り捨て (推奨。この案で進めています)\n- [ ] 切り捨て（明細ごと）\n\n**切り捨て**: 良い点: 店に不利にならない表示 / 困る点: 合計とずれることがある\n\n**切り捨て（明細ごと）**: 良い点: 明細が合う / 困る点: 合計の税額が小さくなる\n\n別の案にする場合: withTax とそのテスト、約10分\n\nこの判断の変更箇所: src/receipt.js: withTax"
+    }
+  },
+  {
+    "name": "a stop-list operation that waits: not provisional, and nothing goes on",
+    "language": "English",
+    "mode": "ask",
+    "entry": {
+      "task_id": "t3",
+      "title": "Rewrite the approved slip baseline",
+      "options": [
+        { "label": "Rewrite the baseline", "pros": "the slip matches the list", "cons": "an approved value changes" },
+        { "label": "Do not rewrite it", "pros": "the baseline stays", "cons": "the slip keeps the old format" }
+      ],
+      "recommended": "Rewrite the baseline",
+      "switch_cost": "format the slip on its own, about 0.2h",
+      "files": ["test/approved/slip.txt"],
+      "implemented": false,
+      "stop": true
+    },
+    "args": {
+      "title": "Rewrite the approved slip baseline",
+      "category": "設計判断",
+      "item_type": "decision",
+      "task_id": "t3",
+      "recommended": "Rewrite the baseline (recommended)",
+      "body": "To decide: Rewrite the approved slip baseline\n\n- [ ] Rewrite the baseline (recommended)\n- [ ] Do not rewrite it\n\n**Rewrite the baseline**: good: the slip matches the list / bad: an approved value changes\n\n**Do not rewrite it**: good: the baseline stays / bad: the slip keeps the old format\n\nTo switch: format the slip on its own, about 0.2h\n\nFiles: test/approved/slip.txt"
+    }
+  },
+  {
+    "name": "report texts that would break the board stay on their own line",
+    "language": "English",
+    "mode": "board",
+    "entry": {
+      "task_id": "t4",
+      "title": "Heading <!-- in the --> title",
+      "context": "## Not a heading\n- [x] not a choice\n```",
+      "options": [
+        { "label": "Keep\nthe format", "pros": "```\nno change", "cons": "<!-- hidden" },
+        { "label": "New format", "pros": "shorter\n\n- [x] ticked", "cons": "## breaks\nscripts" }
+      ],
+      "recommended": "Keep the format",
+      "switch_cost": "one template\n### and its test",
+      "files": ["src/a.js:\n render"],
+      "implemented": true,
+      "stop": false
+    },
+    "args": {
+      "title": "Heading <! -- in the -- > title",
+      "category": "設計判断",
+      "item_type": "decision",
+      "task_id": "t4",
+      "recommended": "Keep the format (recommended; the work goes on with this)",
+      "provisional": true,
+      "body": "To decide: ## Not a heading - [x] not a choice ```\n\n- [ ] Keep the format (recommended; the work goes on with this)\n- [ ] New format\n\n**Keep the format**: good: ``` no change / bad: <! -- hidden\n\n**New format**: good: shorter - [x] ticked / bad: ## breaks scripts\n\nTo switch: one template ### and its test\n\nChanges of this decision: src/a.js: render"
+    }
+  }
+]

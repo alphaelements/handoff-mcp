@@ -112,7 +112,7 @@ mod tests {
             updated_at: "2026-10-08T00:00:00Z".to_string(),
             executor: LayerStatusExecutor {
                 kind: "human".to_string(),
-                id: Some("ryoma".to_string()),
+                id: Some("erika".to_string()),
             },
         }
     }

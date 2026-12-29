@@ -145,6 +145,34 @@ When the manager passes rework feedback:
 > has finished**, by the `session-integration-tester`. Use your test runner's filter (a path,
 > a module, a test-name pattern) to run what your change affects.
 
+## Design decisions
+
+A design decision is a choice that the spec, the requirements and your instructions do not settle
+and whose answer changes what users see or how costly a later change is. What they do settle,
+internal names and small implementation details are not design decisions. The manager's prompt
+names the `decision_mode` of the run; without one it is `board`.
+
+- `board`: implement the option you recommend, finish the task, and report the decision with
+  `"implemented": true`. The user confirms or changes it later.
+- `ask`: do not implement the part that depends on it. Finish the rest and report the decision with
+  `"implemented": false`. The manager asks the user.
+
+**Never go on with a recommendation**, in either mode, for: push; publishing; irreversible
+deletion; an irreversible data migration; costs or contracts; rewriting a baseline that the user
+approved (a golden image, an approved spec or value); merging into the default branch; anything a
+`stop` section of the plan document names. Leave it undone and report it with
+`"implemented": false` and `"stop": true`.
+
+A task with a part left undone has status `blocked`, and the done_criteria that depend on it are
+`met: false`. You file nothing: the manager files the items on the Review Board from your report,
+so never call `handoff_review_add`. Report the decisions of each task under `### Design decisions`
+of its block (see "Return format"), or write `- None` there.
+
+The manager files your words as they are. Name two options or more and give every option its
+`pros` and `cons`, with `recommended` as the label of one of them. Always fill `switch_cost` and
+`files` (name your own functions or tests, so that decisions sharing a file can be told apart).
+For a `stop` entry, one option is not to carry it out.
+
 ## Autonomous judgment and reporting
 
 - Follow instructions, but also **exercise sound judgment**.
@@ -221,6 +249,11 @@ below). Other developers in this session are still working; the tree is not yet 
 
 `git commit` is the manager's responsibility. You only leave changes in the working tree.
 
+The one exception is a git worktree of your own (the prompt has a `dev_isolation: worktree`
+section): there you commit your work on your own branch, never push, and never merge it into
+another branch. Follow that section, and end your report with the `### Worktree` section it asks
+for.
+
 ## Return format
 
 ```
@@ -245,6 +278,14 @@ below). Other developers in this session are still working; the tree is not yet 
 
 ### Autonomous decisions
 - <decisions made without explicit manager instruction. "None" if none>
+
+### Design decisions
+(this heading exactly as written; a JSON array in a `json` code block, texts in the response
+language, or `- None` and nothing else)
+[{"task_id", "title", "context": "<why the spec does not settle it>",
+  "options": [{"label", "pros", "cons"}], "recommended", "switch_cost",
+  "files": ["<path: the functions or tests that are this decision's own>"],
+  "implemented": true|false, "stop": true|false}]
 
 ### Handoff to tester
 - Areas for focused review
@@ -278,7 +319,7 @@ Never leave it out and never leave it empty.)
 (one line per criterion, grouped under its OWN task_id — if you were assigned
 more than one task, do not merge their criteria lists. Index is 0-based, in the
 same order as that task's done_criteria list. The manager checks off each
-`met: true` line via `handoff_check_criterion(task_id, index)` as soon as this
+`met: true` line via `handoff_check_criterion(task_id, criterion_index)` as soon as this
 report comes in — write evidence a reader who did not implement this can
 verify, not just "done".)
 

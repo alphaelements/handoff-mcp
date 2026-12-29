@@ -7,6 +7,7 @@ export const meta = {
   phases: [
     { title: 'Spec-Prep', detail: 'Generate missing basic_spec/system_test (standard/full only)' },
     { title: 'Implement', detail: 'Parallel developers implement tasks via TDD (every profile)' },
+    { title: 'Merge', detail: 'A merger merges the developers\' branches (dev_isolation: worktree only)' },
     { title: 'Test', detail: 'Single tester verifies entire scope: adversarial per-task + integration + E2E (standard, full)' },
     { title: 'Review', detail: 'Reviewer audits design and test quality (full only)' },
     { title: 'Elite', detail: 'One elite-developer implements, tests, reviews, and fixes every task in a single context (elite only; replaces Implement, Test, and Review)' },
@@ -84,6 +85,26 @@ export const meta = {
 //     'integration-tester'?: { max_turns?: number, max_tool_calls?: number, soft_wall_time_s?: number },
 //     reviewer?: { max_turns?: number, max_tool_calls?: number, soft_wall_time_s?: number },
 //   },
+//
+//   // --- What the user was told (commands/session-loop.md, Step 5) ---
+//   session_plan?: string,             // the session plan as the manager wrote it to the
+//                                      // user; required with decision_mode or
+//                                      // dev_isolation, and printed at the start
+//
+//   // --- Design decisions (skills/design-decisions/SKILL.md) ---
+//   decision_mode?: 'board' | 'ask',   // default 'board'; an unknown value is an error
+//
+//   // --- Developers in git worktrees of their own (session-loop-plan, "Tracks") ---
+//   dev_isolation?: 'worktree',        // each developer works in a git worktree of
+//                                      // its own (Agent isolation); a merge stage
+//                                      // merges their branches, then test and review
+//                                      // run on the merged tree. Ignored under elite;
+//                                      // any other value is an error
+//   base_sha?: string,                 // required with dev_isolation: `git rev-parse
+//                                      // HEAD` of the integration branch at the start
+//   integration_branch?: string,       // merge target; default context.branch
+//   allow_default_branch?: boolean,    // the user approved merging into a default
+//                                      // branch for this session
 //
 //   // --- Session context (fetched ONCE by the manager, injected into every agent) ---
 //   context: {
@@ -484,6 +505,9 @@ const ELITE_DEFAULT_MODEL = 'fable';
 const ELITE_MODEL = elite_model || ELITE_DEFAULT_MODEL;
 // The closer only transcribes reports into handoff state — no deep reasoning.
 const CLOSER_MODEL = 'sonnet';
+// The merger only calls handoff_worktree_merge and passes its answers on.
+const MERGER_MODEL = 'sonnet';
+const MERGER_EFFORT = 'low';
 const CLOSER_EFFORT = 'medium';
 // The closer-verifier only reads tasks back (`handoff_get_task`) and transcribes
 // status + checked criteria; the comparison itself is deterministic JS.
@@ -830,6 +854,9 @@ const CLOSER_SCHEMA = {
           // verifier confirms it on disk and the task goes to `warnings`,
           // not to closer_failed_tasks.
           requirement_link_missing: { type: 'boolean' },
+          // dev_isolation only: the closer set `review` and the label
+          // awaiting-merge in one call instead of `done`.
+          awaiting_merge: { type: 'boolean' },
           // Plan SubItem dev_stage updates applied from update_task's
           // `plan_update_needed` (absent/empty when the task has no plan links).
           plan_updates: {
@@ -896,6 +923,8 @@ const CLOSER_VERIFIER_SCHEMA = {
           status: { type: 'string' },
           checked_indices: { type: 'array', items: { type: 'integer' } },
           orphan: { type: 'boolean' },
+          // dev_isolation only: whether the labels hold awaiting-merge.
+          awaiting_merge: { type: 'boolean' },
           error: { type: 'string' },
         },
         required: ['task_id', 'status', 'checked_indices'],
@@ -1812,6 +1841,33 @@ function buildWorkGroups(devAssignments, testAssignments) {
 // Regenerate: ./scripts/sync-workflow-inline.sh
 
 /**
+ * What is wrong with the merge state of one claim when the developers worked in
+ * worktrees of their own (SPEC-RMAP-017), or `null`. A task whose branch is not
+ * merged must not be `done` and, in `review`, carries the label
+ * `awaiting-merge`; a merged task carries no such label.
+ */
+function mergeWaitMismatch(claim, claimedStatus, observed, unmerged) {
+  const wrong = (message) => ({ kind: 'awaiting_merge', message });
+  const claimed = claim.awaiting_merge === true;
+  if (!unmerged) {
+    if (claimed) return wrong('label awaiting-merge claimed for a task whose branch is merged');
+    return observed.awaiting_merge === true ? wrong('the branch is merged but the task still carries the label awaiting-merge') : null;
+  }
+  if (claimedStatus === 'done') {
+    return wrong('status done: a task of an unmerged branch must not be done before the merge');
+  }
+  if (claimed && claimedStatus !== 'review') {
+    return wrong(`label awaiting-merge claimed but status_set is ${claimedStatus === null ? 'not set' : claimedStatus} (expected review)`);
+  }
+  if (claimedStatus !== 'review') return null;
+  if (!claimed) return wrong('the branch is not merged, so a task left in review needs the label awaiting-merge');
+  if (typeof observed.awaiting_merge !== 'boolean') {
+    return { kind: 'unverified', message: 'the label awaiting-merge could not be read back from disk (no awaiting_merge value)' };
+  }
+  return observed.awaiting_merge ? null : wrong('label awaiting-merge claimed but not on disk');
+}
+
+/**
  * Compare the closer's self-report with the state read back from disk.
  *
  * The workflow cannot read a task itself (no MCP access, only agent()), so a
@@ -1839,16 +1895,22 @@ function buildWorkGroups(devAssignments, testAssignments) {
  * `error`, or no `status`) is 'unverified' — the check fails closed instead of
  * passing silently.
  *
+ * With `options.unmerged` (the task ids whose branch is not merged, when the
+ * developers worked in their own worktrees) the claims are also judged by
+ * `mergeWaitMismatch`; without it nothing about the label is compared.
+ *
  * @param {Array<{task_id: string, status_set?: string, criteria_checked?: number[],
- *   requirement_link_missing?: boolean}>} claims
+ *   requirement_link_missing?: boolean, awaiting_merge?: boolean}>} claims
  *   the closer's `tasks_processed` entries
  * @param {Array<{task_id: string, status?: string, checked_indices?: number[], orphan?: boolean,
- *   error?: string}>|null} observed
+ *   awaiting_merge?: boolean, error?: string}>|null} observed
  *   what the verifier read back from disk
- * @returns {Array<{task_id: string, kind: 'status'|'criterion'|'requirement_link'|'unverified',
+ * @param {{unmerged?: string[]|null}} [options]
+ * @returns {Array<{task_id: string, kind: 'status'|'criterion'|'requirement_link'|'awaiting_merge'|'unverified',
  *   message: string, expected?: string, actual?: string, index?: number}>}
  */
-function compareCloserClaimsWithDisk(claims, observed) {
+function compareCloserClaimsWithDisk(claims, observed, options) {
+  const unmergedIds = options && Array.isArray(options.unmerged) ? options.unmerged : null;
   const byTask = new Map();
   if (Array.isArray(observed)) {
     for (const o of observed) {
@@ -1895,6 +1957,10 @@ function compareCloserClaimsWithDisk(claims, observed) {
         message: `criterion index ${index} claimed checked but unchecked on disk`,
       });
     }
+    if (unmergedIds) {
+      const problem = mergeWaitMismatch(claim, claimedStatus, o, unmergedIds.includes(id));
+      if (problem) mismatches.push({ task_id: id, ...problem });
+    }
     // The requirement-link rule: at most one finding per task.
     if (claim.requirement_link_missing === true) {
       if (claimedStatus !== 'review') {
@@ -1929,6 +1995,807 @@ function compareCloserClaimsWithDisk(claims, observed) {
 
 // --- END GENERATED: closer-verify ---
 
+// --- BEGIN GENERATED: merge-stage (source: lib/merge-stage.js) ---
+// AUTO-GENERATED — DO NOT EDIT BY HAND.
+// Source: plugin-task-loop/workflows/lib/merge-stage.js
+// Regenerate: ./scripts/sync-workflow-inline.sh
+
+/** The only value of `args.dev_isolation`. */
+const DEV_ISOLATION_WORKTREE = 'worktree';
+
+/** Refusals of `handoff_worktree_merge` that the developer of the branch can fix. */
+const DEVELOPER_REFUSALS = ['conflict', 'branch_uncommitted', 'commit_missing'];
+
+const MERGE_SCHEMA = {
+  type: 'object',
+  properties: {
+    results: {
+      type: 'array',
+      description: 'One entry per branch, in the order they were merged',
+      items: {
+        type: 'object',
+        properties: {
+          branch: { type: 'string' },
+          status: { type: 'string', enum: ['merged', 'already_merged', 'refused', 'error'] },
+          reason: { type: 'string' },
+          files: { type: 'array', items: { type: 'string' } },
+          message: { type: 'string' },
+          before: { type: 'string' },
+          after: { type: 'string' },
+          worktree_removed: { type: 'boolean' },
+          kept_files: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['branch', 'status'],
+      },
+    },
+    error: { type: 'string', description: 'Set when the branches could not be tried at all' },
+  },
+  required: ['results'],
+};
+
+const isCommit = (value) => typeof value === 'string' && /^[0-9a-f]{7,64}$/i.test(value);
+
+/** A branch name that cannot be read as an option or split into two words. */
+const isBranchName = (value) => typeof value === 'string' && /^[^\s-][^\s]*$/.test(value);
+
+/**
+ * Read the isolation arguments (SPEC-RMAP-017): `null` without `dev_isolation`
+ * (nothing changes then), else `{ baseSha, into, allowDefaultBranch }`. Any
+ * unknown or incomplete value throws before an agent is launched.
+ */
+function resolveIsolation(args, sessionBranch) {
+  const value = args.dev_isolation;
+  if (value === undefined || value === null || value === '') return null;
+  const fail = (message) => {
+    throw new Error(`session-execute: ${message}`);
+  };
+  if (value !== DEV_ISOLATION_WORKTREE) {
+    fail(`unknown dev_isolation ${JSON.stringify(value)}. Expected ${DEV_ISOLATION_WORKTREE}, or omit it.`);
+  }
+  if (!isCommit(args.base_sha)) {
+    fail(`dev_isolation needs base_sha, the commit of the integration branch at the start (\`git rev-parse HEAD\`); got ${JSON.stringify(args.base_sha)}.`);
+  }
+  const into = args.integration_branch || sessionBranch;
+  if (!isBranchName(into)) {
+    fail(`dev_isolation needs the branch to merge into: integration_branch or context.branch; got ${JSON.stringify(into)}.`);
+  }
+  const allow = args.allow_default_branch;
+  if (allow !== undefined && allow !== null && typeof allow !== 'boolean') {
+    fail(`allow_default_branch must be true or false, got ${JSON.stringify(allow)}.`);
+  }
+  return { baseSha: args.base_sha, into, allowDefaultBranch: allow === true };
+}
+
+/**
+ * The `### Worktree` section of a developer report: `{ branch, commit }`, with
+ * `branch: null` for `none`, or `undefined` when there is no usable section.
+ */
+function parseWorktreeSection(report) {
+  if (typeof report !== 'string') return undefined;
+  const lines = report.split('\n');
+  const start = lines.findIndex((line) => /^#{2,4}\s+Worktree\s*$/.test(line));
+  if (start < 0) return undefined;
+  const values = {};
+  for (const line of lines.slice(start + 1)) {
+    if (/^#{1,6}\s/.test(line)) break;
+    const match = line.match(/^\s*-\s*(branch|commit)\s*:\s*(.*?)\s*$/);
+    if (match) values[match[1]] = match[2].replace(/^`(.*)`$/, '$1');
+  }
+  if (values.branch === 'none') return { branch: null, commit: null };
+  if (!isBranchName(values.branch)) return undefined;
+  return { branch: values.branch, commit: isCommit(values.commit) ? values.commit : null };
+}
+
+/**
+ * What the merge stage knows over the rounds: the commit the next developers
+ * start from, and per developer the branches not merged yet (oldest first).
+ */
+function createMergeState(developers, baseSha) {
+  return {
+    head: baseSha,
+    devs: Array.from({ length: developers }, () => ({ pending: [], unreported: false })),
+  };
+}
+
+/**
+ * Take over the branches the developers `devIndexes` reported; `reports[i]` is
+ * the report of developer `i`. Returns a failure per developer that reported
+ * none.
+ */
+function recordBranches(state, devIndexes, reports) {
+  const failures = [];
+  for (const dev of devIndexes) {
+    const section = parseWorktreeSection(reports[dev]);
+    const entry = state.devs[dev];
+    entry.unreported = section === undefined;
+    if (section === undefined) {
+      failures.push({ dev, branch: null, reason: 'no_branch_reported', files: [], message: '', developer: true });
+    } else if (section.branch !== null) {
+      const known = entry.pending.find((p) => p.branch === section.branch);
+      if (known) known.commit = section.commit;
+      else entry.pending.push({ branch: section.branch, commit: section.commit, reason: null, files: [] });
+    }
+  }
+  return failures;
+}
+
+/** The branches to merge, the newest of each developer first: it holds the older ones it took over. */
+function pendingBranches(state) {
+  return state.devs.flatMap((d, dev) => d.pending.map((p) => ({ dev, branch: p.branch, commit: p.commit })).reverse());
+}
+
+/**
+ * Apply the merger's answers. Returns the failures, one per branch that is
+ * still unmerged; `developer` says whether its developer can fix it.
+ */
+function foldMergeResult(state, result) {
+  const answers = result && Array.isArray(result.results) ? result.results.filter(Boolean) : [];
+  const failures = [];
+  for (const { dev, branch } of pendingBranches(state)) {
+    const answer = answers.find((a) => a.branch === branch);
+    const entry = state.devs[dev];
+    if (answer && (answer.status === 'merged' || answer.status === 'already_merged')) {
+      entry.pending = entry.pending.filter((p) => p.branch !== branch);
+      continue;
+    }
+    let reason = 'not_reported';
+    if (answer) reason = answer.status === 'refused' ? answer.reason || 'refused' : 'merge_error';
+    const files = answer && Array.isArray(answer.files) ? answer.files : [];
+    Object.assign(entry.pending.find((p) => p.branch === branch), { reason, files });
+    failures.push({
+      dev,
+      branch,
+      reason,
+      files,
+      message: (answer && answer.message) || '',
+      developer: reason === 'merge_error' || DEVELOPER_REFUSALS.includes(reason),
+    });
+  }
+  const head = [...answers].reverse().find((a) => isCommit(a.after));
+  if (head) state.head = head.after;
+  return failures;
+}
+
+/** The tasks whose work is not (all) in the integration branch. */
+function unmergedTasks(state, assignments) {
+  return state.devs.flatMap((d, dev) => {
+    if (!d.unreported && d.pending.length === 0) return [];
+    const last = d.pending[d.pending.length - 1];
+    const reason = d.unreported ? 'no_branch_reported' : last.reason || 'not_merged';
+    const files = d.unreported ? [] : last.files;
+    const branches = d.pending.map((p) => p.branch);
+    return assignments[dev].tasks.map((task_id) => ({ task_id, branches, reason, files }));
+  });
+}
+
+/** Rework notes per task id for the failures a developer can fix. */
+function unmergedReworkNotes(failures, assignments, round) {
+  const notes = new Map();
+  for (const failure of failures) {
+    if (!failure.developer) continue;
+    let text;
+    if (failure.reason === 'no_branch_reported') {
+      text =
+        'Your report had no readable `### Worktree` section, so your work could not be merged. ' +
+        'Commit it and report your branch and commit under `### Worktree`.';
+    } else {
+      const files = failure.files.length > 0 ? `\nFiles: ${failure.files.join(', ')}` : '';
+      text = `Your branch ${failure.branch} was not merged (${failure.reason}). ${failure.message}${files}`;
+    }
+    const note = `[Merge feedback, round ${round}]\n${text}`;
+    for (const taskId of assignments[failure.dev].tasks) {
+      notes.set(taskId, notes.has(taskId) ? `${notes.get(taskId)}\n${note}` : note);
+    }
+  }
+  return notes;
+}
+
+/** The part of the developer prompt for a worktree of its own. */
+function buildIsolationSection({ baseSha, into, previous }) {
+  const steps = [
+    `Before any change, check your starting point: \`test "$(git rev-parse HEAD)" = "$(git rev-parse ${baseSha})"\`. When it fails (your worktree started from another commit, older or newer: what it holds beyond this one must not be merged), go over to the right one with \`git switch --no-overwrite-ignore -c "$(git branch --show-current)-at-base" ${baseSha}\` and work there. Then remove the empty branch you left with \`git branch -d <its name>\`; when Git refuses, leave it and say so in your report.`,
+    ...(previous.length > 0
+      ? [
+          `Take your earlier work that is not merged yet into your branch: ${previous.map((b) => `\`git merge --no-ff ${b}\``).join(', ')}. Resolve the conflicts, keeping what both sides intend, and commit. When the feedback says uncommitted files are left in the worktree of an earlier branch, first commit there what belongs to it (\`git -C <that worktree> add <files>\`, then \`git -C <that worktree> commit\`).`,
+        ]
+      : []),
+    `Commit your work on your own branch once your tests pass (this replaces "Do not commit"). Add your files by name, never \`.handoff\`; hooks run, never bypass them.`,
+    `Never push, never merge into ${into}, and never run \`git worktree remove\`, \`git reset --hard\` or \`git stash\`: after all developers finished, the workflow merges your branch.`,
+    `End your report with this section (\`- branch: none\` when you changed no file):\n### Worktree\n- branch: <output of \`git branch --show-current\`>\n- commit: <output of \`git rev-parse HEAD\`>`,
+  ];
+  return [
+    `## Your own git worktree (dev_isolation: worktree)`,
+    `Other developers work in worktrees of their own at the same time. Only committed files are here (and what \`.worktreeinclude\` names): install or build what you need inside your worktree.`,
+    ...steps.map((step, i) => `${i + 1}. ${step}`),
+  ].join('\n');
+}
+
+/** The prompt of the session-merger; `branches` as `pendingBranches` gives them. */
+function buildMergePrompt({ into, allowDefaultBranch, branches }) {
+  const allow = allowDefaultBranch ? ', allow_default_branch=true' : '';
+  return [
+    `You are a session-merger. Merge the branches of the developers into \`${into}\`, one at a time, in this order, and call the tool for every one of them also when an earlier one was refused:`,
+    ...branches.map(
+      ({ branch, commit }, i) =>
+        `${i + 1}. handoff_worktree_merge(branch="${branch}", into="${into}"${commit ? `, commit="${commit}"` : ''}${allow})`,
+    ),
+    ``,
+    `Without the MCP tool use the CLI: \`handoff-mcp worktree merge --branch <branch> --into ${into} --commit <commit>${allowDefaultBranch ? ' --allow-default-branch' : ''} --project-dir .\`.`,
+    allowDefaultBranch
+      ? `The user approved merging into this default branch for this session.`
+      : `Do not pass allow_default_branch: the user has not approved a merge into a default branch.`,
+    `This tool is your only write operation: never run git merge, git worktree remove, git branch -d, git reset, git stash, git checkout or git push, and never edit, move or delete a file. A refusal is an answer to report, not something to work around.`,
+    `When a call timed out or gave no answer, or was refused with in_progress because another merge is running, make the same call again until it answers: with \`commit\` a branch that was merged meanwhile answers already_merged.`,
+    `Report one result per branch from the tool's answer: branch, status, reason, files, message, before, after, worktree_removed (cleanup.removed) and kept_files (cleanup.kept_files). When a call fails, report status "error" with the error text as message.`,
+  ].join('\n');
+}
+
+/** What the tester and the reviewer are told about the merged tree. */
+function buildMergedWorkSection({ into, head, mergedIds, unmerged }) {
+  return [
+    `## Merged developer work (dev_isolation: worktree)`,
+    `The developers' branches were merged into ${into} (HEAD ${head}); the primary working tree holds the merged result. Verify that tree.`,
+    `Merged tasks: ${mergedIds.join(', ') || 'none'}.`,
+    ...(unmerged.length > 0
+      ? [
+          `Not merged, so not in this tree: do not verify these or report findings for them.`,
+          ...unmerged.map((u) => `- ${u.task_id} (${u.reason}${u.files.length > 0 ? `: ${u.files.join(', ')}` : ''})`),
+        ]
+      : []),
+    `Do not edit, create or delete any file in this tree: a change left here would block the next merge and be missing where the next developers start. Report findings instead.`,
+  ].join('\n');
+}
+
+/** How step 4 of the closer changes for a session with isolated developers. */
+function buildUnmergedCloserSection({ into, unmerged }) {
+  const merged = `Every task not listed as unmerged was merged into ${into}: close it as step 4 says, and if it still carries the label "awaiting-merge" remove that label in the same call.`;
+  if (unmerged.length === 0) {
+    return [`## Merged branches (dev_isolation: worktree; changes step 4)`, merged].join('\n');
+  }
+  return [
+    `## Unmerged tasks (dev_isolation: worktree; changes step 4)`,
+    `The work of these tasks is not merged into ${into}:`,
+    ...unmerged.map(
+      (u) => `- ${u.task_id}: ${u.branches.join(', ') || 'no branch reported'} — ${u.reason}${u.files.length > 0 ? `: ${u.files.join(', ')}` : ''}`,
+    ),
+    `Never set these to \`done\`, whatever their criteria say: in one \`handoff_update_task\` call set \`status: "review"\` with the label "awaiting-merge" (keeping the labels the task has) and \`notes_append\` naming the branch and what blocked the merge. Report \`status_set: "review"\` and \`awaiting_merge: true\`. A task that waits for a design decision stays in progress instead.`,
+    merged,
+  ].join('\n');
+}
+
+// --- END GENERATED: merge-stage ---
+
+// --- BEGIN GENERATED: design-decisions (source: lib/design-decisions.js) ---
+// AUTO-GENERATED — DO NOT EDIT BY HAND.
+// Source: plugin-task-loop/workflows/lib/design-decisions.js
+// Regenerate: ./scripts/sync-workflow-inline.sh
+
+const DECISION_MODES = Object.freeze(['board', 'ask']);
+const DEFAULT_DECISION_MODE = 'board';
+
+/** What never goes on with a recommendation, in either mode. */
+const STOP_DECISIONS = Object.freeze([
+  'push',
+  'publishing (a release, a package, a deploy)',
+  'irreversible deletion',
+  'an irreversible data migration',
+  'costs or contracts',
+  'rewriting a baseline the user approved (a golden image, an approved spec or value)',
+  'merging into the default branch',
+  'anything a `stop` section of the plan document names',
+]);
+
+const DECISION_MODE_RULES = Object.freeze({
+  board:
+    'Under `board`: implement the option you recommend, finish the task, and report the decision with\n' +
+    '`"implemented": true`. The user confirms or changes it later.',
+  ask:
+    'Under `ask`: do not implement the part that depends on it. Finish what does not, and report the\n' +
+    'decision with `"implemented": false`. The manager asks the user.',
+});
+
+/**
+ * The mode of this run. Leaving it out means `board`, the built-in default; the
+ * manager resolves the argument, the plan and config.toml before it passes one.
+ */
+function resolveDecisionMode(value) {
+  if (value === undefined || value === null || value === '') return DEFAULT_DECISION_MODE;
+  if (DECISION_MODES.includes(value)) return value;
+  throw new Error(
+    `session-execute: unknown decision_mode ${JSON.stringify(value)}. Expected one of: ${DECISION_MODES.join(', ')}.`,
+  );
+}
+
+/** A decision whose part is left undone until the user answers. */
+function isWaitingDecision(decision, mode) {
+  return decision.implemented === false && (mode === 'ask' || decision.stop === true);
+}
+
+/** One line per decision, for the prompts that only need to know its state. */
+function decisionLine(decision, mode) {
+  let state = `implemented as recommended (${decision.recommended || 'no option named'})`;
+  if (isWaitingDecision(decision, mode)) state = 'waits for the user, deliberately not implemented';
+  else if (decision.implemented !== true) state = 'not implemented';
+  return `- ${decision.task_id || '(task not named)'}: ${decision.title} — ${state}`;
+}
+
+/** The section of a developer prompt. `reported` repeats earlier rounds on a rework. */
+function buildDecisionSection(mode, reported) {
+  const example = JSON.stringify({
+    task_id: '<task id>',
+    title: '<what is decided>',
+    context: '<why the spec does not settle it>',
+    options: [{ label: '<option>', pros: '<good>', cons: '<bad>' }],
+    recommended: '<the label of one option>',
+    switch_cost: '<what to change to take another option, and about how long>',
+    files: ['<path: the functions or tests that are this decision\'s own>'],
+    implemented: true,
+    stop: false,
+  });
+  const lines = [
+    `## Design decisions (decision_mode: ${mode})`,
+    `A design decision is a choice that the spec, the requirements and your instructions do not settle and`,
+    `whose answer changes what users see or how costly a later change is. What they do settle, internal names`,
+    `and small implementation details are not design decisions.`,
+    DECISION_MODE_RULES[mode],
+    `Never go on with a recommendation, in either mode, for:`,
+    ...STOP_DECISIONS.map((s) => `- ${s}`),
+    `Leave such an operation undone and report it with \`"implemented": false\` and \`"stop": true\`.`,
+    `A task with a part left undone has status \`blocked\`, and the done_criteria that depend on it are`,
+    `\`met: false\`. The wait itself is not a finding and not a pending follow-up.`,
+    `The manager files every decision on the Review Board from your report: never call \`handoff_review_add\`.`,
+    ``,
+    `In each \`## dev result:\` block, report the decisions of that task as a JSON array under this heading,`,
+    `with the texts in the response language. Keep the heading exactly as written here. With nothing to`,
+    `report, write \`- None\` and nothing else under it:`,
+    `### Design decisions`,
+    '```json',
+    `[${example}]`,
+    '```',
+    `The manager files your words as they are. Name two options or more and give every option its`,
+    `\`pros\` and \`cons\`, with \`recommended\` as the label of one of them. Always fill \`switch_cost\``,
+    `and \`files\` (name your own functions or tests, so that decisions sharing a file can be told apart).`,
+    `For a \`stop\` entry, one option is not to carry it out.`,
+  ];
+  if (Array.isArray(reported) && reported.length > 0) {
+    lines.push(
+      ``,
+      `Already reported. Keep the same title for the same decision, report it again when its state changed,`,
+      `and leave a waiting one unimplemented:`,
+      ...reported.map((d) => decisionLine(d, mode)),
+    );
+  }
+  return lines.join('\n');
+}
+
+/** A body that says there is nothing, and nothing else. */
+const NOTHING_REPORTED = /^[("'`*_]*(?:none|n\/a|(?:該当)?なし)[)"'`*_.。]*$/i;
+const THEMATIC_BREAK = /^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*$/gm;
+const CODE_FENCE = /```(?:json)?[ \t]*\n([\s\S]*?)\n[ \t]*```/g;
+const BULLET = /^[-*][ \t]+/;
+
+/** How much of the text left beside the JSON is quoted to the manager. */
+const OUTSIDE_EXCERPT_MAX = 80;
+
+/**
+ * The entries of one `### Design decisions` body: an empty list for "None", null
+ * when the body cannot be read, which the caller reports as a problem. Every code
+ * block is read. An empty result counts only when the body says nothing else:
+ * text after "None" may be a decision.
+ */
+function parseDecisionBody(body) {
+  const text = body.replace(THEMATIC_BREAK, '').trim();
+  const unbulleted = text.replace(BULLET, '');
+  if (NOTHING_REPORTED.test(unbulleted)) return [];
+  const fenced = [...text.matchAll(CODE_FENCE)].map((m) => m[1]);
+  const titled = (e) => e !== null && typeof e === 'object' && typeof e.title === 'string' && e.title.trim() !== '';
+  const entries = [];
+  for (const raw of fenced.length > 0 ? fenced : [unbulleted]) {
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+    const list = Array.isArray(parsed) ? parsed : [parsed];
+    if (!list.every(titled)) return null;
+    entries.push(...list);
+  }
+  if (entries.length === 0 && fenced.length > 0 && text.replace(CODE_FENCE, '').trim() !== '') return null;
+  return entries;
+}
+
+/**
+ * What a body that has code blocks says beside them, as one line cut to an
+ * excerpt: nothing there is parsed, so it may be a decision nobody filed.
+ * Blank lines, separators and bare punctuation say nothing.
+ */
+function textOutsideJson(body) {
+  const rest = body.replace(THEMATIC_BREAK, '');
+  if (rest.search(CODE_FENCE) === -1) return '';
+  const text = rest.replace(CODE_FENCE, ' ').replace(/\s+/g, ' ').trim();
+  if (!/[\p{L}\p{N}]/u.test(text)) return '';
+  return text.length > OUTSIDE_EXCERPT_MAX ? `${text.slice(0, OUTSIDE_EXCERPT_MAX)}…` : text;
+}
+
+/** The text of a line that is written as a heading (`#`, bold, or the bare words), else null. */
+function headingText(line) {
+  const marked = line.match(/^[ \t]*(?:#{1,6}[ \t]+(.*)|\*\*([^*]+)\*\*)/);
+  if (marked) return marked[1] ?? marked[2];
+  return /^[ \t]*(?:design[ \t_-]*decisions?|設計判断)[ \t]*[:：]?[ \t]*$/i.test(line) ? line : null;
+}
+
+/**
+ * The `### Design decisions` sections of a report, each with the task of its
+ * `## dev result:` block, and the headings that name design decisions without
+ * being that exact one: what stands under them is not read, so the caller reports
+ * them. Code fences are not tracked: no line of a JSON block can look like a
+ * heading, and an unclosed fence elsewhere in the report must not hide a section.
+ */
+function decisionSections(report) {
+  const sections = [];
+  const nearMisses = [];
+  let blockTask = null;
+  let open = null;
+  for (const line of report.split('\n')) {
+    const block = line.match(/^##[ \t]+dev[ \t]+result[ \t]*:[ \t]*[`*]*([\w.+-]+)/i);
+    const exact = /^###[ \t]+design[ \t]+decisions[ \t]*$/i.test(line.trimEnd());
+    if (!block && !exact && /design[ \t_-]*decisions?|設計判断/i.test(headingText(line) ?? '')) {
+      nearMisses.push({ blockTask, heading: line.trim() });
+    }
+    if (/^#{1,3}[ \t]/.test(line)) {
+      if (block) blockTask = block[1];
+      open = null;
+      if (exact) {
+        open = { blockTask, body: [] };
+        sections.push(open);
+      }
+    } else if (open) {
+      open.body.push(line);
+    }
+  }
+  return { sections: sections.map((s) => ({ blockTask: s.blockTask, body: s.body.join('\n') })), nearMisses };
+}
+
+/** The underlying task a decision belongs to; a bundled `t1+t2` names both. */
+function decisionTaskId(stated, blockTask, owned) {
+  const known = owned.flatMap((id) => String(id).split('+'));
+  if (known.includes(stated)) return stated;
+  if (known.includes(blockTask)) return blockTask;
+  return known.length === 1 ? known[0] : null;
+}
+
+/**
+ * The decisions of the developer reports. `reports[i]` is the report text for the
+ * tasks `owners[i]`. A report without the section carries none. A section that
+ * cannot be read, or an entry that does not say what happened, is returned in
+ * `problems` so that the manager reads the report itself.
+ */
+function extractDesignDecisions(reports, owners) {
+  const decisions = [];
+  const problems = [];
+  reports.forEach((report, i) => {
+    if (typeof report !== 'string') return;
+    const owned = owners[i] || [];
+    const { sections, nearMisses } = decisionSections(report);
+    for (const miss of nearMisses) {
+      problems.push(
+        `the report for ${miss.blockTask || owned.join(', ')} has the heading "${miss.heading}" instead of ` +
+          `"### Design decisions", so what stands under it was not read; read the report and file its decisions by hand`,
+      );
+    }
+    for (const section of sections) {
+      const entries = parseDecisionBody(section.body);
+      if (entries === null) {
+        problems.push(
+          `the "Design decisions" section of the report for ${section.blockTask || owned.join(', ')} cannot be ` +
+            `read; read the report and file its decisions by hand`,
+        );
+        continue;
+      }
+      const outside = textOutsideJson(section.body);
+      if (outside !== '') {
+        problems.push(
+          `the "Design decisions" section of the report for ${section.blockTask || owned.join(', ')} has text ` +
+            `outside its JSON, which was not read: "${outside}"; file by hand any decision it names`,
+        );
+      }
+      for (const e of entries) {
+        const decision = {
+          task_id: decisionTaskId(e.task_id, section.blockTask, owned),
+          title: e.title.trim(),
+          ...(typeof e.context === 'string' ? { context: e.context } : {}),
+          options: Array.isArray(e.options) ? e.options : [],
+          recommended: typeof e.recommended === 'string' ? e.recommended : null,
+          switch_cost: typeof e.switch_cost === 'string' ? e.switch_cost : null,
+          files: Array.isArray(e.files) ? e.files : [],
+          implemented: typeof e.implemented === 'boolean' ? e.implemented : null,
+          stop: e.stop === true,
+        };
+        if (decision.task_id === null) {
+          problems.push(`"${decision.title}" (reported for ${owned.join(', ')}) names no task of the session`);
+        }
+        if (decision.implemented === null || (e.stop !== undefined && typeof e.stop !== 'boolean')) {
+          problems.push(`"${decision.title}" does not say with true or false whether it was implemented and stops`);
+        }
+        decisions.push(decision);
+      }
+    }
+  });
+  return { decisions, problems };
+}
+
+/** Earlier decisions with the later report of the same task and title in their place. */
+function mergeDesignDecisions(earlier, later) {
+  const key = (d) => `${d.task_id}\n${d.title.toLowerCase()}`;
+  const merged = new Map();
+  for (const d of [...earlier, ...later]) merged.set(key(d), d);
+  return [...merged.values()];
+}
+
+/** Reports that contradict the rules, for the manager to settle before committing. */
+function designDecisionWarnings(decisions, mode) {
+  const warnings = [];
+  for (const d of decisions) {
+    const name = `${d.task_id || '(task not named)'} "${d.title}"`;
+    if (d.stop && d.implemented === true) {
+      warnings.push(
+        `design_decisions: ${name} is on the stop list but the report says it was carried out: check it and ` +
+          `do not commit it before the user answers`,
+      );
+    } else if (mode === 'ask' && d.implemented === true) {
+      warnings.push(`design_decisions: ${name} was implemented although decision_mode is ask: ask before committing it`);
+    } else if (mode === 'board' && d.implemented === false && !d.stop) {
+      warnings.push(`design_decisions: ${name} was left unimplemented although it is not on the stop list`);
+    }
+  }
+  return warnings;
+}
+
+/** The Review Board category of a design decision on a default board. */
+const DECISION_ITEM_CATEGORY = '設計判断';
+
+/** The fixed words of an item, by the language of the reports; any other language gets English. */
+const ITEM_WORDS = Object.freeze({
+  English: Object.freeze({
+    decide: 'To decide',
+    inUse: 'recommended; the work goes on with this',
+    advised: 'recommended',
+    good: 'good',
+    bad: 'bad',
+    switching: 'To switch',
+    changed: 'Changes of this decision',
+    touched: 'Files',
+  }),
+  Japanese: Object.freeze({
+    decide: '決めること',
+    inUse: '推奨。この案で進めています',
+    advised: '推奨',
+    good: '良い点',
+    bad: '困る点',
+    switching: '別の案にする場合',
+    changed: 'この判断の変更箇所',
+    touched: '対象ファイル',
+  }),
+});
+
+/** Report text as one line that cannot open a heading, a code block or a comment on the board. */
+function oneLine(value) {
+  if (typeof value !== 'string') return '';
+  return value.replace(/<!--/g, '<! --').replace(/-->/g, '-- >').replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * How the manager files a decision: `provisional` (the work goes on with the
+ * recommendation), `waiting` (a stop-list operation that was not carried out),
+ * or null when there is nothing to file.
+ */
+function filingKind(decision, mode) {
+  if (decision.stop) return decision.implemented === false ? 'waiting' : null;
+  return mode === 'board' && decision.implemented === true ? 'provisional' : null;
+}
+
+/** A recommendation mark at the end of a label; the item sets its own. */
+const WRITTEN_MARK = /\s*[(（]\s*(?:recommended(?:; the work goes on with this)?|推奨(?:。[^()（）]*)?)\s*[)）]$/i;
+
+/** The name of an option, as a label or a recommendation gives it. */
+const optionName = (value) => oneLine(value).replace(WRITTEN_MARK, '');
+
+function itemOptions(decision) {
+  return decision.options.map((o) => ({ label: optionName(o?.label), pros: oneLine(o?.pros), cons: oneLine(o?.cons) }));
+}
+
+const itemFiles = (decision) => decision.files.map(oneLine).filter(Boolean);
+
+/** The option `recommended` names: the equal one, else the only one starting with it; else -1. */
+function recommendedIndex(options, recommended) {
+  const wanted = optionName(recommended);
+  if (wanted === '') return -1;
+  const equal = options.findIndex((o) => o.label === wanted);
+  if (equal !== -1) return equal;
+  const starting = options.flatMap((o, i) => (o.label.startsWith(wanted) ? [i] : []));
+  return starting.length === 1 ? starting[0] : -1;
+}
+
+/** What an entry that has to be filed still lacks. */
+function missingItemParts(decision, mode) {
+  const kind = filingKind(decision, mode);
+  if (kind === null) return [];
+  const missing = [];
+  if (!decision.task_id) missing.push('task_id');
+  const options = itemOptions(decision);
+  if (options.length < 2) missing.push('two or more options');
+  options.forEach((o, i) => {
+    if (o.label === '') {
+      missing.push(`label of option ${i + 1}`);
+      return;
+    }
+    if (o.pros === '') missing.push(`pros of "${o.label}"`);
+    if (o.cons === '') missing.push(`cons of "${o.label}"`);
+  });
+  const labels = options.map((o) => o.label).filter(Boolean);
+  if (new Set(labels).size < labels.length) missing.push('a different label for each option');
+  if (recommendedIndex(options, decision.recommended) === -1) missing.push('recommended (the label of one option)');
+  if (oneLine(decision.switch_cost) === '') missing.push('switch_cost');
+  // Only work that was done has changes to tell apart from those of other decisions.
+  if (kind === 'provisional' && itemFiles(decision).length === 0) missing.push('files');
+  return missing;
+}
+
+/**
+ * The arguments of `handoff_review_add` for a decision, or null when there is
+ * nothing to file or a part is missing. The recommended option comes first and
+ * is marked in the choice itself, so the body stays complete on a server that
+ * knows neither `recommended` nor `provisional`.
+ */
+function reviewItemOf(decision, mode, language) {
+  const kind = filingKind(decision, mode);
+  if (kind === null || missingItemParts(decision, mode).length > 0) return null;
+  const words = ITEM_WORDS[language] || ITEM_WORDS.English;
+  const provisional = kind === 'provisional';
+  const options = itemOptions(decision);
+  const first = recommendedIndex(options, decision.recommended);
+  const ordered = [options[first], ...options.filter((_, i) => i !== first)];
+  const marked = `${ordered[0].label} (${provisional ? words.inUse : words.advised})`;
+  const files = itemFiles(decision);
+  const paragraphs = [
+    `${words.decide}: ${oneLine(decision.context) || oneLine(decision.title)}`,
+    [marked, ...ordered.slice(1).map((o) => o.label)].map((choice) => `- [ ] ${choice}`).join('\n'),
+    ...ordered.map((o) => `**${o.label}**: ${words.good}: ${o.pros} / ${words.bad}: ${o.cons}`),
+    `${words.switching}: ${oneLine(decision.switch_cost)}`,
+  ];
+  if (files.length > 0) paragraphs.push(`${provisional ? words.changed : words.touched}: ${files.join(', ')}`);
+  return {
+    title: oneLine(decision.title),
+    category: DECISION_ITEM_CATEGORY,
+    item_type: 'decision',
+    task_id: decision.task_id,
+    recommended: marked,
+    ...(provisional ? { provisional: true } : {}),
+    body: paragraphs.join('\n\n'),
+  };
+}
+
+/** Each decision with the item to file (`review_item`), and what it lacks when that is why there is none. */
+function withReviewItems(decisions, mode, language) {
+  return decisions.map((d) => {
+    const missing = missingItemParts(d, mode);
+    return {
+      ...d,
+      review_item: reviewItemOf(d, mode, language),
+      ...(missing.length > 0 ? { review_item_missing: missing } : {}),
+    };
+  });
+}
+
+/** One warning per decision that has to be filed and cannot be as it was reported. */
+function reviewItemWarnings(decisions, mode) {
+  return decisions.flatMap((d) => {
+    const missing = missingItemParts(d, mode);
+    if (missing.length === 0) return [];
+    return [
+      `design_decisions: ${d.task_id || '(task not named)'} "${d.title}" has no item ready to file, the ` +
+        `report lacks: ${missing.join(', ')}; complete them from the report and the code, then file it in ` +
+        `the shape of section 4 of the design-decisions skill`,
+    ];
+  });
+}
+
+/** The task ids of the session (bundled ids included) that wait for an answer. */
+function waitingTaskIds(decisions, mode, taskIds) {
+  const waiting = new Set(decisions.filter((d) => isWaitingDecision(d, mode)).map((d) => d.task_id));
+  return taskIds.filter((id) => String(id).split('+').some((part) => waiting.has(part)));
+}
+
+/** The section of the tester and reviewer prompts; '' when nothing was reported. */
+function renderDecisionsForVerifiers(decisions, mode) {
+  if (decisions.length === 0) return '';
+  return [
+    `## Design decisions reported by the developers (decision_mode: ${mode})`,
+    ...decisions.map((d) => decisionLine(d, mode)),
+    `The manager files these for the user. A part that waits for the user, and the done_criteria that depend`,
+    `on it, are not a finding: do not reject the session for them. Report a finding when the spec does settle`,
+    `a listed choice, when something is left undone that neither is on the stop list nor is under \`ask\`, or`,
+    `when an operation of the stop list was carried out.`,
+  ].join('\n');
+}
+
+/** The section of the closer prompt; '' when no task waits. */
+function renderWaitingForCloser(decisions, mode) {
+  const waiting = decisions.filter((d) => isWaitingDecision(d, mode));
+  if (waiting.length === 0) return '';
+  return [
+    `## Tasks waiting for a design decision`,
+    ...waiting.map((d) => `- ${d.task_id || '(task not named)'}: ${d.title}`),
+    `These tasks wait for the user's answer. Do steps 1 to 3 and 4b for them, but set no status in step 4:`,
+    `leave each in progress and report \`status_set: "in_progress"\`. The manager files the decision and`,
+    `blocks the task.`,
+  ].join('\n');
+}
+
+// --- END GENERATED: design-decisions ---
+
+// How design decisions are handled (skills/design-decisions/SKILL.md), and the
+// ones the developer reports carry, over all rounds.
+const DECISION_MODE = resolveDecisionMode(_args.decision_mode);
+// A manager that need not ask tends to start without telling, too. So the plan
+// is an argument: without it nothing starts, and the user sees it in the
+// progress display whatever the manager wrote.
+const SESSION_PLAN = typeof _args.session_plan === 'string' ? _args.session_plan.trim() : '';
+const isGiven = (value) => value !== undefined && value !== null && value !== '';
+if (!SESSION_PLAN && (isGiven(_args.decision_mode) || isGiven(_args.dev_isolation))) {
+  throw new Error(
+    'session-execute: session_plan is missing. Nothing was started. Write the session plan of Step 5 of session-loop to the user as text now (tasks, what runs side by side, where it is merged, checks, how design decisions are handled, what is not in this session), then launch again with that text in session_plan. An approval, or "do not ask me", does not replace it.',
+  );
+}
+// The user can only object to how design decisions are handled when told how.
+if (SESSION_PLAN && isGiven(_args.decision_mode)) {
+  const other = DECISION_MODE === 'ask' ? 'board' : 'ask';
+  if (!new RegExp(`decision_mode["'\`]?\\s*[:=]\\s*["'\`]?${other}\\b`).test(SESSION_PLAN)) {
+    throw new Error(
+      `session-execute: session_plan does not say how to change the handling of design decisions. Nothing was started. Add the decision block of design-decisions section 1 (all four lines; the third one names \`decision_mode: ${other}\`), show the plan to the user, then launch again.`,
+    );
+  }
+}
+if (SESSION_PLAN) log(SESSION_PLAN);
+// Developers in worktrees of their own (SPEC-RMAP-017); null without
+// dev_isolation, and under a single-agent profile, which has one tree.
+const REQUESTED_ISOLATION = resolveIsolation(_args, sessionContext && sessionContext.branch);
+const ISOLATION = SINGLE_AGENT_MODE ? null : REQUESTED_ISOLATION;
+const isolationWarnings =
+  REQUESTED_ISOLATION && !ISOLATION
+    ? [`dev_isolation was not applied: the ${PROFILE} profile runs one agent in the current working tree.`]
+    : [];
+const mergeState = ISOLATION ? createMergeState(dev_assignments.length, ISOLATION.baseSha) : null;
+const mergeReport = [];
+
+/** The tasks whose work is not in the integration branch; [] without isolation. */
+function currentUnmerged() {
+  return ISOLATION ? unmergedTasks(mergeState, dev_assignments) : [];
+}
+
+/** What the tester and the reviewer are told about the merged tree; '' without isolation. */
+function renderMergedWork() {
+  if (!ISOLATION) return '';
+  const unmerged = currentUnmerged();
+  const left = new Set(unmerged.map((u) => u.task_id));
+  return buildMergedWorkSection({
+    into: ISOLATION.into,
+    head: mergeState.head,
+    mergedIds: tasks.map((t) => t.id).filter((id) => !left.has(id)),
+    unmerged,
+  });
+}
+let designDecisions = [];
+const designDecisionProblems = new Set();
+
+/** Take over the decisions of `reports`; `reports[i]` covers the tasks `owners[i]`. */
+function collectDesignDecisions(reports, owners) {
+  const { decisions, problems } = extractDesignDecisions(reports.map(reportText), owners);
+  designDecisions = mergeDesignDecisions(designDecisions, decisions);
+  for (const problem of problems) designDecisionProblems.add(problem);
+}
+
 // The manager fetched the session context once; every agent reads the same
 // rendered block instead of paying its own handoff_load_context round-trip.
 const INJECTED_CONTEXT = buildInjectedContextSection(sessionContext);
@@ -1944,6 +2811,11 @@ let agentSeq = 0;
 let devResults = [];
 let integrationResult = null;
 let reviewResult = null;
+
+/** Is `taskId` one of `ids`, which may hold bundled ids such as `t1+t2`? */
+function coversTask(ids, taskId) {
+  return ids.some((id) => String(id).split('+').includes(taskId));
+}
 
 // ============================================================
 // Helper: build developer prompt
@@ -1981,6 +2853,13 @@ function buildDevPrompt(assignment, currentRound, maxRound, reworkSource) {
         `passed in the previous round on unchanged files do not need re-running — focus on the fix ` +
         `and its directly affected tests.`
       : '',
+    ISOLATION
+      ? `\n${buildIsolationSection({
+          baseSha: mergeState.head,
+          into: ISOLATION.into,
+          previous: mergeState.devs[dev_assignments.indexOf(assignment)].pending.map((p) => p.branch),
+        })}`
+      : '',
     ``,
     `## Assigned tasks`,
     taskBriefs,
@@ -1988,6 +2867,8 @@ function buildDevPrompt(assignment, currentRound, maxRound, reworkSource) {
       ? `\n## Developer-specific context\n${assignment.extra_context}`
       : '',
     renderSpecPrepForDeveloper(),
+    ``,
+    buildDecisionSection(DECISION_MODE, designDecisions.filter((d) => coversTask(assignment.tasks, d.task_id))),
     ``,
     INJECTED_CONTEXT,
     ``,
@@ -2107,10 +2988,11 @@ function buildElitePrompt(taskList, context, maxRounds, currentRound = 1) {
         `\nfinding here: record what is left unconnected under \`### Wiring\`. The whole-project suite and E2E must` +
         `\nstill pass.`,
     trackingSection,
+    `\n${buildDecisionSection(DECISION_MODE, designDecisions)}`,
     `\n## Report format`,
     `Return one \`## dev result: <task_id> <task_title>\` block per task, in the order you processed them.`,
     `Each block is your full Return format for that one task: the status and summary lines, the \`### Task:\``,
-    `block with its seven stage sections, and every closing section (\`### pendingFollowups\`,`,
+    `block with its seven stage sections, and every closing section (\`### Design decisions\`, \`### pendingFollowups\`,`,
     `\`### Actual time\`, \`### done_criteria progress\`, \`### Requirements addressed\`,`,
     `\`### Discovered issues\`).`,
     `\nThe workflow cuts your report at these headings and hands each block, alone, to the session-closer:`,
@@ -2259,6 +3141,9 @@ function buildTestStagePrompt(currentRound, maxRound, reworkSource, reworkedDevI
       : (renderAllDevReports() || 'No developer reports available'),
     ``,
     reworkNotes ? `## Findings from the previous round (verify these were fixed)\n${reworkNotes}\n` : '',
+    renderDecisionsForVerifiers(designDecisions, DECISION_MODE),
+    renderMergedWork(),
+    ``,
     `## Spec/plan documents`,
     tasks
       .filter((t) => t.spec_path)
@@ -2333,6 +3218,9 @@ function buildReviewPrompt(opts) {
     `## Tester report`,
     testReport,
     ``,
+    renderDecisionsForVerifiers(designDecisions, DECISION_MODE),
+    renderMergedWork(),
+    ``,
     `## Spec/plan documents`,
     tasks
       .filter((t) => t.spec_path)
@@ -2381,6 +3269,11 @@ function renderPendingFollowupsForCloser() {
     .join('\n');
 }
 
+/** How step 4 changes when the developers worked in worktrees; '' without isolation. */
+function renderMergeStateForCloser() {
+  return ISOLATION ? buildUnmergedCloserSection({ into: ISOLATION.into, unmerged: currentUnmerged() }) : '';
+}
+
 // Read-only prompt: the verifier reports what is on disk and never judges or fixes.
 function buildCloserVerifierPrompt(taskIds) {
   return [
@@ -2389,6 +3282,9 @@ function buildCloserVerifierPrompt(taskIds) {
     `Tasks to read back: ${taskIds.join(', ')}`,
     ``,
     `For every task call handoff_get_task(task_id, include_orphan: true) (or the CLI \`handoff-mcp task get --task-id <id> --include-orphan true --project-dir .\`) and return, per task: task_id, status, checked_indices (the 0-based indices of the done_criteria whose "checked" is true), and orphan (the response's "orphan" field, true or false, verbatim; leave it out when the response has none). A task in review with orphan true is an expected state (the closer leaves a task with no requirement link in review): report it as it is. If a task cannot be read, return it with status "", checked_indices [] and an error message.`,
+    ...(ISOLATION
+      ? [`Return awaiting_merge for every task as well: true when the task's "labels" include "awaiting-merge", else false. A task in review with that label is an expected state (its branch is not merged yet).`]
+      : []),
     `Return only the structured result; error text may be in any language.`,
   ].join('\n');
 }
@@ -2431,6 +3327,8 @@ function buildCloserPrompt() {
     `- Pending follow-ups (unresolved findings):`,
     renderPendingFollowupsForCloser(),
     ``,
+    renderWaitingForCloser(designDecisions, DECISION_MODE),
+    renderMergeStateForCloser(),
     `## Your procedure (per task, independently)`,
     `1. For every \`met: true\` line under \`### done_criteria progress\` in the task's developer`,
     `   report, call \`handoff_check_criterion(task_id, criterion_index, checked=true)\`.`,
@@ -2439,8 +3337,8 @@ function buildCloserPrompt() {
     `   that no requirement applies and names no stable_id: extract nothing from it. From every other`,
     `   line extract the stable_id and call \`handoff_trace_update(task_id, ops: [{op: 'link', item:`,
     `   <stable_id>, role: 'implements'}, {op: 'set', item: <stable_id>, dev_stage: 'implemented'}])\`.`,
-    `3. Link the same stable_ids (plus any pre-linked above) with`,
-    `   \`handoff_update_task(task={id, requirement_ids: [...]})\`.`,
+    `3. Link the same stable_ids (plus any pre-linked above, except plan items: ids starting with`,
+    `   \`PL-\` stay linked by themselves) with \`handoff_update_task(task={id, requirement_ids: [...]})\`.`,
     `4. Set status. First, after steps 2 and 3, read the task with`,
     `   \`handoff_get_task(task_id, include_orphan: true)\` and take its \`orphan\` field as it is`,
     `   (never decide it yourself from task_links or labels):`,
@@ -2486,7 +3384,7 @@ function buildCloserPrompt() {
 // The trace tier (when given) sets the spec scope; otherwise the pipeline profile does.
 // Shared by Stage 0 (spec-writer) and Stage 3.5 (spec-reconciler) so the layers a
 // session generates are exactly the layers it reconciles. `full` adds detailed_spec +
-// unit_test; standard stays at basic_spec + system_test (wiki/430 section 4).
+// unit_test; standard stays at basic_spec + system_test.
 function specScopeIsFull() {
   return (TRACE_PROFILE || PROFILE) === 'full';
 }
@@ -2895,7 +3793,48 @@ function launchDeveloper(devIndex, currentRound, maxRound, reworkSource, phaseLa
     agentType: 'handoff-task-loop:session-developer',
     model: assignment.model_override || DEV_MODEL,
     effort: effortForRole(PROFILE, 'developer'),
+    ...(ISOLATION ? { isolation: 'worktree' } : {}),
   }, { round: currentRound, stage: 'implement', role: 'developer', task_ids: assignment.tasks });
+}
+
+/**
+ * Merge the branches the developers `devIndexes` reported, and those still
+ * unmerged from earlier rounds. `crashed` when the merger returned nothing:
+ * what is merged is then unknown.
+ */
+async function runMergeStage(round, devIndexes) {
+  const unreported = recordBranches(mergeState, devIndexes, devResults.map(reportText));
+  const branches = pendingBranches(mergeState);
+  if (branches.length === 0) return { crashed: false, failures: unreported };
+
+  phase('Merge');
+  log(`--- Round ${round}/${EFFECTIVE_MAX_ROUNDS} | Merge | ${branches.length} branch(es) into ${ISOLATION.into} ---`);
+  const result = await trackedAgent(
+    buildMergePrompt({ into: ISOLATION.into, allowDefaultBranch: ISOLATION.allowDefaultBranch, branches }),
+    {
+      label: 'merger',
+      phase: 'Merge',
+      agentType: 'handoff-task-loop:session-merger',
+      model: MERGER_MODEL,
+      effort: MERGER_EFFORT,
+      schema: MERGE_SCHEMA,
+    },
+    { round, stage: 'merge', role: 'merger', task_ids: TASK_IDS },
+  );
+  const crashed = !result || !Array.isArray(result.results);
+  const failures = crashed ? [] : foldMergeResult(mergeState, result);
+  mergeReport.push({
+    round,
+    results: crashed ? [] : result.results,
+    ...(result && result.error ? { error: result.error } : {}),
+  });
+  sessionLog.push({
+    round,
+    phase: 'merge',
+    merged: branches.length - failures.length,
+    unmerged: failures.map((f) => ({ branch: f.branch, reason: f.reason })),
+  });
+  return { crashed, failures: [...unreported, ...failures] };
 }
 
 // ============================================================
@@ -3920,11 +4859,12 @@ function parseEliteTaskBlock(block, taskId, taskIds) {
  *   `request_changes`; copying it would hold every such task in `review` forever.
  *   As with the reviewer's own verdict, APPROVE means "nothing is left open":
  *   the review ran, and neither `### pendingFollowups` nor `fix_loop.unresolved`
- *   lists anything. Three more things are not an approval: a block whose
+ *   lists anything. `waitingTaskIds` are the tasks that wait for the user's
+ *   answer on a design decision. Three more things are not an approval: a block whose
  *   `**status**` is not `done` while it lists nothing open, stage findings that
  *   no fix-loop iteration accounts for, and a missing section.
  */
-function deriveEliteVerdicts(blocks, taskIds) {
+function deriveEliteVerdicts(blocks, taskIds, waitingTaskIds = []) {
   const ids = Array.isArray(taskIds) ? taskIds : [];
   const integration = { findings: [], missing: [], text: [] };
   const review = { findings: [], missing: [], text: [] };
@@ -4033,8 +4973,9 @@ function deriveEliteVerdicts(blocks, taskIds) {
           ),
         );
       }
-      // A failed suite already explains a block that does not claim `done`.
-      if (!suiteFailed && (p.status === 'needs_more_work' || p.status === 'blocked')) {
+      // A failed suite already explains a block that does not claim `done`, and so
+      // does a task that waits for the user's answer on a design decision.
+      if (!suiteFailed && !waitingTaskIds.includes(id) && (p.status === 'needs_more_work' || p.status === 'blocked')) {
         review.findings.push(
           finding(
             id,
@@ -4219,6 +5160,11 @@ function sumEliteTokenUsage(usages) {
 // --- END GENERATED: elite-report ---
 
 const TASK_IDS = tasks.map((t) => t.id);
+/** The tasks the tester and the reviewer can see: those merged, or all. */
+function verifiedTaskIds() {
+  const unmerged = new Set(currentUnmerged().map((u) => u.task_id));
+  return TASK_IDS.filter((id) => !unmerged.has(id));
+}
 const workflowT0 = _now();
 
 // ============================================================
@@ -4292,6 +5238,12 @@ if (HAS_SPEC_PREP_STAGE) {
 
 let mainRound = 0;
 let sessionPassed = false;
+// dev_isolation: nothing could be merged, so there is nothing to verify; or the
+// merger returned nothing, so nobody knows what is merged.
+let nothingMerged = false;
+let mergerCrashed = false;
+// Developers whose work the tester has not seen yet.
+const awaitingTest = new Set();
 let pendingFollowups = [];
 // Did the review stage actually execute on the round the loop stopped at? A
 // last-round test-stage FAIL breaks out before Stage 3 ever runs, even under
@@ -4384,7 +5336,8 @@ while (SINGLE_AGENT_MODE && mainRound < MAX_ROUNDS && !sessionPassed) {
     log(`Elite round ${mainRound} | ${task_id} | ${stage}: ${status === null ? ELITE_STAGE_NOT_REPORTED : status}`);
   }
 
-  const derived = deriveEliteVerdicts(devResults, TASK_IDS);
+  collectDesignDecisions(devResults, TASK_IDS.map((id) => [id]));
+  const derived = deriveEliteVerdicts(devResults, TASK_IDS, waitingTaskIds(designDecisions, DECISION_MODE, TASK_IDS));
   integrationResult = derived.integration_report;
   reviewResult = derived.review_report;
   // The review ran inside the agent; it is reported as run once the agent reported.
@@ -4489,10 +5442,38 @@ while (!SINGLE_AGENT_MODE && mainRound < EFFECTIVE_MAX_ROUNDS && !sessionPassed)
     })),
   });
 
+  collectDesignDecisions(devResults, dev_assignments.map((a) => a.tasks));
+
   if (!allDevelopersReported(devResults)) {
     const dead = devResults.filter((r) => !reportText(r)).length;
     log(`${dead} developer(s) returned no report — round FAILED (fail-closed). Cannot proceed.`);
+    // The others may have committed work, which is then listed as not merged.
+    if (ISOLATION) recordBranches(mergeState, devsToLaunch, devResults.map(reportText));
     break;
+  }
+
+  devsToLaunch.forEach((i) => awaitingTest.add(i));
+
+  if (ISOLATION) {
+    const merge = await runMergeStage(mainRound, devsToLaunch);
+    if (merge.crashed) {
+      mergerCrashed = true;
+      log(`The merger returned no result — round FAILED (fail-closed). Check ${ISOLATION.into} by hand.`);
+      break;
+    }
+    const retry = unmergedReworkNotes(merge.failures, dev_assignments, mainRound);
+    if (retry.size > 0 && mainRound < EFFECTIVE_MAX_ROUNDS) {
+      log(`Some branches were not merged. Sending them back to their developers before testing.`);
+      applyReworkNotes(tasks, retry);
+      continue;
+    }
+    applyReworkNotes(tasks, new Map());
+    const unmergedIds = new Set(currentUnmerged().map((u) => u.task_id));
+    if (TASK_IDS.every((id) => unmergedIds.has(id))) {
+      nothingMerged = true;
+      log(`No task's work is merged into ${ISOLATION.into} — nothing to verify.`);
+      break;
+    }
   }
 
   // Under express, the developer's own gates are the only verification.
@@ -4510,7 +5491,7 @@ while (!SINGLE_AGENT_MODE && mainRound < EFFECTIVE_MAX_ROUNDS && !sessionPassed)
     log(`--- Round ${mainRound}/${EFFECTIVE_MAX_ROUNDS} | Test ---`);
 
     integrationResult = await launchVerdictAgent(
-      buildTestStagePrompt(mainRound, EFFECTIVE_MAX_ROUNDS, reworkSource, devsToLaunch),
+      buildTestStagePrompt(mainRound, EFFECTIVE_MAX_ROUNDS, reworkSource, [...awaitingTest].sort((a, b) => a - b)),
       {
         label: 'tester',
         phase: 'Test',
@@ -4554,7 +5535,7 @@ while (!SINGLE_AGENT_MODE && mainRound < EFFECTIVE_MAX_ROUNDS && !sessionPassed)
 
       const isLastRound = mainRound >= EFFECTIVE_MAX_ROUNDS;
       log(`Test stage FAILED (${testVerdict}). Extracting rework notes...`);
-      applyReworkNotes(tasks, extractIntegrationReworkNotes(integrationResult, TASK_IDS, mainRound));
+      applyReworkNotes(tasks, extractIntegrationReworkNotes(integrationResult, verifiedTaskIds(), mainRound));
 
       if (isLastRound) {
         // No escalation: the session does not fail outright. Unresolved
@@ -4624,7 +5605,7 @@ while (!SINGLE_AGENT_MODE && mainRound < EFFECTIVE_MAX_ROUNDS && !sessionPassed)
       }
 
       log(`Review FAILED (${reviewVerdict}). Extracting rework notes...`);
-      applyReworkNotes(tasks, extractReviewReworkNotes(reviewResult, TASK_IDS, mainRound));
+      applyReworkNotes(tasks, extractReviewReworkNotes(reviewResult, verifiedTaskIds(), mainRound));
 
       if (isLastRound) {
         // Same no-escalation policy as the test stage above: file follow-ups,
@@ -4657,7 +5638,8 @@ let reconcileStageRan = false;
 const reconcileWarnings = [];
 if (sessionPassed && HAS_RECONCILE_STAGE) {
   phase('Spec-Reconcile');
-  const reconcileMode = pendingFollowups.length > 0 ? 'audit' : 'apply';
+  // Code that is not in the tree must not be written into a normative spec.
+  const reconcileMode = pendingFollowups.length > 0 || currentUnmerged().length > 0 ? 'audit' : 'apply';
   log(`--- Spec-Reconcile | Session ${session_id} | mode ${reconcileMode} ---`);
   reconcileStageRan = true;
 
@@ -4699,7 +5681,24 @@ if (sessionPassed && HAS_RECONCILE_STAGE) {
 // verification stages. It is surfaced as `warnings` so the manager can finish
 // the close-out by hand instead of silently skipping it.
 let closerResult = null;
-const closerWarnings = [...specPrepWarnings, ...verdictWarnings, ...eliteWarnings, ...reconcileWarnings];
+const closerWarnings = [
+  ...isolationWarnings,
+  ...specPrepWarnings,
+  ...verdictWarnings,
+  ...eliteWarnings,
+  ...reconcileWarnings,
+];
+if (mergerCrashed) {
+  closerWarnings.push(
+    `dev_isolation: the merger returned no result; check which branches ${ISOLATION.into} holds before closing any task.`,
+  );
+}
+for (const u of currentUnmerged()) {
+  closerWarnings.push(
+    `dev_isolation: ${u.task_id} is not merged into ${ISOLATION.into} (${u.reason}${u.files.length > 0 ? `: ${u.files.join(', ')}` : ''}; `
+      + `branch ${u.branches.join(', ') || 'not reported'}). Clear it, then merge with handoff_worktree_merge only.`,
+  );
+}
 // Tasks whose close-out the closer reported as failed or incomplete
 // (ops_failed / unexecuted_ops), tasks missing from its tasks_processed, or
 // every task when the closer itself failed (`error`). Empty when the closer
@@ -4708,7 +5707,7 @@ const closerWarnings = [...specPrepWarnings, ...verdictWarnings, ...eliteWarning
 // left in `review` for a missing requirement link that the disk confirms is
 // NOT in here: it is reported under `warnings` (requirement_link_missing).
 const closerFailedTasks = [];
-if (sessionPassed && HAS_TEST_STAGE) {
+if ((sessionPassed || nothingMerged) && HAS_TEST_STAGE) {
   phase('Close');
   log(`--- Close | Session ${session_id} ---`);
   try {
@@ -4811,7 +5810,8 @@ if (sessionPassed && HAS_TEST_STAGE) {
       observed = verification.tasks;
     }
     const byTask = new Map();
-    for (const m of compareCloserClaimsWithDisk(claims, observed)) {
+    const unmerged = ISOLATION ? currentUnmerged().map((u) => u.task_id) : null;
+    for (const m of compareCloserClaimsWithDisk(claims, observed, { unmerged })) {
       if (!byTask.has(m.task_id)) byTask.set(m.task_id, []);
       byTask.get(m.task_id).push(m.message);
     }
@@ -4838,6 +5838,12 @@ if (sessionPassed && HAS_TEST_STAGE) {
   }
   if (Array.isArray(closerResult.warnings)) {
     closerWarnings.push(...closerResult.warnings);
+  }
+  const byHand = currentUnmerged().map((u) => u.task_id).filter((id) => closerFailedTasks.includes(id));
+  if (byHand.length > 0) {
+    closerWarnings.push(
+      `dev_isolation: close ${byHand.join(', ')} by hand as \`review\` with the label awaiting-merge (in one call), never \`done\`.`,
+    );
   }
 }
 
@@ -4867,6 +5873,26 @@ return {
   review_rework_rounds: 0,
   task_ids: tasks.map((t) => t.id),
   dev_reports: devResults,
+  // How design decisions were handled, and every decision the developer reports
+  // carry ({ task_id, title, context?, options, recommended, switch_cost, files,
+  // implemented, stop, review_item, review_item_missing? }); the manager files
+  // them on the Review Board. `review_item` holds the arguments of
+  // handoff_review_add; it is null when there is nothing to file or the report
+  // lacks a part, which `review_item_missing` then names.
+  decision_mode: DECISION_MODE,
+  design_decisions: withReviewItems(designDecisions, DECISION_MODE, RESPONSE_LANGUAGE),
+  // Present only with `dev_isolation`: the tasks whose branch is not merged
+  // ({ task_id, branches, reason, files }; not `done` before the merge, also
+  // when the manager closes them by hand), the merger's answers per round, and
+  // the commit of the integration branch after the last merge.
+  ...(ISOLATION
+    ? {
+        dev_isolation: DEV_ISOLATION_WORKTREE,
+        unmerged_tasks: currentUnmerged(),
+        merge_report: mergeReport,
+        merged_head: mergeState.head,
+      }
+    : {}),
   test_reports: [],
   integration_report: integrationResult,
   review_report: reviewResult,
@@ -4887,7 +5913,14 @@ return {
   // hand. A task deliberately left in `review` because it has no requirement
   // link is not listed here; it has a `requirement_link_missing:` warning.
   closer_failed_tasks: closerFailedTasks,
-  warnings: closerWarnings,
+  // `design_decisions:` lines name a section that could not be read, a report
+  // that contradicts the decision rules, and an entry that cannot be filed as it
+  // was reported.
+  warnings: closerWarnings.concat(
+    [...designDecisionProblems].map((p) => `design_decisions: ${p}`),
+    designDecisionWarnings(designDecisions, DECISION_MODE),
+    reviewItemWarnings(designDecisions, DECISION_MODE),
+  ),
   // Findings still unresolved when the last main-loop round ran out, one entry
   // per finding (not bucketed by task — see extractUnresolvedFindings). Empty
   // when the session converged normally. The manager files one follow-up task

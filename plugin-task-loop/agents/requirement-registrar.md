@@ -53,7 +53,7 @@ Do not call `handoff_save_context`, `handoff_update_session` or `handoff_memory_
 
 ### 0. Preflight
 
-1. `handoff_get_task(parent_task_id)` — confirm it exists. Missing parent -> `error`.
+1. `handoff_get_task(task_id=<parent_task_id>)` — confirm it exists. Missing parent -> `error`.
 2. `handoff_get_config` -> `[trace] profile`. Under `minimal` and `bugfix`, acceptance
    criteria already become verification items automatically; **skip step 1** (no
    `acceptance` or `system_test` scaffold, `scaffold_docs` stays empty) and say so in

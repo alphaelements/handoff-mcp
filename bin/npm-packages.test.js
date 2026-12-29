@@ -163,7 +163,8 @@ const releaseYml = () =>
 
 // Runs wait-npm-live.sh with a fake `curl` on PATH. `liveAfter` = number of
 // curl calls that fail before the fake starts succeeding (Infinity = never).
-function runWait({ args, liveAfter, timeout = "3", interval = "1" }) {
+// The script ends as soon as the package is there, so a busy machine gets time.
+function runWait({ args, liveAfter, timeout = "60", interval = "1" }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wait-npm-"));
   const counter = path.join(dir, "count");
   fs.writeFileSync(counter, "0");

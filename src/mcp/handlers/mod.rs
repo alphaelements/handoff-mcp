@@ -1,5 +1,6 @@
 pub mod arg_check;
 pub mod assignees;
+mod auto_place;
 pub mod auto_schedule;
 pub mod brainstorm;
 pub mod bulk_update;
@@ -9,6 +10,7 @@ pub mod check_criterion;
 pub mod claim_release;
 pub mod config;
 pub mod config_crud;
+mod config_keys;
 mod creation_guidance;
 pub mod dashboard;
 pub mod doc_export;
@@ -35,6 +37,7 @@ pub mod log_time;
 pub mod memory;
 pub mod merge_sessions;
 pub mod metrics;
+mod metrics_plans;
 pub mod milestones;
 pub mod next_step;
 mod orphan_guard;
@@ -44,13 +47,19 @@ pub mod refer;
 pub mod referrals;
 pub mod release_check;
 pub mod report;
+mod requested_links;
 pub mod review_board;
 pub mod review_list;
 pub mod review_resolve;
 pub mod review_section;
 pub mod review_session_decision;
+pub mod roadmap;
+mod roadmap_health;
+mod roadmap_status;
 pub mod save_context;
+pub(crate) mod session_roadmap;
 pub mod task_checklist;
+pub(crate) mod task_reader;
 pub mod timer;
 pub mod trace;
 pub mod trace_baseline;
@@ -71,6 +80,7 @@ pub mod trace_update;
 pub(crate) mod tree_guard;
 pub mod update_session;
 pub mod update_task;
+pub mod worktree_merge;
 
 use std::path::PathBuf;
 
@@ -181,7 +191,7 @@ pub struct HandlerContext {
 }
 
 pub fn handle_tool_call(ctx: &HandlerContext, name: &str, arguments: &Value) -> JsonRpcResponse {
-    let result = match arg_check::reject_unknown_arguments(name, arguments) {
+    let result = match arg_check::check_arguments(name, arguments) {
         Ok(()) => dispatch_tool(ctx, name, arguments),
         Err(e) => Err(e),
     };
@@ -222,6 +232,7 @@ fn rewrites_documents(name: &str, arguments: &Value) -> bool {
             _ => false,
         },
         "handoff_trace_delta" => text("action") == Some("apply"),
+        "handoff_roadmap" => text("action") == Some("configure"),
         "handoff_trace_scaffold" | "handoff_trace_tasks" => text("mode") == Some("apply"),
         _ => false,
     }
@@ -339,6 +350,8 @@ fn dispatch_tool(ctx: &HandlerContext, name: &str, arguments: &Value) -> Result<
         "handoff_review_read" => review_section::handle_read(ctx, arguments),
         "handoff_review_update" => review_section::handle_update(ctx, arguments),
         "handoff_review_resolve" => review_resolve::handle(ctx, arguments),
+        "handoff_roadmap" => roadmap::handle(ctx, arguments),
+        "handoff_worktree_merge" => worktree_merge::handle(ctx, arguments),
         _ => Err(anyhow::anyhow!("Tool not implemented: {name}")),
     }
 }

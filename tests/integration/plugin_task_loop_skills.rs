@@ -696,7 +696,7 @@ fn spec_execute_diagram_templates_render_with_mmdc_when_installed() {
     let probe = dir.join("probe.mmd");
     fs::write(&probe, "flowchart TD\n  A --> B\n").unwrap();
     let run = |input: &Path, output: &Path| {
-        std::process::Command::new(&bin)
+        crate::support::binary::command(&bin)
             .args(["-q", "-i"])
             .arg(input)
             .arg("-o")

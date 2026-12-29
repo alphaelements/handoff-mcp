@@ -7,7 +7,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
 use serde_json::{json, Value};
 
@@ -22,7 +22,7 @@ struct Session {
 
 impl Session {
     fn spawn() -> Self {
-        let mut child = Command::new(BINARY)
+        let mut child = crate::support::binary::command(BINARY)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

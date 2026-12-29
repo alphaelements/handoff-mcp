@@ -291,6 +291,14 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "handoff_trace_tree",
 ];
 
+/// Whether this call is a read although its tool also has writing actions, so
+/// it must not wait behind them: `handoff_roadmap` with `next` or `status`
+/// (SPEC-RMAP-008, SPEC-RMAP-009).
+fn is_read_action(name: &str, arguments: &Value) -> bool {
+    let action = arguments.get("action").and_then(Value::as_str);
+    name == "handoff_roadmap" && matches!(action, Some("next" | "status"))
+}
+
 /// `true` for any tool name not in [`READ_ONLY_TOOLS`] — see that constant's
 /// doc comment for the fail-safe-default rationale.
 pub(crate) fn is_write_tool(name: &str) -> bool {
@@ -343,6 +351,26 @@ pub fn handle_request(method: &str, params: Option<&Value>) -> JsonRpcResponse {
     }
 }
 
+/// What the server tells a client at `initialize` (SPEC-RMAP-019). It is all a
+/// model knows about handoff before it loads a tool or a skill, so it says
+/// which tool files what. A client may cut it at 2048 characters.
+const INSTRUCTIONS: &str = r###"Handoff keeps a project's tasks, roadmap, review board, documents and session notes in .handoff/. Call handoff_load_context at session start and handoff_save_context at session end.
+
+## Pick the tool
+- The user must decide, check or do something: handoff_review_add with item_type decision, confirmation, information or action. A question is a board item, not a task.
+- A plan or roadmap: store it, do not only answer with a table. handoff_doc_save(slug, title, doc_type="plan", layer="requirement", body with one "## PL-001 <step>" section and a "- order: 1" line per step); handoff_update_task(task={id, plan_items: ["PL-001"]}) for each task; then handoff_roadmap(action="next").
+- What to work on next: handoff_roadmap(action="next").
+- Work or a bug you found: handoff_update_task.
+
+## Session
+1. handoff_load_context. "not initialized": handoff_init. session_guidance present: handoff_save_context(session_status="active") before work.
+2. Start with next_actions; do not redo work that was already verified.
+3. Set a task in_progress when you start and tick done_criteria with handoff_check_criterion as you verify them. Set it to review when finished work waits for the user; its board item is added for you.
+4. Record decisions and notes with handoff_update_session as you go.
+5. At the end, handoff_save_context: summary, decisions with reasons, blockers, handoff_notes (one "suggestion"), context_pointers.
+
+Working in another directory or worktree: pass project_dir. Do not edit files in .handoff/ yourself. Only the user does: they answer board items in .handoff/review_board.md."###;
+
 fn handle_initialize() -> JsonRpcResponse {
     let result = InitializeResult {
         protocol_version: PROTOCOL_VERSION.to_string(),
@@ -356,31 +384,7 @@ fn handle_initialize() -> JsonRpcResponse {
             name: "handoff-mcp".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
         },
-        instructions: Some(
-            "Handoff MCP server for AI session context persistence. \
-             Call handoff_load_context at session start, \
-             handoff_save_context at session end.\n\n\
-             ## Session Start\n\
-             1. Call handoff_load_context (no args needed — uses cwd)\n\
-             2. If it returns \"not initialized\", call handoff_init with the project name\n\
-             3. If session_guidance is present, call handoff_save_context with session_status='active' to establish a persistent session before starting work\n\
-             4. Check the `next_actions` array first — these are the previous session's recommended next steps. Do not re-verify work the previous session already completed\n\n\
-             ## During Work — Progressive Updates\n\
-             - Use handoff_update_task to create/update tasks as work progresses\n\
-             - Mark tasks in_progress when starting, done when complete\n\
-             - Use handoff_check_criterion to check off task done_criteria as each item is verified — do not wait until the task is fully done\n\
-             - Use handoff_update_session to progressively update the active session: toggle checklist items, append decisions, notes, or context pointers\n\
-             - When work reaches a point requiring user confirmation, set the task status to review\n\
-             - Record decisions as they are made, not just at session end\n\n\
-             ## Session End\n\
-             1. Call handoff_save_context with:\n\
-                - summary: one-line description of what was accomplished\n\
-                - decisions: key decisions made (with reason and confidence)\n\
-                - blockers: anything preventing progress\n\
-                - handoff_notes: caution/context/suggestion for the next session\n\
-                - context_pointers: files and line ranges the next session should look at"
-                .to_string(),
-        ),
+        instructions: Some(INSTRUCTIONS.to_string()),
     };
     match serde_json::to_value(result) {
         Ok(value) => JsonRpcResponse::success(None, value),
@@ -444,7 +448,9 @@ fn handle_tools_call(params: Option<&Value>) -> JsonRpcResponse {
     // write-classified; `None` (no blocking at all) for a read. See
     // `write_mutex_guard`'s doc comment for why this has to wrap the handler
     // call itself, not just the eventual file write inside it.
-    let _write_guard = write_mutex_guard(name);
+    let _write_guard = (!is_read_action(name, &arguments))
+        .then(|| write_mutex_guard(name))
+        .flatten();
     handle_tool_call(&ctx, name, &arguments)
 }
 
@@ -620,5 +626,37 @@ mod write_mutex_tests {
         b.join().unwrap();
 
         assert_eq!(*order.lock().unwrap(), vec!["a-enter", "a-exit", "b-enter"]);
+    }
+
+    /// SPEC-RMAP-008: `roadmap next` only reads, so it answers while a
+    /// writer holds the lock that serialises the other roadmap actions.
+    #[test]
+    fn roadmap_next_does_not_wait_behind_a_writer() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir(project.path().join(".handoff")).unwrap();
+        let params = json!({
+            "name": "handoff_roadmap",
+            "arguments": { "action": "next", "project_dir": project.path() },
+        });
+        let held = acquire_write_lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let call = std::thread::spawn(move || {
+            tx.send(handle_request("tools/call", Some(&params)))
+                .unwrap();
+        });
+        let answered = rx.recv_timeout(std::time::Duration::from_secs(10));
+        drop(held);
+        call.join().unwrap();
+        let response = answered.expect("next waited for the writer");
+        let text = response.result.expect("result")["content"][0]["text"].to_string();
+        assert!(text.contains("no_plan"), "{text}");
+        assert!(is_read_action(
+            "handoff_roadmap",
+            &json!({ "action": "status" })
+        ));
+        assert!(!is_read_action(
+            "handoff_roadmap",
+            &json!({ "action": "configure" })
+        ));
     }
 }

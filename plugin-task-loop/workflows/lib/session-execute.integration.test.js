@@ -51,6 +51,16 @@ const DEFAULT_SPEC_WRITER_RESULT = {
   checker_result: { verdict: 'PASS', issues: [] },
 };
 
+/** The branches a merger prompt asks for, in order. */
+const branchesOf = (prompt) => [...prompt.matchAll(/handoff_worktree_merge\(branch="([^"]+)"/g)].map((m) => m[1]);
+
+/** The commit the `launch`th merge stage of a test ends on. */
+const mergedHead = (launch) => String(launch).repeat(40);
+
+const mergeAll = (prompt, launch) => ({
+  results: branchesOf(prompt).map((branch) => ({ branch, status: 'merged', after: mergedHead(launch) })),
+});
+
 /**
  * Run session-execute.js with stubbed runtime globals.
  * Returns the workflow's return value plus the ordered list of agent labels.
@@ -87,6 +97,12 @@ async function runWorkflow(
     // `(label, launch) => result` for the tester and the reviewer, `launch`
     // counting that role's launches from 1. `undefined` keeps the default.
     verdictReply = () => undefined,
+    // `(prompt, launch) => result` for the merger; default: every branch the
+    // prompt names is merged. `null` simulates a crash.
+    mergeReply = undefined,
+    // `(label, launch) => report` for a developer, `launch` counting that
+    // developer's launches from 1. `undefined` keeps the default report.
+    devReply = () => undefined,
   } = {},
 ) {
   const src = readFileSync(WORKFLOW, 'utf8').replace(/^export const meta/m, 'const meta');
@@ -153,10 +169,17 @@ async function runWorkflow(
         if (report === null) throw new Error('simulated elite-developer crash');
         return report;
       }
+      if (opts.label === 'merger') {
+        const launch = calls.filter((c) => c === 'merger').length;
+        const result = mergeReply ? mergeReply(prompt, launch) : mergeAll(prompt, launch);
+        if (result === null) throw new Error('simulated merger crash');
+        return result;
+      }
       if (crashDevelopers || crashDevLabels.includes(opts.label)) {
         throw new Error('simulated developer crash');
       }
-      return 'developer report';
+      const launch = calls.filter((c) => c === opts.label).length;
+      return devReply(opts.label, launch) ?? 'developer report';
     } catch {
       return null;
     }
@@ -192,14 +215,14 @@ async function runWorkflow(
     'args', 'agent', 'phase', 'parallel', 'log', 'pipeline', 'budget', 'workflow',
     src,
   );
-  let effectiveArgs = argsObj;
+  let effectiveArgs = typeof argsObj === 'string' ? argsObj : { session_plan: 'the plan; to change: decision_mode: ask or decision_mode: board', ...argsObj };
   if (typeof argsObj === 'string') {
     const parsed = JSON.parse(argsObj);
     if (typeof parsed.profile === 'string' && parsed.profile.trim().toLowerCase() === 'elite') {
       effectiveArgs = JSON.stringify({ ...parsed, elite_confirmed: true });
     }
   } else if (typeof argsObj.profile === 'string' && argsObj.profile.trim().toLowerCase() === 'elite') {
-    effectiveArgs = { ...argsObj, elite_confirmed: true };
+    effectiveArgs = { ...effectiveArgs, elite_confirmed: true };
   }
   const result = await fn(effectiveArgs, agent, () => {}, parallel, () => {}, pipeline, null, null);
   return { ...result, calls, prompts, agentOpts };
@@ -259,14 +282,14 @@ async function runWorkflowStaged(argsObj, { onTester, onReview } = {}, { onDev }
   const fn = new AsyncFunction(
     'args', 'agent', 'phase', 'parallel', 'log', 'pipeline', 'budget', 'workflow', src,
   );
-  let effectiveArgs = argsObj;
+  let effectiveArgs = typeof argsObj === 'string' ? argsObj : { session_plan: 'the plan; to change: decision_mode: ask or decision_mode: board', ...argsObj };
   if (typeof argsObj === 'string') {
     const parsed = JSON.parse(argsObj);
     if (typeof parsed.profile === 'string' && parsed.profile.trim().toLowerCase() === 'elite') {
       effectiveArgs = JSON.stringify({ ...parsed, elite_confirmed: true });
     }
   } else if (typeof argsObj.profile === 'string' && argsObj.profile.trim().toLowerCase() === 'elite') {
-    effectiveArgs = { ...argsObj, elite_confirmed: true };
+    effectiveArgs = { ...effectiveArgs, elite_confirmed: true };
   }
   const result = await fn(effectiveArgs, agent, () => {}, parallel, () => {}, pipeline, null, null);
   return { ...result, calls, prompts };
@@ -3658,4 +3681,275 @@ test('a discarded report is quoted in the warning', async () => {
     { verdictReply: (who) => (who === 'tester' ? { ...EMPTY.tester, report: 'todo abc' } : undefined) },
   );
   assert.match(r.warnings.join('\n'), /todo abc/);
+});
+
+// ============================================================
+// dev_isolation: worktree — developers in their own worktrees, then the merge
+// (SPEC-RMAP-017)
+// ============================================================
+const BASE_SHA = 'a'.repeat(40);
+const isolatedArgs = (more = {}) => ({
+  ...baseArgs(),
+  profile: 'standard',
+  dev_isolation: 'worktree',
+  base_sha: BASE_SHA,
+  tasks: [
+    { id: 't1', title: 'one', done_criteria: ['a'] },
+    { id: 't2', title: 'two', done_criteria: ['b'] },
+  ],
+  dev_assignments: [
+    { dev_label: 'd1', tasks: ['t1'] },
+    { dev_label: 'd2', tasks: ['t2'] },
+  ],
+  ...more,
+});
+const worktreeReport = (branch) => `report\n\n### Worktree\n- branch: ${branch}\n- commit: ${'c'.repeat(40)}\n`;
+const ownBranches = (label, launch) => worktreeReport(`worktree-agent-${label.slice(4)}-${launch}`);
+const CLOSED = {
+  tasks_processed: [
+    { task_id: 't1', status_set: 'done', criteria_checked: [0] },
+    { task_id: 't2', status_set: 'done', criteria_checked: [0] },
+  ],
+};
+const refusing = (reason, files, branchPart = '-d2-') => (prompt, launch) => ({
+  results: branchesOf(prompt).map((branch) =>
+    branch.includes(branchPart)
+      ? { branch, status: 'refused', reason, files, message: `${reason} of ${branch}`, after: mergedHead(launch) }
+      : { branch, status: 'merged', after: mergedHead(launch) },
+  ),
+});
+/** The launches without the spec and close stages. */
+const stageCalls = (r) => r.calls.filter((c) => !c.startsWith('spec-') && !c.startsWith('closer'));
+const onlyWaiting = {
+  closerResult: {
+    tasks_processed: [
+      { task_id: 't1', status_set: 'done', criteria_checked: [0] },
+      { task_id: 't2', status_set: 'review', criteria_checked: [0], awaiting_merge: true },
+    ],
+  },
+  diskState: {
+    tasks: [
+      { task_id: 't1', status: 'done', checked_indices: [0], awaiting_merge: false },
+      { task_id: 't2', status: 'review', checked_indices: [0], awaiting_merge: true },
+    ],
+  },
+};
+
+test('dev_isolation: only developers are isolated, and they are merged before the test', async () => {
+  const r = await runWorkflow(isolatedArgs(), { devReply: ownBranches, closerResult: CLOSED });
+  assert.deepEqual(stageCalls(r), ['dev:d1', 'dev:d2', 'merger', 'tester']);
+  assert.equal(optsFor(r, 'dev:d1').isolation, 'worktree');
+  assert.equal(optsFor(r, 'dev:d2').isolation, 'worktree');
+  for (const label of ['merger', 'tester', 'closer', 'closer-verifier']) {
+    assert.equal(optsFor(r, label).isolation, undefined, label);
+  }
+  assert.equal(optsFor(r, 'merger').agentType, 'handoff-task-loop:session-merger');
+  assert.match(promptFor(r, 'dev:d1'), new RegExp(`git rev-parse HEAD\\)" = "\\$\\(git rev-parse ${BASE_SHA}\\)`));
+  assert.deepEqual(branchesOf(promptFor(r, 'merger')), ['worktree-agent-d1-1', 'worktree-agent-d2-1']);
+  assert.match(promptFor(r, 'merger'), new RegExp(`into="${baseArgs().context.branch}"`));
+  assert.match(promptFor(r, 'tester'), /Merged tasks: t1, t2\./);
+  assert.equal(r.dev_isolation, 'worktree');
+  assert.deepEqual(r.unmerged_tasks, []);
+  assert.equal(r.merged_head, mergedHead(1));
+  assert.equal(r.passed, true);
+  assert.deepEqual(r.closer_failed_tasks, []);
+});
+
+test('dev_isolation: a conflict goes back to its developer, who starts from the merged commit', async () => {
+  const r = await runWorkflow(isolatedArgs(), {
+    devReply: ownBranches,
+    mergeReply: (prompt, launch) => (launch === 1 ? refusing('conflict', ['app.txt'])(prompt, launch) : mergeAll(prompt, launch)),
+    closerResult: CLOSED,
+  });
+  assert.deepEqual(stageCalls(r), ['dev:d1', 'dev:d2', 'merger', 'dev:d2', 'merger', 'tester']);
+  const rework = r.prompts.filter((p) => p.label === 'dev:d2')[1].prompt;
+  assert.match(rework, /conflict/);
+  assert.match(rework, /app\.txt/);
+  assert.match(rework, new RegExp(`git rev-parse HEAD\\)" = "\\$\\(git rev-parse ${mergedHead(1)}\\)`));
+  assert.match(rework, /git merge --no-ff worktree-agent-d2-1/);
+  const second = r.prompts.filter((p) => p.label === 'merger')[1].prompt;
+  assert.deepEqual(branchesOf(second), ['worktree-agent-d2-2', 'worktree-agent-d2-1']);
+  assert.deepEqual(r.unmerged_tasks, []);
+});
+
+test('dev_isolation: what the user\'s files block is not reworked; the task stays in review', async () => {
+  const r = await runWorkflow(isolatedArgs(), {
+    devReply: ownBranches,
+    mergeReply: refusing('untracked_in_the_way', ['secret.env']),
+    ...onlyWaiting,
+  });
+  assert.deepEqual(r.calls.filter((c) => c.startsWith('dev:')), ['dev:d1', 'dev:d2']);
+  assert.match(promptFor(r, 'tester'), /Merged tasks: t1\./);
+  assert.match(promptFor(r, 'tester'), /t2 \(untracked_in_the_way: secret\.env\)/);
+  const closer = promptFor(r, 'closer');
+  assert.match(closer, /Unmerged tasks/);
+  assert.match(closer, /t2: worktree-agent-d2-1/);
+  assert.match(promptFor(r, 'closer-verifier'), /awaiting_merge/);
+  assert.deepEqual(r.unmerged_tasks, [
+    { task_id: 't2', branches: ['worktree-agent-d2-1'], reason: 'untracked_in_the_way', files: ['secret.env'] },
+  ]);
+  assert.deepEqual(r.closer_failed_tasks, []);
+  assert.equal(r.passed, true);
+});
+
+test('dev_isolation: a closer that marks an unmerged task done is closer_failed', async () => {
+  const r = await runWorkflow(isolatedArgs(), {
+    devReply: ownBranches,
+    mergeReply: refusing('uncommitted', ['app.txt']),
+    closerResult: CLOSED,
+    diskState: {
+      tasks: [
+        { task_id: 't1', status: 'done', checked_indices: [0], awaiting_merge: false },
+        { task_id: 't2', status: 'done', checked_indices: [0], awaiting_merge: false },
+      ],
+    },
+  });
+  assert.deepEqual(r.closer_failed_tasks, ['t2']);
+  assert.ok(r.warnings.some((w) => /by hand/.test(w) && /t2/.test(w) && /awaiting-merge/.test(w)), JSON.stringify(r.warnings));
+});
+
+test('dev_isolation: with nothing merged, nothing is verified and the session does not pass', async () => {
+  const r = await runWorkflow(isolatedArgs(), {
+    devReply: ownBranches,
+    mergeReply: refusing('default_branch', [], 'worktree'),
+    closerResult: {
+      tasks_processed: ['t1', 't2'].map((task_id) => ({ task_id, status_set: 'review', criteria_checked: [], awaiting_merge: true })),
+    },
+    diskState: { tasks: ['t1', 't2'].map((task_id) => ({ task_id, status: 'review', checked_indices: [], awaiting_merge: true })) },
+  });
+  assert.ok(!r.calls.includes('tester'));
+  assert.ok(!r.calls.includes('spec-reconciler'));
+  assert.ok(r.calls.includes('closer'));
+  assert.equal(r.passed, false);
+  assert.equal(r.unmerged_tasks.length, 2);
+  assert.ok(r.warnings.some((w) => /default_branch/.test(w)), JSON.stringify(r.warnings));
+});
+
+test('dev_isolation: a merger that returns nothing stops the session', async () => {
+  const r = await runWorkflow(isolatedArgs(), { devReply: ownBranches, mergeReply: () => null });
+  assert.ok(!r.calls.includes('tester'));
+  assert.ok(!r.calls.includes('closer'));
+  assert.equal(r.passed, false);
+  assert.equal(r.unmerged_tasks.length, 2);
+  assert.ok(r.warnings.some((w) => /merger/.test(w)), JSON.stringify(r.warnings));
+});
+
+test('dev_isolation: a conflict in the last round leaves the task unmerged', async () => {
+  const r = await runWorkflow(isolatedArgs({ max_rounds: 1 }), {
+    devReply: ownBranches,
+    mergeReply: refusing('conflict', ['app.txt']),
+    ...onlyWaiting,
+  });
+  assert.deepEqual(r.calls.filter((c) => c.startsWith('dev:') || c === 'merger'), ['dev:d1', 'dev:d2', 'merger']);
+  assert.ok(r.calls.includes('tester'));
+  assert.equal(r.unmerged_tasks[0].reason, 'conflict');
+});
+
+test('dev_isolation: test findings are reworked in fresh worktrees from the merged commit', async () => {
+  const r = await runWorkflow(isolatedArgs(), {
+    devReply: ownBranches,
+    verdictReply: (who, launch) =>
+      who === 'tester' && launch === 1
+        ? { verdict: 'FAIL', findings: [{ task_id: 't1', severity: 'MAJOR', problem: 'broken', location: 'a:1' }], report: 'r' }
+        : undefined,
+    closerResult: CLOSED,
+  });
+  const rework = r.prompts.filter((p) => p.label === 'dev:d1')[1];
+  assert.match(rework.prompt, new RegExp(`git rev-parse HEAD\\)" = "\\$\\(git rev-parse ${mergedHead(1)}\\)`));
+  assert.doesNotMatch(rework.prompt, /git merge --no-ff/);
+  assert.equal(r.merged_head, mergedHead(2));
+});
+
+test('dev_isolation: express merges too and lists what is left', async () => {
+  const r = await runWorkflow(isolatedArgs({ profile: 'express' }), {
+    devReply: ownBranches,
+    mergeReply: refusing('not_checked_out', []),
+  });
+  assert.deepEqual(stageCalls(r), ['dev:d1', 'dev:d2', 'merger']);
+  assert.equal(r.unmerged_tasks.length, 1);
+});
+
+test('dev_isolation: elite never isolates and says so', async () => {
+  const r = await runWorkflow(
+    { ...isolatedArgs({ profile: 'elite' }), elite_confirmed: true },
+    {},
+  );
+  assert.ok(!r.calls.includes('merger'));
+  assert.equal(optsFor(r, 'elite-developer').isolation, undefined);
+  assert.ok(!('dev_isolation' in r));
+  assert.ok(r.warnings.some((w) => /dev_isolation/.test(w)), JSON.stringify(r.warnings));
+});
+
+test('dev_isolation: omitted, the launches, prompts and result stay as before', async () => {
+  const r = await runWorkflow({ ...baseArgs(), profile: 'standard' });
+  assert.ok(!r.calls.includes('merger'));
+  for (const opts of r.agentOpts) assert.equal(opts.isolation, undefined);
+  for (const { label, prompt } of r.prompts) {
+    assert.doesNotMatch(prompt, /dev_isolation|Unmerged tasks|awaiting/, label);
+  }
+  for (const key of ['dev_isolation', 'unmerged_tasks', 'merge_report', 'merged_head', 'close_as']) {
+    assert.ok(!(key in r), key);
+  }
+});
+
+test('dev_isolation: bad arguments are errors before any agent is launched', async () => {
+  for (const [args, message] of [
+    [isolatedArgs({ dev_isolation: 'branch' }), /unknown dev_isolation/],
+    [isolatedArgs({ base_sha: undefined }), /base_sha/],
+  ]) {
+    let launched = 0;
+    await assert.rejects(runWorkflow(args, { onAgentCall: () => (launched += 1) }), message);
+    assert.equal(launched, 0);
+  }
+});
+
+// ---------------------------------------------------------------- session_plan
+
+test('a session of the manager does not start without the plan the user was shown', async () => {
+  const settings = [{ decision_mode: 'board' }, { dev_isolation: 'worktree', base_sha: 'a'.repeat(40) }];
+  for (const setting of settings) {
+    for (const session_plan of [undefined, '', '  \n', 3]) {
+      await assert.rejects(
+        runWorkflow({ ...baseArgs(), ...setting, session_plan }),
+        /session_plan is missing\. Nothing was started\..*to the user as text now/,
+      );
+    }
+  }
+  // Callers from before the argument existed pass neither setting.
+  await runWorkflow({ ...baseArgs(), session_plan: undefined });
+});
+
+test('the plan has to say how to change the handling of design decisions', async () => {
+  for (const [decision_mode, session_plan] of [
+    ['board', 'the plan'],
+    ['board', 'to change: decision_mode: board'],
+    ['ask', 'to change: decision_mode: ask'],
+  ]) {
+    await assert.rejects(
+      runWorkflow({ ...baseArgs(), decision_mode, session_plan }),
+      /does not say how to change the handling of design decisions\. Nothing was started/,
+    );
+  }
+  await runWorkflow({ ...baseArgs(), decision_mode: 'board', session_plan: '変更: `decision_mode: ask`' });
+  await runWorkflow({ ...baseArgs(), decision_mode: 'ask', session_plan: 'decision_mode = "board"' });
+});
+
+test('dev_isolation: work of the others is named when a developer returns nothing', async () => {
+  const r = await runWorkflow(isolatedArgs(), { devReply: ownBranches, crashDevLabels: ['dev:d2'] });
+  assert.equal(r.passed, false);
+  assert.ok(!r.calls.includes('merger'));
+  assert.deepEqual(
+    r.unmerged_tasks.map((u) => [u.task_id, u.branches, u.reason]),
+    [
+      ['t1', ['worktree-agent-d1-1'], 'not_merged'],
+      ['t2', [], 'no_branch_reported'],
+    ],
+  );
+});
+
+test('an absent setting needs no plan, and the plan may quote the setting', async () => {
+  await runWorkflow({ ...baseArgs(), decision_mode: null, dev_isolation: '', session_plan: undefined });
+  for (const session_plan of ['`decision_mode`: `ask`', '"decision_mode": "ask"']) {
+    await runWorkflow({ ...baseArgs(), decision_mode: 'board', session_plan });
+  }
 });

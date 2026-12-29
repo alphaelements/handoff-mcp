@@ -52,8 +52,6 @@ fn err(arguments: Value) -> String {
 }
 
 fn setup() -> (TempDir, String) {
-    // Skip file channel polling in tests (no VSCode extension running).
-    std::env::set_var("HANDOFF_CHART_TIMEOUT_MS", "0");
     let dir = tempfile::tempdir().unwrap();
     let pd = dir.path().to_string_lossy().to_string();
     ok(

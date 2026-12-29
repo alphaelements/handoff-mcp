@@ -17,9 +17,12 @@ use chrono::NaiveDate;
 
 use super::config::{push_config_warning, read_config_lenient};
 use super::review_assets::{ensure_assets_ignored, normalize_image_path};
+use super::review_board_items::{choices, match_choice, selected_choices};
+use super::review_images::{store_copies, ImageCopy};
 use super::review_lock::BoardLock;
 use super::review_scan::{
     board_warnings, heading, heading_id_numbers, normalize_mixed_line_endings, split_eol, Fence,
+    CONFIRMATION_LABEL,
 };
 
 /// File name of the board inside `.handoff/`.
@@ -38,10 +41,21 @@ pub const CHECKBOX_LINE: &str = "- [ ] 確認済み";
 /// Memo line every item ends with; the user writes after the colon.
 pub const MEMO_LINE: &str = "メモ:";
 
-/// Accepted `item_type` values (FR-RB-102). The type is metadata only: it is
-/// stored as a `- item_type:` attribute and read back by list and read; the
-/// template that shapes the body is the caller's (skill's) job.
-pub const ITEM_TYPES: [&str; 4] = ["decision", "confirmation", "information", "action"];
+/// The `item_type` of a design decision, whose ticked choices count as an
+/// answer (see [`super::review_board_items::detect_status`]).
+pub const DECISION_ITEM_TYPE: &str = "decision";
+
+/// Accepted `item_type` values (FR-RB-102). The type is stored as a
+/// `- item_type:` attribute and read back by list and read; the template that
+/// shapes the body is the caller's (skill's) job. The only behaviour that
+/// depends on it is the status rule of [`DECISION_ITEM_TYPE`].
+pub const ITEM_TYPES: [&str; 4] = [DECISION_ITEM_TYPE, "confirmation", "information", "action"];
+
+/// Attribute holding the choice a decision recommends (SPEC-RMAP-014).
+pub const RECOMMENDED_KEY: &str = "recommended";
+
+/// Attribute saying that the work already goes on with the recommendation.
+pub const PROVISIONAL_KEY: &str = "provisional";
 
 /// Path of the board file for a `.handoff/` directory.
 pub fn board_path(handoff_dir: &Path) -> PathBuf {
@@ -60,8 +74,13 @@ pub struct NewReviewItem<'a> {
     pub doc_id: Option<&'a str>,
     /// Structured-template kind, one of [`ITEM_TYPES`] (FR-RB-102).
     pub item_type: Option<&'a str>,
+    /// The choice of the body a decision recommends, in full or as the start
+    /// of exactly one; the full choice is written (SPEC-RMAP-014).
+    pub recommended: Option<&'a str>,
+    /// The work goes on with `recommended` until the user answers.
+    pub provisional: bool,
     /// Expected / golden image path (RB-011); written as an attribute line,
-    /// not copied and not embedded.
+    /// not embedded.
     pub expected_image: Option<&'a str>,
     pub actual_image: Option<&'a str>,
     pub diff_image: Option<&'a str>,
@@ -70,6 +89,9 @@ pub struct NewReviewItem<'a> {
     /// Pass/fail threshold of the comparison (RB-011).
     pub threshold: Option<f64>,
     pub image_paths: &'a [String],
+    /// The files the image paths above need in `.handoff/`; written only when
+    /// the item is accepted.
+    pub image_copies: &'a [ImageCopy],
 }
 
 /// Outcome of [`add_item`].
@@ -147,6 +169,7 @@ pub fn add_item(
         .with_context(|| format!("Failed to read {}", path.display()))?;
     let mut warnings = board_warnings(&raw);
     warnings.extend(assignee_warnings(handoff_dir, item.assignee));
+    warnings.extend(item_warnings(item));
     let text = normalize_mixed_line_endings(&raw);
     let decisions = read_optional(&handoff_dir.join(DECISIONS_FILE))?;
 
@@ -155,6 +178,7 @@ pub fn add_item(
     let block = render_item(&valid, &id, date, eol);
     let (new_text, category_created) = insert_item(&text, valid.category, &block, eol);
 
+    store_copies(handoff_dir, item.image_copies)?;
     crate::storage::atomic_write(&path, new_text.as_bytes())?;
     // After the write, so a rejected or failed add never touches `.gitignore`.
     ensure_assets_ignored(handoff_dir, &valid.images)?;
@@ -211,13 +235,18 @@ impl<'a> ValidItem<'a> {
         let category = single_line("category", item.category)?
             .ok_or_else(|| anyhow::anyhow!("'category' must not be empty"))?;
 
+        let body = item.body.map(str::trim).filter(|b| !b.is_empty());
+        if let Some(body) = body {
+            validate_body(body)?;
+        }
+
         let mut attributes = Vec::new();
-        if let Some(ty) = item
+        let item_type = item
             .item_type
             .map(|v| single_line("item_type", v))
             .transpose()?
-            .flatten()
-        {
+            .flatten();
+        if let Some(ty) = item_type {
             if !ITEM_TYPES.contains(&ty) {
                 bail!(
                     "'item_type' must be one of {}: got {ty:?}",
@@ -225,6 +254,15 @@ impl<'a> ValidItem<'a> {
                 );
             }
             attributes.push(("item_type", ty.to_string()));
+        }
+        if item_type == Some(DECISION_ITEM_TYPE) {
+            check_unticked(body)?;
+        }
+        if let Some(choice) = recommended_choice(item, item_type, body)? {
+            attributes.push((RECOMMENDED_KEY, choice.to_string()));
+        }
+        if item.provisional {
+            attributes.push((PROVISIONAL_KEY, "true".to_string()));
         }
         for (key, value) in [
             ("priority", item.priority),
@@ -251,11 +289,6 @@ impl<'a> ValidItem<'a> {
             }
         }
 
-        let body = item.body.map(str::trim).filter(|b| !b.is_empty());
-        if let Some(body) = body {
-            validate_body(body)?;
-        }
-
         let images = item
             .image_paths
             .iter()
@@ -270,6 +303,82 @@ impl<'a> ValidItem<'a> {
             images,
         })
     }
+}
+
+/// Rejects a choice that is ticked from the start: the item would count as
+/// answered although the user has not seen it (FR-RMAP-024).
+fn check_unticked(body: Option<&str>) -> Result<()> {
+    let ticked = body.map(selected_choices).unwrap_or_default();
+    if ticked.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "a \"{DECISION_ITEM_TYPE}\" item must not have a ticked choice (ticked: {ticked:?}): \
+         ticking is the user's answer. Write every choice as `- [ ]`, and name the one you \
+         advise in '{RECOMMENDED_KEY}'"
+    )
+}
+
+/// What looks wrong about an accepted item, for the caller to put right.
+fn item_warnings(item: &NewReviewItem<'_>) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if item.item_type.map(str::trim) == Some(DECISION_ITEM_TYPE) {
+        let count = item.body.map(choices).unwrap_or_default().len();
+        if count < 2 {
+            warnings.push(format!(
+                "this decision offers {count} choice(s): the user can only answer in the memo. \
+                 Put each choice in the body on a line of its own, `- [ ] Option A: ...`, or use \
+                 another item_type"
+            ));
+        }
+    }
+    if let (Some(similarity), Some(threshold)) = (item.similarity_pct, item.threshold) {
+        // 0.97 beside 99: one is a share of 1, the other a percentage.
+        let is_share = |n: f64| n > 0.0 && n <= 1.0;
+        if is_share(similarity) != is_share(threshold) && similarity.max(threshold) > 1.0 {
+            warnings.push(format!(
+                "similarity_pct ({similarity}) and threshold ({threshold}) seem to use different \
+                 units: give both in percent (0 to 100)"
+            ));
+        }
+    }
+    warnings
+}
+
+/// The choice of `body` that `recommended` names, checked against the rules of
+/// SPEC-RMAP-014. `None` when the item recommends nothing.
+fn recommended_choice<'a>(
+    item: &NewReviewItem<'_>,
+    item_type: Option<&str>,
+    body: Option<&'a str>,
+) -> Result<Option<&'a str>> {
+    let recommended = item
+        .recommended
+        .map(|v| single_line(RECOMMENDED_KEY, v))
+        .transpose()?
+        .flatten();
+    if recommended.is_none() && !item.provisional {
+        return Ok(None);
+    }
+    if item_type != Some(DECISION_ITEM_TYPE) {
+        bail!(
+            "'{RECOMMENDED_KEY}' and '{PROVISIONAL_KEY}' are only for an item with item_type \
+             \"{DECISION_ITEM_TYPE}\""
+        );
+    }
+    let Some(recommended) = recommended else {
+        bail!("'{PROVISIONAL_KEY}' requires '{RECOMMENDED_KEY}': name the choice in use");
+    };
+    let offered = body.map(choices).unwrap_or_default();
+    let texts: Vec<&str> = offered.iter().map(|c| c.text).collect();
+    let index = match_choice(&texts, recommended).map_err(|mismatch| {
+        anyhow::anyhow!(
+            "'{RECOMMENDED_KEY}' {recommended:?} matches {mismatch} of the body. Give one choice \
+             in full, or the start of exactly one. Choices (`- [ ] text` lines outside code \
+             blocks, without {CONFIRMATION_LABEL}): {texts:?}"
+        )
+    })?;
+    Ok(Some(texts[index]))
 }
 
 /// Warnings for an `assignee` key about to be written (RB-012): one when the
@@ -564,7 +673,7 @@ mod tests {
                 category: "設計判断",
                 body: Some("Which one?\n\nOption A or B."),
                 priority: Some("high"),
-                assignee: Some("ryoma"),
+                assignee: Some("erika"),
                 task_id: Some("t-1"),
                 doc_id: Some("doc-1"),
                 image_paths: &paths,
@@ -578,7 +687,7 @@ mod tests {
         let expected = "\
 ### Pick the layout <!-- rb-id: R-001 -->
 - priority: high
-- assignee: ryoma
+- assignee: erika
 - task_id: t-1
 - doc_id: doc-1
 - date: 2026-11-17
@@ -623,12 +732,12 @@ Option A or B.
         let (_d, h) = setup();
         let mut it = item("A", "その他");
         it.priority = Some("high");
-        it.assignee = Some("ryoma");
+        it.assignee = Some("erika");
         add_item(&h, &it, date()).unwrap();
         let lines: Vec<String> = read(&h).lines().map(str::to_string).collect();
         let n = lines.iter().position(|l| l.starts_with("### A")).unwrap();
         assert_eq!(lines[n + 1], "- priority: high");
-        assert_eq!(lines[n + 2], "- assignee: ryoma");
+        assert_eq!(lines[n + 2], "- assignee: erika");
     }
 
     // --- add: item_type (FR-RB-102) -------------------------------------

@@ -113,6 +113,8 @@ impl CorpusCache {
             self.doc_texts.clear();
             self.built_generation = Some(self.generation);
             self.rebuild_count += 1;
+            drop(tokens);
+            release_free_memory();
         }
         (
             self.corpus
@@ -131,6 +133,21 @@ impl CorpusCache {
 impl Default for CorpusCache {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Gives memory that was freed back to the system.
+///
+/// A corpus consists of a great many small strings. glibc keeps the space of a
+/// dropped one, and what is allocated next only partly reuses it, so a server
+/// that rebuilt the corpus after every edited document grew from 170 MB to
+/// 700 MB and stayed there. Other allocators need no such call.
+fn release_free_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: `malloc_trim` takes no pointer, only returns pages that no
+    // allocation uses, and may be called from any thread.
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 

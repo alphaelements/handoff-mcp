@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use serde_json::Value;
+use serde_json::{json, Map, Value};
 use toml_edit::{DocumentMut, Item, TableLike, Value as TomlValue};
 
 use super::config_crud::validate_work_hours_table;
@@ -24,8 +24,16 @@ pub fn handle_get(ctx: &HandlerContext, _arguments: &Value) -> Result<String> {
     let toml_str = doc.to_string();
     let toml_value: toml::Value =
         toml::from_str(&toml_str).with_context(|| "Failed to deserialize config")?;
-    let json_value =
+    let mut json_value =
         serde_json::to_value(&toml_value).with_context(|| "Failed to convert to JSON")?;
+    // The reply is the file as it is written; a file that no longer parses as a
+    // config is still shown, and has no setting to report.
+    let retired = toml::from_str::<Config>(&toml_str)
+        .ok()
+        .and_then(|config| config.retired_settings_warning());
+    if let Some(warning) = retired {
+        json_value["warnings"] = json!([warning]);
+    }
 
     serde_json::to_string_pretty(&json_value).context("Failed to format config")
 }
@@ -130,6 +138,8 @@ pub fn handle_update(ctx: &HandlerContext, arguments: &Value) -> Result<String> 
     let updates = updates
         .as_object()
         .ok_or_else(|| anyhow::anyhow!("'updates' must be an object"))?;
+    let updates = &merge_table_updates(updates);
+    super::config_keys::reject_unknown(updates)?;
 
     // Separate typed keys (settings/dashboard/project) from raw TOML keys
     let typed_keys = [
@@ -228,10 +238,11 @@ pub fn handle_update(ctx: &HandlerContext, arguments: &Value) -> Result<String> 
                     }
                 }
                 "settings.done_task_limit" => {
-                    if let Some(n) = value.as_u64() {
-                        config.settings.done_task_limit = n as u32;
-                        applied.push(format!("settings.done_task_limit = {n}"));
-                    }
+                    let Some(n) = value.as_u64() else {
+                        anyhow::bail!("settings.done_task_limit must be a non-negative integer");
+                    };
+                    config.settings.done_task_limit = n as u32;
+                    applied.push(format!("settings.done_task_limit = {n}"));
                 }
                 "settings.compact_task_limit" => {
                     let n = value
@@ -246,16 +257,18 @@ pub fn handle_update(ctx: &HandlerContext, arguments: &Value) -> Result<String> 
                     applied.push(format!("settings.compact_task_limit = {n}"));
                 }
                 "settings.auto_git_summary" => {
-                    if let Some(b) = value.as_bool() {
-                        config.settings.auto_git_summary = b;
-                        applied.push(format!("settings.auto_git_summary = {b}"));
-                    }
+                    let Some(b) = value.as_bool() else {
+                        anyhow::bail!("settings.auto_git_summary must be a boolean");
+                    };
+                    config.settings.auto_git_summary = b;
+                    applied.push(format!("settings.auto_git_summary = {b}"));
                 }
                 "settings.require_estimate_hours" => {
-                    if let Some(b) = value.as_bool() {
-                        config.settings.require_estimate_hours = b;
-                        applied.push(format!("settings.require_estimate_hours = {b}"));
-                    }
+                    let Some(b) = value.as_bool() else {
+                        anyhow::bail!("settings.require_estimate_hours must be a boolean");
+                    };
+                    config.settings.require_estimate_hours = b;
+                    applied.push(format!("settings.require_estimate_hours = {b}"));
                 }
                 "settings.schedule_stale_notice" => {
                     let Some(b) = value.as_bool() else {
@@ -272,13 +285,14 @@ pub fn handle_update(ctx: &HandlerContext, arguments: &Value) -> Result<String> 
                     applied.push(format!("settings.layer_missing_notice = {b}"));
                 }
                 "settings.ai_estimate_multiplier" => {
-                    if let Some(n) = value.as_f64() {
-                        if n < 0.0 {
-                            anyhow::bail!("settings.ai_estimate_multiplier must be >= 0");
-                        }
-                        config.settings.ai_estimate_multiplier = n;
-                        applied.push(format!("settings.ai_estimate_multiplier = {n}"));
+                    let Some(n) = value.as_f64() else {
+                        anyhow::bail!("settings.ai_estimate_multiplier must be a number");
+                    };
+                    if n < 0.0 {
+                        anyhow::bail!("settings.ai_estimate_multiplier must be >= 0");
                     }
+                    config.settings.ai_estimate_multiplier = n;
+                    applied.push(format!("settings.ai_estimate_multiplier = {n}"));
                 }
                 "settings.default_estimate_hours" => {
                     let Some(n) = value.as_f64() else {
@@ -291,16 +305,11 @@ pub fn handle_update(ctx: &HandlerContext, arguments: &Value) -> Result<String> 
                     applied.push(format!("settings.default_estimate_hours = {n}"));
                 }
                 "settings.context_files" => {
-                    if let Some(arr) = value.as_array() {
-                        config.settings.context_files = arr
-                            .iter()
-                            .filter_map(|v| v.as_str().map(String::from))
-                            .collect();
-                        applied.push(format!(
-                            "settings.context_files = {:?}",
-                            config.settings.context_files
-                        ));
-                    }
+                    config.settings.context_files = string_list("settings.context_files", value)?;
+                    applied.push(format!(
+                        "settings.context_files = {:?}",
+                        config.settings.context_files
+                    ));
                 }
                 "settings.memory_enabled" => {
                     let Some(b) = value.as_bool() else {
@@ -407,28 +416,19 @@ pub fn handle_update(ctx: &HandlerContext, arguments: &Value) -> Result<String> 
                     applied.push(format!("settings.timer_idle_timeout_minutes = {n}"));
                 }
                 "dashboard.scan_dirs" => {
-                    if let Some(arr) = value.as_array() {
-                        config.dashboard.scan_dirs = arr
-                            .iter()
-                            .filter_map(|v| v.as_str().map(String::from))
-                            .collect();
-                        applied.push(format!(
-                            "dashboard.scan_dirs = {:?}",
-                            config.dashboard.scan_dirs
-                        ));
-                    }
+                    config.dashboard.scan_dirs = string_list("dashboard.scan_dirs", value)?;
+                    applied.push(format!(
+                        "dashboard.scan_dirs = {:?}",
+                        config.dashboard.scan_dirs
+                    ));
                 }
                 "dashboard.exclude_patterns" => {
-                    if let Some(arr) = value.as_array() {
-                        config.dashboard.exclude_patterns = arr
-                            .iter()
-                            .filter_map(|v| v.as_str().map(String::from))
-                            .collect();
-                        applied.push(format!(
-                            "dashboard.exclude_patterns = {:?}",
-                            config.dashboard.exclude_patterns
-                        ));
-                    }
+                    config.dashboard.exclude_patterns =
+                        string_list("dashboard.exclude_patterns", value)?;
+                    applied.push(format!(
+                        "dashboard.exclude_patterns = {:?}",
+                        config.dashboard.exclude_patterns
+                    ));
                 }
                 "dashboard.max_depth" => {
                     let Some(n) = value.as_u64() else {
@@ -441,16 +441,18 @@ pub fn handle_update(ctx: &HandlerContext, arguments: &Value) -> Result<String> 
                     applied.push(format!("dashboard.max_depth = {n}"));
                 }
                 "project.name" => {
-                    if let Some(s) = value.as_str() {
-                        config.project.name = s.to_string();
-                        applied.push(format!("project.name = {s}"));
-                    }
+                    let Some(s) = value.as_str() else {
+                        anyhow::bail!("project.name must be a string");
+                    };
+                    config.project.name = s.to_string();
+                    applied.push(format!("project.name = {s}"));
                 }
                 "project.description" => {
-                    if let Some(s) = value.as_str() {
-                        config.project.description = Some(s.to_string());
-                        applied.push(format!("project.description = {s}"));
-                    }
+                    let Some(s) = value.as_str() else {
+                        anyhow::bail!("project.description must be a string");
+                    };
+                    config.project.description = Some(s.to_string());
+                    applied.push(format!("project.description = {s}"));
                 }
                 _ => {}
             }
@@ -523,6 +525,9 @@ pub fn handle_update(ctx: &HandlerContext, arguments: &Value) -> Result<String> 
         if updates.keys().any(|k| is_session_loop_key(k)) {
             validate_session_loop(&rendered)?;
         }
+        if updates.keys().any(|k| is_section_key(k, ROADMAP_SECTION)) {
+            validate_roadmap(&rendered)?;
+        }
         if updates.keys().any(|k| is_section_key(k, COMMANDS_SECTION)) {
             validate_commands(&rendered)?;
         }
@@ -561,6 +566,19 @@ pub fn handle_update(ctx: &HandlerContext, arguments: &Value) -> Result<String> 
     } else {
         Ok(format!("Updated config:\n{}", applied.join("\n")))
     }
+}
+
+/// The strings of a list setting.
+fn string_list(key: &str, value: &Value) -> Result<Vec<String>> {
+    value
+        .as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .map(|item| item.as_str().map(String::from))
+                .collect()
+        })
+        .ok_or_else(|| anyhow::anyhow!("{key} must be an array of strings"))
 }
 
 /// Applies the dedicated assignee tools' `work_start_hour` / `work_end_hour`
@@ -619,6 +637,46 @@ const SESSION_LOOP_SECTION: &str = "session_loop";
 /// (`session_loop`) or one of its keys (`session_loop.profile`)?
 fn is_session_loop_key(key: &str) -> bool {
     is_section_key(key, SESSION_LOOP_SECTION)
+}
+
+/// Top-level `[roadmap]` section (SPEC-RMAP-010).
+const ROADMAP_SECTION: &str = "roadmap";
+
+/// Tables that are updated key by key: writing the object as one value would
+/// drop every key it does not name.
+const MERGED_SECTIONS: [&str; 3] = [SESSION_LOOP_SECTION, ROADMAP_SECTION, "roadmap.defaults"];
+
+/// Splits a table given for one of [`MERGED_SECTIONS`] into one update per key.
+fn merge_table_updates(updates: &Map<String, Value>) -> Map<String, Value> {
+    fn add(out: &mut Map<String, Value>, key: String, value: &Value) {
+        match value {
+            Value::Object(table) if MERGED_SECTIONS.contains(&key.as_str()) => {
+                for (name, value) in table {
+                    add(out, format!("{key}.{name}"), value);
+                }
+            }
+            _ => {
+                out.insert(key, value.clone());
+            }
+        }
+    }
+    let mut out = Map::new();
+    for (key, value) in updates {
+        add(&mut out, key.clone(), value);
+    }
+    out
+}
+
+/// Rejects (before anything is written) a config text whose `[roadmap]` holds
+/// a key or value the readers would ignore.
+fn validate_roadmap(rendered: &str) -> Result<()> {
+    let config: Config = toml::from_str(rendered)
+        .map_err(|e| anyhow::anyhow!("invalid [{ROADMAP_SECTION}]: {e}"))?;
+    let problems = config.roadmap.problems();
+    if !problems.is_empty() {
+        anyhow::bail!(problems.join("; "));
+    }
+    Ok(())
 }
 
 /// Does this update key write the top-level `section`, as a whole (`section`)

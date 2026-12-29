@@ -29,6 +29,29 @@ fn query_limits() -> QueryLimits {
     }
 }
 
+/// Tools that run the user's git hooks, which may take minutes. Giving up on
+/// one would report a failure for work that then succeeds in the background.
+const PATIENT_TOOLS: &[&str] = &["handoff_worktree_merge"];
+const PATIENT_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+
+/// How long to wait for the answer to the request `line`.
+fn timeout_for(line: &str, default: Duration) -> Duration {
+    // Most requests are told apart without parsing them.
+    if !PATIENT_TOOLS.iter().any(|tool| line.contains(tool)) {
+        return default;
+    }
+    let request: serde_json::Value = serde_json::from_str(line).unwrap_or_default();
+    let patient = request["method"] == "tools/call"
+        && PATIENT_TOOLS
+            .iter()
+            .any(|tool| request["params"]["name"] == *tool);
+    if patient {
+        default.max(PATIENT_TIMEOUT)
+    } else {
+        default
+    }
+}
+
 fn request_timeout() -> Duration {
     let secs = std::env::var("HANDOFF_MCP_REQUEST_TIMEOUT_SECS")
         .ok()
@@ -112,7 +135,7 @@ fn run() {
 
     let stdin = io::stdin();
     let mut stdout = io::stdout();
-    let timeout = request_timeout();
+    let default_timeout = request_timeout();
 
     for line in stdin.lock().lines() {
         let line = match line {
@@ -128,6 +151,7 @@ fn run() {
         // long we wait for a reply. The next line is only read after this
         // request's worker completes (or times out) — sequential processing
         // order is preserved; this is a fail-safe timeout, not parallelism.
+        let timeout = timeout_for(&line, default_timeout);
         let (tx, rx) = mpsc::channel();
         let line_for_worker = line.clone();
         thread::spawn(move || {

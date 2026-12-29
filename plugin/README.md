@@ -19,7 +19,7 @@ cargo install handoff-mcp
 
 ## What's included
 
-- **MCP Server** — 101 tools for session handoff, task management, metrics, scheduling, memory, document management, V-model traceability, onboarding checks (next step, readiness, release), and cross-project referrals
+- **MCP Server** — tools for session handoff, task management, metrics, scheduling, memory, document management, V-model traceability, onboarding checks (next step, readiness, release), and cross-project referrals
 - **Skills** — handoff, handoff-getting-started, handoff-load, handoff-memory, handoff-docs, handoff-trace, handoff-requirements, handoff-gui-requirements, handoff-refer, handoff-import, handoff-report-schedule
 
 ## Getting started
@@ -31,23 +31,10 @@ After installing the plugin, initialize handoff in any project:
 ```
 
 The agent calls `handoff_load_context` at session start and `handoff_save_context`
-at session end automatically (via the bundled skills). Add this to your project's
-`CLAUDE.md` for consistent behavior:
-
-```markdown
-## Session Handoff
-
-This project uses handoff-mcp for session continuity.
-
-- **Session start**: Call `handoff_load_context` to load previous session state.
-  If not initialized, call `handoff_init` with the project name.
-  If `session_guidance` is present, immediately call `handoff_save_context`
-  with `session_status: "active"` to establish a persistent session before
-  starting work.
-- **Session end**: Call `handoff_save_context` with a summary, decisions, and blockers.
-- **During work**: Use `handoff_update_task` to track progress.
-  Mark tasks `in_progress` when starting, `done` when complete.
-```
+at session end automatically (via the bundled skills). For consistent behavior, add the
+recommended section to your project's `CLAUDE.md`: copy
+[`templates/claude-md-section.md`](https://github.com/alphaelements/handoff-mcp/blob/main/templates/claude-md-section.md).
+It also covers plans, the roadmap and how design decisions are handled.
 
 ## Codex CLI
 

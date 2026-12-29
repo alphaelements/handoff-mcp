@@ -9,9 +9,11 @@ use super::docs::{
 use super::milestones::{
     frozen_assignment_warning, requested_task_milestone, unknown_milestone_warnings,
 };
+use super::session_roadmap::caller_session_id;
 use super::update_task::{
-    done_guard_blocker_message, done_guard_findings, done_task_overwrite_warnings,
-    log_direct_actual_hours_change, non_empty, resolve_done_guard,
+    append_review_board_sync, done_guard_blocker_message, done_guard_findings,
+    done_task_overwrite_warnings, log_direct_actual_hours_change, non_empty, resolve_done_guard,
+    ReviewTransition,
 };
 use super::HandlerContext;
 use crate::storage::config::read_config;
@@ -89,17 +91,21 @@ fn unsupported_fields(update: &Value) -> Vec<String> {
 
 /// One bulk call: the settings every update shares, and the requirement-side
 /// state accumulated over them so the documents are read and written once
-/// however many tasks it updates.
+/// however many tasks it updates. The Review Board follows after the writes.
 struct BulkCall<'a> {
     handoff_dir: &'a std::path::Path,
     require_estimate_hours: bool,
     agent_id: Option<&'a str>,
+    /// The caller's session, recorded on status changes.
+    session_id: Option<String>,
     done_guard: &'a str,
     force: bool,
     /// Loaded by the first done-guard check, reused by the recompute.
     doc_set: Option<DocSet>,
     /// Requirements whose `dev_stage` the committed status changes affect.
     affected: Vec<TaskLink>,
+    /// Committed status changes the Review Board follows, per task.
+    board_changes: Vec<(String, ReviewTransition)>,
 }
 
 pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
@@ -130,10 +136,12 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         handoff_dir: handoff,
         require_estimate_hours,
         agent_id: ctx.agent_id.as_deref(),
+        session_id: caller_session_id(ctx),
         done_guard: &done_guard,
         force,
         doc_set: None,
         affected: Vec::new(),
+        board_changes: Vec::new(),
     };
 
     for update in updates {
@@ -180,14 +188,35 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     // FR-V0512-002: one recompute after every task write, so tasks sharing a
     // requirement are judged in their final statuses. The writes have landed,
     // so a failure here is a warning rather than a failed call.
-    let propagation = recompute_requirement_dev_stages(handoff, call.doc_set, &call.affected)
-        .map(|p| p.warnings)
-        .unwrap_or_else(|e| vec![propagation_failed_warning(&e)]);
+    let (docs, propagation) =
+        match recompute_requirement_dev_stages(handoff, call.doc_set, &call.affected) {
+            Ok(p) => (p.doc_set, p.warnings),
+            Err(e) => (None, vec![propagation_failed_warning(&e)]),
+        };
     warnings.extend(
         propagation
             .into_iter()
             .map(|warning| json!({"task_id": null, "warning": warning})),
     );
+
+    // SPEC-RBFIX-001/004: the board follows each committed change, after the
+    // recompute so that its documents are reused. A board failure is a warning.
+    let tasks_dir = handoff.join("tasks");
+    for (task_id, change) in call.board_changes {
+        let mut lines = String::new();
+        append_review_board_sync(
+            &ctx.project_dir,
+            handoff,
+            &tasks_dir,
+            &task_id,
+            Some(change),
+            docs.as_ref(),
+            &mut lines,
+        );
+        if !lines.is_empty() {
+            warnings.push(json!({"task_id": task_id, "warning": lines.trim_start()}));
+        }
+    }
 
     let mut result = json!({
         "applied": applied,
@@ -195,7 +224,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     });
     // Present only when a `warn`-mode guard, an actual_hours log failure, a
     // frozen-milestone assignment, an undefined milestone name, a notes
-    // overwrite of a finished task or a dev_stage recompute produced one, so the response shape for
+    // overwrite of a finished task, a claim of another agent or a dev_stage recompute produced one, so the response shape for
     // every other call is unchanged.
     if !warnings.is_empty() {
         result["warnings"] = Value::Array(warnings);
@@ -221,8 +250,16 @@ fn apply_single_update(
     let task_dir = find_task_dir_by_id(tasks_dir, task_id)?
         .ok_or_else(|| anyhow::anyhow!("{}", suggest_task_id(tasks_dir, task_id)))?;
 
+    let _lock = crate::storage::tasks::lock_task(&task_dir)?;
     let (mut data, current_status) = read_task(&task_dir)?
         .ok_or_else(|| anyhow::anyhow!("Task file not found for {task_id}"))?;
+    let claim_notice = super::update_task::foreign_claim_notice(
+        task_id,
+        data.lock.as_ref(),
+        agent_id,
+        &current_status,
+        update.get("status").and_then(|v| v.as_str()),
+    );
 
     if let Some(priority) = update.get("priority").and_then(|v| v.as_str()) {
         validate_priority(Some(priority))?;
@@ -360,10 +397,9 @@ fn apply_single_update(
                 status: new_status,
                 labels: &data.labels,
                 task_dir: Some(&task_dir),
+                docs: call.doc_set.as_ref(),
             },
-            crate::trace::orphan::has_requirement_link(&data.task_links),
-            // A bulk update adds no link.
-            |_docs| false,
+            &data.task_links,
         )?
     } else {
         None
@@ -385,13 +421,27 @@ fn apply_single_update(
     )?;
 
     data.updated_at = Some(Utc::now().to_rfc3339());
+    let given_up = crate::storage::tasks::give_up_lease(&mut data, &current_status, new_status);
 
     // t374/t375: write-then-remove, never remove-then-write — see
     // `write_task_transition`'s doc comment (src/storage/tasks.rs).
     write_task_transition(&task_dir, &current_status, new_status, &data)?;
+    if let Some(lock) = given_up {
+        crate::storage::tasks::record_lease_given_up(
+            handoff_dir,
+            task_id,
+            &lock,
+            format!("revert_status={new_status}"),
+        );
+    }
     if new_status != current_status {
         call.affected
             .extend(status_dependent_requirement_links(&data.task_links));
+    }
+
+    // A bulk update takes no labels, so only the status can move the board.
+    if let Some(change) = ReviewTransition::of(&current_status, new_status, &data) {
+        call.board_changes.push((task_id.to_string(), change));
     }
 
     // FR-502: record the committed transition. Best-effort — the write has
@@ -402,6 +452,7 @@ fn apply_single_update(
         &current_status,
         new_status,
         agent_id,
+        call.session_id.as_deref(),
     );
 
     let log_warning = log_direct_actual_hours_change(
@@ -424,12 +475,18 @@ fn apply_single_update(
     let unknown_milestone =
         unknown_milestone_warnings(handoff_dir, requested_task_milestone(update));
 
-    let warnings: Vec<String> = [guard_warning, orphan_warning, log_warning, frozen_warning]
-        .into_iter()
-        .flatten()
-        .chain(unknown_milestone)
-        .chain(overwrite_warnings)
-        .collect();
+    let warnings: Vec<String> = [
+        claim_notice,
+        guard_warning,
+        orphan_warning,
+        log_warning,
+        frozen_warning,
+    ]
+    .into_iter()
+    .flatten()
+    .chain(unknown_milestone)
+    .chain(overwrite_warnings)
+    .collect();
     Ok((!warnings.is_empty()).then(|| warnings.join("\n")))
 }
 
@@ -847,5 +904,130 @@ mod tests {
         .unwrap();
 
         assert_eq!(doc_set_io_counts::of(&handoff_dir), before);
+    }
+
+    fn bulk(c: &HandlerContext, updates: Value) -> Value {
+        serde_json::from_str(&handle(c, &json!({ "updates": updates })).unwrap()).unwrap()
+    }
+
+    fn file(handoff_dir: &std::path::Path, name: &str) -> String {
+        std::fs::read_to_string(handoff_dir.join(name)).unwrap_or_default()
+    }
+
+    /// SPEC-RBFIX-001 / SPEC-RBFIX-004: a bulk update keeps the Review Board
+    /// in step like `handoff_update_task`.
+    #[test]
+    fn bulk_update_into_review_adds_a_board_item_and_leaving_resolves_it() {
+        for (to, resolution) in [
+            ("done", "approved"),
+            ("in_progress", "rework"),
+            ("todo", "superseded"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let handoff_dir = tmp.path().join(".handoff");
+            make_todo_task(&handoff_dir.join("tasks").join("t1-test"), "t1");
+            make_todo_task(&handoff_dir.join("tasks").join("t2-test"), "t2");
+            let c = ctx(handoff_dir.clone());
+
+            let out = bulk(
+                &c,
+                json!([
+                    {"task_id": "t1", "status": "review"},
+                    {"task_id": "t2", "status": "review"},
+                ]),
+            );
+            assert_eq!(out["applied"], 2, "{out}");
+            assert!(out.get("warnings").is_none(), "success is silent: {out}");
+            let board = file(&handoff_dir, "review_board.md");
+            assert!(board.contains("- task_id: t1"), "{to}: {board}");
+            assert!(board.contains("- task_id: t2"), "{to}: {board}");
+
+            let out = bulk(&c, json!([{"task_id": "t1", "status": to}]));
+            assert!(out.get("warnings").is_none(), "{out}");
+            let board = file(&handoff_dir, "review_board.md");
+            assert!(!board.contains("- task_id: t1"), "{to}: {board}");
+            assert!(board.contains("- task_id: t2"), "{to}: {board}");
+            let decisions = file(&handoff_dir, "review_board_decisions.md");
+            assert!(
+                decisions.contains(&format!("resolution: {resolution}")),
+                "{to}: {decisions}"
+            );
+        }
+    }
+
+    #[test]
+    fn bulk_update_into_review_of_a_task_waiting_for_its_merge_adds_no_item() {
+        let tmp = tempfile::tempdir().unwrap();
+        let handoff_dir = tmp.path().join(".handoff");
+        let task_dir = handoff_dir.join("tasks").join("t1-test");
+        make_todo_task(&task_dir, "t1");
+        let (mut data, status) = read_task(&task_dir).unwrap().unwrap();
+        data.labels = vec!["awaiting-merge".to_string()];
+        write_task(&task_dir, &status, &data).unwrap();
+
+        let out = bulk(
+            &ctx(handoff_dir.clone()),
+            json!([{"task_id": "t1", "status": "review"}]),
+        );
+
+        assert_eq!(out["applied"], 1, "{out}");
+        assert!(!handoff_dir.join("review_board.md").exists());
+    }
+
+    /// SPEC-RBFIX-003: the status change stands when the board cannot follow.
+    #[test]
+    fn bulk_update_board_failure_is_a_warning_of_the_task_and_the_status_lands() {
+        let tmp = tempfile::tempdir().unwrap();
+        let handoff_dir = tmp.path().join(".handoff");
+        let task_dir = handoff_dir.join("tasks").join("t1-test");
+        make_todo_task(&task_dir, "t1");
+        // A directory where the board file should be fails every board write.
+        std::fs::create_dir(handoff_dir.join("review_board.md")).unwrap();
+
+        let out = bulk(
+            &ctx(handoff_dir),
+            json!([{"task_id": "t1", "status": "review"}]),
+        );
+
+        assert_eq!(out["applied"], 1, "{out}");
+        assert!(out["errors"].as_array().unwrap().is_empty(), "{out}");
+        let warnings = out["warnings"].as_array().expect("warnings");
+        assert_eq!(warnings.len(), 1, "{out}");
+        assert_eq!(warnings[0]["task_id"], "t1");
+        assert!(
+            warnings[0]["warning"]
+                .as_str()
+                .unwrap()
+                .starts_with("Warning: review board auto-sync failed"),
+            "{out}"
+        );
+        assert_eq!(read_task(&task_dir).unwrap().unwrap().1, "review");
+    }
+
+    /// SPEC-RMAP-018: the done guard, the orphan guard, the dev_stage
+    /// recompute and the board items share one read of the documents.
+    #[test]
+    fn bulk_update_into_review_reads_the_documents_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let handoff_dir = tmp.path().join(".handoff");
+        make_linked_task(&handoff_dir, "t1", &["REQ-1"]);
+        make_linked_task(&handoff_dir, "t2", &["REQ-2"]);
+        make_requirement_doc(&handoff_dir, &[("REQ-1", &["t1"]), ("REQ-2", &["t2"])]);
+        let before = doc_set_io_counts::of(&handoff_dir);
+
+        let out = bulk(
+            &ctx(handoff_dir.clone()),
+            json!([
+                {"task_id": "t1", "status": "review"},
+                {"task_id": "t2", "status": "review"},
+            ]),
+        );
+
+        assert_eq!(out["applied"], 2, "{out}");
+        let after = doc_set_io_counts::of(&handoff_dir);
+        assert_eq!(after.corpus_reads - before.corpus_reads, 1);
+        let board = file(&handoff_dir, "review_board.md");
+        assert!(board.contains("- REQ-1"), "{board}");
+        assert!(board.contains("- REQ-2"), "{board}");
     }
 }

@@ -929,7 +929,7 @@ dependencies = [
 
 [[package]]
 name = "handoff-mcp"
-version = "0.51.4"
+version = "0.52.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -937,12 +937,14 @@ dependencies = [
  "fs2",
  "handlebars",
  "lexsim",
+ "libc",
  "pulldown-cmark",
  "quick-xml 0.42.0",
  "serde",
  "serde_json",
  "serde_yaml",
  "sha2",
+ "strsim",
  "tempfile",
  "thiserror",
  "toml",

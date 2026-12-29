@@ -29,19 +29,28 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Map, Number, Value};
 
 use super::review_assets::{ensure_assets_ignored, normalize_image_path};
-use super::review_board::{assignee_warnings, board_path, CHECKBOX_LINE, MEMO_LINE};
-use super::review_board_items::{detect_status, ReviewStatus};
+use super::review_board::{
+    assignee_warnings, board_path, CHECKBOX_LINE, DECISION_ITEM_TYPE, MEMO_LINE, PROVISIONAL_KEY,
+    RECOMMENDED_KEY,
+};
+use super::review_board_items::{
+    choices, detect_status, recommended_selected, selected_choices, Recommendation, ReviewStatus,
+};
+use super::review_images::{store_copies, ImageCopy};
 use super::review_lock::BoardLock;
 use super::review_scan::{
     attr_block_end, board_warnings, checkbox_state, fenced_flags, find_footer, heading, memo_rest,
     normalize_mixed_line_endings, parse_attr, parse_item_heading, parse_number, split_eol, Fence,
+    CONFIRMATION_LABEL,
 };
 
 /// Attribute keys in the order the tool writes them. A key the tool adds to
 /// an existing section is inserted at its place in this order; keys it does
 /// not know keep their position and sort after these.
-const ATTR_ORDER: [&str; 11] = [
+const ATTR_ORDER: [&str; 13] = [
     "item_type",
+    RECOMMENDED_KEY,
+    PROVISIONAL_KEY,
     "priority",
     "assignee",
     "task_id",
@@ -92,6 +101,8 @@ pub struct ReviewSection {
     pub doc_id: Option<String>,
     /// Structured-template kind (FR-RB-102), as written.
     pub item_type: Option<String>,
+    /// The `recommended` / `provisional` lines and what was ticked of them.
+    pub recommendation: Recommendation,
     /// Expected / golden image path (RB-011), as written.
     pub expected_image: Option<String>,
     pub actual_image: Option<String>,
@@ -126,6 +137,13 @@ impl ReviewSection {
         m.insert("task_id".into(), json!(self.task_id));
         m.insert("doc_id".into(), json!(self.doc_id));
         m.insert("item_type".into(), json!(self.item_type));
+        let rec = &self.recommendation;
+        m.insert(RECOMMENDED_KEY.into(), json!(rec.recommended));
+        m.insert(PROVISIONAL_KEY.into(), json!(rec.provisional));
+        m.insert(
+            "recommended_selected".into(),
+            json!(rec.recommended_selected),
+        );
         m.insert("expected_image".into(), json!(self.expected_image));
         m.insert("actual_image".into(), json!(self.actual_image));
         m.insert("diff_image".into(), json!(self.diff_image));
@@ -185,16 +203,26 @@ pub struct ReviewUpdates {
     pub memo: Option<String>,
     /// Replaces the body's standalone image lines; empty removes them.
     pub images: Option<Vec<String>>,
+    /// The images of a comparison; an empty string removes the attribute line.
+    pub expected_image: Option<String>,
+    pub actual_image: Option<String>,
+    pub diff_image: Option<String>,
+    /// The files the image paths above need in `.handoff/`; written only when
+    /// the update is accepted.
+    pub image_copies: Vec<ImageCopy>,
 }
 
 impl ReviewUpdates {
-    const KEYS: [&'static str; 6] = [
+    const KEYS: [&'static str; 9] = [
         "body",
         "priority",
         "assignee",
         "checkbox_checked",
         "memo",
         "images",
+        "expected_image",
+        "actual_image",
+        "diff_image",
     ];
 
     /// Parses the `updates` argument. Unknown keys and wrongly typed values
@@ -240,6 +268,10 @@ impl ReviewUpdates {
             checkbox_checked,
             memo: string("memo")?,
             images,
+            expected_image: string("expected_image")?,
+            actual_image: string("actual_image")?,
+            diff_image: string("diff_image")?,
+            image_copies: Vec::new(),
         };
         if updates == Self::default() {
             bail!(
@@ -271,12 +303,27 @@ impl ReviewUpdates {
         if self.images.is_some() {
             names.push("images");
         }
+        for (key, value) in self.comparison_images() {
+            if value.is_some() {
+                names.push(key);
+            }
+        }
         names
+    }
+
+    /// The attributes that hold the images of a comparison.
+    fn comparison_images(&self) -> [(&'static str, &Option<String>); 3] {
+        [
+            ("expected_image", &self.expected_image),
+            ("actual_image", &self.actual_image),
+            ("diff_image", &self.diff_image),
+        ]
     }
 
     /// Rejects values that would corrupt the board's structure when written.
     fn validate(&self) -> Result<()> {
-        for (key, value) in [("priority", &self.priority), ("assignee", &self.assignee)] {
+        let attributes = [("priority", &self.priority), ("assignee", &self.assignee)];
+        for (key, value) in attributes.into_iter().chain(self.comparison_images()) {
             if let Some(v) = value {
                 if v.contains(['\n', '\r']) {
                     bail!("'updates.{key}' must be a single line");
@@ -288,10 +335,21 @@ impl ReviewUpdates {
         }
         if let Some(memo) = &self.memo {
             validate_free_text("memo", memo)?;
+            // The first line is written behind `メモ:`, where a fence opens nothing.
+            let mut fence = Fence::default();
+            if memo.lines().next().is_some_and(|l| fence.skips(l)) {
+                bail!(
+                    "'updates.memo' must not start with a code fence: its first line stands \
+                     behind '{MEMO_LINE}'. Put a line of text before the fence"
+                );
+            }
             if let Some(line) = memo.lines().find(|l| checkbox_state(l).is_some()) {
                 bail!(
-                    "'updates.memo' must not contain a checkbox line (found '{line}'): it would \
-                     be read back as the item's own checkbox"
+                    "'updates.memo' must not contain a checkbox line (found '{line}'): a memo \
+                     is plain text. Of an item's checkbox lines, only a line labelled \
+                     {CONFIRMATION_LABEL} is its confirmation box (set it with \
+                     'updates.checkbox_checked'); the others are choices, and choices belong in \
+                     the body"
                 );
             }
         }
@@ -419,6 +477,9 @@ pub fn update_item(
         .into());
     }
 
+    if let Some(body) = &updates.body {
+        refuse_new_ticks(&parse_item(section, span), body)?;
+    }
     let new_section = apply_updates(section, updates)?;
     let mut new_text = String::with_capacity(text.len() - section.len() + new_section.len());
     new_text.push_str(&text[..span.start]);
@@ -434,6 +495,7 @@ pub fn update_item(
         bail!("refusing to write: the update would change the board's section structure");
     }
 
+    store_copies(handoff_dir, &updates.image_copies)?;
     super::atomic_write(board_path(handoff_dir), new_text.as_bytes())
         .context("Failed to write review_board.md")?;
     if let Some(images) = &updates.images {
@@ -450,6 +512,26 @@ pub fn update_item(
         fields: updates.field_names(),
         warnings,
     })
+}
+
+/// Ticking a choice of a decision is the user's answer: a new body keeps the
+/// ticks there are and adds none.
+fn refuse_new_ticks(item: &ReviewSection, body: &str) -> Result<()> {
+    if item.item_type.as_deref() != Some(DECISION_ITEM_TYPE) {
+        return Ok(());
+    }
+    let ticked = selected_choices(&item.body);
+    let added: Vec<String> = selected_choices(body)
+        .into_iter()
+        .filter(|choice| !ticked.contains(choice))
+        .collect();
+    if added.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "'updates.body' must not tick a choice of a decision (newly ticked: {added:?}): ticking \
+         is the user's answer. Write the choice as `- [ ]`"
+    )
 }
 
 /// FNV-1a hash of a section's raw bytes.
@@ -620,16 +702,19 @@ pub(super) fn parse_item(section: &str, span: &SectionSpan) -> ReviewSection {
         );
         parts.join("\n").trim().to_string()
     });
-    let status = detect_status(checkbox_checked, &memo);
+    let item_type = attr("item_type");
+    let status = detect_status(item_type.as_deref(), &body, checkbox_checked, &memo);
+    let recommended = attr(RECOMMENDED_KEY);
+    let recommendation = Recommendation {
+        recommended_selected: recommended
+            .as_deref()
+            .and_then(|r| recommended_selected(&choices(&body), r)),
+        recommended,
+        provisional: attr(PROVISIONAL_KEY).is_some_and(|v| v.eq_ignore_ascii_case("true")),
+    };
 
-    let fenced = fenced_lines(&lines);
-    let images = lines
-        .iter()
-        .enumerate()
-        .skip(1)
-        .filter(|(i, _)| !fenced[*i])
-        .flat_map(|(_, l)| image_spans(&l.text).into_iter().map(|s| s.path))
-        .collect();
+    // Without the heading line.
+    let images = link_paths(&lines[1.min(lines.len())..]);
 
     ReviewSection {
         seq: span.seq,
@@ -643,7 +728,8 @@ pub(super) fn parse_item(section: &str, span: &SectionSpan) -> ReviewSection {
         date: attr("date"),
         task_id: attr("task_id"),
         doc_id: attr("doc_id"),
-        item_type: attr("item_type"),
+        item_type,
+        recommendation,
         expected_image: attr("expected_image"),
         actual_image: attr("actual_image"),
         diff_image: attr("diff_image"),
@@ -711,6 +797,11 @@ fn apply_updates(section: &str, updates: &ReviewUpdates) -> Result<String> {
     }
     if let Some(assignee) = &updates.assignee {
         set_attr(&mut lines, &eol, "assignee", assignee.trim());
+    }
+    for (key, value) in updates.comparison_images() {
+        if let Some(path) = value {
+            set_attr(&mut lines, &eol, key, path.trim());
+        }
     }
     if let Some(checked) = updates.checkbox_checked {
         set_checkbox(&mut lines, &eol, checked);
@@ -860,8 +951,8 @@ fn set_memo(lines: &mut Vec<Line>, eol: &str, memo: &str) {
 // Free-text validation
 // ---------------------------------------------------------------------------
 
-/// Rejects free text that would add a `##`/`###` heading or leave a code fence
-/// open, either of which would restructure the board.
+/// Rejects free text that would add a `#`/`##`/`###` heading, which ends the
+/// item, or leave a code fence open: either would restructure the board.
 fn validate_free_text(field: &str, text: &str) -> Result<()> {
     let mut fence = Fence::default();
     for line in text.lines() {
@@ -869,7 +960,7 @@ fn validate_free_text(field: &str, text: &str) -> Result<()> {
             continue;
         }
         if let Some((level, _)) = heading(line) {
-            if level == 2 || level == 3 {
+            if level <= 3 {
                 bail!(
                     "'updates.{field}' must not contain a level-{level} heading (found '{line}'): \
                      it would split the item"
@@ -886,6 +977,22 @@ fn validate_free_text(field: &str, text: &str) -> Result<()> {
 // ---------------------------------------------------------------------------
 // Images
 // ---------------------------------------------------------------------------
+
+/// The paths of the image links in `text`, code fences left out.
+pub fn image_link_paths(text: &str) -> Vec<String> {
+    link_paths(&to_lines(text))
+}
+
+fn link_paths(lines: &[Line]) -> Vec<String> {
+    let fenced = fenced_lines(lines);
+    lines
+        .iter()
+        .zip(fenced)
+        .filter(|(_, fenced)| !fenced)
+        .flat_map(|(line, _)| image_spans(&line.text))
+        .map(|span| span.path)
+        .collect()
+}
 
 struct ImageSpan {
     start: usize,
@@ -989,7 +1096,7 @@ mod tests {
 
 ### First <!-- rb-id: R-001 -->
 - priority: high
-- assignee: ryoma
+- assignee: erika
 - date: 2026-11-17
 
 Body one.
@@ -1041,6 +1148,89 @@ second memo line
         ReviewUpdates::default()
     }
 
+    /// Only the line labelled `確認済み` is the confirmation box, so the
+    /// refusal of a memo says why every checkbox line is kept out of it.
+    #[test]
+    fn the_refusal_of_a_checkbox_line_in_a_memo_names_the_confirmation_box() {
+        for line in ["- [x] ship it", "- [ ] 確認済み"] {
+            let message = ReviewUpdates {
+                memo: Some(format!("note\n{line}")),
+                ..upd()
+            }
+            .validate()
+            .unwrap_err()
+            .to_string();
+            assert!(
+                message.starts_with(&format!(
+                    "'updates.memo' must not contain a checkbox line (found '{line}')"
+                )),
+                "{message}"
+            );
+            assert!(
+                message.contains("only a line labelled 確認済み"),
+                "{message}"
+            );
+            assert!(message.contains("choices belong in the body"), "{message}");
+            assert!(!message.contains("item's own checkbox"), "{message}");
+        }
+    }
+
+    /// What follows a `# ` line is outside the item, so it would be lost to
+    /// every reader; a fence behind `メモ:` opens nothing and its end opens one.
+    #[test]
+    fn text_that_would_leave_the_item_is_refused() {
+        for text in ["a\n# b\nkeep me", "# b", "a\n   # b"] {
+            for updates in [
+                ReviewUpdates {
+                    memo: Some(text.to_string()),
+                    ..upd()
+                },
+                ReviewUpdates {
+                    body: Some(text.to_string()),
+                    ..upd()
+                },
+            ] {
+                let message = updates.validate().unwrap_err().to_string();
+                assert!(message.contains("level-1 heading"), "{message}");
+            }
+        }
+        let memo = |text: &str| ReviewUpdates {
+            memo: Some(text.to_string()),
+            ..upd()
+        };
+        for text in ["```\ncode\n```", "~~~\ncode\n~~~"] {
+            let message = memo(text).validate().unwrap_err().to_string();
+            assert!(
+                message.contains("must not start with a code fence"),
+                "{message}"
+            );
+        }
+        memo("see\n```\n# a comment\n```").validate().unwrap();
+        memo("#1 is fine").validate().unwrap();
+    }
+
+    #[test]
+    fn a_new_body_ticks_no_choice_of_a_decision() {
+        let item = |item_type: &str, body: &str| ReviewSection {
+            item_type: Some(item_type.to_string()),
+            body: body.to_string(),
+            ..parse_board_item()
+        };
+        let decision = item("decision", "- [x] A\n- [ ] B");
+        refuse_new_ticks(&decision, "more\n\n- [x] A\n- [ ] B\n- [ ] C").unwrap();
+        for body in ["- [x] A\n- [x] B", "- [ ] A\n- [X] B"] {
+            let message = refuse_new_ticks(&decision, body).unwrap_err().to_string();
+            assert!(message.contains("must not tick a choice"), "{message}");
+        }
+        refuse_new_ticks(&item("confirmation", ""), "- [x] seen").unwrap();
+    }
+
+    fn parse_board_item() -> ReviewSection {
+        let text = board_text();
+        let span = &index_sections(&text)[0];
+        parse_item(&text[span.start..span.end], span)
+    }
+
     // --- indexing ------------------------------------------------------
 
     #[test]
@@ -1083,7 +1273,7 @@ second memo line
         let item = read_item(&h, SectionRef::Id("R-001")).unwrap();
         assert_eq!(item.title, "First");
         assert_eq!(item.priority.as_deref(), Some("high"));
-        assert_eq!(item.assignee.as_deref(), Some("ryoma"));
+        assert_eq!(item.assignee.as_deref(), Some("erika"));
         assert_eq!(item.date.as_deref(), Some("2026-11-17"));
         assert_eq!(item.category, "設計判断");
         assert!(item.body.contains("Body one."));
@@ -1446,12 +1636,12 @@ second memo line
             &hash,
             &ReviewUpdates {
                 priority: Some("high".into()),
-                assignee: Some("ryoma".into()),
+                assignee: Some("erika".into()),
                 ..upd()
             },
         )
         .unwrap();
-        assert!(file(&h).contains("### Second <!-- rb-id: R-002 -->\n- priority: high\n- assignee: ryoma\n- date: 2026-11-17\n"));
+        assert!(file(&h).contains("### Second <!-- rb-id: R-002 -->\n- priority: high\n- assignee: erika\n- date: 2026-11-17\n"));
         // Remove with an empty string.
         let hash = hash_of(&h, "R-002");
         update_item(
@@ -1468,7 +1658,7 @@ second memo line
             read_item(&h, SectionRef::Id("R-002")).unwrap().priority,
             None
         );
-        assert!(file(&h).contains("### Second <!-- rb-id: R-002 -->\n- assignee: ryoma\n- date"));
+        assert!(file(&h).contains("### Second <!-- rb-id: R-002 -->\n- assignee: erika\n- date"));
     }
 
     #[test]
@@ -1802,7 +1992,7 @@ second memo line
         assert_eq!(item.priority.as_deref(), Some("low"));
         assert_eq!(item.id.as_deref(), Some("R-001"));
 
-        let edited = file(&h).replace("- assignee: ryoma", "- assignee: someone");
+        let edited = file(&h).replace("- assignee: erika", "- assignee: someone");
         std::fs::write(board_path(&h), edited).unwrap();
         let item = read_item(&h, SectionRef::Id("R-001")).unwrap();
         assert_eq!(item.assignee.as_deref(), Some("someone"));

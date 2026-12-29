@@ -1653,7 +1653,7 @@ fn doc_save_surfaces_malformed_related_entries_as_warnings() {
             "related": [
                 { "id": "doc-good", "rel": "supersedes" },
                 { "id": "doc-missing-rel" },
-                { "rel": "missing-id" },
+                { "rel": "references" },
                 {},
             ],
         }),
@@ -3610,11 +3610,7 @@ fn doc_save_plan_pl_heading_is_recognized_without_config() {
     let body = "# Plan\n\n## Overview\n\nO.\n\n## PL-001 Phase 1: Schema\n\n- order: 1\n- milestone: m1\n\nA.\n\n### PL-002 Phase 2\n\n- order: 2\n- milestone: m1\n\nB.\n";
     let p = save_with_body(&dir, "pl-plan", plan_args(body, json!({})));
     assert!(!warning_codes(&p).iter().any(|c| c == "DIAG-D002"), "{p}");
-    let list = call(
-        &dir,
-        "handoff_doc_req_list",
-        json!({ "doc_id": p["doc_id"] }),
-    );
+    let list = call(&dir, "handoff_doc_req_list", json!({}));
     let items = payload(&list)["items"].clone();
     let ids: Vec<&str> = items
         .as_array()
@@ -3637,12 +3633,8 @@ fn doc_save_plan_plan_prefix_headings_keep_working() {
     );
     assert!(!is_error(&upd), "{}", payload_text(&upd));
     let body = "# Plan\n\n### PLAN-RW-001 Step\n\n- order: 1\n- milestone: m1\n\nA.\n\n### PL-004 Other\n\n- order: 2\n- milestone: m1\n\nB.\n";
-    let p = save_with_body(&dir, "plan-prefix", plan_args(body, json!({})));
-    let list = call(
-        &dir,
-        "handoff_doc_req_list",
-        json!({ "doc_id": p["doc_id"] }),
-    );
+    save_with_body(&dir, "plan-prefix", plan_args(body, json!({})));
+    let list = call(&dir, "handoff_doc_req_list", json!({}));
     let items = payload(&list)["items"].clone();
     let ids: Vec<&str> = items
         .as_array()
@@ -3826,7 +3818,7 @@ fn plan_migration_procedure_names_the_tools_in_order_and_is_mirrored() {
         "handoff_list_milestones",
         "handoff_list_tasks",
         "handoff_doc_save",
-        "requirement_ids",
+        "plan_items",
         "handoff_auto_schedule",
     ] {
         let at = text[from..]
@@ -3853,11 +3845,7 @@ fn plan_built_from_the_migration_procedure_saves_without_d004() {
                 ## PL-002 v0.2.0\n\n- order: 2\n- milestone: v0.2.0\n\nTasks:\n- t20 Export reports\n";
     let p = save_with_body(&dir, "migrated-plan", plan_args(body, json!({})));
     assert!(d004_warnings(&p).is_empty(), "{p}");
-    let list = payload(&call(
-        &dir,
-        "handoff_doc_req_list",
-        json!({ "doc_id": p["doc_id"] }),
-    ));
+    let list = payload(&call(&dir, "handoff_doc_req_list", json!({})));
     let ids: Vec<&str> = list["items"]
         .as_array()
         .unwrap()

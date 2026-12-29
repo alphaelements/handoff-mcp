@@ -57,7 +57,7 @@ conversation or in a task note; nothing here is recorded by a tool.
 **Deliverables:** every scope decomposed to leaf requirements, each with acceptance criteria.
 **Quality bar:** no structural gaps, each leaf is INVEST-checked and passes the quality review.
 
-- [ ] Every scope is decomposed into features and leaves. `handoff_trace_tree(gaps_only=true)` returns no node with a tree-structure finding.
+- [ ] Every scope is decomposed into features and leaves. `handoff_trace_tree(filter={gaps_only: true})` returns no node with a tree-structure finding.
 - [ ] Each leaf passed the INVEST check in [requirement-tree.md](requirement-tree.md).
 - [ ] Every leaf has acceptance criteria (Given/When/Then or EARS). `handoff_trace_lint(rules=["missing_acceptance","leaf_without_acceptance"])` returns no findings.
 - [ ] `handoff_trace_lint` has `counts.error = 0` and every warning was read and either fixed or consciously accepted.

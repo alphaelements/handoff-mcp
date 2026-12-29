@@ -6,7 +6,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -17,7 +17,7 @@ fn binary() -> PathBuf {
 }
 
 fn run_cli(args: &[&str]) -> (String, String, i32) {
-    let output = Command::new(binary())
+    let output = crate::support::binary::command(binary())
         .args(args)
         .output()
         .expect("failed to run binary");
@@ -30,7 +30,7 @@ fn run_cli(args: &[&str]) -> (String, String, i32) {
 
 /// Runs the setup calls through the real binary's stdio JSON-RPC transport.
 fn setup_calls(calls: &[(&str, Value)]) -> Vec<Value> {
-    let mut child = Command::new(binary())
+    let mut child = crate::support::binary::command(binary())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

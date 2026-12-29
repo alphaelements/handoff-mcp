@@ -13,6 +13,33 @@
 // --- BEGIN INLINE: closer-verify ---
 
 /**
+ * What is wrong with the merge state of one claim when the developers worked in
+ * worktrees of their own (SPEC-RMAP-017), or `null`. A task whose branch is not
+ * merged must not be `done` and, in `review`, carries the label
+ * `awaiting-merge`; a merged task carries no such label.
+ */
+function mergeWaitMismatch(claim, claimedStatus, observed, unmerged) {
+  const wrong = (message) => ({ kind: 'awaiting_merge', message });
+  const claimed = claim.awaiting_merge === true;
+  if (!unmerged) {
+    if (claimed) return wrong('label awaiting-merge claimed for a task whose branch is merged');
+    return observed.awaiting_merge === true ? wrong('the branch is merged but the task still carries the label awaiting-merge') : null;
+  }
+  if (claimedStatus === 'done') {
+    return wrong('status done: a task of an unmerged branch must not be done before the merge');
+  }
+  if (claimed && claimedStatus !== 'review') {
+    return wrong(`label awaiting-merge claimed but status_set is ${claimedStatus === null ? 'not set' : claimedStatus} (expected review)`);
+  }
+  if (claimedStatus !== 'review') return null;
+  if (!claimed) return wrong('the branch is not merged, so a task left in review needs the label awaiting-merge');
+  if (typeof observed.awaiting_merge !== 'boolean') {
+    return { kind: 'unverified', message: 'the label awaiting-merge could not be read back from disk (no awaiting_merge value)' };
+  }
+  return observed.awaiting_merge ? null : wrong('label awaiting-merge claimed but not on disk');
+}
+
+/**
  * Compare the closer's self-report with the state read back from disk.
  *
  * The workflow cannot read a task itself (no MCP access, only agent()), so a
@@ -40,16 +67,22 @@
  * `error`, or no `status`) is 'unverified' — the check fails closed instead of
  * passing silently.
  *
+ * With `options.unmerged` (the task ids whose branch is not merged, when the
+ * developers worked in their own worktrees) the claims are also judged by
+ * `mergeWaitMismatch`; without it nothing about the label is compared.
+ *
  * @param {Array<{task_id: string, status_set?: string, criteria_checked?: number[],
- *   requirement_link_missing?: boolean}>} claims
+ *   requirement_link_missing?: boolean, awaiting_merge?: boolean}>} claims
  *   the closer's `tasks_processed` entries
  * @param {Array<{task_id: string, status?: string, checked_indices?: number[], orphan?: boolean,
- *   error?: string}>|null} observed
+ *   awaiting_merge?: boolean, error?: string}>|null} observed
  *   what the verifier read back from disk
- * @returns {Array<{task_id: string, kind: 'status'|'criterion'|'requirement_link'|'unverified',
+ * @param {{unmerged?: string[]|null}} [options]
+ * @returns {Array<{task_id: string, kind: 'status'|'criterion'|'requirement_link'|'awaiting_merge'|'unverified',
  *   message: string, expected?: string, actual?: string, index?: number}>}
  */
-function compareCloserClaimsWithDisk(claims, observed) {
+function compareCloserClaimsWithDisk(claims, observed, options) {
+  const unmergedIds = options && Array.isArray(options.unmerged) ? options.unmerged : null;
   const byTask = new Map();
   if (Array.isArray(observed)) {
     for (const o of observed) {
@@ -95,6 +128,10 @@ function compareCloserClaimsWithDisk(claims, observed) {
         index,
         message: `criterion index ${index} claimed checked but unchecked on disk`,
       });
+    }
+    if (unmergedIds) {
+      const problem = mergeWaitMismatch(claim, claimedStatus, o, unmergedIds.includes(id));
+      if (problem) mismatches.push({ task_id: id, ...problem });
     }
     // The requirement-link rule: at most one finding per task.
     if (claim.requirement_link_missing === true) {

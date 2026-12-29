@@ -2216,34 +2216,87 @@ mod tests {
 
     // -- performance smoke test (NFR-003) --
 
-    /// A single parse pass over a ~1.25MB Japanese-scale body must stay well
-    /// under the 1s trace-aggregation budget it feeds into (NFR-003). This
-    /// is a smoke/regression bound, not a tight perf assertion. The 1s budget
-    /// applies to optimized builds; an unoptimized build measures ~0.5s in
-    /// isolation and can exceed 1s on a loaded parallel test run, so it gets
-    /// a looser bound.
-    #[test]
-    fn parses_ja_scale_body_within_perf_budget() {
-        let mut body = String::with_capacity(1_300_000);
+    fn ja_body(bytes: usize) -> String {
+        let mut body = String::with_capacity(bytes + 1024);
         let mut n = 0usize;
-        while body.len() < 1_250_000 {
+        while body.len() < bytes {
             body.push_str(&format!(
                 "## REQ-{n:04} 全角の要件タイトルです\n\n- priority: P1\n- refines: REQ-0000\n\n\
                  これは日本語の本文です。連続する空白や全角記号を含みます。　テスト。\n\n"
             ));
             n += 1;
         }
+        body
+    }
+
+    /// CPU time of the calling thread, so that what else the machine is doing
+    /// (other tests included) is not counted.
+    #[cfg(unix)]
+    fn thread_time() -> std::time::Duration {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `now` is a valid, writable `timespec` for the whole call.
+        let status = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
+        assert_eq!(status, 0, "{}", std::io::Error::last_os_error());
+        std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+    }
+
+    /// Without a portable thread clock, wall-clock time. Only the growth check
+    /// uses it there.
+    #[cfg(not(unix))]
+    fn thread_time() -> std::time::Duration {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed()
+    }
+
+    /// The fastest of a few runs: interruptions and cold caches only ever add.
+    fn parse_time(body: &str) -> std::time::Duration {
         let table = builtin_table();
-        let start = std::time::Instant::now();
-        let result = parse_layer_body(&body, Some("requirement"), &table);
-        let elapsed = start.elapsed();
-        assert!(!result.items.is_empty());
-        let budget_secs = if cfg!(debug_assertions) { 5.0 } else { 1.0 };
+        (0..3)
+            .map(|_| {
+                let start = thread_time();
+                let result = parse_layer_body(body, Some("requirement"), &table);
+                let elapsed = thread_time() - start;
+                assert!(!result.items.is_empty());
+                elapsed
+            })
+            .min()
+            .unwrap()
+    }
+
+    /// NFR-003, a regression bound rather than a tight one, and independent of
+    /// the load of the machine:
+    ///
+    /// - four times the body may not cost much more than four times the time
+    ///   (linear work gives 4, quadratic work 16);
+    /// - the 1.25 MB body stays within a budget of CPU time, which also catches
+    ///   a slowdown that is linear. Unoptimized builds get a looser one.
+    #[test]
+    fn parses_ja_scale_body_within_perf_budget() {
+        const BYTES: usize = 1_250_000;
+        const SCALE: u32 = 4;
+        const MAX_GROWTH: u32 = 2 * SCALE;
+
+        let large = ja_body(BYTES);
+        let small_time = parse_time(&ja_body(BYTES / SCALE as usize));
+        let large_time = parse_time(&large);
         assert!(
-            elapsed.as_secs_f64() < budget_secs,
-            "parse_layer_body took {elapsed:?} for a {}-byte body, budget is {budget_secs}s",
-            body.len()
+            large_time < small_time * MAX_GROWTH,
+            "parse_layer_body is super-linear: {small_time:?} for 1/{SCALE} of the body, \
+             {large_time:?} for all of it"
         );
+
+        if cfg!(unix) {
+            let budget = std::time::Duration::from_secs(if cfg!(debug_assertions) { 5 } else { 1 });
+            assert!(
+                large_time < budget,
+                "parse_layer_body took {large_time:?} of CPU time for a {}-byte body, \
+                 budget is {budget:?}",
+                large.len()
+            );
+        }
     }
 
     // -- M2 extended attributes (wiki/260-vmodel-m2-design.md §2.2) --

@@ -14,7 +14,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
@@ -33,7 +33,7 @@ struct Server {
 
 impl Server {
     fn spawn() -> Self {
-        let mut cmd = Command::new(binary());
+        let mut cmd = crate::support::binary::command(binary());
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -191,7 +191,7 @@ fn sync_resets_approval_when_definition_changed_by_direct_edit() {
         json!({ "ops": [
             { "op": "set", "item": "SPEC-001", "approval": "approved" },
             { "op": "set", "item": "SPEC-002", "approval": "approved" },
-        ], "project_dir": pd, "executor_kind": "human", "executor_id": "ryoma" }),
+        ], "project_dir": pd, "executor_kind": "human", "executor_id": "erika" }),
     );
     assert!(out.get("failed").is_none(), "{out}");
     assert_eq!(approval_of(&mut server, &pd, "SPEC-001").0, "approved");
@@ -228,7 +228,7 @@ fn approving_after_direct_edit_records_the_fresh_hash() {
     let out = server.call(
         "handoff_trace_update",
         json!({ "ops": [{ "op": "set", "item": "SPEC-001", "approval": "approved" }],
-            "project_dir": pd, "executor_kind": "human", "executor_id": "ryoma" }),
+            "project_dir": pd, "executor_kind": "human", "executor_id": "erika" }),
     );
     assert!(out.get("failed").is_none(), "{out}");
 

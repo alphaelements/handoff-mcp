@@ -307,6 +307,11 @@ pub struct TraceInput {
     /// read the filesystem themselves. Empty = no drift (and the default for
     /// every caller that builds a `TraceInput` by hand).
     pub code_drift_items: std::collections::HashSet<String>,
+    /// stable_ids of the items only plan documents define. They are planned
+    /// work, not requirements: left out of the coverage counts, of the gaps
+    /// and lint rules that ask what a requirement still lacks, and of the
+    /// done-guard blockers.
+    pub plan_item_ids: std::collections::HashSet<String>,
 }
 
 /// One document's identity as [`TraceInput::docs`] carries it.
@@ -350,6 +355,7 @@ impl Default for TraceInput {
             task_status: HashMap::new(),
             docs: Vec::new(),
             code_drift_items: std::collections::HashSet::new(),
+            plan_item_ids: Default::default(),
         }
     }
 }

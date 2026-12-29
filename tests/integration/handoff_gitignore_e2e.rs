@@ -29,12 +29,11 @@ struct Server {
 
 impl Server {
     fn spawn(project_dir: &Path) -> Self {
-        let mut child = Command::new(binary())
+        let mut child = crate::support::binary::command(binary())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .env("CLAUDE_CODE_SESSION_ID", "gitignore-e2e")
-            .env_remove("CLAUDE_SESSION_ID")
             .spawn()
             .expect("spawn handoff-mcp server");
         let stdin = child.stdin.take().expect("stdin");

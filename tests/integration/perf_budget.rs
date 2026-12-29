@@ -29,7 +29,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::time::{Duration, Instant};
 
 const BUDGETS_TOML: &str = include_str!("../perf_budgets.toml");
@@ -375,7 +375,7 @@ impl Client {
 
     fn spawn_inner(derived_log: Option<&std::path::Path>) -> Self {
         let bin = env!("CARGO_BIN_EXE_handoff-mcp");
-        let mut cmd = Command::new(bin);
+        let mut cmd = crate::support::binary::command(bin);
         cmd.env("HANDOFF_MCP_REQUEST_TIMEOUT_SECS", "900")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

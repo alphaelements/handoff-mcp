@@ -6,13 +6,17 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
+use super::auto_place::unreadable_plans_warning;
 use super::claim_release::{follow_up_expired_leases, reader_deadline};
+use super::metrics_plans::Plans;
 use super::plan_links::linked_stable_ids;
+use super::task_reader::Tasks;
 use super::HandlerContext;
+use crate::roadmap::PLAN_DOC_TYPE;
 use crate::storage::agents::{compute_status, list_agents};
 use crate::storage::config::{read_config, Config, DashboardConfig};
 use crate::storage::docs::model::{DocMetadata, SubItem, UNSET_DEV_STAGE};
-use crate::storage::docs::read_all_docs;
+use crate::storage::docs::read_all_docs_with_unreadable;
 use crate::storage::expand_tilde;
 use crate::storage::referrals::read_referral_summaries;
 use crate::storage::sessions::{read_active_sessions, read_open_sessions, read_paused_sessions};
@@ -255,18 +259,28 @@ fn collect_project_info(project_path: &Path, deadline: Instant) -> Result<Value>
 
     // Requirement coverage and the roadmap source (plan SubItems) need the layer
     // documents; only read them for a project that actually defines milestones.
-    let docs = if config.milestones.is_empty() {
-        Vec::new()
+    let (docs, unreadable_docs) = if config.milestones.is_empty() {
+        Default::default()
     } else {
-        read_all_docs(&handoff_dir).unwrap_or_else(|e| {
+        read_all_docs_with_unreadable(&handoff_dir).unwrap_or_else(|e| {
             warnings.push(format!(
                 "⚠ MILESTONES: could not read documents, requirement coverage unavailable and roadmap source assumed milestone_fallback (a plan with SubItems cannot be detected): {e}"
             ));
-            Vec::new()
+            Default::default()
         })
     };
+    warnings.extend(unreadable_plans_warning(&handoff_dir, &unreadable_docs));
     let milestones = milestones_summary(&config, &tree, &docs);
-    let roadmap = roadmap_summary(&config, &tree, &docs);
+    let plans = Plans::build(&docs, &config.milestones, || {
+        Tasks::read(&handoff_dir.join("tasks"))
+    })
+    .inspect_err(|e| {
+        warnings.push(format!(
+            "⚠ ROADMAP: could not read tasks, the progress of the plans is left out: {e:#}"
+        ));
+    })
+    .ok();
+    let roadmap = roadmap_summary(&config, &tree, &docs, plans.as_ref());
 
     let mut info = serde_json::json!({
         "name": config.project.name,
@@ -358,15 +372,21 @@ fn ordered_milestone_names(config: &Config) -> Vec<&String> {
 ///
 /// In `plan_subitems` mode (FR-PLA-004) every row also carries
 /// `item_progress` = `{ total, implemented, tested }`, counted from the
-/// selected plan's `SubItem` `dev_stage`s, and its `tasks` are ordered by the
-/// `order` of the `SubItem`s they link to. `progress` stays task-count based.
+/// `dev_stage`s of the items of every plan (FR-RMAP-012), and its `tasks` are
+/// ordered by the `order` of the `SubItem`s of the selected plan they link to.
+/// `progress` stays task-count based.
+///
+/// With a plan item in any plan the roadmap also carries `plans` and
+/// `off_roadmap` (SPEC-RMAP-009). `plans` is `None` when the tasks could not be
+/// read; the keys that need them are then left out.
 ///
 /// In `milestone_fallback` mode (FR-PLA-022) the roadmap carries
 /// `migration_available: true` (omitted in `plan_subitems` mode).
-pub(crate) fn roadmap_summary(
+pub(super) fn roadmap_summary(
     config: &Config,
     tree: &[TaskIndex],
     docs: &[DocMetadata],
+    plans: Option<&Plans>,
 ) -> Option<Value> {
     if config.milestones.is_empty() {
         return None;
@@ -393,8 +413,8 @@ pub(crate) fn roadmap_summary(
                 "progress": { "done": done, "total": total, "rate": rate },
                 "tasks": milestone_tasks(tree, name, &item_orders),
             });
-            if let Some(plan) = plan {
-                row["item_progress"] = plan_item_progress(plan, name);
+            if let (Some(_), Some(plans)) = (plan, plans) {
+                row["item_progress"] = plan_item_progress(plans, name);
             }
             row
         })
@@ -413,6 +433,9 @@ pub(crate) fn roadmap_summary(
         // `plan_subitems`; the key is omitted (not `false`) once it has.
         roadmap["migration_available"] = Value::Bool(true);
     }
+    if let Some(plans) = plans {
+        plans.add_to(&mut roadmap);
+    }
     Some(roadmap)
 }
 
@@ -425,14 +448,13 @@ fn doc_sub_items(doc: &DocMetadata) -> impl Iterator<Item = &SubItem> {
         .filter(|s| s.stable_id.is_some())
 }
 
-/// FR-PLA-004: `{ total, implemented, tested }` over the `SubItem`s of `plan`
+/// FR-PLA-004: `{ total, implemented, tested }` over the items of every plan
 /// whose effective milestone is `milestone`. `implemented` covers
 /// [`COVERED_DEV_STAGES`], `tested` the [`TESTED_DEV_STAGES`] subset; an unset
 /// `dev_stage` counts as `not_started`, so `tested <= implemented <= total`.
-fn plan_item_progress(plan: &DocMetadata, milestone: &str) -> Value {
+fn plan_item_progress(plans: &Plans, milestone: &str) -> Value {
     let (mut total, mut implemented, mut tested) = (0u32, 0u32, 0u32);
-    for sub in doc_sub_items(plan).filter(|s| s.effective_milestone(plan) == Some(milestone)) {
-        let stage = sub.dev_stage.as_deref().unwrap_or(UNSET_DEV_STAGE);
+    for stage in plans.item_stages(milestone) {
         total += 1;
         implemented += u32::from(COVERED_DEV_STAGES.contains(&stage));
         tested += u32::from(TESTED_DEV_STAGES.contains(&stage));
@@ -533,12 +555,12 @@ fn milestone_task_counts(nodes: &[TaskIndex], milestone: &str) -> (u32, u32) {
     })
 }
 
-/// `(total, covered)` over requirement SubItems (those with a `stable_id`)
-/// whose effective milestone is `milestone`.
+/// `(total, covered)` over requirement SubItems (those with a `stable_id`,
+/// outside plan documents) whose effective milestone is `milestone`.
 fn milestone_requirement_counts(docs: &[DocMetadata], milestone: &str) -> (u32, u32) {
     let mut total = 0;
     let mut covered = 0;
-    for doc in docs {
+    for doc in docs.iter().filter(|d| d.doc_type != PLAN_DOC_TYPE) {
         let Some(verification) = &doc.verification else {
             continue;
         };
@@ -709,6 +731,18 @@ mod tests {
         let mut t: TaskIndex = serde_json::from_value(v).unwrap();
         t.children = children;
         t
+    }
+
+    /// `roadmap_summary` over tasks that are in memory.
+    fn summary(config: &Config, tree: &[TaskIndex], docs: &[DocMetadata]) -> Option<Value> {
+        let plans = Plans::build(docs, &config.milestones, || {
+            Ok(Tasks {
+                tree: tree.to_vec(),
+                ..Default::default()
+            })
+        })
+        .unwrap();
+        roadmap_summary(config, tree, docs, Some(&plans))
     }
 
     fn requirement(id: &str, stage: Option<&str>, milestone: Option<&str>) -> SubItem {
@@ -906,7 +940,7 @@ mod tests {
             task("c", "todo", Some("m2"), vec![]),
             task("d", "done", Some("nope"), vec![]),
         ];
-        let roadmap = roadmap_summary(&config, &tree, &[]).unwrap();
+        let roadmap = summary(&config, &tree, &[]).unwrap();
         assert_eq!(roadmap["source"], "milestone_fallback");
         let rows = roadmap["milestones"].as_array().unwrap();
         assert_eq!(rows[0]["name"], "m1");
@@ -948,7 +982,7 @@ mod tests {
             ),
             task("z", "todo", None, vec![]),
         ];
-        let roadmap = roadmap_summary(&config, &tree, &[]).unwrap();
+        let roadmap = summary(&config, &tree, &[]).unwrap();
         let rows = roadmap["milestones"].as_array().unwrap();
         assert_eq!(
             rows[0]["tasks"],
@@ -968,13 +1002,13 @@ mod tests {
     #[test]
     fn roadmap_row_of_an_empty_milestone_has_an_empty_task_list() {
         let config = config_with(vec![("m1", ms("0.1.0", None, None, None))]);
-        let roadmap = roadmap_summary(&config, &[], &[]).unwrap();
+        let roadmap = summary(&config, &[], &[]).unwrap();
         assert_eq!(roadmap["milestones"][0]["tasks"], serde_json::json!([]));
     }
 
     #[test]
     fn roadmap_is_none_without_milestones() {
-        assert!(roadmap_summary(&config_with(vec![]), &[], &[]).is_none());
+        assert!(summary(&config_with(vec![]), &[], &[]).is_none());
     }
 
     /// SPEC-RBFIX-012: only a `plan` doc with a requirement SubItem switches
@@ -989,7 +1023,7 @@ mod tests {
         empty_plan.doc_type = "plan".into();
         let docs = vec![spec.clone(), empty_plan.clone()];
         assert_eq!(
-            roadmap_summary(&config, &[], &docs).unwrap()["source"],
+            summary(&config, &[], &docs).unwrap()["source"],
             "milestone_fallback"
         );
 
@@ -1003,7 +1037,7 @@ mod tests {
         new.slug = "new".into();
         new.updated_at = "2026-02-01T00:00:00Z".into();
         let docs = vec![spec, empty_plan, new, old];
-        let roadmap = roadmap_summary(&config, &[], &docs).unwrap();
+        let roadmap = summary(&config, &[], &docs).unwrap();
         assert_eq!(roadmap["source"], "plan_subitems");
         assert_eq!(roadmap["plan_doc_id"], "new-id");
         assert_eq!(roadmap["plan_slug"], "new");
@@ -1054,7 +1088,7 @@ mod tests {
                 requirement("PL-5", None, None),
             ],
         )];
-        let roadmap = roadmap_summary(&one_milestone_config(), &[], &docs).unwrap();
+        let roadmap = summary(&one_milestone_config(), &[], &docs).unwrap();
         assert_eq!(
             roadmap["milestones"][0]["item_progress"],
             serde_json::json!({ "total": 5, "implemented": 3, "tested": 2 })
@@ -1080,7 +1114,7 @@ mod tests {
                 },
             ],
         )];
-        let rows = roadmap_summary(&config, &[], &docs).unwrap()["milestones"].clone();
+        let rows = summary(&config, &[], &docs).unwrap()["milestones"].clone();
         assert_eq!(
             rows[0]["item_progress"],
             serde_json::json!({ "total": 1, "implemented": 1, "tested": 1 })
@@ -1091,10 +1125,10 @@ mod tests {
         );
     }
 
-    /// SPEC-PLA-004: only the plan selected for `plan_subitems` counts, not
-    /// other plan or non-plan documents.
+    /// FR-RMAP-012: the items of every plan count, not those of the selected
+    /// plan alone; other documents do not.
     #[test]
-    fn item_progress_ignores_other_documents() {
+    fn item_progress_counts_every_plan_and_no_other_document() {
         let mut older = plan(Some("m1"), vec![requirement("PL-9", Some("tested"), None)]);
         older.id = "old".into();
         older.slug = "old".into();
@@ -1104,10 +1138,10 @@ mod tests {
         newer.slug = "new".into();
         newer.updated_at = "2026-02-01T00:00:00Z".into();
         let spec = doc(Some("m1"), vec![requirement("REQ-1", Some("tested"), None)]);
-        let roadmap = roadmap_summary(&one_milestone_config(), &[], &[older, newer, spec]).unwrap();
+        let roadmap = summary(&one_milestone_config(), &[], &[older, newer, spec]).unwrap();
         assert_eq!(
             roadmap["milestones"][0]["item_progress"],
-            serde_json::json!({ "total": 1, "implemented": 0, "tested": 0 })
+            serde_json::json!({ "total": 2, "implemented": 1, "tested": 1 })
         );
     }
 
@@ -1115,7 +1149,7 @@ mod tests {
     #[test]
     fn item_progress_absent_in_milestone_fallback_mode() {
         let docs = vec![doc(Some("m1"), vec![requirement("REQ-1", None, None)])];
-        let roadmap = roadmap_summary(&one_milestone_config(), &[], &docs).unwrap();
+        let roadmap = summary(&one_milestone_config(), &[], &docs).unwrap();
         assert_eq!(roadmap["source"], "milestone_fallback");
         assert!(roadmap["milestones"][0].get("item_progress").is_none());
     }
@@ -1125,7 +1159,7 @@ mod tests {
     #[test]
     fn migration_available_is_true_in_milestone_fallback_mode() {
         let docs = vec![doc(Some("m1"), vec![requirement("REQ-1", None, None)])];
-        let roadmap = roadmap_summary(&one_milestone_config(), &[], &docs).unwrap();
+        let roadmap = summary(&one_milestone_config(), &[], &docs).unwrap();
         assert_eq!(roadmap["source"], "milestone_fallback");
         assert_eq!(roadmap["migration_available"], serde_json::json!(true));
         assert!(roadmap["milestones"].is_array());
@@ -1135,7 +1169,7 @@ mod tests {
     #[test]
     fn migration_available_is_absent_in_plan_subitems_mode() {
         let docs = vec![plan(Some("m1"), vec![requirement("PL-1", None, None)])];
-        let roadmap = roadmap_summary(&one_milestone_config(), &[], &docs).unwrap();
+        let roadmap = summary(&one_milestone_config(), &[], &docs).unwrap();
         assert_eq!(roadmap["source"], "plan_subitems");
         assert!(roadmap.get("migration_available").is_none());
     }
@@ -1148,7 +1182,7 @@ mod tests {
             ("m2", ms("0.2.0", None, None, None)),
         ]);
         let docs = vec![plan(Some("m1"), vec![requirement("PL-1", None, None)])];
-        let rows = roadmap_summary(&config, &[], &docs).unwrap()["milestones"].clone();
+        let rows = summary(&config, &[], &docs).unwrap()["milestones"].clone();
         assert_eq!(
             rows[1]["item_progress"],
             serde_json::json!({ "total": 0, "implemented": 0, "tested": 0 })
@@ -1166,7 +1200,7 @@ mod tests {
             Some("m1"),
             vec![requirement("PL-1", Some("tested"), None)],
         )];
-        let roadmap = roadmap_summary(&one_milestone_config(), &tree, &docs).unwrap();
+        let roadmap = summary(&one_milestone_config(), &tree, &docs).unwrap();
         assert_eq!(
             roadmap["milestones"][0]["progress"],
             serde_json::json!({ "done": 1, "total": 2, "rate": 0.5 })
@@ -1202,7 +1236,7 @@ mod tests {
             linked_task("t-both", "m1", &["PL-2", "PL-1"]),
             linked_task("t-pl1", "m1", &["PL-1"]),
         ];
-        let roadmap = roadmap_summary(&one_milestone_config(), &tree, &docs).unwrap();
+        let roadmap = summary(&one_milestone_config(), &tree, &docs).unwrap();
         assert_eq!(
             task_ids(&roadmap),
             vec!["t-both", "t-pl1", "t-pl2", "free", "t-pl3"]
@@ -1216,7 +1250,7 @@ mod tests {
             linked_task("b", "m1", &["PL-2"]),
             linked_task("a", "m1", &["PL-1"]),
         ];
-        let roadmap = roadmap_summary(&one_milestone_config(), &tree, &[]).unwrap();
+        let roadmap = summary(&one_milestone_config(), &tree, &[]).unwrap();
         assert_eq!(task_ids(&roadmap), vec!["b", "a"]);
     }
 }

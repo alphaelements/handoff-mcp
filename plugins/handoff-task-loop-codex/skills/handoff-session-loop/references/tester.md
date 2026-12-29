@@ -23,4 +23,6 @@ Report exactly:
 3. Commands run and results
 4. Reproduction steps for every failure
 5. Test gaps and residual risks
+6. Problems outside this task: kind (bug, improvement or spec), location
+   (file:line), and whether the task cannot be finished without it
 ```

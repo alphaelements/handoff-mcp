@@ -11,23 +11,25 @@ use super::plan_links::PLAN_DOC_TYPE;
 use super::save_context::{
     ambiguous_message, append_session_event, append_session_event_with_detail, entry_for,
 };
-use super::{HandlerContext, StructuredWarning, Warning};
+use super::session_roadmap::{self, LazyProject};
+use super::{roadmap_health, HandlerContext, StructuredWarning, Warning};
 use crate::storage::agents::{
     generate_agent_id, read_agent, write_agent, AgentRecord, AgentStatus,
 };
 use crate::storage::config::read_config;
+use crate::storage::detect_session_scope;
 use crate::storage::referrals::read_referral_summaries;
 use crate::storage::session_target::{
     activatable_open, adoptable, effective_owner, resolve_session_target, updated_at, Caller,
     Relation, Resolution, TargetOp, EVENT_ADOPTED,
 };
 use crate::storage::sessions::{
-    adopt_session, read_session_entries, transition_session_checked, OwnerStamp, SeenSession,
-    SessionData, SessionEntry,
+    adopt_session, find_active_primary_session_id, read_session_entries,
+    transition_session_checked, OwnerStamp, SeenSession, SessionData, SessionEntry,
 };
 use crate::storage::task_scope;
 use crate::storage::tasks::{
-    build_task_index, build_task_index_with_expiry, TaskIndex, TaskSummary,
+    build_task_index, build_task_index_with_expiry, Heir, TaskIndex, TaskSummary,
 };
 
 /// Maximum depth (relative to the base project dir) scanned for nested
@@ -132,6 +134,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
 
     let entries = read_session_entries(&sessions_dir)?;
     let mut ownership_warnings: Vec<Warning> = Vec::new();
+    let mut taken_claims = TakenClaims::default();
 
     // Which session this call works with. Every choice goes through
     // `resolve_session_target`; a session owned by someone else is only taken
@@ -160,7 +163,14 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
                                     t.id
                                 );
                             }
-                            Some(adopt_into(ctx, &sessions_dir, entry, &caller, "active")?)
+                            Some(adopt_into(
+                                ctx,
+                                &sessions_dir,
+                                entry,
+                                &caller,
+                                "active",
+                                &mut taken_claims,
+                            )?)
                         }
                     }
                 } else {
@@ -198,7 +208,14 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
                     let activated = if caller.agent_id.is_some()
                         && caller.relation(&entry.data) != Relation::Mine
                     {
-                        adopt_into(ctx, &sessions_dir, entry, &caller, "active")?
+                        adopt_into(
+                            ctx,
+                            &sessions_dir,
+                            entry,
+                            &caller,
+                            "active",
+                            &mut taken_claims,
+                        )?
                     } else {
                         transition_session_checked(
                             &sessions_dir,
@@ -236,7 +253,14 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
                 match opens.first() {
                     Some(entry) => {
                         let activated = if caller.agent_id.is_some() {
-                            adopt_into(ctx, &sessions_dir, entry, &caller, "active")?
+                            adopt_into(
+                                ctx,
+                                &sessions_dir,
+                                entry,
+                                &caller,
+                                "active",
+                                &mut taken_claims,
+                            )?
                         } else {
                             transition_session_checked(
                                 &sessions_dir,
@@ -269,8 +293,16 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         // Best-effort GC of long-disconnected agent records; never let a GC
         // failure fail the whole load_context call.
         let _ = crate::storage::agents::gc_agents(handoff);
-        registered_agent_id = Some(agent.agent_id);
         claimed_tasks = agent.claimed_tasks;
+        // Claims taken over above, before this agent may have had a record to
+        // list them. Best-effort: the tasks' own locks hold the claims.
+        for task_id in taken_claims.tasks {
+            let _ = crate::storage::agents::add_claimed_task(handoff, &agent.agent_id, &task_id);
+            if !claimed_tasks.contains(&task_id) {
+                claimed_tasks.push(task_id);
+            }
+        }
+        registered_agent_id = Some(agent.agent_id);
     }
 
     // Accumulate every independent warning condition and join them, so one
@@ -281,7 +313,11 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     if let Some(warning) = version_mismatch_warning(handoff) {
         warnings.push(warning.into());
     }
+    if let Some(warning) = config.retired_settings_warning() {
+        warnings.push(warning.into());
+    }
     warnings.extend(ownership_warnings);
+    warnings.extend(taken_claims.problems.into_iter().map(Warning::from));
     warnings.extend(lease_warnings.into_iter().map(Warning::from));
 
     if let Some(warning) = history_limit_deprecation_warning(config.settings.history_limit) {
@@ -337,6 +373,67 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             warnings.push(warning.into());
         }
     }
+    // SPEC-RMAP-012: the plan scope the caller goes on with. That of its own
+    // session when it has one, else that of the session a new one would
+    // continue: in a linked worktree the primary's active session comes first
+    // (`lineage::continues_for_new`).
+    let parent_session: Option<&SessionData> =
+        if selected_session.is_none() && detect_session_scope(project_dir) == "worktree" {
+            find_active_primary_session_id(&sessions_dir, agent_id.as_deref())?
+                .and_then(|id| entry_for(&entries, &id))
+                .map(|entry| &entry.data)
+        } else {
+            None
+        };
+    // An ambiguous choice still has a best candidate, which a save takes the
+    // scope of but not the approval.
+    let (guessed_session, guessed) = match &previous {
+        Previous::Ambiguous { best, .. } => (best.as_ref(), true),
+        _ => (None, false),
+    };
+    let known_session = selected_session
+        .as_ref()
+        .or(parent_session)
+        .or(previous_closed_session);
+    // The documents and the roadmap, read once for both roadmap keys. The
+    // tree read above serves when no finished task was left out.
+    let complete = count_tasks(&task_tree) == task_summary.total as usize;
+    let mut plan_project = LazyProject::with(handoff, &config, complete.then_some(&task_tree[..]));
+    // SPEC-RMAP-006. Built first: `roadmap_resume` takes what room is left.
+    let roadmap_health = match plan_project.get() {
+        Ok(project) => {
+            warnings.extend(
+                project
+                    .unreadable_plans()
+                    .map(|w| Warning::from(w.to_string())),
+            );
+            roadmap_health::health(project)
+        }
+        Err(e) => {
+            warnings.push(format!("Warning: roadmap_health could not be determined: {e:#}").into());
+            None
+        }
+    };
+    let health_bytes = roadmap_health.as_ref().map_or(0, |v| {
+        format!("{:#}", serde_json::json!({ "roadmap_health": v })).len()
+    });
+    let roadmap_resume = known_session
+        .or(guessed_session)
+        .map(|session| {
+            session_roadmap::resume(session_roadmap::ResumeRequest {
+                project: &mut plan_project,
+                session,
+                previous: previous_closed_session,
+                guessed: guessed && known_session.is_none(),
+                max_bytes: session_roadmap::ROADMAP_MAX_BYTES.saturating_sub(health_bytes),
+            })
+        })
+        .unwrap_or_default();
+    warnings.extend(roadmap_resume.warnings.into_iter().map(Warning::from));
+    let has_plan_document = plan_project
+        .into_project()
+        .map(|project| project.has_plan_document());
+
     let previous_related: &[String] = previous_closed_session
         .map(|prev| prev.related_task_ids.as_slice())
         .unwrap_or_default();
@@ -380,6 +477,12 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
 
     if !warnings.is_empty() {
         result["warnings"] = serde_json::to_value(&warnings).context("serialize warnings")?;
+    }
+    if let Some(resume) = roadmap_resume.value {
+        result["roadmap_resume"] = resume;
+    }
+    if let Some(health) = roadmap_health {
+        result["roadmap_health"] = health;
     }
 
     if let Some(ref session) = selected_session {
@@ -657,7 +760,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     result["docs_health"] = docs_health;
 
     // FR-PLA-005: milestones are defined but no plan document backs them.
-    match plan_migration_hint(handoff, config.milestones.len()) {
+    match plan_migration_hint(handoff, config.milestones.len(), has_plan_document) {
         Ok(Some(hint)) => result["migration_hint"] = hint,
         Ok(None) => {}
         // Documents that cannot be listed must not cost the caller its
@@ -713,17 +816,32 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     serde_json::to_string_pretty(&result).context("Failed to serialize context")
 }
 
+fn count_tasks(tree: &[TaskIndex]) -> usize {
+    tree.iter().map(|t| 1 + count_tasks(&t.children)).sum()
+}
+
 /// FR-PLA-005: the `migration_hint` of the response — `Some` exactly when the
 /// project defines at least one milestone (`milestone_count > 0`) and no
 /// document has `doc_type` `plan`, whatever its layer or content. Documents
 /// are only read for a project that has milestones, so every other project
-/// pays nothing.
-fn plan_migration_hint(handoff: &Path, milestone_count: usize) -> Result<Option<Value>> {
+/// pays nothing. `has_plan_document` saves the read when the caller already
+/// knows the answer.
+fn plan_migration_hint(
+    handoff: &Path,
+    milestone_count: usize,
+    has_plan_document: Option<bool>,
+) -> Result<Option<Value>> {
     if milestone_count == 0 {
         return Ok(None);
     }
-    let docs = crate::storage::docs::read_all_docs(handoff).context("Failed to read documents")?;
-    if docs.iter().any(|d| d.doc_type == PLAN_DOC_TYPE) {
+    let has_plan_document = match has_plan_document {
+        Some(known) => known,
+        None => crate::storage::docs::read_all_docs(handoff)
+            .context("Failed to read documents")?
+            .iter()
+            .any(|d| d.doc_type == PLAN_DOC_TYPE),
+    };
+    if has_plan_document {
         return Ok(None);
     }
     Ok(Some(serde_json::json!({
@@ -1106,9 +1224,20 @@ fn health_guidance_message(
     }
 }
 
+/// The claims that came to the caller with the sessions it took over.
+#[derive(Default)]
+struct TakenClaims {
+    /// Ids of the claimed tasks.
+    tasks: Vec<String>,
+    /// One warning per claim that could not be handed over.
+    problems: Vec<String>,
+}
+
 /// Hand `entry` to the caller and put it in `to_status`, logging
 /// `session.adopted` when it really changed owner (the old owner, new owner,
 /// and the worktree/scope the session had before are in the event detail).
+/// The claims the old owner made through the session come with it, into
+/// `claims`: it is the new owner that renews and releases them.
 /// The owner comparison happens inside the storage lock, so two processes
 /// adopting the same session cannot both win.
 fn adopt_into(
@@ -1117,6 +1246,7 @@ fn adopt_into(
     entry: &SessionEntry,
     caller: &Caller<'_>,
     to_status: &str,
+    claims: &mut TakenClaims,
 ) -> Result<SessionData> {
     let agent_id = caller
         .agent_id
@@ -1150,6 +1280,25 @@ fn adopt_into(
                 outcome.previous_scope.as_deref().unwrap_or("none"),
             )),
         );
+        let heir = Heir {
+            session_id,
+            owner: Some(agent_id),
+            previous_owner: Some(previous),
+        };
+        match crate::storage::tasks::settle_session_leases(&ctx.handoff_dir, session_id, Some(heir))
+        {
+            Ok((tasks, problems)) => {
+                claims.tasks.extend(tasks);
+                claims.problems.extend(
+                    problems
+                        .iter()
+                        .map(|p| format!("Warning: could not take over the claim on {p}")),
+                );
+            }
+            Err(e) => claims.problems.push(format!(
+                "Warning: could not look for the claims of {session_id}: {e:#}"
+            )),
+        }
     }
     Ok(outcome.data)
 }
@@ -1603,6 +1752,12 @@ mod suspect_summary_tests {
         assert!(!out.contains("\"error\""), "{out}");
     }
 
+    /// A project whose tasks in review have no board, as one from before the
+    /// board was kept: creating them here files their items.
+    fn remove_board(ctx: &HandlerContext) {
+        std::fs::remove_file(ctx.handoff_dir.join("review_board.md")).expect("filed on creation");
+    }
+
     #[test]
     fn review_board_falls_back_to_review_task_count_without_a_board_file() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1610,6 +1765,7 @@ mod suspect_summary_tests {
         create_task(&ctx, "a", "review");
         create_task(&ctx, "b", "review");
         create_task(&ctx, "c", "todo");
+        remove_board(&ctx);
         let out = load(&ctx);
         assert_eq!(
             out["review_board"],
@@ -1627,10 +1783,12 @@ mod suspect_summary_tests {
         let tmp = tempfile::tempdir().unwrap();
         let ctx = init_project(&tmp);
         create_task(&ctx, "a", "review");
+        remove_board(&ctx);
         crate::storage::review_board::init_board(&ctx.handoff_dir).unwrap();
         assert_eq!(
             load(&ctx)["review_board"],
-            json!({ "pending_count": 0, "answered_count": 0, "answered_items": [] })
+            json!({ "pending_count": 0, "answered_count": 0, "provisional_pending_count": 0,
+                    "answered_items": [] })
         );
     }
 
@@ -1797,7 +1955,8 @@ mod suspect_summary_tests {
         let rb = load(&ctx)["review_board"].clone();
         assert_eq!(
             rb,
-            json!({ "pending_count": 0, "answered_count": 0, "answered_items": [] })
+            json!({ "pending_count": 0, "answered_count": 0, "provisional_pending_count": 0,
+                    "answered_items": [] })
         );
     }
 

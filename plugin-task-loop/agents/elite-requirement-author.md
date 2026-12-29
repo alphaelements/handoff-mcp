@@ -235,7 +235,7 @@ change. "Review" or "clarify" without saying what is not a rework note.
 Only when the prompt lists this stage, and only once the gate has passed (see "Quality
 loop"). Run in this order; every write is a `preview` first, then an `apply`.
 
-1. **Preflight** — `handoff_get_task(parent_task_id)` must exist. Read `[trace] profile`:
+1. **Preflight** — `handoff_get_task(task_id=<parent_task_id>)` must exist. Read `[trace] profile`:
    under `minimal` and `bugfix`, acceptance criteria already become verification items,
    so skip steps 2, 4 and 5 and leave `scaffold_docs` empty.
 2. **Scaffold verification items** — for each document, into the `acceptance` layer

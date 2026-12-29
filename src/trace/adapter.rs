@@ -5,8 +5,9 @@
 //! scope) — this module exists so those tasks have a ready-made, pure
 //! conversion function rather than re-deriving the mapping themselves.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+use crate::roadmap::PLAN_DOC_TYPE;
 use crate::storage::config::TraceConfig;
 use crate::storage::docs::layer::{LayerRegistry, RegisteredLayer};
 use crate::storage::docs::model::DocMetadata;
@@ -122,6 +123,25 @@ pub fn collect_trace_items(docs: &[DocMetadata]) -> Vec<TraceItemInput> {
         }
     }
     out
+}
+
+/// The stable_ids that plan documents define and no other document does
+/// ([`TraceInput::plan_item_ids`]). An id that a plan and another document
+/// both define stays judged: hiding it would hide the requirement.
+pub fn collect_plan_item_ids(docs: &[DocMetadata]) -> HashSet<String> {
+    let ids = |of_plans: bool| {
+        docs.iter()
+            .filter(move |d| (d.doc_type == PLAN_DOC_TYPE) == of_plans)
+            .flat_map(|d| d.verification.iter())
+            .flat_map(|v| &v.items)
+            .flat_map(|i| &i.sub_items)
+            .filter_map(|s| s.stable_id.as_deref())
+    };
+    let elsewhere: HashSet<&str> = ids(false).collect();
+    ids(true)
+        .filter(|id| !elsewhere.contains(id))
+        .map(str::to_string)
+        .collect()
 }
 
 /// The ids of every document whose frontmatter sets `layer` (wiki/220
@@ -319,6 +339,7 @@ pub fn build_trace_input(
         // File hashing is I/O, which this module never does; the loader
         // (`load_trace_input_from_docs`) fills it in.
         code_drift_items: Default::default(),
+        plan_item_ids: collect_plan_item_ids(docs),
         docs: docs
             .iter()
             .map(|d| DocRefInput {

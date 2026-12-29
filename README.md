@@ -150,6 +150,33 @@ review), `/research-loop` (multi-agent investigation, verification, spec
 drafting) and `/bugfix-loop` (one bug: failing test first, approval, fix, the
 same test, the full suite). See [plugin-task-loop/README.md](plugin-task-loop/README.md).
 
+`/session-loop plan: <selector>` (and `/session-loop` without arguments when the
+project has an active plan) works through a [plan](#continuing-a-plan) instead of
+all `todo` tasks: it shows the next tasks, asks for approval as the plan says,
+and goes on until something needs you.
+
+A plan can run found bugs beside its own work, and its `track_mode` says how:
+`alternate` takes turns between the two, `agents` does both in one session when
+their files are apart, and `worktree` gives each developer a git worktree of its
+own that Claude Code makes (`isolation: worktree`); the session shows who works
+on what and the target branch before it starts. Their branches are merged with
+[`handoff_worktree_merge`](#merging-worktree-branches) only, then tested and
+reviewed together. A task whose branch is not merged waits in `review` with the
+label `awaiting-merge` and is `done` only after the merge and a passing test
+suite. A merge into a default branch always asks you first. Codex runs the
+tracks one after the other.
+
+`/session-loop` and `/bugfix-loop` do not stop to ask about a design decision the
+spec leaves open: they take the option they recommend and file it on the User
+Review Board for you to confirm or change later. Each session plan says which of
+the two is in use, what set it, how to change it and how many of those decisions
+are still open. Pushing, publishing,
+irreversible deletion or data migration, costs, contracts, rewriting a baseline
+you approved, merging into the default branch and the `stop` conditions of a plan
+always wait for your answer. To be asked before each decision instead, as before,
+set `[session_loop] decision_mode = "ask"` in `.handoff/config.toml`, or pass
+`decision_mode: ask` for one run.
+
 **Optional: memory auto-injection hooks**
 
 ```bash
@@ -519,9 +546,15 @@ committed. Pick one of three setups:
 
 | Pattern | How | Good | Watch out for |
 |---|---|---|---|
-| **A. Independent repo (recommended)** | Add `/.handoff/` to the project's `.gitignore`, then run `git init` inside `.handoff/` | `.handoff/` has its own history; project diffs and reviews stay clean; you can commit handoff state as often as you like | One more repository to back up and push |
+| **A. Independent repo (recommended)** | Add `/.handoff` to the project's `.gitignore`, then run `git init` inside `.handoff/` | `.handoff/` has its own history; project diffs and reviews stay clean; you can commit handoff state as often as you like | One more repository to back up and push |
 | **B. Part of the project repo** | Commit `.handoff/` with the project, and add the recommended `.handoff/.gitignore` below | One repo, handoff state versioned together with the code | Frequent handoff commits mix into code history; automatically updated files collide when several people or clones work at once |
-| **C. Not tracked** | Add `/.handoff/` to the project's `.gitignore` and do not create a repo for it | Nothing to maintain | Local only: no history, no backup, no sharing |
+| **C. Not tracked** | Add `/.handoff` to the project's `.gitignore` and do not create a repo for it | Nothing to maintain | Local only: no history, no backup, no sharing |
+
+Write the rule without a trailing slash. In a linked git worktree `.handoff` is
+a symbolic link to the primary worktree's directory, and `/.handoff/` matches a
+directory only, so the link would show up as untracked and could be committed.
+A project that already has `/.handoff/` keeps working; change it to `/.handoff`
+if you use linked worktrees.
 
 ### Recommended `.handoff/.gitignore`
 
@@ -671,7 +704,7 @@ For a subtask, rename the directory inside its parent's directory the same way.
 |------|---------|
 | `handoff_list_tasks` | List tasks with filters (status, assignee, milestone, priority, label) |
 | `handoff_get_task` | Get full task details (notes, done_criteria, schedule, etc.); `include_orphan: true` adds `orphan` (whether the task has no requirement link, by the `task_orphan` rule) |
-| `handoff_update_task` | Create, update, or move tasks; supports `notes_append` for safe incremental notes and `requirement_ids` for linking to requirement SubItems |
+| `handoff_update_task` | Create, update, or move tasks; supports `notes_append` for safe incremental notes, `requirement_ids` for linking to requirement SubItems, `plan_items` for the plan items it belongs to (ids of plan items given in `requirement_ids` are handled the same way and leave the requirement links alone when nothing else is named), and `origin_task_id` on creation; a new task is [put on the roadmap](#putting-new-tasks-on-the-roadmap) |
 | `handoff_check_criterion` | Toggle a single done_criteria item by index |
 | `handoff_log_time` | Log hours worked — adds to `actual_hours`, deducts from `remaining_hours` |
 | `handoff_bulk_update_tasks` | Update multiple tasks in one call (status, schedule, assignee, priority) |
@@ -763,19 +796,181 @@ See [Project Memory](#project-memory-1) below for what it is and how to wire aut
 | `handoff_release_task` | Release an agent lock on a task |
 | `handoff_reclaim_task` | Forcibly reclaim another agent's task lock |
 | `handoff_list_agents` | List registered agents and their claimed tasks |
+| `handoff_worktree_merge` | Merge the branch of a worktree into the branch of the primary worktree, [losing nothing](#merging-worktree-branches). CLI: `handoff-mcp worktree merge --branch <branch> --into <branch> [--dry-run]` |
+
+#### Merging worktree branches
+
+`handoff-mcp worktree merge --branch worktree-agent-x --into develop` (MCP:
+`handoff_worktree_merge`) merges a local branch into the branch that the primary
+worktree has checked out. Git on its own overwrites ignored files without a
+word, so everything is checked before the first change. A check that fails
+changes nothing, prints `status: "refused"` with a reason and the files in the
+way, and the command exits 1:
+
+| Reason | What is in the way |
+|---|---|
+| `default_branch` | `--into` is a default branch (`main`, `master`, `init.defaultBranch`, a remote's default, or a remote that does not tell). Pass `--allow-default-branch` only after approving that merge |
+| `not_checked_out` | The primary worktree has another branch checked out |
+| `in_progress` | An unfinished merge, rebase, cherry-pick and the like, or another merge with this tool (waited for up to 10 seconds) |
+| `uncommitted` | Staged changes, or uncommitted changes of files the merge writes, also those hidden by `skip-worktree` or `assume-unchanged` |
+| `branch_uncommitted` | The worktree of the branch has uncommitted or untracked files |
+| `untracked_in_the_way` | Ignored or untracked files, or the files of a submodule, would be overwritten or deleted |
+| `commit_missing` | The branch does not hold the commit given with `--commit` |
+| `conflict` | The files that conflict |
+| `cannot_compute` | The result cannot be computed beforehand (git older than 2.38, or no common commit) |
+
+The merge always makes a merge commit and runs your hooks; nothing is stashed,
+reset, forced or pushed. Afterwards the worktree of the branch and the branch are
+removed when the worktree is under `.claude/worktrees/`, is not locked, and
+holds nothing but build output (ignored directories such as `node_modules`,
+`target`, `dist` or `.venv`) and unchanged copies of your files; otherwise it is
+kept and the files are listed. It is also kept when a hook changed the merge
+commit, or when the worktree alone knows commits made on a detached HEAD.
+`--cleanup false` keeps it always.
+
+### Roadmap settings
+
+| Tool | Purpose |
+|------|---------|
+| `handoff_roadmap` | `action="configure"`: change how the work of one plan document is done. CLI: `handoff-mcp roadmap configure --doc-id <id or slug> --set name=value [--reset name] [--confirmed] [--questionnaire]` |
+| `handoff_roadmap` | `action="status"`: the [progress of the plans](#progress-of-the-plans), read-only. CLI: `handoff-mcp roadmap status [--all] [--selector <name>] [--format json\|markdown]` |
+| `handoff_roadmap` | `action="next"`: what to do next in a plan, [read-only](#continuing-a-plan). CLI: `handoff-mcp roadmap next [--selector <name>] [--session-id <id>] [--limit N] [--override name=value]` |
+
+The settings are stored in the `roadmap` key of the plan document's frontmatter; the body, the plan items and `content_hash` do not change. Only the settings you name change.
+
+| Setting | Values (built-in default first) | Meaning |
+|---------|---------------------------------|---------|
+| `found_bugs` | `parallel`, `first`, `after`, `ask` | When to fix the bugs found while working |
+| `found_improvements` | `ask`, `parallel`, `first`, `after` | When to do the improvements found |
+| `track_mode` | `alternate`, `agents`, `worktree` | How the plan's work and the bugs run side by side |
+| `integration_branch` | none, or a branch name | Where `worktree` work is merged |
+| `approval` | `per_session`, `per_plan` | What one approval covers |
+| `decision_mode` | `board`, `ask` | Proceed on a recommendation and record it on the review board, or ask first |
+| `profile` | none, `express`, `standard`, `full`, `elite` | The session-loop profile |
+
+The value in force is the first found in the plan, then `config.toml`, then the built-in default, and every response names its source. `--set profile=null` stores "none", which overrides the config; `--reset profile` removes the setting. Pass `--confirmed` for values the user chose: they are dated, and `approval=per_plan`, `elite`, and `decision_mode=board` over a config that says `ask` apply from a plan only once confirmed. `--questionnaire` records that the user answered the questions about the whole plan. A value that has no effect (`track_mode` without a bugs track, `integration_branch` without `worktree`) is reported as `ROADMAP_SETTING_UNUSED`.
+
+You do not need the setting names: the skills ask about them in plain words when a plan is created (`/requirement-loop`, by hand, or by migration) and before the first run of a plan you have not confirmed, with a recommendation and an "all recommended" answer. Later, say what you want ("fix the bugs first") and only that setting changes. The questions are in [plan-settings.md](skills/handoff/references/plan-settings.md).
+
+A project that keeps the order of its work in a hand-written progress file can ask the agent to move it to a plan document: the order becomes plan items and task order, standing rules, decisions and stop conditions become sections of the plan, and the file is kept ([procedure](skills/handoff/references/plan-migration.md#moving-a-progress-file-to-a-plan-document)).
+
+### Plan scope and approval
+
+A session records which plans it works on, so the next one can go on with them. Pass these to `handoff_save_context` (or `handoff-mcp session save`):
+
+| Argument | CLI | Meaning |
+|----------|-----|---------|
+| `plan_scope`: `[{doc_id, items}]` | `--plan-scope '<JSON>'` | The plans, highest priority first; `doc_id` may be a slug, and no `items` means the whole plan. An unknown document or item is an error and nothing is saved. `[]` removes the scope. |
+| `plan_approval`: `record` or `clear` | `--plan-approval` | `record` after the user approved the scope: keeps the time, the open tasks, the git branch and a hash of each plan's settings and `rules`/`stop` sections. Nothing is recorded while `config.toml` cannot be read. |
+| `plan_approval_add`: task ids | `--plan-approval-add t1,t2` | Tasks the user told you to do, added to the approval of their plan while it holds. |
+| `track`: `main`, `bugs` or `both` | `--track` | Which side of the work this session did. |
+
+A new session, one made by `handoff_import_context` included, takes over the scope, the approval and the approval's branch of the session it continues, as long as open work is left in the scope; `track` is not taken over, and neither is an approval when the server can only guess which session is continued or when several continued sessions have a scope. Widening the scope clears the approval and narrowing it does not. A fork copies the scope only, a merge unites the scopes and drops the approval, and adopting or resuming a session changes nothing. An import with `skip_session_close` adds its session beside your active one and takes the scope of that one, without its approval.
+
+While open work is left, `handoff_load_context` returns `roadmap_resume`: the scope, the number of unfinished tasks, the track and `approval_valid`. When the previous session is `ambiguous`, it describes the best candidate, whose scope the next save takes over, and `approval_valid` is `false`. An approval is judged per plan: that of a plan stops holding when its settings or `rules`/`stop` sections change, and a plan without `approval=per_plan` has none, whatever the other plans of the scope have. `approval_valid` is `true` only when every plan of the scope has a holding approval.
+
+Every change of an approval is logged as a `roadmap.approved` event. A task remembers the session it was created in (`created_by_session`), and `task.status_changed` events name the session that made the change.
+
+### Continuing a plan
+
+`handoff_roadmap(action="next")` (CLI `handoff-mcp roadmap next`) says where each unfinished task of a plan stands and which to take now. It only reads: nothing is written, and an expired claim is left as it is.
+
+`selector` names the scope, the first of these that matches: a plan's slug or id, a plan item id or a milestone; a word in the title of an active plan; a word in the title of an open item, or its priority (`P0`). Without it, the scope of your session is used, else the one a new session would take over, else the only active plan. When several scopes are meant equally well, the answer is `{"ambiguous": true, "candidates": [...]}` with the remaining tasks and the last progress of each, and the CLI exits with 3 (0 when decided, 1 on error). The CLI has no agent identity, so without `--session-id` it uses only the only active plan.
+
+| Key | What it holds |
+|-----|---------------|
+| `tracks.main` | The plan's own work, rework, and the bugs and improvements the plan places `first` or `after` |
+| `tracks.bugs` | The bugs and improvements the plan runs beside its work (`parallel` or `ask`). Present only when a plan of the scope has one of these |
+| `tracks.<track>.resume` | Tasks in progress to go on with: claimed by your session, or by nobody who is still working on them |
+| `tracks.<track>.batch` | Tasks to start: at most `limit` (default 5) per track. On `main`, of the first plan item in order; on `bugs`, what `main` depends on first, then by priority. `queued` counts the other startable ones |
+| `suggested_track` | With both tracks: the other one than the `track` recorded by the newest session on this scope (`main` when it recorded none or `both`), unless only that one has something to do |
+| `waiting` | `review`, `merge` (in review with the label `awaiting-merge`), `user_action` (label `user-action`), `leased` or `other_session` |
+| `blocked` | A `blocked` status (with the ids of its open review board items), unfinished or missing dependencies, or a task file that cannot be read |
+| `discovered` | Bugs and improvements labelled `triage`, whatever the plan's setting for their kind, with the plan work they `blocks`. Those that no open plan item holds are listed too, with the reason in `off_roadmap`, so a plan is not `complete` while a put-off issue is left |
+| `unlinked_items` | Unfinished plan items without a task; with `before_batch: true`, make their tasks first |
+| `item_heads` | With two or more open plan items in the scope: per item, in order, `{doc_id, item, title, task_id, task_title, state, remaining}`, where the task is what `next` offers first for that item alone (of `main`, else of `bugs`; left out when there is none, and `state` says why). A batch holds one item, so this is how the other lanes of a plan show. 10 entries (`item_heads_total` beyond) |
+| `state` | `ready`, `merge_needed`, `approval_needed`, `waiting`, `blocked`, `discovered`, `complete`, `closed` or `no_plan` (then `next_step` says what to do about it) |
+
+Also returned: `scope`, `resolved_by`, the `settings` of each plan in force (`--override name=value` changes one for this call), the [sections of guidance](#sections-of-guidance) of each plan document as `guidance`, `remaining` by kind, `approval` and `warnings`. `approval.plans` says for each plan of the scope whether its approval holds (`approval.valid`: for all of them), and `approval.batch_covered` says per track whether an approval covers all of its `resume` and `batch`, which is what decides whether to ask. A batch never mixes covered tasks with tasks of a plan that has no holding approval: it follows its first task. Tasks that the approval of their plan does not cover are left out of `resume` and `batch`, and `approval.unapproved_task_ids` names those that could be started. An override of `approval=per_session` sets the approval aside for that call.
+
+Tasks on `main` come in this order: rework (label `rework`), issues placed `first`, the plan's own work (by plan item `order`, task `order`, priority), then issues placed `after`, which wait until the plan's own work is finished. An issue placed `after` that the plan's own work depends on is treated as `first`. A task is a bug with the label `bug`, an improvement with `found-during-loop` or `review-followup`; the labels `rework` and `mainline` keep it on `main` whatever else it carries.
+
+#### Sections of guidance
+
+A plan document can say how its work is to be done: a heading that is not a plan item, with `- section: rules`, `decisions`, `stop` or `done` in the first bullet list below it. The section runs to the next heading of the same or a higher level, or to the next plan item. `guidance` holds one entry per plan of the scope that has any: `{doc_id, rules, decisions, stop, done}`.
+
+The texts of all plans together hold 8,192 bytes. Beyond that `decisions`, then `done`, then `rules` are cut (in the last plan of the scope first), never `stop`, and the entry lists `truncated_sections: [{section, doc_id, seq}]`: read each with `handoff_doc_get(format="section")`. Saving a plan document with another `section` value warns (`UNKNOWN_PLAN_SECTION`).
+
+### Progress of the plans
+
+`handoff_roadmap(action="status")` (CLI `handoff-mcp roadmap status`) counts the tasks of each plan, so that no status table has to be kept by hand. It only reads.
+
+With `all: true` (`--all`) it answers for every plan that has items, with its `state`: `active`, `closed` (unfinished, but only in completed, released or cancelled milestones) or `complete`. Without it, the scope is chosen as for `next` from `selector` or the recorded one, the items of that scope are reported, and a name that could mean several plans returns `candidates` (CLI exit code 3). `all` and `selector` cannot be used together.
+
+| Key | What it holds |
+|-----|---------------|
+| `plans[].item_progress` | Plan items `{total, complete}` |
+| `plans[].task_progress` | `{done, total}` for `mainline` (rework included), `bug` and `improvement`, so issues found on the way do not lower the progress of the plan's own work. A task of several items counts once |
+| `plans[].items[].counts` | `done`, `in_progress`, `review`, `user_action` (label `user-action`, whatever the status, unless done), `todo`, `blocked` |
+| `plans[].hours` | `estimate` and `actual`, summed over the counted tasks |
+| `plans[].sessions` | The 10 newest sessions that had the plan in their scope: `{id, ended_at, summary, track, done_task_ids}` |
+| `off_roadmap` | `{count, task_ids}`: unfinished tasks that no open plan item holds, listed once for the project |
+
+`--format markdown` prints the same numbers as tables.
+
+The `roadmap` object of `handoff_dashboard` and `handoff_get_metrics` (projects with milestones) carries the same numbers for every plan: `plans`, each `{doc_id, slug, title, state, item_progress, task_progress}`, and `off_roadmap`. The `item_progress` of a milestone row counts the items of all plans, not of the last updated one. A plan document that cannot be read is named in `warnings`.
+
+### Putting new tasks on the roadmap
+
+A task created in a project with plan items is put on one of them. The rules are the same for `handoff_update_task` (CLI `task update`) and the paths that create several tasks (below), and are applied in this order:
+
+| `reason` | Where the task goes |
+|----------|---------------------|
+| `explicit` | The items named in `plan_items` (or in `requirement_ids`), also closed ones (`ROADMAP_CLOSED_ITEM`) |
+| `inherited` | The open items of its parent or a task further up; no link is written |
+| `origin` | An item of the task named by `origin_task_id` (CLI `--origin-task-id`): the task you were working on when you found this one. Among several, the one in your session's plan scope, then an unfinished one, then the first of one plan; with several plans left, nothing is written |
+| `session` | The one open item of the plan scope of your own active session in this worktree, while a plan is active; another agent's session is never used |
+
+`origin` and `session` take no item of a completed, released or cancelled milestone, and an item of a frozen one only for a task labelled `bug` or `rework` (`ROADMAP_FROZEN_SCOPE`). A task without a milestone gets the item's; one with another milestone keeps it (`ROADMAP_MILESTONE_DIFFERS`). `origin_task_id` is stored on the task and cannot be changed later.
+
+The response ends with one line:
+
+```
+roadmap_placement: {"placed":true,"items":["PL-002"],"reason":"origin","milestone":"v1.2.0","candidates":[]}
+```
+
+When nothing decides, `placed` is `false`, `Info [ROADMAP_UNPLACED]` follows, and `candidates` names up to three items the task may join as `{id, title, doc_id, reason}`. A task labelled `no-roadmap` (itself or a parent), one that only runs tests (every requirement link `executes`) and one created as `skipped` are left alone, and a project without plan items sees no such line.
+
+The other creation paths apply the rules too, parents and origins first:
+
+- `handoff_import_context` (CLI `task import`) takes `plan_items` and `origin_task_id` per task, and judges `session` by your session as it was before the import.
+- `handoff_trace_tasks` with `mode="apply"` places the implementing tasks it creates, not the test runs or VRT tasks. It makes no task for a plan item unless `items` names it.
+- `handoff_review_resolve` with `escalate` places the `user-action` task, with the item's `task_id` as its origin, and answers with `roadmap_placement`.
+
+The first two sum up all their tasks in `roadmap: {"placed":[{"task_id","items","reason"}],"unplaced":[...]}` (a line of the import's text, a key of the generator's JSON) and name the unplaced ones in a single `Info [ROADMAP_UNPLACED]`.
+
+`[roadmap] auto_place` in `config.toml` is `auto` (default), `suggest` (`origin` and `session` only name their item first among the candidates) or `off` (only `explicit` and `inherited`, without the notice).
 
 ### User Review Board
 
 A plain Markdown file, `.handoff/review_board.md`, where the AI puts questions for the user to answer by ticking a checkbox or writing a memo. Open it in any editor or Markdown preview.
 
+A task that enters `review` gets an item of its own, except one labelled `awaiting-merge`: its work is finished on a branch and only waits to be merged. Adding that label to a task already in `review` resolves its pending item, as `approved` when you had ticked its confirmation box and as `superseded` otherwise; removing it while the task stays in `review` files an item again. Leaving `review` resolves the item (`done`: `approved`, `in_progress`: `rework`, anything else: `superseded`). This holds for every way the status changes, bulk updates included.
+
+An item counts as answered when its confirmation box (`確認済み`) is ticked or its memo line has text. A design decision (`item_type: decision`) also counts as answered when at least one of its choices (a `- [x] text` line outside code blocks) is ticked. The confirmation box is only the line labelled `確認済み`; any other task-list line belongs to the body. A choice may be nested and may start with `-`, `*`, `+` or a number.
+
+A decision can say which choice the AI advises, and that the work already goes on with it: `handoff_review_add` takes `recommended` (one choice in full, or the start of exactly one, such as `Option A`; the full choice is written) and `provisional: true` (needs `recommended` and no ticked choice). Both become attribute lines (`- recommended:`, `- provisional: true`) and are only for `item_type: decision`. `handoff_review_list`, `handoff_review_read` and the answered items of `handoff_load_context` report them with `recommended_selected`: `true` when only the recommended choice is ticked, `false` when something else is, `null` when nothing is ticked or the recommendation names no single choice. `review_board.provisional_pending_count` counts the provisional decisions still waiting for you, and the [release check](#release-check) names them.
+
+Images are given relative to the project directory, or as absolute paths (`image_paths`, and `expected_image`, `actual_image`, `diff_image` for a comparison). A file that is missing, outside the project, larger than 10 MB or not a PNG, JPEG, GIF, WebP or SVG is refused. An image outside `.handoff/` is copied to `.handoff/review_board_assets/`, which Git ignores, so the item still shows it after the original has changed.
+
 | Tool | Purpose |
 |------|---------|
 | `handoff_review_init` | Create the board with the default categories (an existing board is left untouched) |
 | `handoff_review_add` | Append an item (`### title <!-- rb-id: R-NNN -->`, attribute lines, body, checkbox, memo line) to a category |
-| `handoff_review_list` | List all boards with pending/confirmed/total counts |
-| `handoff_review_read` | Read a board's items with status, memos, and image paths |
-| `handoff_review_update` | Check/uncheck items and record memos; validates assignee |
-| `handoff_review_resolve` | Mark a board as resolved; locks it against further changes |
+| `handoff_review_list` | List the items with their status and a pending/answered summary; filters by status, assignee and category |
+| `handoff_review_read` | Read one item, by id or position: body, status, memo, image paths and `content_hash` |
+| `handoff_review_update` | Change one item (body, priority, assignee, confirmation box, memo, images, comparison images) under its `content_hash` |
+| `handoff_review_resolve` | Move one item to `review_board_decisions.md` with the decision taken (`escalate` turns it into a `user-action` task) |
 
 ### Document Management
 
@@ -933,8 +1128,9 @@ roll up their leaves' verification and progress; `handoff_trace_tree` (CLI
 `trace tree`) shows the nested view, and lint reports structural and
 missing-label problems.
 
-**Orphan tasks.** Once a project has a layer document, every task is expected
-to trace back to a requirement. `handoff_trace_lint` reports a task with no
+**Orphan tasks.** Once a project has a layer document other than a plan, every
+task is expected to trace back to a requirement (a link to a plan item does not
+count). `handoff_trace_lint` reports a task with no
 requirement link as a `task_orphan` warning, with its `task_id`, `title` and a
 `suggested_action`: link it with `handoff_update_task(task: {id,
 requirement_ids: [...]})`, or add the label `no-trace` when it is deliberately
@@ -945,6 +1141,7 @@ the rule off with `[trace.lint.rules] task_orphan = "off"`.
 | Lint rule | Default | Reports |
 |-----------|---------|---------|
 | `task_orphan` | warning | a task with no requirement link (see above) |
+| `task_off_roadmap` | warning | an unfinished task that no open plan item holds, in a project with an active plan (label `no-roadmap` what belongs to no plan). A task put off with the label `triage` is reported also without an active plan, and also with `no-roadmap` |
 | `task_unlinked` | warning | a task that links a layer document but none of its items |
 | `dev_stage_drift` | warning | a requirement whose recorded `dev_stage` differs from what its tasks derive (see below) |
 | `done_not_run` | info | a basic-spec or verification item whose linked tasks are all `done` but that has no recorded result (see below) |
@@ -1008,7 +1205,7 @@ So does any run narrowed with `--rules` that leaves out `frontmatter_invalid`,
 the rule that reports such a document: what is in it was not checked. This
 includes `--changed-only`, which runs two other rules by default.
 Removing such a link is refused too: saving a document without the requirement,
-`requirement_ids` of `handoff_update_task` and `unlink` of `handoff_trace_update`
+`requirement_ids` and `plan_items` of `handoff_update_task` and `unlink` of `handoff_trace_update`
 keep it and say so (the rest of the call applies). A new link to such an ID,
 from the same task or another, is refused the same way (`requirement_ids` and
 `link` of `handoff_trace_update`), and neither satisfies `orphan_guard` nor
@@ -1029,7 +1226,8 @@ be checked.
 | `off` | no check; the response is the same as without the guard |
 
 It uses the same rule as `task_orphan`, so a `no-trace` task, a parent traced
-through its children, and every task of a project without a layer document are
+through its children, and every task of a project without a layer document
+other than its plans are
 never affected. Set it with `handoff_update_config(updates: {"trace.orphan_guard": "block"})`;
 any other value is rejected.
 
@@ -1238,7 +1436,27 @@ audit = "npm audit"            # Dependency audit
 
 [release]                  # Pre-release check (see Release check)
 manual_checks = ["docs_updated", "store_listing"]   # Items a person confirms: manual:<name>
+
+[session_loop]             # See Roadmap settings
+# profile = "standard"     # express, standard, full, elite
+# decision_mode = "ask"    # board (default) or ask
+
+[roadmap]
+# auto_place = "auto"      # auto, suggest, off
+
+[roadmap.defaults]         # Plan settings, unless a plan says otherwise
+# found_bugs = "parallel"
+# found_improvements = "ask"
+# track_mode = "alternate"
+# integration_branch = "develop"
+# approval = "per_session"
 ```
+
+`decision_mode` and `profile` belong in `[session_loop]`, not in `[roadmap.defaults]`;
+`handoff_update_config` rejects them there, as it rejects unknown values. A bad value
+written by hand leaves the config readable and is reported by `handoff_doctor`. A table
+given to `handoff_update_config` for `session_loop`, `roadmap` or `roadmap.defaults`
+is merged key by key.
 
 `[commands]` is the source of truth for the project's commands; `handoff-mcp setup`
 fills it from the project's manifests (see
@@ -1366,7 +1584,10 @@ milestone ships: is everything it promised done, verified and safe to release?
 | `manual:<name>` | a person confirmed it; one item per entry of `[release] manual_checks` (`manual` until then) |
 
 The answer is `{milestone, ok, items: [{id, status, detail, refs?, source?,
-checked_at?}], commands_to_run}`. **`ok` is true only when every item is
+checked_at?}], commands_to_run}`. While provisional decisions of the
+[review board](#user-review-board) are unanswered, it also holds
+`pending_decisions: [{id, title, task_id}]` and `warnings`; they do not change
+`ok`. **`ok` is true only when every item is
 `pass`**: an item that was skipped (not carried out) or still waits for a person
 keeps it false, so a project without a smoke command, an audit command or
 requirements for the milestone does not get `ok: true`.
@@ -1530,11 +1751,11 @@ from the **AI-effort hours** used in scheduling and metrics:
 - Replacing the title, the notes, or a non-empty `done_criteria`, `labels`,
   `links`, `scope_paths` or `dependencies` list of a task that is `done` or in
   `review` is accepted with a `DONE_TASK_OVERWRITE` warning naming the task and
-  the field.
+  the field. For `labels` only a removed label counts; adding some is silent.
   `notes_append` adds to the notes without warning, and `force: true`
   suppresses the warning when the overwrite is intended.
-- In a project with at least one V-model layer document, creating a task
-  without `requirement_ids` is accepted, and `handoff_update_task` ends its
+- In a project with at least one V-model layer document other than a plan,
+  creating a task without `requirement_ids` is accepted, and `handoff_update_task` ends its
   response with two information lines: `Info [REQUIREMENT_LINK_MISSING]` (link
   the task to a requirement, or add the missing requirement) and
   `Info [TRACE_PROPOSE]` (`handoff_trace_propose(task_id)` lists candidates).
@@ -1775,7 +1996,7 @@ All under `[settings]` in `.handoff/config.toml`, all with safe defaults
 
 ## CLI API
 
-Since v0.15.0, every MCP tool is also callable directly from the shell:
+Most MCP tools can also be called from the shell:
 
 ```bash
 handoff-mcp <group> <action> [--key value ...]
@@ -1824,10 +2045,13 @@ handoff-mcp dashboard
   both. `--task-id` is the same as `--id`, and `--milestone ""`,
   `--start-date ""` and `--due-date ""` clear the value.
 
-**Available groups:** `init`, `task`, `session`, `config`, `memory`,
-`referral`, `assignee`, `milestone`, `release-check`, `calendar`, `labels`,
-`project`, `metrics`, `capacity`, `schedule`, `dashboard`, `next-step`,
-`timer`, `doc`, `trace`.
+**Available groups:** `init`, `task`, `session`, `config`, `roadmap`,
+`worktree`, `memory`, `referral`, `assignee`, `milestone`, `release-check`,
+`calendar`, `labels`, `project`, `metrics`, `capacity`, `schedule`, `dashboard`,
+`next-step`, `timer`, `doc`, `report`, `review`, `trace`.
+
+There is no command for the items of the User Review Board (`handoff_review_*`),
+`handoff_doctor`, `handoff_events`, `handoff_overview` or the brainstorm tools.
 
 `task claim`, `task release` and `task reclaim` are the CLI forms of
 `handoff_claim_task`, `handoff_release_task` and `handoff_reclaim_task`.
@@ -1840,15 +2064,27 @@ reserved word `unknown` are refused. `claim` also takes `--session-id` and
 and an update of a task someone else holds says so. The flag exists on the CLI
 only: over MCP the identity is always the server's own.
 
-A release needs a live claim: releasing a task that was never claimed, was
-finished (finishing drops the claim) or whose lease has lapsed is refused and
-changes nothing. A `--revert-status` other than the current status passes the
-same checks as a status update (the estimate requirement, the orphan guard, the
-done guard, and for `done` checked criteria and finished children), with no
-`--force`; `done` records `completed_at`. A claim, release or reclaim that
-changes the status, and a lease that expires, is followed up like a status update
-(`task.status_changed` event, `dev_stage`, review board; a release also answers
-`plan_update_needed`). The answers of the three commands carry `schedule_stale`.
+A claim protects work in progress. It ends when the task leaves `in_progress`,
+when the session it was made for is closed, and when its lease expires. Only
+an expired lease changes the status, and only of an `in_progress` task, which
+goes back to `todo`: a task that waits in `review` or `blocked` stays there. Over
+MCP a claim belongs to the caller's active session in this worktree, if there is
+exactly one. A session saved from the CLI has no owner, so there a claim ends
+with a session only when `--session-id` names it. A claim made for a closed
+session is not tied to a session and says so. Merging sessions moves the claims
+of the closed ones to the merged session. Claiming a leaf task without the
+`schedule.estimate_hours` the project requires works, with a `CLAIM_NO_ESTIMATE`
+warning: updates of the task are refused until the estimate is set.
+
+A release needs a live claim: releasing a task that was never claimed or whose
+claim has ended is refused and changes nothing. A `--revert-status` other than
+the current status passes the same checks as a status update (the estimate
+requirement, the orphan guard, the done guard, and for `done` checked criteria
+and finished children), with no `--force`; `done` records `completed_at`. A
+claim, release or reclaim that changes the status, and a lease that expires, is
+followed up like a status update (`task.status_changed` event, `dev_stage`,
+review board; a release also answers `plan_update_needed`). The answers of the
+three commands carry `schedule_stale`.
 
 Run `handoff-mcp --help` to see all groups, or `handoff-mcp <group> --help`
 for actions within a group. See the
@@ -1900,6 +2136,25 @@ writes documents, including task updates that change a status or requirement
 links. That call would wait for your own lock. Nested use like this is not
 supported. There is no MCP tool for holding the lock.
 
+### Holding the review board lock from another program
+
+A program that writes `.handoff/review_board.md` itself can keep handoff-mcp from
+writing it at the same time, so that neither loses what the other wrote:
+
+```bash
+handoff-mcp review lock --hold [--max-hold-ms 3000] [--project-dir <path>]
+```
+
+It works like `doc lock` above, with the same steps and exit codes, on
+`.handoff/review_board.lock`. What differs:
+
+- Read the board after the `locked` line, not before: another process may have
+  changed it while you waited.
+- The default `--max-hold-ms` is 3000. Other writers wait 5 seconds for the lock
+  and then fail, so hold it only for the read and the write.
+- While you hold it, do not call a tool that writes the board. This includes a
+  task update that moves a task into or out of `review`.
+
 ## MCP Resources
 
 | URI | Description |
@@ -1910,6 +2165,19 @@ supported. There is no MCP tool for holding the lock.
 ## Recommended CLAUDE.md Setup
 
 Run `handoff-mcp setup` in the project (see [Project sections and commands](#project-sections-and-commands)), or copy the templates by hand: [`templates/claude-md-section.md`](templates/claude-md-section.md) declares that the project uses handoff-mcp and points to the `handoff` skill for the full procedure, and the `templates/claude-md-*.md` files hold the Build & Test, Coding Rules, Project Structure and Documentation Contract sections. Plugin users get the skill automatically; non-plugin users should copy `skills/` to `~/.claude/skills/`.
+
+The `Session Handoff` section also sets these project rules. Edit them to fit your project:
+
+| Rule | Default in the template |
+|------|-------------------------|
+| Where requirements and plans live | `.handoff/` documents, unless the Documentation Contract section names another source of truth; one copy only and no hand-written progress file |
+| How a plan is saved | `doc_type="plan"` with `layer="requirement"` and `PL-` headings numbered across the whole project; without the layer no plan item is created. The first document with a layer turns on requirement-link checks for every task |
+| New tasks | When the project has a plan: linked to the `PL-` item they belong to, with the milestone of that item. A task that fits no item is reported, and the plan is not changed without you |
+| Design decisions the spec does not settle | The agent continues with the option it recommends and records the decision on the User Review Board for you to confirm later. Pushing, publishing, deleting data, irreversible migrations, costs, contracts, rewriting a baseline you approved, merging into the default branch and the `stop` conditions of a plan always wait for your answer |
+
+To be asked before every design decision instead, set `[session_loop] decision_mode = "ask"` in `.handoff/config.toml`, as the section says.
+
+`handoff-mcp setup` leaves an existing `Session Handoff` section as it is. To get the new text, copy it from the template, or run `handoff-mcp setup --force`. That runs the full setup and, without asking, removes everything from the `Session Handoff` heading to the next level 1 or level 2 heading, including your own edits, and adds the new section at the end of the file. Commit or back up `CLAUDE.md` first.
 
 ## Skills
 

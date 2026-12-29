@@ -23,8 +23,7 @@ use crate::trace::dev_stage::{derive_dev_stage, RequirementOwners, IMPLEMENTED};
 
 use super::docs::{resolve_stable_ids_from, ReadDocs, TaskScan};
 
-/// `doc_type` of an implementation-plan document.
-pub(crate) const PLAN_DOC_TYPE: &str = "plan";
+pub(crate) use crate::roadmap::PLAN_DOC_TYPE;
 
 /// The `dev_stage` a `SubItem` is treated as having when none is recorded
 /// (matches dev_stage propagation's own default).
@@ -99,17 +98,26 @@ pub(crate) fn resolve_plan_sub_items(
 /// from all its implementing tasks, is `implemented`, so a suggestion never
 /// contradicts the derived value. Empty (and no document is loaded) when the
 /// task has no requirement link. The second list names the items that could
-/// not be judged and why; the others are answered all the same.
+/// not be judged and why; the others are answered all the same. `loaded` are
+/// the documents as the update left them, when the call holds them.
 pub(crate) fn plan_update_needed(
     handoff_dir: &Path,
     links: &[TaskLink],
     scan: Option<&TaskScan>,
+    loaded: Option<&DocSet>,
 ) -> Result<(Vec<Value>, Vec<String>)> {
     let stable_ids = linked_stable_ids(links, false);
     if stable_ids.is_empty() {
         return Ok(Default::default());
     }
-    let doc_set = DocSet::load(handoff_dir).context("Failed to load documents")?;
+    let own_docs;
+    let doc_set = match loaded {
+        Some(doc_set) => doc_set,
+        None => {
+            own_docs = DocSet::load(handoff_dir).context("Failed to load documents")?;
+            &own_docs
+        }
+    };
     let items = resolve_plan_sub_items(doc_set.docs(), &stable_ids);
     if items.is_empty() {
         return Ok(Default::default());
@@ -124,7 +132,7 @@ pub(crate) fn plan_update_needed(
         }
     };
     let owners = RequirementOwners::from_docs(doc_set.docs());
-    let read = ReadDocs::of(&doc_set);
+    let read = ReadDocs::of(doc_set);
     let mut needed = Vec::new();
     let mut unjudged = Vec::new();
     for item in items {
@@ -314,7 +322,7 @@ mod tests {
     fn plan_update_needed_is_empty_without_links_and_skips_doc_load() {
         // A nonexistent handoff dir would fail DocSet::load; empty links must
         // short-circuit before it.
-        let got = plan_update_needed(Path::new("/nonexistent/handoff"), &[], None).unwrap();
+        let got = plan_update_needed(Path::new("/nonexistent/handoff"), &[], None, None).unwrap();
         assert_eq!(got, Default::default());
     }
 
@@ -342,7 +350,7 @@ mod tests {
         write_task_file("t1", &serde_json::to_string(&done).unwrap());
         write_task_file("elsewhere", "{ broken");
 
-        let (needed, unjudged) = plan_update_needed(handoff, &done.task_links, None).unwrap();
+        let (needed, unjudged) = plan_update_needed(handoff, &done.task_links, None, None).unwrap();
 
         assert_eq!(needed.len(), 1, "{needed:?}");
         assert_eq!(needed[0]["stable_id"], "P-2");

@@ -84,6 +84,7 @@ fn init_creates_the_board_once() {
 fn add_appends_an_item_and_returns_its_id() {
     let dir = tempfile::tempdir().unwrap();
     let pd = init(&dir);
+    crate::support::images::put_png(dir.path(), ".handoff/review_board_assets/a.png");
     let resp = call(
         "handoff_review_add",
         json!({
@@ -92,7 +93,7 @@ fn add_appends_an_item_and_returns_its_id() {
             "body": "Option A keeps one file.",
             "category": "設計判断",
             "priority": "high",
-            "assignee": "ryoma",
+            "assignee": "erika",
             "task_id": "t-urb.3",
             "doc_id": "urb-rb-core",
             "image_paths": ["review_board_assets/a.png"]
@@ -104,7 +105,7 @@ fn add_appends_an_item_and_returns_its_id() {
     assert_eq!(out["category"], json!("設計判断"));
 
     let text = board(&dir);
-    assert!(text.contains("### Choose the storage layout <!-- rb-id: R-001 -->\n- priority: high\n- assignee: ryoma\n- task_id: t-urb.3\n- doc_id: urb-rb-core\n- date: "));
+    assert!(text.contains("### Choose the storage layout <!-- rb-id: R-001 -->\n- priority: high\n- assignee: erika\n- task_id: t-urb.3\n- doc_id: urb-rb-core\n- date: "));
     assert!(text.contains("Option A keeps one file."));
     assert!(text.contains("![a.png](review_board_assets/a.png)"));
     assert!(text.contains("- [ ] 確認済み\n\nメモ:\n"));

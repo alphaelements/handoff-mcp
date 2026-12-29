@@ -250,6 +250,7 @@ fn shift_all_dates(tasks_dir: &Path, target: NaiveDate) -> Result<usize> {
     // Pass 2: apply the shift.
     let mut count = 0;
     for dir in &dirs {
+        let _lock = crate::storage::tasks::lock_task(dir)?;
         if let Some((mut data, status)) = read_task(dir)? {
             let mut changed = false;
             if let Some(sched) = data.schedule.as_mut() {

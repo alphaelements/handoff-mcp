@@ -22,9 +22,13 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(dirname "$SCRIPT_DIR")"
 cd "$ROOT"
 
+# Running without an argument writes, so anything unknown is refused.
 MODE="fix"
-if [ "${1:-}" = "--check" ]; then
+if [ $# -eq 1 ] && [ "$1" = "--check" ]; then
   MODE="check"
+elif [ $# -gt 0 ]; then
+  echo "usage: $0 [--check]" >&2
+  exit 2
 fi
 
 python3 - "$MODE" <<'PYEOF'

@@ -1,5 +1,23 @@
 # Contributing to handoff-mcp
 
+## Documentation
+
+The public documentation is the
+[GitHub wiki](https://github.com/alphaelements/handoff-mcp/wiki). It is a git
+submodule at `docs/wiki`, and you need it only to read or change those pages:
+
+```bash
+git submodule update --init docs/wiki
+```
+
+- A page is changed in the wiki repository first. Push that commit before you
+  commit the new submodule pointer here: a pointer to a commit that is not
+  published breaks the checkout for everyone else.
+- Do not check the submodule out in a linked worktree. `git worktree remove`
+  refuses a worktree with a checked-out submodule.
+- Comments such as `wiki/240` name a page of an older, internal design wiki. It is
+  frozen and not public. Nothing new refers to it.
+
 ## Local development gates
 
 Before sending a change, run the same gates CI runs:

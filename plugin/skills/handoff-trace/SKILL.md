@@ -42,7 +42,7 @@ tool to call. Details live in reference files — read the one you need:
 - **Acceptance criteria** — a `受入基準:` / `Acceptance criteria:` block under
   an item; under the `minimal`/`bugfix` profiles each criterion becomes its own
   verification item automatically.
-- **Tasks** — `handoff_update_task(requirement_ids=[...])` links a task to items
+- **Tasks** — `handoff_update_task(task={id, requirement_ids: [...]})` links a task to items
   with role `implements` (left side) or `executes` (right side).
 - **Three independent axes per item**: `dev_stage` (implementation, driven by
   implementing tasks), `state` (verification, from recorded results:

@@ -24,7 +24,7 @@ Every rule can be re-leveled or switched off in `[trace.lint.rules]`.
 | rule | default | fires when | how to fix |
 |---|---|---|---|
 | `unverified` | warning | a left-side item's pair layer is in use, but the item has no valid verifier and is not inline-verified (`test:`/`method:` on itself). A composite tree node without its own acceptance criterion or verifier is judged by its children and fires only when none of them is covered | write a verifying item (`verifies:`), add an acceptance block under a profile with implicit acceptance, or `- waive-verify: <reason>` |
-| `unrefined` | warning | a left-side, non-composite item has no refining child and no implementing task | add an item on the next layer with `refines:`, link a task (`handoff_update_task(requirement_ids=[...])`), or `- waive-refine: <reason>` |
+| `unrefined` | warning | a left-side, non-composite item has no refining child and no implementing task | add an item on the next layer with `refines:`, link a task (`handoff_update_task(task={id, requirement_ids: [...]})`), or `- waive-refine: <reason>` |
 | `orphan` | warning | a left-side item has no `refines:` even though an upper left-side layer is in use, or a right-side item has no `verifies:` | add the missing upstream link, or mark it intentional with `- derived: <reason>` |
 | `task_unlinked` | warning | a task links a layer document but none of its items (`task` = the task id) | link the specific items with `requirement_ids`, or drop the document link |
 | `dangling` | error | a `refines:`/`verifies:` target does not exist | fix the ID or create the target item |
@@ -61,7 +61,7 @@ Every rule can be re-leveled or switched off in `[trace.lint.rules]`.
 | rule | default | fires when | how to fix |
 |---|---|---|---|
 | `unsynced_body` | warning | a layer document was edited directly, or a parse-affecting config key changed, since its last sync (`doc` = slug) | run `trace_report` (or re-save the document) to persist the resync |
-| `task_link_dangling` | warning | a task links an item ID that does not exist | fix or remove the task's `requirement_ids` entry |
+| `task_link_dangling` | warning | a task links an item ID that does not exist | fix or remove the ID in the task's `requirement_ids`, or `plan_items` for a plan item |
 | `attribute_after_body` | warning | an attribute line (`- priority:` etc.) comes after body text and was ignored | move it into the first bullet block right after the heading |
 | `task_ids_drift` | info | an item's or document's stored task ids disagree with the task side | item-level: run `trace_report`/`trace_slice`, which repair it from the task side. Document-level: set the list explicitly with `doc_save(task_ids=...)` |
 | `dev_stage_drift` | warning | a requirement's recorded `dev_stage` differs from the value derived from its non-`skipped` `implements` tasks (every item with a stable ID except verification items, layer or no layer). Not reported for `tested`/`verified`, or when no such task exists. Typical causes: task files edited by another tool, a requirement moved to another document, a failed document write. With an unreadable task, only `rules: ["dev_stage_drift"]` still answers: requirements that may depend on it are reported in `warnings` as not checked and `exit_code` is `2` (other rules fail) | preview with `handoff_doc_repair_task_ids(dry_run=true)`, then run it without `dry_run` |
@@ -79,12 +79,35 @@ Every rule can be re-leveled or switched off in `[trace.lint.rules]`.
 
 | rule | default | fires when | how to fix |
 |---|---|---|---|
-| `task_orphan` | warning | a task has no requirement link at all (`requirement_ids` was never set; a document link does not count). One finding per task, whatever its status, `done` included. Not reported: a `skipped` task, a task labelled `no-trace`, and a parent task whose subtree is accounted for (every leaf task below it is linked, `no-trace` or `skipped`). A parent with an unlinked leaf anywhere below it is reported, and so is that leaf. A project with no layer document reports nothing | link the task with `handoff_update_task(task: {id, requirement_ids: [...]})` (`handoff_trace_propose` suggests candidates), or add the label `no-trace` when the task is deliberately outside requirement traceability |
+| `task_orphan` | warning | a task has no requirement link at all (`requirement_ids` was never set; a document link does not count, and neither does a link to a plan item). One finding per task, whatever its status, `done` included. Not reported: a `skipped` task, a task labelled `no-trace`, and a parent task whose subtree is accounted for (every leaf task below it is linked, `no-trace` or `skipped`). A parent with an unlinked leaf anywhere below it is reported, and so is that leaf. A project with no layer document other than plans reports nothing | link the task with `handoff_update_task(task: {id, requirement_ids: [...]})` (`handoff_trace_propose` suggests candidates), or add the label `no-trace` when the task is deliberately outside requirement traceability |
 
 `task_orphan` findings carry three more fields: `task_id` (the same id as
 `task`), `title`, and `suggested_action`. It is a different rule from
 `task_unlinked`, which is about a task that links a layer document but none
 of its items.
+
+### Tasks missing from the roadmap
+
+These need a project with an active plan: a `doc_type: plan` document with an
+unfinished item whose milestone still takes work. Without one the rule
+reports nothing.
+
+| rule | default | fires when | how to fix |
+|---|---|---|---|
+| `task_off_roadmap` | warning | an unfinished task is on no open plan item. A task is on the items it links to, else on those of its nearest ancestor that links to any. Not reported: a `done` or `skipped` task, a parent (its children are judged), a task labelled `no-roadmap` or below one, and a task whose requirement links are all `executes` and name no plan item | put it on an item with `handoff_update_task(task: {id, plan_items: [...]})`, or label it `no-roadmap` |
+
+`task_off_roadmap` findings carry `task_id`, `title`, `suggested_action` and
+`reason`: `unlinked` (no plan item), `closed_item` (only items of a
+`completed`, `released` or `cancelled` milestone) or `dangling` (the item it
+links to is gone from the plan). `handoff_load_context` counts the same tasks
+in `roadmap_health`, and closing a session warns about those created in it. Both
+also warn about a plan document that could not be read.
+
+Items of `doc_type: plan` documents are planned work, not requirements:
+`unverified`, `unrefined`, `orphan`, `missing_profile_layer`,
+`leaf_without_acceptance`, `missing_acceptance` and `unbaselined` do not report
+them, and they are left out of the coverage counts. Every other rule, your
+`[[trace.lint.require]]` rules included, applies to them as before.
 
 ### Format
 
@@ -177,8 +200,9 @@ accepts these ids too.
   then item in natural order (`FR-2` before `FR-10`).
 - `item`, `task`, and `doc` are `null` when they do not apply. Parse-time
   and `unsynced_body` findings carry only `doc`. `task_unlinked` carries
-  only `task`. `task_orphan` carries `task` plus `task_id`, `title` and
-  `suggested_action`; no other rule has those three keys.
+  only `task`. `task_orphan` and `task_off_roadmap` carry `task` plus
+  `task_id`, `title` and `suggested_action` (`task_off_roadmap` also
+  `reason`); no other rule has those keys.
 - `format: "text"` adds a `text` field with one line per finding:
   `severity[rule] subject: message`. The CLI prints that field on standard
   output and the `warnings` on standard error.

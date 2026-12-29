@@ -470,6 +470,40 @@ fn skills_cite_no_internal_artifacts() {
     );
 }
 
+/// The task loop ships agents, commands and a workflow script beside its
+/// skills. Its users cannot open the pages of the design wiki either.
+#[test]
+fn the_task_loop_cites_no_design_wiki_page() {
+    fn walk(dir: &Path, offenders: &mut Vec<String>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if path.is_dir() {
+                walk(&path, offenders);
+            } else if (name.ends_with(".md") || name.ends_with(".js"))
+                && !name.ends_with(".test.js")
+            {
+                for (number, line) in fs::read_to_string(&path).unwrap().lines().enumerate() {
+                    // `wiki/430`, not an example path such as `wiki/42-adc.md`.
+                    let cited = line.match_indices("wiki/").any(|(at, found)| {
+                        let page = line[at + found.len()..].chars().take(3);
+                        page.filter(char::is_ascii_digit).count() == 3
+                    });
+                    if cited {
+                        offenders.push(format!("{}:{}: {line}", path.display(), number + 1));
+                    }
+                }
+            }
+        }
+    }
+    let mut offenders = Vec::new();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugin-task-loop");
+    for part in ["agents", "commands", "skills", "workflows"] {
+        walk(&root.join(part), &mut offenders);
+    }
+    assert!(offenders.is_empty(), "{}", offenders.join("\n"));
+}
+
 #[test]
 fn internal_reference_detector_catches_known_shapes() {
     assert!(internal_references("see wiki/260-vmodel").contains(&"wiki/2".to_string()));
@@ -556,6 +590,52 @@ fn every_skill_is_structurally_sound() {
         problems.is_empty(),
         "skill structure problems:\n{}",
         problems.join("\n")
+    );
+}
+
+/// Every `SKILL.md` below `dir`, leaving out hidden directories and what is
+/// built or installed rather than written here.
+fn every_skill_md(dir: &Path, out: &mut Vec<PathBuf>) {
+    const NOT_SOURCES: [&str; 3] = ["node_modules", "target", "tmp"];
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if path.is_dir() {
+            if !name.starts_with('.') && !NOT_SOURCES.contains(&name.as_str()) {
+                every_skill_md(&path, out);
+            }
+        } else if name == "SKILL.md" {
+            out.push(path);
+        }
+    }
+}
+
+/// The size budget holds for the skills of every plugin in this repository,
+/// not only the user-facing ones above.
+#[test]
+fn every_skill_md_of_the_repository_is_within_the_size_budget() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut found = Vec::new();
+    every_skill_md(root, &mut found);
+    for shipped in ["skills", "plugin", "plugin-task-loop", "plugins"] {
+        let dir = root.join(shipped);
+        assert!(
+            found.iter().any(|p| p.starts_with(&dir)),
+            "the walk saw no SKILL.md under {shipped}/"
+        );
+    }
+    let too_long: Vec<_> = found
+        .iter()
+        .filter_map(|path| {
+            let lines = fs::read_to_string(path).unwrap().lines().count();
+            let shown = path.strip_prefix(root).unwrap().display();
+            (lines > SKILL_MD_MAX_LINES).then(|| format!("{shown}: {lines} lines"))
+        })
+        .collect();
+    assert!(
+        too_long.is_empty(),
+        "SKILL.md over {SKILL_MD_MAX_LINES} lines; move detail to references/:\n{}",
+        too_long.join("\n")
     );
 }
 

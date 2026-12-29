@@ -2,6 +2,7 @@
 //! `handoff-mcp` binary over stdio JSON-RPC: `handoff_update_task` moving a
 //! task into `review` adds a board item, moving it out resolves it.
 
+use crate::support::images::put_png;
 use crate::support::onboarding_e2e as support;
 
 use serde_json::json;
@@ -289,17 +290,34 @@ fn vrt_evidence_of_a_linked_requirement_sets_the_expected_and_actual_images() {
             }],
         }),
     );
-    task(&mut server, json!({ "id": "t1", "status": "review" }));
-
-    let text = board(&sandbox);
-    assert!(text.contains("- expected_image: vrt/golden.png"), "{text}");
-    assert!(text.contains("- actual_image: vrt/actual.png"), "{text}");
-    assert!(text.contains("- diff_image: vrt/diff.png"), "{text}");
-    let list = server.call("handoff_review_list", json!({}));
-    assert_eq!(
-        list["items"][0]["expected_image"], "vrt/golden.png",
-        "{list}"
+    // The evidence names its images from the project directory; the diff was
+    // never written.
+    let project = sandbox.handoff().parent().unwrap().to_path_buf();
+    put_png(&project, "vrt/golden.png");
+    put_png(&project, "vrt/actual.png");
+    let reply = task(&mut server, json!({ "id": "t1", "status": "review" }));
+    assert!(
+        reply.contains("Warning: review board:") && reply.contains("vrt/diff.png"),
+        "{reply}"
     );
+    let shown = server.call("handoff_get_task", json!({ "task_id": "t1" }));
+    assert_eq!(shown["status"], "review", "{shown}");
+
+    // A later run replaces the pictures; the item keeps the ones under review.
+    let golden = std::fs::read(project.join("vrt/golden.png")).unwrap();
+    std::fs::remove_dir_all(project.join("vrt")).unwrap();
+    let list = server.call("handoff_review_list", json!({}));
+    let item = &list["items"][0];
+    let stored = |key: &str| {
+        let path = item[key]
+            .as_str()
+            .unwrap_or_else(|| panic!("{key}: {item}"));
+        std::fs::read(sandbox.handoff().join(path)).unwrap()
+    };
+    assert_eq!(stored("expected_image"), golden);
+    assert_ne!(stored("actual_image"), golden);
+    assert!(item["diff_image"].is_null(), "{item}");
+    assert_eq!(item["similarity_pct"], 99.5);
 }
 
 #[test]
@@ -322,4 +340,163 @@ fn pre_checked_task_criteria_are_never_archived_as_user_choices() {
     assert!(archive.contains("task_id: t1"), "{archive}");
     assert!(!archive.contains("Selected choices"), "{archive}");
     assert!(!archive.contains("already verified"), "{archive}");
+}
+
+/// The CLI's `task bulk-update` follows the board like `task update`.
+#[test]
+fn a_bulk_update_adds_and_resolves_board_items() {
+    let (sandbox, mut server) = project();
+    create_task(&mut server);
+    let bulk = |status: &str| {
+        let updates = json!([{ "task_id": "t1", "status": status }]).to_string();
+        let out = sandbox.cli(&["task", "bulk-update", "--updates", &updates]);
+        assert_eq!(out.code, 0, "{} {}", out.stdout, out.stderr);
+        out.json()
+    };
+
+    let reply = bulk("review");
+    assert_eq!(reply["applied"], 1, "{reply}");
+    assert!(board(&sandbox).contains("- task_id: t1"), "{reply}");
+
+    let reply = bulk("in_progress");
+    assert_eq!(reply["applied"], 1, "{reply}");
+    assert!(!board(&sandbox).contains("- task_id: t1"));
+    assert!(decisions(&sandbox).contains("resolution: rework"));
+}
+
+/// SPEC-RBFIX-001 (R-036): how a task got into `review` makes no difference.
+/// A task created straight there is filed like one that was moved, except when
+/// it only waits to be merged.
+#[test]
+fn a_task_created_in_review_gets_a_board_item() {
+    let (sandbox, mut server) = project();
+    server.ok(
+        "handoff_doc_save",
+        json!({
+            "slug": "reqs-created",
+            "title": "Requirements",
+            "layer": "requirement",
+            "body": "# Requirements\n\n### REQ-902 Linked at creation\n\nBody.\n",
+        }),
+    );
+    // With an id the caller chose, then with one the server assigns.
+    task(
+        &mut server,
+        json!({
+            "id": "t1",
+            "title": "Chosen id",
+            "status": "review",
+            "requirement_ids": ["REQ-902"],
+            "done_criteria": [{ "item": "look at it", "checked": false }],
+        }),
+    );
+    task(
+        &mut server,
+        json!({ "title": "Assigned id", "status": "review" }),
+    );
+    task(
+        &mut server,
+        json!({ "id": "t3", "title": "Merge wait", "status": "review",
+                "labels": ["awaiting-merge"] }),
+    );
+    task(
+        &mut server,
+        json!({ "id": "t4", "title": "Not yet", "status": "todo" }),
+    );
+
+    let text = board(&sandbox);
+    assert_eq!(text.matches("- task_id: ").count(), 2, "{text}");
+    assert!(text.contains("### Chosen id"), "{text}");
+    assert!(text.contains("### Assigned id"), "{text}");
+    assert!(text.contains("- [ ] look at it"), "{text}");
+    assert!(text.contains("- REQ-902: Linked at creation"), "{text}");
+
+    // Its item follows the later changes like any other.
+    task(
+        &mut server,
+        json!({ "id": "t1", "status": "done",
+                              "done_criteria": [{ "item": "look at it", "checked": true }] }),
+    );
+    assert!(!board(&sandbox).contains("- task_id: t1\n"));
+    assert!(decisions(&sandbox).contains("resolution: approved"));
+}
+
+#[test]
+fn an_imported_task_in_review_gets_a_board_item() {
+    let (sandbox, mut server) = project();
+    let reply = server.ok(
+        "handoff_import_context",
+        json!({
+            "source": { "description": "review import" },
+            "tasks": [
+                { "title": "Imported review", "status": "review",
+                  "done_criteria": [{ "item": "check the import", "checked": false }] },
+                { "title": "Imported parent", "status": "in_progress", "children": [
+                    { "title": "Imported child", "status": "review" },
+                    { "title": "Imported merge wait", "status": "review",
+                      "labels": ["awaiting-merge"] },
+                ] },
+                { "title": "Imported todo", "status": "todo" },
+            ],
+        }),
+    );
+    assert!(
+        !reply.contains("review board"),
+        "success is silent: {reply}"
+    );
+
+    let text = board(&sandbox);
+    assert_eq!(text.matches("- task_id: ").count(), 2, "{text}");
+    assert!(text.contains("### Imported review"), "{text}");
+    assert!(text.contains("### Imported child"), "{text}");
+    assert!(text.contains("- [ ] check the import"), "{text}");
+}
+
+/// A board that cannot be written does not undo the creation.
+#[test]
+fn a_board_failure_on_creation_is_a_warning() {
+    let (sandbox, mut server) = project();
+    std::fs::create_dir(sandbox.handoff().join("review_board.md")).expect("blocker");
+    let reply = task(
+        &mut server,
+        json!({ "id": "t1", "title": "Made anyway", "status": "review" }),
+    );
+    assert!(
+        reply.contains("Warning: review board auto-sync failed"),
+        "{reply}"
+    );
+    let reply = server.ok(
+        "handoff_import_context",
+        json!({
+            "source": { "description": "review import" },
+            "tasks": [{ "title": "Imported anyway", "status": "review" }],
+        }),
+    );
+    assert!(
+        reply.contains("Warning: review board auto-sync failed"),
+        "{reply}"
+    );
+    assert!(reply.contains("Tasks created: 1"), "{reply}");
+}
+
+/// A plan item says when the work is done, not what it has to meet.
+#[test]
+fn plan_items_are_not_listed_as_requirements() {
+    let (sandbox, mut server) = project();
+    for (slug, doc_type, id) in [("reqs", "spec", "REQ-903"), ("plan", "plan", "PL-903")] {
+        server.ok(
+            "handoff_doc_save",
+            json!({ "slug": slug, "title": slug, "doc_type": doc_type, "layer": "requirement",
+                "body": format!("# D\n\n## {id} About {slug}\n- order: 1\n") }),
+        );
+    }
+    task(
+        &mut server,
+        json!({ "id": "t1", "title": "T", "status": "in_progress",
+            "requirement_ids": ["REQ-903"], "plan_items": ["PL-903"] }),
+    );
+    task(&mut server, json!({ "id": "t1", "status": "review" }));
+    let text = board(&sandbox);
+    assert!(text.contains("- REQ-903: About reqs"), "{text}");
+    assert!(!text.contains("PL-903"), "{text}");
 }

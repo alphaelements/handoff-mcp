@@ -307,7 +307,7 @@ handoff_save_context(
   session_status="closed",
   summary="Research complete: <topic summary>",
   decisions=[
-    { decision: "<key finding>", confidence: "confirmed|likely", reason: "<evidence>" }
+    { decision: "<key finding>", confidence: "confirmed"|"estimated", reason: "<evidence>" }
   ],
   handoff_notes=[
     { category: "suggestion",

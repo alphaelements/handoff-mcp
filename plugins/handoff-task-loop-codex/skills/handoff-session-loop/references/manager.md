@@ -12,12 +12,15 @@ child agent.
 
 ## Required procedure
 
-1. Load Handoff context and establish an active session when required.
+1. Load Handoff context and establish an active session when required. Reflect
+   answered Review Board items and settle `decision_mode` (`decisions.md`).
 2. For non-interactive `codex exec`, verify Handoff writes are permitted before
    any status transition. If they are cancelled, report `blocked` without
    delegating work; never strand tasks in `in_progress`.
 3. Inspect every candidate task and its dependencies. Choose only `todo` tasks
    with complete prerequisites, explicit done criteria, and a known file scope.
+   A plan run takes the tasks of `plan-run.md` instead. Tell the user the batch with the decision
+   block of `decisions.md`.
 4. Compare each task's intended files, generated outputs, migrations, and
    shared configuration. Parallelize only disjoint write scopes; reserve one
    slot for the Manager and use sequential stages for a shared worktree.
