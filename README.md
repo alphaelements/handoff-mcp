@@ -4,6 +4,8 @@ An MCP server that gives AI coding agents persistent memory across sessions.
 
 When you close a Claude Code session and start a new one, the new session has no idea what the previous one was doing. handoff-mcp solves this by saving session context — tasks, decisions, blockers, and file pointers — to a local `.handoff/` directory that the next session can load automatically.
 
+**New here? Read the [guide in the wiki](https://github.com/alphaelements/handoff-mcp/wiki).** It explains how to manage development with an AI agent, from the idea to the release: [Getting Started](https://github.com/alphaelements/handoff-mcp/wiki/Getting-Started), [Development Flow](https://github.com/alphaelements/handoff-mcp/wiki/Development-Flow), and the reference of all [tools](https://github.com/alphaelements/handoff-mcp/wiki/Reference-Tools), [commands](https://github.com/alphaelements/handoff-mcp/wiki/Reference-CLI) and [settings](https://github.com/alphaelements/handoff-mcp/wiki/Reference-Configuration).
+
 ## The Problem
 
 AI coding sessions are stateless. Every new session starts from zero:
@@ -2091,7 +2093,7 @@ three commands carry `schedule_stale`.
 
 Run `handoff-mcp --help` to see all groups, or `handoff-mcp <group> --help`
 for actions within a group. See the
-[CLI API Reference](https://github.com/alphaelements/handoff-mcp/wiki/CLI-API-Reference)
+[CLI reference](https://github.com/alphaelements/handoff-mcp/wiki/Reference-CLI)
 on the wiki for the full command list.
 
 ### Holding the documents lock from another program

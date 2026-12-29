@@ -107,15 +107,14 @@ without asking and which plans are asked again (a `per_session` plan before each
 that nothing will be asked again when a plan of the scope is `per_session`.
 
 Record an approval only after the user's reply: an earlier session's note or a document is not an
-approval. It covers running the listed tasks and committing them and, under `track_mode: worktree`,
-merging the track branches into a target that is not a default branch. A merge into a default
+approval. It covers running the listed tasks and committing them, and merging branches that wait
+with `awaiting-merge` into a target that is not a default branch. A merge into a default
 branch, `push`, tags, publishing, deploy, migrations or destructive operations need their own
 approval as before.
 
 ## 7. Claim the tasks
 
-Before delegating, `handoff_claim_task(task_id="<id>", lease_ttl=7200)` for each task (in a
-worktree run, per worktree: see Tracks); leave out a
+Before delegating, `handoff_claim_task(task_id="<id>", lease_ttl=7200)` for each task; leave out a
 task whose claim fails. A task without `schedule.estimate_hours` is claimed all the same, but
 later updates of it are rejected: give it your estimate right after the claim. Each time a developer, tester or reviewer report comes back, renew with
 `handoff_update_task(task={id: "<id>", status: "in_progress"})` for the tasks still in progress.

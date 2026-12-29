@@ -231,3 +231,14 @@ test("release.yml waits long enough (10-20 min) for npm propagation, for platfor
   ].sort();
   assert.deepEqual([...new Set(waited)].sort(), expected);
 });
+
+test("release.yml publishes nothing before the CI run of the commit has passed", () => {
+  const yml = releaseYml();
+  const job = (name) => yml.match(new RegExp(`\\n  ${name}:\\n([\\s\\S]*?)(?=\\n  [\\w-]+:\\n|$)`))?.[1] ?? "";
+  assert.match(job("ci-passed"), /gh run list --workflow ci\.yml --event push --commit "\$GITHUB_SHA"/);
+  assert.match(job("version-check"), /needs: \[[^\]]*\bci-passed\b/);
+  // Both roads to a registry begin at version-check.
+  for (const name of ["publish-platform-packages", "publish-crate"]) {
+    assert.match(job(name), /needs: version-check/, name);
+  }
+});

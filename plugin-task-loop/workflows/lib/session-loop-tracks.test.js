@@ -144,7 +144,7 @@ test('the Codex version runs the tracks one after the other and merges the same 
   assert.match(tracks, /remove `awaiting-merge`/);
   assert.match(tracks, /never move or delete/i);
   assert.doesNotMatch(tracks, /dev_isolation|git-step|```bash/);
-  assert.match(flat(read(CODEX, 'SKILL.md')), /worktree[^.]*not `done` before the merge/);
+  assert.match(flat(read(CODEX, 'SKILL.md')), /`awaiting-merge` is not `done` before the merge/);
 });
 
 test('session-loop says who makes the worktrees and who merges', () => {

@@ -73,7 +73,7 @@ test:
   before_script:
     - . scripts/cargo-env.sh
   script:
-    - cargo test --test integration
+    - cargo test --lib --test integration
 
 workflow-js-test:
   stage: test

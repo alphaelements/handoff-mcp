@@ -504,9 +504,10 @@ fn the_defaults_of_the_configuration_page_are_true() {
 
 #[test]
 fn the_reference_pages_are_up_to_date() {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docs/reference");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let dir = root.join("docs/reference");
     // The crate package, which cargo gives this file, comes without docs/.
-    if dir.with_file_name("../Cargo.toml.orig").exists() {
+    if root.join("Cargo.toml.orig").exists() {
         return;
     }
     let update = std::env::var_os("HANDOFF_UPDATE_REFERENCE").is_some();
