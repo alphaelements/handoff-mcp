@@ -66,6 +66,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A server that runs for a long time no longer keeps growing** (Linux). `handoff_doc_query` rebuilds its search index after a document changed, and the memory of the replaced index was not given back to the system: with 16 MB of documents a server reached 700 MB and more. It now stays near the size of one index.
 - **The board item filed for a task in `review` no longer lists plan items as requirements.**
 - **The images of visual evidence show on the board item that is filed when a task goes to `review`.** Their paths were stored as seen from the project directory, so the item could not open them.
 - **The scripts that sync generated files (`scripts/sync-*.sh`) refuse an unknown argument** such as `--help` instead of running the sync.

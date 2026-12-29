@@ -122,6 +122,10 @@ typst-layout = { version = "0.15", optional = true }
 typst-pdf = { version = "0.15", optional = true }
 typst-kit = { version = "0.15", optional = true, default-features = false, features = ["scan-fonts", "embedded-fonts"] }
 
+# `malloc_trim`, which only glibc has (src/context/mod.rs).
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 serde_json = "1"
 tempfile = "3.27.0"

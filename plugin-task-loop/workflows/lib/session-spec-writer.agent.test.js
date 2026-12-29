@@ -64,7 +64,7 @@ test('the body defines the confidence rule and the (要確認) marker', () => {
   assert.ok(body.includes('(要確認)'), 'low confidence items must carry the (要確認) marker');
   assert.ok(body.includes('low_confidence_spec'), 'must name the lint rule');
   assert.ok(!/planned but not yet\s+implemented/.test(body), 'the lint rule is implemented; must not call it planned');
-  assert.match(body, /low_confidence_spec[^]*?is implemented/, 'must state the lint rule is implemented');
+  assert.match(body, /`low_confidence_spec`[^.]*warns on every/, 'must say what the lint rule does');
 });
 
 test('the body defines the checker pass and forbids inventing requirements', () => {

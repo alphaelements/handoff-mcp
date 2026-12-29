@@ -129,6 +129,8 @@ mod roadmap_plan_approval_e2e;
 mod roadmap_status_e2e;
 mod roadmap_tracks_e2e;
 mod security_min_nfr_e2e;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod server_memory_e2e;
 mod session_loop_onboarding_e2e;
 mod session_loop_profile_e2e;
 mod session_ownership_e2e;
