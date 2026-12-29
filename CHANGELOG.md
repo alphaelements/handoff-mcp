@@ -7,13 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.53.0] - 2026-12-30
+
 ### Added
 
 - **`handoff_next_step` tells when requirements exist but no task does** (new state `no_tasks`, with the call that makes the tasks). It used to say that everything was done, or that a milestone could be released.
 - **Review board items with English labels are read** (`- [ ] Confirmed`, `Memo:`), beside the Japanese ones, and keep their language when they are changed. New items are still written with the Japanese labels.
 - **Copied images are removed with the review item that showed them** (`removed_images` of `handoff_review_resolve`), unless something in `.handoff/` still names them or they were edited.
 - **Evidence that names a missing file, or one outside the project, is recorded with a warning** (`handoff_trace_record`, `handoff_trace_update`, `handoff_trace_test_run`). `handoff_trace_impact` and `handoff_doc_req_impact` say so when `file` does not exist.
-
 - **The reference of all tools, commands and settings is generated from the program** (`docs/reference/`), and a test fails when it is out of date.
 
 ### Changed
