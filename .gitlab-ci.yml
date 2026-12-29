@@ -92,6 +92,13 @@ typst-version-check:
   script:
     - ./scripts/check-typst-versions.sh
 
+crate-package-check:
+  stage: test
+  before_script:
+    - . scripts/cargo-env.sh
+  script:
+    - ./scripts/check-crate-package.sh
+
 # --- Security stage (parallel, advisory — failures don't block merge) ---
 
 audit:
