@@ -28,6 +28,8 @@ impl Server {
     /// Spawns the server and initializes a fresh project in `dir`.
     pub fn start(dir: &Path) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_handoff-mcp"))
+            // The developer's project is not the one to measure.
+            .env_remove("CLAUDE_PROJECT_DIR")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

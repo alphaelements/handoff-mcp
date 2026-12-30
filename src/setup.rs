@@ -28,14 +28,12 @@ fn settings_path() -> Result<PathBuf> {
     Ok(Path::new(&home).join(".claude").join("settings.json"))
 }
 
-fn mcp_json_path() -> PathBuf {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    cwd.join(".mcp.json")
+fn mcp_json_path(project_dir: &Path) -> PathBuf {
+    project_dir.join(".mcp.json")
 }
 
-fn claude_md_path() -> PathBuf {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    cwd.join("CLAUDE.md")
+fn claude_md_path(project_dir: &Path) -> PathBuf {
+    project_dir.join("CLAUDE.md")
 }
 
 fn has_claude_md_handoff_section(path: &Path) -> bool {
@@ -488,7 +486,7 @@ pub fn run(opts: SetupOptions) -> Result<i32> {
     let mut settings = read_settings(&path)?;
 
     if opts.check {
-        run_check(&settings, &path, opts.global)?;
+        run_check(&settings, &path, &current_project_dir()?, opts.global)?;
         let report = diagnose_current_project(opts.run_commands)?;
         crate::outln!("\n{}", doctor::render_text(&report).trim_end());
         return Ok(readiness_exit_code(&report));
@@ -500,12 +498,19 @@ pub fn run(opts: SetupOptions) -> Result<i32> {
     }
 
     if opts.mcp_json {
-        run_mcp_json_only(opts.global, &mut settings, &path)?;
+        run_mcp_json_only(opts.global, &mut settings, &path, &current_project_dir()?)?;
         return Ok(EXIT_OK);
     }
 
     let project_dir = current_project_dir()?;
-    run_install(&mut settings, &path, opts.yes, opts.global, opts.force)?;
+    run_install(
+        &mut settings,
+        &path,
+        &project_dir,
+        opts.yes,
+        opts.global,
+        opts.force,
+    )?;
     run_project_scaffold(&project_dir, opts.yes)?;
 
     crate::outln!("\nRestart Claude Code for changes to take effect.");
@@ -671,7 +676,7 @@ fn run_project_scaffold(project_dir: &Path, assume_yes: bool) -> Result<()> {
     Ok(())
 }
 
-fn run_check(settings: &Value, path: &Path, global: bool) -> Result<()> {
+fn run_check(settings: &Value, path: &Path, project_dir: &Path, global: bool) -> Result<()> {
     crate::outln!("Settings file: {}", path.display());
 
     let hooks_obj = settings.get("hooks");
@@ -712,7 +717,7 @@ fn run_check(settings: &Value, path: &Path, global: bool) -> Result<()> {
             all_ok = false;
         }
     } else {
-        let mcp_path = mcp_json_path();
+        let mcp_path = mcp_json_path(project_dir);
         if has_mcp_json_entry(&mcp_path) {
             crate::outln!("  .mcp.json: handoff server configured");
         } else if mcp_path.exists() {
@@ -724,7 +729,7 @@ fn run_check(settings: &Value, path: &Path, global: bool) -> Result<()> {
         }
     }
 
-    let claude_md = claude_md_path();
+    let claude_md = claude_md_path(project_dir);
     if has_claude_md_handoff_section(&claude_md) {
         crate::outln!("  CLAUDE.md: handoff section present");
     } else if claude_md.exists() {
@@ -758,7 +763,12 @@ fn prompt_yn(question: &str) -> bool {
     trimmed.is_empty() || trimmed == "y" || trimmed == "yes"
 }
 
-fn run_mcp_json_only(global: bool, settings: &mut Value, settings_path: &Path) -> Result<()> {
+fn run_mcp_json_only(
+    global: bool,
+    settings: &mut Value,
+    settings_path: &Path,
+    project_dir: &Path,
+) -> Result<()> {
     if global {
         if has_global_mcp_entry(settings) {
             crate::outln!("  settings.json mcpServers: handoff server already configured (global). Nothing to do.");
@@ -771,7 +781,7 @@ fn run_mcp_json_only(global: bool, settings: &mut Value, settings_path: &Path) -
             crate::outln!("\nRestart Claude Code for changes to take effect.");
         }
     } else {
-        let mcp_path = mcp_json_path();
+        let mcp_path = mcp_json_path(project_dir);
         if has_mcp_json_entry(&mcp_path) {
             crate::outln!("  .mcp.json: handoff server already configured. Nothing to do.");
             return Ok(());
@@ -788,6 +798,7 @@ fn run_mcp_json_only(global: bool, settings: &mut Value, settings_path: &Path) -
 fn run_install(
     settings: &mut Value,
     path: &Path,
+    project_dir: &Path,
     yes: bool,
     global: bool,
     force: bool,
@@ -870,7 +881,7 @@ fn run_install(
     }
 
     if !global {
-        let mcp_path = mcp_json_path();
+        let mcp_path = mcp_json_path(project_dir);
         let needs_mcp = !has_mcp_json_entry(&mcp_path);
 
         if needs_mcp {
@@ -898,7 +909,7 @@ fn run_install(
     }
 
     // CLAUDE.md template
-    let claude_md = claude_md_path();
+    let claude_md = claude_md_path(project_dir);
     let has_section = has_claude_md_handoff_section(&claude_md);
     if has_section && !force {
         crate::outln!("  CLAUDE.md: handoff section already present");
@@ -1037,7 +1048,7 @@ mod tests {
         let path = dir.path().join("settings.json");
 
         let mut settings = Value::Object(serde_json::Map::new());
-        run_install(&mut settings, &path, false, false, false).unwrap();
+        run_install(&mut settings, &path, dir.path(), true, false, false).unwrap();
 
         let written: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -1045,6 +1056,10 @@ mod tests {
         assert!(hooks.contains_key("UserPromptSubmit"));
         assert!(hooks.contains_key("PreToolUse"));
         assert!(!hooks.contains_key("SessionStart"));
+        // The project's own files go to the directory given, not to the one
+        // the process runs in.
+        assert!(has_mcp_json_entry(&dir.path().join(".mcp.json")));
+        assert!(has_claude_md_handoff_section(&dir.path().join("CLAUDE.md")));
     }
 
     #[test]
@@ -1060,7 +1075,7 @@ mod tests {
             }
         });
 
-        run_install(&mut settings, &path, false, false, false).unwrap();
+        run_install(&mut settings, &path, dir.path(), true, false, false).unwrap();
 
         let written: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -1075,10 +1090,10 @@ mod tests {
         let path = dir.path().join("settings.json");
 
         let mut settings = Value::Object(serde_json::Map::new());
-        run_install(&mut settings, &path, false, false, false).unwrap();
+        run_install(&mut settings, &path, dir.path(), true, false, false).unwrap();
 
         let mut settings2 = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        run_install(&mut settings2, &path, false, false, false).unwrap();
+        run_install(&mut settings2, &path, dir.path(), true, false, false).unwrap();
 
         let written: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -1096,7 +1111,7 @@ mod tests {
         let path = dir.path().join("settings.json");
 
         let mut settings = Value::Object(serde_json::Map::new());
-        run_install(&mut settings, &path, false, false, false).unwrap();
+        run_install(&mut settings, &path, dir.path(), true, false, false).unwrap();
 
         let mut settings2: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -1283,7 +1298,7 @@ mod tests {
         std::fs::write(&path, original).unwrap();
 
         let mut settings: Value = serde_json::from_str(original).unwrap();
-        run_install(&mut settings, &path, false, false, false).unwrap();
+        run_install(&mut settings, &path, dir.path(), true, false, false).unwrap();
 
         let written = std::fs::read_to_string(&path).unwrap();
         let env_pos = written.find("\"env\"").unwrap();
@@ -1324,7 +1339,7 @@ mod tests {
             }
         });
 
-        run_install(&mut settings, &path, false, false, false).unwrap();
+        run_install(&mut settings, &path, dir.path(), true, false, false).unwrap();
 
         let written: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -1351,7 +1366,7 @@ mod tests {
             }
         });
 
-        run_install(&mut settings, &path, false, false, false).unwrap();
+        run_install(&mut settings, &path, dir.path(), true, false, false).unwrap();
 
         let written: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
