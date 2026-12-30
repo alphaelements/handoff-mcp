@@ -2986,7 +2986,7 @@ const RED_CHECK_SCHEMA = {
 
 const CHANGES_PROPERTIES = {
   changes: { type: 'object', description: 'The JSON of `verify changes`, as printed and complete' },
-  test_files: { type: 'array', items: { type: 'string' }, description: 'Paths of `changes` that hold tests or expected values only' },
+  test_files: { type: 'array', items: { type: 'string' }, description: 'Paths of `changes` that hold tests or expected values only, without mere lists of tests that lost no entry' },
 };
 
 const CHANGE_CHECK_SCHEMA = { type: 'object', properties: CHANGES_PROPERTIES, required: ['changes', 'test_files'] };
@@ -3256,7 +3256,8 @@ function fixRules(limit) {
     '- Do not change a done_criteria line, a specification or the definition of a check (`.handoff/config.toml`). What ' +
       'cannot be met without that goes to `remaining`.',
     '- Change the expected value of a test, or remove or disable one, only when the test itself is wrong, and list it in ' +
-      '`test_changes`, also when a developer of this session wrote it.',
+      '`test_changes`, also when a developer of this session wrote it. Taking a test out of a file that lists, loads or ' +
+      'registers tests removes it.',
     '- List every file you change in `fixes`, by its path from the top of the git working tree, also one you put back to ' +
       'what it was. After formatting or generating files outside `verify run`, list every file that changed. Another agent ' +
       'compares the list with the files.',
@@ -3387,20 +3388,27 @@ function buildRedCheckSection(v, { redTaskIds, limit, relaunched = false }) {
   ].join('\n');
 }
 
-const changesStep = (snapshot) => [
-  `\`handoff-mcp verify changes --since ${snapshot}\`. Return its JSON as \`changes\`, complete: leave out no entry of`,
-  `   \`changed\`. When it prints an error, return that JSON. In \`test_files\`, name the paths of \`changed\` whose`,
-  '   `at_start` is true and that hold tests or expected values only. Leave out a file that also holds production code.',
+const changesStep = (snapshot) =>
+  `\`handoff-mcp verify changes --since ${snapshot}\`. Return its JSON as \`changes\`, complete: leave out no entry of \`changed\`. When it prints an error, return that JSON.`;
+
+/** Which of the changed files are tests. A list of tests that only grew is none. */
+const TEST_FILES_STEP = [
+  '2. In `test_files`, name the paths of `changed` whose `at_start` is true and that hold tests or expected values only.',
+  '   Leave out a file that also holds production code. Leave out a file that only lists, loads or registers tests kept in',
+  "   other files, but only when `git diff HEAD -- ':/<path>'` shows that every entry it had is still there and still active,",
+  '   and it names every new test file that needs an entry (`git status --short`). When an entry is gone, switched off or',
+  '   missing, name the file: a test does not run. Name it too when that diff is empty.',
 ];
 
 /** The whole prompt of the agent that reads what changed since the snapshot. */
 function buildChangeCheckPrompt(sessionId, snapshot) {
   return [
-    `You read which files changed in session ${sessionId}. You only run this command in the project directory and hand on`,
-    'what it prints. Edit no file, and do not say whether anything is right or wrong.',
+    `You read which files changed in session ${sessionId}. You only run the commands below in the project directory and hand`,
+    'on what they show. Edit no file, and do not say whether anything is right or wrong.',
     '',
     '## Verification',
-    `1. ${changesStep(snapshot).join('\n')}`,
+    `1. ${changesStep(snapshot)}`,
+    ...TEST_FILES_STEP,
   ].join('\n');
 }
 
@@ -3414,7 +3422,7 @@ function buildFinalCheckPrompt(sessionId, snapshot = null) {
     `1. \`handoff-mcp verify status test\``,
     `2. Only when its \`ok\` is not true (its exit code is then 1): \`handoff-mcp verify run test\`, once, then`,
     `   \`handoff-mcp verify status test\` again.`,
-    ...(snapshot ? [`3. After that: ${changesStep(snapshot).join('\n')}`] : []),
+    ...(snapshot ? [`3. After that: ${changesStep(snapshot)}`] : []),
     ``,
     `Return the JSON of the first status as \`status\`; when you ran the test, its JSON as \`run\` and the second status as`,
     `\`status_after\`. Do not say whether it passed. \`test_count\`: the number of tests the output of the record shows as`,

@@ -588,9 +588,20 @@ test('the prompts that read changes ask for the JSON and no judgement', () => {
   for (const prompt of [buildChangeCheckPrompt('s1', 'snap'), buildFinalCheckPrompt('s1', 'snap')]) {
     assert.match(prompt, /verify changes --since snap/);
     assert.match(prompt, /leave out no entry/);
-    assert.match(prompt, /`test_files`/);
   }
   assert.doesNotMatch(buildFinalCheckPrompt('s1'), /verify changes/);
+  // The workflow uses the tests only of the first comparison.
+  assert.doesNotMatch(buildFinalCheckPrompt('s1', 'snap'), /test_files/);
+});
+
+test('a list of tests is named as a test only when a test no longer runs', () => {
+  const prompt = buildChangeCheckPrompt('s1', 'snap');
+  assert.match(prompt, /`test_files`/);
+  assert.match(prompt, /Leave out a file that only lists, loads or registers tests/);
+  // From the top of the repository: the project may lie below it.
+  assert.match(prompt, /git diff HEAD -- ':\/<path>'/);
+  assert.match(prompt, /entry is gone, switched off or\s+missing, name the file/);
+  assert.match(prompt, /Name it too when that diff is empty/);
 });
 
 test('per_developer: the developer is told which tasks need the failing test first', () => {

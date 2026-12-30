@@ -96,7 +96,7 @@ failure is this session's, and so are all of them when the prompt names no start
 
 A launch that only reads the changes runs `handoff-mcp verify changes` as its prompt says and returns
 the JSON as printed, with every entry. It also names in `test_files` which of the listed files hold
-only tests or expected values. It edits nothing and gives no opinion on the changes.
+only tests or expected values, as the prompt tells them apart. It edits nothing and gives no opinion on the changes.
 
 ### Final check
 
