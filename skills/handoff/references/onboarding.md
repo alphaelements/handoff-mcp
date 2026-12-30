@@ -253,8 +253,10 @@ it for people and agents to read.
 | `install` / `build` / `test` / `lint` / `format` / `typecheck` | The usual project commands |
 | `smoke` | One command that shows the application still starts and works |
 | `audit` | Dependency audit |
+| `test_scoped` | The tests of some targets only: a list such as `["npm", "test", "--", "{targets}"]`, run without a shell |
+| `env` | A table of variables for the commands `handoff-mcp verify` runs |
 
-- Each value is a shell command line (a string); every key is optional.
+- Each value but the last two is a shell command line (a string); every key is optional.
 - `handoff-mcp setup` (run by the user in a terminal) detects commands from
   `package.json` scripts, `Cargo.toml` and `pyproject.toml`, writes the keys
   that have no value yet, and adds the `CLAUDE.md` sections with those values.
@@ -264,6 +266,9 @@ it for people and agents to read.
 - When a command changes, update `[commands]` first, then the `Build & Test`
   copy in `CLAUDE.md`.
 - The MCP server never runs these commands.
+- `handoff-mcp verify run <name>` (in the shell, in the directory to be checked) runs one and
+  records the result; `handoff-mcp verify status <name>` exits with 0 while the last run
+  passed and neither the files nor the command changed since. `verify --help` has the details.
 
 ## The `beginner` preset
 

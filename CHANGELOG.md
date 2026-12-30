@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`handoff-mcp verify run <name>` runs a command of `[commands]` and records the result**: exit code, times, the end of the output, and what the working tree held. `handoff-mcp verify status` says whether the last result still holds, or whether files, the command or its variables changed since. Both work on the current directory, so a worktree is checked itself. See "Running checks" in the README.
+- **`[commands] test_scoped` declares how to test some targets only** (`["npm", "test", "--", "{targets}"]`), and **`[commands.env]`** variables for the commands `verify` runs. `handoff_update_config` warns about a definition that cannot work.
+
+### Changed
+
+- **A command that is stopped because its time is up takes everything it started with it**, also processes started while it is being stopped, and on Linux those whose parent has already ended. The same happens when handoff-mcp itself is told to end while a command runs (`setup --check --run`, `release-check --run`, `verify run`).
+
 ## [0.53.0] - 2026-12-30
 
 ### Added

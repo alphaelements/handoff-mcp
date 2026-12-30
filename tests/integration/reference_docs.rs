@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use handoff_mcp::cli::{group_actions, tool_of, GROUPS};
+use handoff_mcp::cli::{group_actions, group_usage, tool_of, GROUPS};
 use handoff_mcp::mcp::handlers::config_keys::KEYS;
 use handoff_mcp::mcp::tools::all_tool_definitions;
 use handoff_mcp::storage::config::Config;
@@ -164,6 +164,8 @@ const SETTINGS: &[(&str, &str, &str)] = &[
     ("commands.typecheck", "", "Type check"),
     ("commands.smoke", "", "One command that shows that the application starts"),
     ("commands.audit", "", "Check of the dependencies for known weaknesses"),
+    ("commands.test_scoped", "", "Test some targets only, for `handoff-mcp verify run`: a list, the program first, with `{targets}` or `{target}`"),
+    ("commands.env.*", "", "A variable for every command `handoff-mcp verify run` starts"),
     ("commands.**", "", "Any other command of your own"),
     ("onboarding.preset", "", "The preset that was applied last: `beginner`"),
     ("onboarding.preflight", "`\"off\"`", "Readiness check before `/session-loop` plans: `off`, `check`, `run`"),
@@ -408,7 +410,7 @@ fn cli_page() -> String {
         let about = about.split(" (").next().unwrap();
         write!(page, "\n## `{group}`\n\n{about}\n").unwrap();
         let Some(actions) = group_actions(group) else {
-            let usage = handoff_mcp::release::cli::USAGE;
+            let usage = group_usage(group).expect("a group without actions has a usage text");
             write!(page, "\n```text\n{}\n```\n", usage.trim_end()).unwrap();
             continue;
         };

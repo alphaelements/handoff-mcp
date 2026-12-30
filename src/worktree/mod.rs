@@ -12,7 +12,7 @@
 mod checks;
 mod cleanup;
 mod default_branch;
-mod git;
+pub(crate) mod git;
 
 use std::fs::File;
 use std::path::{Path, PathBuf};

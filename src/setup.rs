@@ -547,6 +547,7 @@ fn diagnose_current_project(run_commands: bool) -> Result<doctor::DoctorReport> 
     }
 
     let pending = request(&[], false)?.commands_to_run;
+    runner::stop_on_signals();
     let results = runner::run_pending(&pending, &project_dir);
     request(&results, true)
 }

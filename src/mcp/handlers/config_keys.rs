@@ -124,6 +124,8 @@ pub const KEYS: &[&str] = &[
     "commands.typecheck",
     "commands.smoke",
     "commands.audit",
+    "commands.test_scoped",
+    "commands.env.*",
     "onboarding.preset",
     "onboarding.preflight",
     "onboarding.next_step",

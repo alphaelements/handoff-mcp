@@ -176,6 +176,7 @@ fn check(options: &Options) -> Result<ReleaseReport> {
     if !options.run_commands || first.commands_to_run.is_empty() {
         return Ok(first);
     }
+    runner::stop_on_signals();
     let results = runner::run_pending(&first.commands_to_run, &project_dir);
     request(&results, &[])
 }

@@ -141,6 +141,42 @@ EXIT CODE:
     2  the check could not be carried out (usage error, unknown milestone)
 ```
 
+## `verify`
+
+Run a check of [commands] and record it: run <name> [--target <target>], status [<name>]
+
+```text
+handoff-mcp verify — run a check of the project and record it
+
+USAGE:
+    handoff-mcp verify run <name> [--target <target>]... [--timeout <seconds>]
+                                  [--project-dir <path>]
+    handoff-mcp verify status [<name>...] [--project-dir <path>]
+
+    run     Run a command of [commands] in .handoff/config.toml with the variables of
+            [commands.env], print the result as JSON and record it. <name> is test, lint,
+            format, typecheck, ... or test_scoped, which tests the given targets only.
+            Without test_scoped, test runs instead; without typecheck, lint.
+    status  Compare the newest record of each command with the project as it is now:
+            fresh, stale (files, the command or its variables changed), missing, unknown.
+            Without names: every command that was run in this directory. A failure of
+            test_scoped counts until its targets are run again.
+
+OPTIONS:
+    --target <target>       What test_scoped tests; once per target
+    --timeout <seconds>     Stop the command after this time, with all it started
+                            (default: [onboarding] command_timeout_sec, else 600)
+    --project-dir <path>    Project directory (default: the current directory, even
+                            when CLAUDE_PROJECT_DIR names another one)
+    -h, --help              Print this help
+
+EXIT CODE:
+    0  run: it passed. status: every command listed passed and is fresh
+    1  run: it failed. status: a command failed, or its record does not hold
+    2  nothing could be run or compared (usage or configuration error)
+    3  run: stopped because its time was up
+```
+
 ## `calendar`
 
 Calendar settings

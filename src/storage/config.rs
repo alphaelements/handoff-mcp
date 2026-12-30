@@ -172,7 +172,8 @@ pub const COMMAND_KEYS: &[&str] = &[
 /// fills it from the project's manifests and copies the values into the
 /// `Build & Test` section of `CLAUDE.md`; the readiness and release checks
 /// read it. handoff-mcp's MCP server never runs these commands: it hands them
-/// to the agent, and only the `setup --check --run` CLI executes them.
+/// to the agent. Only the CLI executes them (`setup --check --run`,
+/// `release-check --run`, `verify run`).
 ///
 /// Any string is accepted, so a project whose layout the inference does not
 /// know works once the user writes the commands by hand (SPEC-ONB-093).
@@ -196,9 +197,10 @@ pub struct CommandsConfig {
     /// Dependency audit command.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit: Option<String>,
-    /// Keys this version does not know. They are kept so that rewriting
-    /// config.toml never drops a command the project (or a newer handoff-mcp)
-    /// defined; nothing here reads them.
+    /// Every other key. They are kept so that rewriting config.toml never
+    /// drops a command the project (or a newer handoff-mcp) defined. Only
+    /// `handoff-mcp verify` reads them (`crate::verify::plan`): `test_scoped`,
+    /// `env`, and commands of the project's own.
     #[serde(flatten)]
     pub extra: BTreeMap<String, toml::Value>,
 }

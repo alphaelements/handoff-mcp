@@ -630,6 +630,7 @@ A program that cannot lock files itself can hold this lock through
 .mermaid-cache/
 # Chart file channel: requests, responses, and rendered output.
 /charts/
+/verify/
 ```
 
 ### What to track
@@ -1436,6 +1437,11 @@ format = "npm run format"
 typecheck = "npm run typecheck"
 smoke = "./scripts/smoke.sh"   # One command that shows the app still starts and works
 audit = "npm audit"            # Dependency audit
+# The tests of some targets only, for `handoff-mcp verify` (see Running checks). A list, run without a shell.
+test_scoped = ["npm", "test", "--", "{targets}"]
+
+[commands.env]             # Variables for the commands `handoff-mcp verify` runs
+CI = "1"
 
 [release]                  # Pre-release check (see Release check)
 manual_checks = ["docs_updated", "store_listing"]   # Items a person confirms: manual:<name>
@@ -1465,6 +1471,44 @@ is merged key by key.
 fills it from the project's manifests (see
 [Project sections and commands](#project-sections-and-commands)). The MCP server
 never runs these commands itself.
+
+### Running checks
+
+`handoff-mcp verify run <name>` runs a command of `[commands]`, prints the result as
+JSON and records it. `handoff-mcp verify status` says whether that result still holds.
+Neither has an MCP tool: the server never runs a command.
+
+```bash
+handoff-mcp verify run test                                    # the whole suite
+handoff-mcp verify run test_scoped --target a.test --target b.test
+handoff-mcp verify status test                                 # exit code 0: passed, and nothing changed since
+```
+
+- **`test_scoped`** is a list, the program first. `{targets}` stands for all targets, each
+  an argument of its own; `{target}` runs the command once per target and may be part of a
+  longer argument (`"--filter={target}"`). No shell is involved, and a target that starts
+  with `-` is refused, because the program would take it as an option. On Windows name the
+  file, such as `npm.cmd`.
+  A placeholder in code for a shell or an interpreter (`sh -c`, `cmd /C`, `python -c`) is refused: pass the target as
+  an argument, as in `["sh", "-c", "npm test -- \"$1\"", "sh", "{target}"]`.
+- Without `test_scoped`, `test` runs instead; without `typecheck`, `lint`. The result says
+  so in `substituted_for`.
+- **`[commands.env]`** holds variables for these commands. Records keep their names, not
+  their values; what a command prints itself is kept as it is. `setup --check --run` and `release-check --run` do not use them.
+- `--timeout <seconds>` (default: `[onboarding] command_timeout_sec`, else 600) stops the
+  command with everything it started. Exit code: 0 passed, 1 failed, 2 could not run,
+  3 timed out.
+- A record is **stale** when a tracked or an untracked file changed (ignored files and
+  `.handoff/` do not count; a commit alone changes nothing), when the command or a variable
+  changed, or when files changed during the run. Without a git repository, or when the
+  repository ignores the project, it is `unknown`.
+- A file that is changed **and put back** during a run cannot be told from one that was
+  only written again: the record then holds, with a warning.
+- A failure of `test_scoped` counts until its targets are run again with the same command and files. A run that was
+  interrupted counts as not passed.
+- Both work on the **current directory**, not on `CLAUDE_PROJECT_DIR`, so that a worktree is
+  checked itself; the commands do not get that variable either. Each worktree has records of its own. The last 200 are kept in
+  `.handoff/verify/`, which belongs in `.handoff/.gitignore`.
 
 All configuration sections can be updated via `handoff_update_config` with dot-notation keys (e.g., `"calendar.work_hours_per_day": 7`).
 
@@ -2051,7 +2095,7 @@ handoff-mcp dashboard
   `--start-date ""` and `--due-date ""` clear the value.
 
 **Available groups:** `init`, `task`, `session`, `config`, `roadmap`,
-`worktree`, `memory`, `referral`, `assignee`, `milestone`, `release-check`,
+`worktree`, `memory`, `referral`, `assignee`, `milestone`, `release-check`, `verify`,
 `calendar`, `labels`, `project`, `metrics`, `capacity`, `schedule`, `dashboard`,
 `next-step`, `timer`, `doc`, `report`, `review`, `trace`.
 
