@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`handoff_dashboard` no longer writes to projects other than the calling one.** It used to end expired claims in every project it listed, which changed task files there. It now shows them as expired.
 - **Items of plan documents are no longer counted as requirements by the release check**, so a milestone that has a plan can pass.
 
 ## [0.53.0] - 2026-12-30

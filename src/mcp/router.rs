@@ -114,10 +114,9 @@ static HELD_WRITE_LOCKS: Mutex<BTreeSet<WriteLockKey>> = Mutex::new(BTreeSet::ne
 /// Signalled whenever a key leaves [`HELD_WRITE_LOCKS`].
 static WRITE_LOCK_RELEASED: Condvar = Condvar::new();
 
-/// Write tools that lock each project they write to by themselves instead of
-/// the caller's one: `handoff_dashboard` reclaims expired leases in every
-/// project it scans. Taking the caller's lock around that as well would let two
-/// dashboards deadlock, each waiting for the other's project.
+/// Write tools that take the caller's lock by themselves, only for the part that
+/// writes: `handoff_dashboard` reclaims the expired leases of the calling project
+/// and only reads the others, which can take long.
 const SELF_LOCKING_TOOLS: &[&str] = &["handoff_dashboard"];
 
 /// Tool names that never mutate `.handoff/` state (verified by reading each
@@ -950,39 +949,36 @@ mod write_lock_tests {
         assert_ne!(write_lock_key(&other.path().join(".handoff")), before);
     }
 
-    /// The dashboard reclaims expired leases in the projects it scans, so it
-    /// takes the lock of each of them and not the one of the caller.
+    /// The dashboard reclaims expired leases in the calling project only, so it
+    /// waits for the writers of that project when it scans it, and for no other.
     #[test]
-    fn the_dashboard_waits_for_the_writers_of_the_projects_it_scans() {
-        let caller = project();
+    fn the_dashboard_waits_only_for_the_writers_of_the_calling_project() {
         let root = tempfile::tempdir().unwrap();
-        let scanned = root.path().join("scanned");
-        std::fs::create_dir(&scanned).unwrap();
-        crate::storage::init_handoff(&scanned, "scanned", "").unwrap();
-        let dashboard = || {
+        let project = |name: &str| {
+            let dir = root.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            crate::storage::init_handoff(&dir, name, "").unwrap();
+            dir
+        };
+        let (own, other) = (project("own"), project("other"));
+        let dashboard = |caller: &Path| {
             let (dir, arguments) = (
-                caller.path().to_path_buf(),
-                json!({ "scan_dirs": [root.path()] }),
+                caller.to_path_buf(),
+                json!({ "scan_dirs": [root.path()], "exclude_patterns": ["none"] }),
             );
             watched(move || call("handoff_dashboard", &dir, arguments))
         };
 
-        let own_writer = acquire_write_lock(&caller.path().join(".handoff"));
-        let (events, thread) = dashboard();
-        assert_eq!(
-            first(&events),
-            DONE,
-            "waited for a project it does not scan"
-        );
+        let writer = acquire_write_lock(&other.join(".handoff"));
+        let (events, thread) = dashboard(&own);
+        assert_eq!(first(&events), DONE, "waited for a project it only reads");
         thread.join().unwrap();
-        drop(own_writer);
 
-        let writer = acquire_write_lock(&scanned.join(".handoff"));
-        let (events, thread) = dashboard();
-        assert_eq!(first(&events), BLOCKED, "scanned a project being written");
+        let (events, thread) = dashboard(&other);
+        assert_eq!(first(&events), BLOCKED, "wrote beside another writer");
         drop(writer);
         let text = finish(events, thread);
-        assert!(text.contains("scanned"), "{text}");
+        assert!(text.contains("own") && text.contains("other"), "{text}");
     }
 
     #[test]

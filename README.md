@@ -2180,7 +2180,9 @@ only: over MCP the identity is always the server's own.
 A claim protects work in progress. It ends when the task leaves `in_progress`,
 when the session it was made for is closed, and when its lease expires. Only
 an expired lease changes the status, and only of an `in_progress` task, which
-goes back to `todo`: a task that waits in `review` or `blocked` stays there. Over
+goes back to `todo`: a task that waits in `review` or `blocked` stays there.
+`handoff_dashboard` ends expired claims of the calling project only; those of the other
+projects it lists are shown as expired, and nothing is written there. Over
 MCP a claim belongs to the caller's active session in this worktree, if there is
 exactly one. A session saved from the CLI has no owner, so there a claim ends
 with a session only when `--session-id` names it. A claim made for a closed
