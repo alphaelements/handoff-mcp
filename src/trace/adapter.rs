@@ -325,6 +325,12 @@ pub fn build_trace_input(
         layer_doc_ids,
         runs_latest: collect_runs_latest(runs_latest),
         runs_latest_hashes: collect_runs_latest_hashes(runs_latest),
+        runs_latest_verified_hashes: runs_latest
+            .items
+            .iter()
+            .filter(|(_, latest)| !latest.verified_hashes.is_empty())
+            .map(|(id, latest)| (id.clone(), latest.verified_hashes.clone()))
+            .collect(),
         stable_id_owners,
         configured_layers,
         profile_layers,

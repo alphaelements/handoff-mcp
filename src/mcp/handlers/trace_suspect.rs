@@ -540,8 +540,7 @@ fn handle_clear(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
                     handoff,
                     &docs_snapshot,
                     &s.item,
-                    &latest.result,
-                    &latest.run_id,
+                    latest,
                     executor_kind,
                     executor_id.as_deref(),
                 )?;

@@ -36,6 +36,7 @@ const OWN_KEYS: &[&str] = &[
     "suspect",
     "tasks",
     "acceptance_criteria",
+    "reverify",
 ];
 
 /// `subtree.<key>` names accepted by `fields` (the serialized `Subtree`).
@@ -380,6 +381,8 @@ struct NodeContext<'a> {
     /// Per item, the distinct kinds of suspect it carries (SPEC-TREE-008:
     /// `own.suspect` is a `string[]`; empty when the item has none).
     suspect_kinds: HashMap<&'a str, Vec<SuspectKind>>,
+    /// `passing` items that rest on an outdated result (`own.reverify`).
+    outdated: HashSet<&'a str>,
     /// Items carrying a tree-structure finding (parent_dangling, ...).
     tree_gap_items: HashSet<&'a str>,
     /// Items carrying a structural-defect trace gap (see [`is_defect_gap`]) —
@@ -414,7 +417,7 @@ impl NodeContext<'_> {
             .subtree(id)
             .map(|s| s.tasks.clone())
             .unwrap_or_default();
-        json!({
+        let mut own = json!({
             "state": self.graph.state(id),
             "dev_stage": meta.and_then(|m| m.dev_stage.as_deref()),
             "approval": meta
@@ -427,7 +430,12 @@ impl NodeContext<'_> {
             "suspect": self.suspect_kinds.get(id).cloned().unwrap_or_default(),
             "tasks": tasks,
             "acceptance_criteria": meta.map_or(0, |m| m.acceptance.len()),
-        })
+        });
+        // Only marked items carry the key (SPEC-VFY-017).
+        if self.outdated.contains(id) {
+            own["reverify"] = json!(true);
+        }
+        own
     }
 
     /// The node without its `children` (the caller sets those). `emitted_under`
@@ -638,6 +646,7 @@ pub fn handle_trace_tree(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
         meta: collect_item_meta(&loaded.docs),
         inputs,
         suspect_kinds: suspect_kinds_by_item(&graph),
+        outdated: graph.passing_on_outdated_results(),
         tree_gap_items: graph.tree_gaps().iter().map(|g| g.item.as_str()).collect(),
         trace_gap_items: graph
             .gaps()

@@ -235,6 +235,10 @@ pub struct TraceInput {
     /// `runs_latest` entry is `"pass"` (`trace_suspect`'s `result`-kind
     /// check, §3.2).
     pub runs_latest_hashes: HashMap<String, RunResultHashes>,
+    /// stable_id -> what its latest recorded `pass` verified: `verifies`
+    /// reference -> the hash it resolved to then (SPEC-VFY-017). Empty for a
+    /// result recorded without it.
+    pub runs_latest_verified_hashes: HashMap<String, BTreeMap<String, String>>,
     /// stable_id -> owning document ids, project-wide (t360.2's
     /// `collect_all_stable_ids` output shape, reused verbatim — a stable_id
     /// mapping to more than one document is a `duplicate_id` gap).
@@ -345,6 +349,7 @@ impl Default for TraceInput {
             layer_doc_ids: std::collections::HashSet::new(),
             runs_latest: HashMap::new(),
             runs_latest_hashes: HashMap::new(),
+            runs_latest_verified_hashes: HashMap::new(),
             stable_id_owners: HashMap::new(),
             configured_layers: Vec::new(),
             profile_layers: Vec::new(),

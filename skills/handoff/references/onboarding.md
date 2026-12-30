@@ -182,7 +182,7 @@ handoff_release_check(milestone: "v1.0")
 |------|-------------|
 | `tasks_done` | every leaf task of the milestone is `done` or `skipped`; `refs` = the unfinished task ids. A subtask without a milestone of its own belongs to its parent's |
 | `no_open_bugs` | no task of the milestone labelled `bug` is open; `refs` = the open ones |
-| `requirements_verified` | every requirement-layer item planned for the milestone is `passing`; `refs` = the others. `skip` when the milestone has no requirement item |
+| `requirements_verified` | every requirement-layer item planned for the milestone is `passing` without resting on an outdated result (a `reverify` mark of `handoff_trace_suspect` that no later recorded pass has answered); `refs` = the others. Items only plan documents define do not count. `skip` when the milestone has no requirement item |
 | `tests_pass` | the reported result of `[commands] test` has exit code 0 |
 | `smoke_pass` | the reported result of `[commands] smoke` has exit code 0 |
 | `secrets_untracked` | see above |

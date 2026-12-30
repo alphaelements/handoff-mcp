@@ -627,3 +627,107 @@ fn no_code_drift_items_means_no_code_suspects() {
     assert!(out.suspects.is_empty());
     assert!(out.reverify.is_empty());
 }
+
+// -- SPEC-VFY-017: what a recorded pass verified --
+
+/// `AT-001` passes and verifies `REQ-001` and `REQ-001#AC1`; both changed
+/// since the links were baselined. `verified` is what the pass recorded.
+fn changed_requirement(verified: &[(&str, &str)]) -> TraceInput {
+    let requirement = TraceItemInput {
+        def_hash: Some("req-v2".to_string()),
+        ac_hashes: BTreeMap::from([("AC1".to_string(), "ac-v2".to_string())]),
+        ..item("REQ-001")
+    };
+    let verifier = TraceItemInput {
+        verifies: vec!["REQ-001".to_string(), "REQ-001#AC1".to_string()],
+        link_baselines: BTreeMap::from([
+            ("REQ-001".to_string(), "req-v1".to_string()),
+            ("REQ-001#AC1".to_string(), "ac-v1".to_string()),
+        ]),
+        ..item("AT-001")
+    };
+    let verified: BTreeMap<String, String> = verified
+        .iter()
+        .map(|(upstream, hash)| (upstream.to_string(), hash.to_string()))
+        .collect();
+    TraceInput {
+        items: vec![requirement, verifier],
+        runs_latest: HashMap::from([("AT-001".to_string(), "pass".to_string())]),
+        runs_latest_verified_hashes: HashMap::from([("AT-001".to_string(), verified)]),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_pass_recorded_against_the_current_upstream_answers_the_link_mark() {
+    let input = changed_requirement(&[("REQ-001", "req-v2"), ("REQ-001#AC1", "ac-v2")]);
+    let out = compute(&input, &states(&[("AT-001", ItemState::Passing)]));
+
+    assert!(out.outdated.is_empty(), "{:?}", out.outdated);
+    // The link is still to be reviewed.
+    assert!(out.reverify.contains("AT-001"));
+    assert_eq!(out.suspects.len(), 2);
+}
+
+#[test]
+fn a_link_mark_is_unanswered_unless_every_changed_upstream_was_verified() {
+    for verified in [
+        &[][..],
+        &[("REQ-001", "req-v1"), ("REQ-001#AC1", "ac-v1")][..],
+        &[("REQ-001", "req-v2")][..],
+    ] {
+        let input = changed_requirement(verified);
+        let out = compute(&input, &states(&[("AT-001", ItemState::Passing)]));
+        assert!(out.outdated.contains("AT-001"), "{verified:?}");
+    }
+}
+
+#[test]
+fn result_and_code_marks_are_not_answered_by_what_was_verified() {
+    let verified = [("REQ-001", "req-v2"), ("REQ-001#AC1", "ac-v2")];
+    let passing = states(&[("AT-001", ItemState::Passing)]);
+
+    let mut result = changed_requirement(&verified);
+    result.items[1].def_hash = Some("at-v2".to_string());
+    result.runs_latest_hashes.insert(
+        "AT-001".to_string(),
+        RunResultHashes {
+            def_hash: Some("at-v1".to_string()),
+            body_hash: None,
+        },
+    );
+    assert!(compute(&result, &passing).outdated.contains("AT-001"));
+
+    let mut code = changed_requirement(&verified);
+    code.code_drift_items.insert("AT-001".to_string());
+    assert!(compute(&code, &passing).outdated.contains("AT-001"));
+}
+
+#[test]
+fn verified_hashes_are_the_current_ones_of_the_resolvable_references() {
+    let requirement = TraceItemInput {
+        def_hash: Some("req".to_string()),
+        ac_hashes: BTreeMap::from([("AC1".to_string(), "ac".to_string())]),
+        ..item("REQ-001")
+    };
+    let verifier = TraceItemInput {
+        verifies: ["REQ-001", "REQ-001#AC1", "REQ-001#AC9", "REQ-404"]
+            .map(str::to_string)
+            .to_vec(),
+        ..item("AT-001")
+    };
+    let items = [requirement, verifier];
+
+    let verified = verified_hashes(&items, &HashSet::from(["AT-001", "REQ-001", "AT-404"]));
+
+    assert_eq!(
+        verified,
+        HashMap::from([(
+            "AT-001".to_string(),
+            BTreeMap::from([
+                ("REQ-001".to_string(), "req".to_string()),
+                ("REQ-001#AC1".to_string(), "ac".to_string()),
+            ])
+        )])
+    );
+}

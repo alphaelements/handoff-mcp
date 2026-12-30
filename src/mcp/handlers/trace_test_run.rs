@@ -726,6 +726,7 @@ mod tests {
             note: String::new(),
             evidence: vec![],
             carried_from: None,
+            verified_hashes: Default::default(),
         }
     }
 

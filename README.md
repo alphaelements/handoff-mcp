@@ -1690,7 +1690,7 @@ milestone ships: is everything it promised done, verified and safe to release?
 |------|-------------|
 | `tasks_done` | every leaf task of the milestone is `done` or `skipped` (`refs` lists the others). A subtask without a milestone of its own belongs to its parent's |
 | `no_open_bugs` | no task of the milestone labelled `bug` is still open |
-| `requirements_verified` | every requirement-layer item planned for the milestone is `passing` (`refs` lists the others; `skip` when the milestone has no requirement) |
+| `requirements_verified` | every requirement-layer item planned for the milestone is `passing`, and none of those passes rests on an outdated result (`refs` lists the others; `skip` when the milestone has no requirement). Items only a plan document defines are not requirements. An outdated result is one `handoff_trace_suspect` lists in `reverify` that no later pass has answered: verify again and record it, or clear the mark when the change has no effect. For a changed referenced file, set `impl_refs`/`test_refs` again |
 | `tests_pass` / `smoke_pass` | `[commands] test` / `smoke` ran with exit code 0 |
 | `secrets_untracked` / `dependencies_audited` | see [Secrets files and the dependency audit](#secrets-files-and-the-dependency-audit) |
 | `manual:<name>` | a person confirmed it; one item per entry of `[release] manual_checks` (`manual` until then) |

@@ -931,6 +931,7 @@ mod lightweight_tests {
             note: String::new(),
             evidence: Vec::new(),
             carried_from: None,
+            verified_hashes: Default::default(),
         }
     }
 

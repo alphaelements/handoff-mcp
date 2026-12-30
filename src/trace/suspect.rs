@@ -15,7 +15,7 @@
 //! testable pure function, and keeps `engine.rs` from having to expose its
 //! internal item representation just for this.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::types::{
     ItemState, RunResultHashes, Suspect, SuspectKind, TaskRequirementLink, TraceInput,
@@ -37,6 +37,12 @@ pub struct SuspectDerivation {
     /// is suspect, whose referenced code drifted (`code`), or one of whose
     /// `verifies` links is suspect (§3.2's "再検証要 reverify" — FR-402).
     pub reverify: HashSet<String>,
+    /// The `reverify` items whose mark no later pass has answered
+    /// (SPEC-VFY-017). A `verifies`-link mark is answered by a pass recorded
+    /// against the upstream as it is now ([`verified_hashes`]); the link
+    /// stays suspect, and the item stays in `reverify`, until it is cleared.
+    /// A `result` or `code` mark has no such answer.
+    pub outdated: HashSet<String>,
 }
 
 /// Splits a `refines`/`verifies` entry into its edge target and, when
@@ -75,6 +81,27 @@ fn resolve_current_upstream_hash(
             by_id.get(implicit_id.as_str())?.def_hash.clone()
         }),
     }
+}
+
+/// What a `pass` of each of `ids` recorded now verifies: every `verifies`
+/// reference of the item with the hash it currently resolves to. An
+/// unresolvable reference is left out, so it never counts as verified.
+pub fn verified_hashes(
+    items: &[TraceItemInput],
+    ids: &HashSet<&str>,
+) -> HashMap<String, BTreeMap<String, String>> {
+    let by_id = index_items(items);
+    ids.iter()
+        .filter_map(|id| {
+            let item = by_id.get(id)?;
+            let hashes: BTreeMap<String, String> = item
+                .verifies
+                .iter()
+                .filter_map(|raw| Some((raw.clone(), resolve_current_upstream_hash(raw, &by_id)?)))
+                .collect();
+            (!hashes.is_empty()).then(|| (id.to_string(), hashes))
+        })
+        .collect()
 }
 
 /// First-occurrence-wins index of `items` by `stable_id` (mirrors
@@ -309,9 +336,22 @@ pub fn compute(input: &TraceInput, states: &HashMap<String, ItemState>) -> Suspe
         .filter(|s| s.kind == SuspectKind::Code)
         .map(|s| s.item.as_str())
         .collect();
-    let verifies_link_suspect_items: HashSet<&str> = suspects
-        .iter()
-        .filter(|s| s.kind == SuspectKind::Link && s.link_type.as_deref() == Some("verifies"))
+    let verifies_link_suspects = || {
+        suspects
+            .iter()
+            .filter(|s| s.kind == SuspectKind::Link && s.link_type.as_deref() == Some("verifies"))
+    };
+    let verifies_link_suspect_items: HashSet<&str> =
+        verifies_link_suspects().map(|s| s.item.as_str()).collect();
+    let unanswered_link_items: HashSet<&str> = verifies_link_suspects()
+        .filter(|s| {
+            let verified = input
+                .runs_latest_verified_hashes
+                .get(&s.item)
+                .zip(s.upstream.as_ref())
+                .and_then(|(hashes, upstream)| hashes.get(upstream));
+            verified != Some(&s.current_hash)
+        })
         .map(|s| s.item.as_str())
         .collect();
 
@@ -325,6 +365,15 @@ pub fn compute(input: &TraceInput, states: &HashMap<String, ItemState>) -> Suspe
         })
         .map(|(id, _)| id.clone())
         .collect();
+    let outdated: HashSet<String> = reverify
+        .iter()
+        .filter(|id| {
+            result_suspect_items.contains(id.as_str())
+                || code_suspect_items.contains(id.as_str())
+                || unanswered_link_items.contains(id.as_str())
+        })
+        .cloned()
+        .collect();
 
     let unbaselined = UnbaselinedCounts {
         links: unbaselined_links.len(),
@@ -337,6 +386,7 @@ pub fn compute(input: &TraceInput, states: &HashMap<String, ItemState>) -> Suspe
         unbaselined_links,
         unbaselined_tasks,
         reverify,
+        outdated,
     }
 }
 

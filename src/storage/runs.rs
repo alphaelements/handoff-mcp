@@ -12,7 +12,7 @@
 //! (rebuilt from `runs/*.json` on next access), and excluded from git via
 //! `.handoff/.gitignore` ([`ensure_latest_cache_gitignored`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,6 +20,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+
+use crate::trace::adapter::collect_trace_items;
+use crate::trace::suspect::verified_hashes;
 
 /// One `results[]` entry, as recorded by `handoff_trace_record` or
 /// `req_test_sync` (wiki/220 §2.6).
@@ -61,6 +64,11 @@ pub struct RunResultEntry {
     /// ordinary recorded result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub carried_from: Option<String>,
+    /// What a `pass` verified: the hash each `verifies` reference of `item`
+    /// resolved to at record time, filled in by the tool (SPEC-VFY-017). A
+    /// run written before this was recorded has none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub verified_hashes: BTreeMap<String, String>,
 }
 
 /// `executor` field of a [`RunRecord`] (wiki/220 §2.6).
@@ -228,6 +236,9 @@ pub struct LatestItemResult {
     /// [`RunResultEntry::carried_from`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub carried_from: Option<String>,
+    /// Mirrors [`RunResultEntry::verified_hashes`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub verified_hashes: BTreeMap<String, String>,
 }
 
 /// On-disk shape of `runs/_latest.json` (wiki/220 §2.6, wiki/240 §5-4): a
@@ -344,6 +355,7 @@ fn merge_result_into_map(
                 note: r.note.clone(),
                 evidence: r.evidence.clone(),
                 carried_from: r.carried_from.clone(),
+                verified_hashes: r.verified_hashes.clone(),
             },
         );
     }
@@ -646,6 +658,13 @@ pub fn record_run(
     let now = Utc::now();
     let mut warnings = Vec::new();
 
+    let passed: HashSet<&str> = results
+        .iter()
+        .filter(|r| r.result == "pass")
+        .map(|r| r.item)
+        .collect();
+    let verified = verified_hashes(&collect_trace_items(docs), &passed);
+
     let result_entries: Vec<RunResultEntry> = results
         .iter()
         .map(|r| {
@@ -667,6 +686,12 @@ pub fn record_run(
                 note: r.note.unwrap_or("").to_string(),
                 evidence: r.evidence.clone(),
                 carried_from: None,
+                // Only a `pass` is in `passed`, but one batch may name an
+                // item twice with another result.
+                verified_hashes: (r.result == "pass")
+                    .then(|| verified.get(r.item).cloned())
+                    .flatten()
+                    .unwrap_or_default(),
             }
         })
         .collect();
@@ -706,15 +731,16 @@ pub fn record_run(
 /// `runs/<run_id>.json` entry that reuses `item`'s last recorded `result`
 /// value verbatim, against `item`'s *current* `{def_hash, body_hash}` (the
 /// new baseline the clear moves the `result` suspect to) — `carried_from`
-/// records the original run_id whose result this carries forward. D2's
+/// records the original run_id whose result this carries forward. What that
+/// run verified ([`RunResultEntry::verified_hashes`]) is carried too: a
+/// clear verifies nothing anew. D2's
 /// "結果の正本は runs だけ" is preserved: nothing about the original run file
 /// is ever modified, this only appends a new one.
 pub fn record_carried_result(
     handoff: &Path,
     docs: &[crate::storage::docs::DocMetadata],
     item: &str,
-    result: &str,
-    carried_from: &str,
+    latest: &LatestItemResult,
     executor_kind: &str,
     executor_id: Option<&str>,
 ) -> Result<(String, Vec<String>)> {
@@ -747,12 +773,13 @@ pub fn record_carried_result(
         test_run_id: None,
         results: vec![RunResultEntry {
             item: item.to_string(),
-            result: result.to_string(),
+            result: latest.result.clone(),
             body_hash,
             def_hash,
             note: String::new(),
             evidence: Vec::new(),
-            carried_from: Some(carried_from.to_string()),
+            carried_from: Some(latest.run_id.clone()),
+            verified_hashes: latest.verified_hashes.clone(),
         }],
     };
 
@@ -1150,6 +1177,7 @@ mod tests {
                 def_hash: None,
                 note: String::new(),
                 carried_from: None,
+                verified_hashes: Default::default(),
                 evidence: vec![],
             }],
         };
@@ -1374,6 +1402,7 @@ mod tests {
                 def_hash: None,
                 note: String::new(),
                 carried_from: None,
+                verified_hashes: Default::default(),
                 evidence: vec![],
             }],
         };
@@ -1414,6 +1443,7 @@ mod tests {
                 def_hash: None,
                 note: String::new(),
                 carried_from: None,
+                verified_hashes: Default::default(),
                 evidence: vec![],
             }],
         };
@@ -1434,6 +1464,7 @@ mod tests {
                 def_hash: None,
                 note: String::new(),
                 carried_from: None,
+                verified_hashes: Default::default(),
                 evidence: vec![],
             }],
         };
@@ -1467,6 +1498,7 @@ mod tests {
                 def_hash: None,
                 note: String::new(),
                 carried_from: None,
+                verified_hashes: Default::default(),
                 evidence: vec![],
             }],
         };
@@ -1487,6 +1519,7 @@ mod tests {
                 def_hash: None,
                 note: String::new(),
                 carried_from: None,
+                verified_hashes: Default::default(),
                 evidence: vec![],
             }],
         };
@@ -1521,6 +1554,7 @@ mod tests {
                     def_hash: None,
                     note: String::new(),
                     carried_from: None,
+                    verified_hashes: Default::default(),
                     evidence: vec![],
                 },
                 RunResultEntry {
@@ -1530,6 +1564,7 @@ mod tests {
                     def_hash: None,
                     note: String::new(),
                     carried_from: None,
+                    verified_hashes: Default::default(),
                     evidence: vec![],
                 },
             ],
@@ -1652,6 +1687,7 @@ mod tests {
                         note: String::new(),
                         evidence: vec![],
                         carried_from: None,
+                        verified_hashes: Default::default(),
                     },
                 );
                 m

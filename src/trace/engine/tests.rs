@@ -2038,3 +2038,266 @@ fn one_started_implements_task_among_todo_ones_covers_vertically() {
     let g = TraceGraph::build(&input);
     assert_eq!(g.item_vertical("REQ-1"), Some(CoverageStatus::Covered));
 }
+
+// ---------------------------------------------------------------------
+// SPEC-VFY-017: passing items that rest on an outdated result
+// ---------------------------------------------------------------------
+
+/// `inputs` with `passing` recorded for every id of `passed`; the ids of
+/// `outdated` recorded that pass against an older definition (`result`
+/// suspect).
+fn outdated_input(
+    mut items: Vec<TraceItemInput>,
+    passed: &[&str],
+    outdated: &[&str],
+) -> TraceInput {
+    use crate::trace::types::RunResultHashes;
+    let mut hashes = HashMap::new();
+    for item in &mut items {
+        if outdated.contains(&item.stable_id.as_str()) {
+            item.def_hash = Some("new".into());
+            hashes.insert(
+                item.stable_id.clone(),
+                RunResultHashes {
+                    def_hash: Some("old".into()),
+                    body_hash: None,
+                },
+            );
+        }
+    }
+    let task_requirement_links = items
+        .iter()
+        .filter(|i| i.stable_id.starts_with("REQ") || i.stable_id.starts_with("BS"))
+        .map(|i| implements_link("t1", &i.stable_id))
+        .collect();
+    let results: Vec<(&str, &str)> = passed.iter().map(|id| (*id, "pass")).collect();
+    TraceInput {
+        items,
+        task_requirement_links,
+        runs_latest: runs(&results),
+        runs_latest_hashes: hashes,
+        configured_layers: vec!["requirement".into(), "acceptance".into()],
+        ..Default::default()
+    }
+}
+
+fn outdated_ids(graph: &TraceGraph) -> Vec<&str> {
+    let mut ids: Vec<&str> = graph.passing_on_outdated_results().into_iter().collect();
+    ids.sort_unstable();
+    ids
+}
+
+#[test]
+fn a_requirement_rests_on_the_outdated_result_of_a_direct_verifier() {
+    let input = outdated_input(
+        vec![
+            item("REQ-1", "d1", "requirement", &[], &[]),
+            item("REQ-2", "d1", "requirement", &[], &[]),
+            item("AT-1", "d2", "acceptance", &[], &["REQ-1"]),
+            item("AT-2", "d2", "acceptance", &[], &["REQ-2"]),
+        ],
+        &["AT-1", "AT-2"],
+        &["AT-1"],
+    );
+    let graph = TraceGraph::build(&input);
+    assert_eq!(graph.state("REQ-1"), Some(ItemState::Passing));
+    assert_eq!(outdated_ids(&graph), ["AT-1", "REQ-1"]);
+}
+
+#[test]
+fn an_inline_requirement_rests_on_its_own_outdated_run() {
+    let input = outdated_input(
+        vec![inline_item("REQ-1", "d1", "requirement", &[])],
+        &["REQ-1"],
+        &["REQ-1"],
+    );
+    assert_eq!(outdated_ids(&TraceGraph::build(&input)), ["REQ-1"]);
+}
+
+#[test]
+fn an_outdated_result_is_followed_up_through_refining_children() {
+    let mut input = outdated_input(
+        vec![
+            item("REQ-1", "d1", "requirement", &[], &[]),
+            item("BS-1", "d2", "basic_spec", &["REQ-1"], &[]),
+            item("AT-1", "d3", "acceptance", &[], &["REQ-1"]),
+            item("ST-1", "d4", "system_test", &[], &["BS-1"]),
+        ],
+        &["AT-1", "ST-1"],
+        &["ST-1"],
+    );
+    input.configured_layers = vec![
+        "requirement".into(),
+        "acceptance".into(),
+        "basic_spec".into(),
+        "system_test".into(),
+    ];
+    let graph = TraceGraph::build(&input);
+    assert_eq!(graph.state("REQ-1"), Some(ItemState::Passing));
+    assert_eq!(outdated_ids(&graph), ["BS-1", "REQ-1", "ST-1"]);
+}
+
+#[test]
+fn an_outdated_result_is_followed_up_through_tree_children() {
+    let mut items = req_with_children(&["REQ-1", "REQ-2"]);
+    items.push(item("AT-1", "d2", "acceptance", &[], &["REQ-1"]));
+    items.push(item("AT-2", "d2", "acceptance", &[], &["REQ-2"]));
+    let input = outdated_input(items, &["AT-1", "AT-2"], &["AT-2"]);
+    let graph = TraceGraph::build(&input);
+    assert_eq!(graph.state("REQ-P"), Some(ItemState::Passing));
+    assert_eq!(outdated_ids(&graph), ["AT-2", "REQ-2", "REQ-P"]);
+}
+
+#[test]
+fn a_right_side_group_rests_on_its_children_but_its_target_only_on_its_own_run() {
+    let input = outdated_input(
+        vec![
+            item("REQ-1", "d1", "requirement", &[], &[]),
+            item("REQ-2", "d1", "requirement", &[], &[]),
+            item("AT-G", "d2", "acceptance", &[], &["REQ-1"]),
+            with_parents(item("AT-1", "d2", "acceptance", &[], &["REQ-2"]), &["AT-G"]),
+        ],
+        &["AT-G", "AT-1"],
+        &["AT-1"],
+    );
+    let graph = TraceGraph::build(&input);
+    assert_eq!(graph.state("REQ-1"), Some(ItemState::Passing));
+    // REQ-1 is computed from AT-G's own run, not from AT-G's children.
+    assert_eq!(outdated_ids(&graph), ["AT-1", "AT-G", "REQ-2"]);
+}
+
+#[test]
+fn a_verifier_out_of_scope_does_not_make_the_requirement_outdated() {
+    let input = outdated_input(
+        vec![
+            item("REQ-1", "d1", "requirement", &[], &[]),
+            item("AT-1", "d2", "acceptance", &[], &["REQ-1"]),
+            item("ST-1", "d3", "system_test", &[], &["REQ-1"]),
+        ],
+        &["AT-1", "ST-1"],
+        &["ST-1"],
+    );
+    let graph = TraceGraph::build(&input);
+    assert!(!graph.in_scope("ST-1"), "system_test is not in use");
+    assert_eq!(graph.state("REQ-1"), Some(ItemState::Passing));
+    // ST-1 carries its own mark; nothing rests on it.
+    assert_eq!(outdated_ids(&graph), ["ST-1"]);
+}
+
+#[test]
+fn link_suspects_that_only_ask_for_approval_do_not_make_a_pass_outdated() {
+    let mut input = outdated_input(
+        vec![
+            item("REQ-1", "d1", "requirement", &[], &[]),
+            item("BS-1", "d2", "basic_spec", &["REQ-1"], &[]),
+            item("AT-1", "d3", "acceptance", &[], &["REQ-1"]),
+            item("ST-1", "d4", "system_test", &[], &["BS-1"]),
+        ],
+        &["AT-1", "ST-1"],
+        &[],
+    );
+    input.configured_layers = vec![
+        "requirement".into(),
+        "acceptance".into(),
+        "basic_spec".into(),
+        "system_test".into(),
+    ];
+    input.items[0].def_hash = Some("new".into());
+    input.items[1]
+        .link_baselines
+        .insert("REQ-1".into(), "old".into());
+    input.task_requirement_links[0].baseline_hash = Some("old".into());
+    let graph = TraceGraph::build(&input);
+    assert_eq!(graph.suspects().len(), 2, "{:?}", graph.suspects());
+    assert!(outdated_ids(&graph).is_empty());
+}
+
+#[test]
+fn an_item_that_is_not_passing_is_never_reported_as_resting_on_an_outdated_result() {
+    let input = TraceInput {
+        runs_latest: runs(&[("AT-1", "pass"), ("AT-2", "fail")]),
+        ..outdated_input(
+            vec![
+                item("REQ-1", "d1", "requirement", &[], &[]),
+                item("AT-1", "d2", "acceptance", &[], &["REQ-1"]),
+                item("AT-2", "d2", "acceptance", &[], &["REQ-1"]),
+            ],
+            &[],
+            &["AT-1"],
+        )
+    };
+    let graph = TraceGraph::build(&input);
+    assert_eq!(graph.state("REQ-1"), Some(ItemState::Failing));
+    assert_eq!(outdated_ids(&graph), ["AT-1"]);
+}
+
+#[test]
+fn a_parent_cycle_and_a_deep_tree_are_walked_without_recursion() {
+    let mut items = vec![
+        with_parents(item("REQ-X", "d1", "requirement", &[], &[]), &["REQ-Y"]),
+        with_parents(item("REQ-Y", "d1", "requirement", &[], &[]), &["REQ-X"]),
+    ];
+    const DEPTH: usize = 3000;
+    items.push(item("REQ-0", "d1", "requirement", &[], &[]));
+    for i in 1..DEPTH {
+        let parent = format!("REQ-{}", i - 1);
+        items.push(with_parents(
+            item(&format!("REQ-{i}"), "d1", "requirement", &[], &[]),
+            &[&parent],
+        ));
+    }
+    let leaf = format!("REQ-{}", DEPTH - 1);
+    items.push(item("AT-1", "d2", "acceptance", &[], &[&leaf]));
+    let input = outdated_input(items, &["AT-1"], &["AT-1"]);
+    let graph = TraceGraph::build(&input);
+    let outdated = graph.passing_on_outdated_results();
+    assert_eq!(outdated.len(), DEPTH + 1);
+    assert!(outdated.contains("REQ-0"));
+    assert!(!outdated.contains("REQ-X"));
+}
+
+#[test]
+fn a_refining_child_out_of_scope_does_not_make_the_requirement_outdated() {
+    let input = outdated_input(
+        vec![
+            item("REQ-1", "d1", "requirement", &[], &[]),
+            item("AT-1", "d2", "acceptance", &[], &["REQ-1"]),
+            inline_item("BS-1", "d3", "basic_spec", &["REQ-1"]),
+        ],
+        &["AT-1", "BS-1"],
+        &["BS-1"],
+    );
+    let graph = TraceGraph::build(&input);
+    assert!(!graph.in_scope("BS-1"), "basic_spec is not in use");
+    assert_eq!(graph.state("REQ-1"), Some(ItemState::Passing));
+    assert_eq!(outdated_ids(&graph), ["BS-1"]);
+}
+
+/// A parent whose own document's profile leaves its layer out is not judged
+/// from its tree children, so their marks do not reach it.
+#[test]
+fn a_tree_parent_out_of_scope_does_not_rest_on_its_children() {
+    let mut input = outdated_input(
+        vec![
+            item("REQ-P", "parent-doc", "requirement", &[], &[]),
+            with_parents(item("REQ-1", "d1", "requirement", &[], &[]), &["REQ-P"]),
+            item("AT-P", "d2", "acceptance", &[], &["REQ-P"]),
+            item("AT-1", "d2", "acceptance", &[], &["REQ-1"]),
+        ],
+        &["AT-P", "AT-1"],
+        &["AT-1"],
+    );
+    input.doc_profile_overrides.insert(
+        "parent-doc".to_string(),
+        EffectiveProfile {
+            name: "acceptance_only".to_string(),
+            layers: vec!["acceptance".to_string()],
+            default_needs: Default::default(),
+        },
+    );
+    let graph = TraceGraph::build(&input);
+    assert!(!graph.in_scope("REQ-P"));
+    assert!(graph.in_scope("REQ-1"));
+    assert_eq!(graph.state("REQ-P"), Some(ItemState::Passing));
+    assert_eq!(outdated_ids(&graph), ["AT-1", "REQ-1"]);
+}

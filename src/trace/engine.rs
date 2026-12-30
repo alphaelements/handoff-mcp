@@ -136,6 +136,8 @@ pub struct TraceGraph {
     unbaselined_links: Vec<UnbaselinedLink>,
     unbaselined_tasks: Vec<UnbaselinedTask>,
     reverify: HashSet<String>,
+    /// See [`super::suspect::SuspectDerivation::outdated`].
+    outdated_marks: HashSet<String>,
     /// Every item's own run result, resolved independently of aggregation
     /// (wiki/260 §3.4, M2-07 rework): `tasks[].blockers` for an `implements`
     /// link needs the *own* run of an inline-verified left item (its result
@@ -451,6 +453,7 @@ impl TraceGraph {
             unbaselined_links: suspect_derivation.unbaselined_links,
             unbaselined_tasks: suspect_derivation.unbaselined_tasks,
             reverify: suspect_derivation.reverify,
+            outdated_marks: suspect_derivation.outdated,
             own_states,
             in_scope_items,
             effective_needs,
@@ -629,6 +632,51 @@ impl TraceGraph {
     /// `verifies` links is suspect). Does not affect `state` (§11 Q1).
     pub fn reverify_items(&self) -> &HashSet<String> {
         &self.reverify
+    }
+
+    /// The `passing` items whose pass rests on an outdated result
+    /// (SPEC-VFY-017): an item of [`Self::reverify_items`] whose mark no
+    /// later pass has answered ([`super::suspect::SuspectDerivation::outdated`])
+    /// is found by following, within scope, what their state is computed from
+    /// — their verifiers, their own run, their refining children and, for a
+    /// composite, its tree children. `state` itself stays unchanged.
+    ///
+    /// Walked from the marked items upward, so every item is visited once
+    /// whatever the depth, and a cycle ends at an item already seen.
+    pub fn passing_on_outdated_results(&self) -> HashSet<&str> {
+        let mut resting: HashSet<&str> = HashSet::new();
+        let mut pending: Vec<&str> = Vec::new();
+        for marked in &self.outdated_marks {
+            if resting.insert(marked) {
+                pending.push(marked);
+            }
+            // A verifier counts for its target with its own run only, so
+            // only its own mark reaches the target.
+            if self.in_scope(marked) {
+                for target in self.verifies_targets(marked) {
+                    if resting.insert(target) {
+                        pending.push(target);
+                    }
+                }
+            }
+        }
+        while let Some(child) = pending.pop() {
+            if !self.in_scope(child) {
+                continue;
+            }
+            // Only a right-side group or an in-scope composite is judged
+            // from its tree children.
+            let composites = self.tree.parents(child).iter().filter(|parent| {
+                self.item_side(parent) == Some(LayerSide::Right) || self.in_scope(parent)
+            });
+            for parent in self.refines_parents(child).iter().chain(composites) {
+                if resting.insert(parent) {
+                    pending.push(parent);
+                }
+            }
+        }
+        resting.retain(|id| self.state(id) == Some(ItemState::Passing));
+        resting
     }
 
     /// The decomposition DAG (SPEC-TREE-003): `parents_of` / `children_of` /

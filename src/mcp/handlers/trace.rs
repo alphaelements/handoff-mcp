@@ -68,6 +68,28 @@ use crate::trace::{
     TraceItemInput,
 };
 
+/// Whether `doc`'s stored items include any of `ids`.
+fn defines_any(doc: &DocMetadata, ids: &HashSet<&str>) -> bool {
+    doc.verification.as_ref().is_some_and(|v| {
+        v.items
+            .iter()
+            .flat_map(|i| &i.sub_items)
+            .any(|s| s.stable_id.as_deref().is_some_and(|id| ids.contains(id)))
+    })
+}
+
+/// Syncs `doc`'s items with its `body` before a run reads their hashes;
+/// `true` when they changed and have to be written.
+fn sync_before_recording(
+    handoff: &Path,
+    doc: &mut DocMetadata,
+    body: &str,
+    warnings: &mut Vec<String>,
+) -> bool {
+    let now = chrono::Utc::now().to_rfc3339();
+    sync_layer_items_if_needed(handoff, doc, body, &now, false, warnings)
+}
+
 /// `handoff_trace_record` (§3.1). Input: `results: [{item, result, note?,
 /// evidence?[]}]` (required, non-empty), `executor_kind?` (`"ai"` | `"human"`,
 /// default `"ai"`), `executor_id?`, `commit?` (defaults to `git rev-parse
@@ -189,13 +211,7 @@ pub fn handle_trace_record(ctx: &HandlerContext, arguments: &Value) -> Result<St
         if doc.layer.is_none() {
             continue;
         }
-        let owns = doc.verification.as_ref().is_some_and(|v| {
-            v.items.iter().flat_map(|i| &i.sub_items).any(|s| {
-                s.stable_id
-                    .as_deref()
-                    .is_some_and(|id| target_ids.contains(id))
-            })
-        });
+        let owns = defines_any(doc, &target_ids);
         if !owns && unstored_targets.is_empty() {
             continue;
         }
@@ -209,12 +225,40 @@ pub fn handle_trace_record(ctx: &HandlerContext, arguments: &Value) -> Result<St
         if !owns && !unstored_targets.iter().any(|id| body.contains(id)) {
             continue;
         }
-        let now = chrono::Utc::now().to_rfc3339();
-        let mut sync_warnings = Vec::new();
-        if sync_layer_items_if_needed(handoff, doc, &body, &now, false, &mut sync_warnings) {
+        if sync_before_recording(handoff, doc, &body, &mut warnings) {
             resynced_doc_ids.push(doc.id.clone());
         }
-        warnings.append(&mut sync_warnings);
+    }
+    // What the recorded items verify has to be current too: the run keeps the
+    // hash of the definition it verified (SPEC-VFY-017). An `X#ACn` reference
+    // is defined by the document of `X`.
+    let verified_ids: HashSet<String> = docs
+        .iter()
+        .filter_map(|d| d.verification.as_ref())
+        .flat_map(|v| v.items.iter().flat_map(|i| &i.sub_items))
+        .filter(|s| {
+            s.stable_id
+                .as_deref()
+                .is_some_and(|id| target_ids.contains(id))
+        })
+        .flat_map(|s| &s.verifies)
+        .map(|r| r.split_once('#').map_or(r.as_str(), |(base, _)| base))
+        .map(str::to_string)
+        .collect();
+    let verified_ids: HashSet<&str> = verified_ids.iter().map(String::as_str).collect();
+    for doc in docs.iter_mut() {
+        if doc.layer.is_none()
+            || resynced_doc_ids.contains(&doc.id)
+            || !defines_any(doc, &verified_ids)
+        {
+            continue;
+        }
+        let Some(body) = read_doc_body(handoff, &doc.slug)? else {
+            continue;
+        };
+        if sync_before_recording(handoff, doc, &body, &mut warnings) {
+            resynced_doc_ids.push(doc.id.clone());
+        }
     }
     for doc_id in &resynced_doc_ids {
         if let Some(doc) = docs.iter().find(|d| &d.id == doc_id) {
