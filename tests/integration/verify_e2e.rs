@@ -89,7 +89,12 @@ fn a_run_is_reported_and_recorded() {
     assert_eq!(sandbox.cli(&["verify", "run", "lint"]).code, 0);
     let recorded = records(&sandbox);
     assert_eq!(recorded.len(), 2);
-    assert_eq!(recorded[0], record);
+    // The file keeps the list of changed files, the answer their number.
+    let mut kept = recorded[0].clone();
+    // An empty list is left out.
+    assert!(kept.get("changed_files").is_none(), "{kept}");
+    kept["changed_files_count"] = json!(0);
+    assert_eq!(kept, record);
 }
 
 // FR-V0540-002 AC1, AC4

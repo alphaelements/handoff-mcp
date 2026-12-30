@@ -6,6 +6,7 @@
 //! compares what its filters make of a file (line endings, `clean` filters),
 //! passes over what it was told to overlook, and would have to write objects.
 
+use std::collections::BTreeMap;
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -30,10 +31,65 @@ pub struct Snapshot {
     pub content: String,
     /// Changes also when a file was written and its content put back.
     pub writes: String,
+    /// A hash of each file, by its path relative to the top of the working
+    /// tree.
+    pub files: BTreeMap<String, String>,
 }
 
 /// Looks at the working tree the project `dir` is in.
 pub fn snapshot(dir: &Path) -> Result<Snapshot> {
+    let (top, mut files) = listing(dir)?;
+    files.sort();
+    files.dedup();
+    let seen = read_all(&top, &files)?;
+
+    let mut content = Sha256::new();
+    let mut writes = Sha256::new();
+    let mut hashes = BTreeMap::new();
+    for (file, seen) in files.iter().zip(seen) {
+        // Tracked but deleted: as if git did not know it.
+        let Some(seen) = seen else { continue };
+        let name = name_of(file);
+        for hash in [&mut content, &mut writes] {
+            hash.update((name.len() as u64).to_le_bytes());
+            hash.update(name.as_bytes());
+        }
+        content.update(seen.content);
+        writes.update(seen.stamp.as_bytes());
+        hashes.insert(name, short(&seen.content));
+    }
+    Ok(Snapshot {
+        content: hex(content),
+        writes: hex(writes),
+        files: hashes,
+    })
+}
+
+/// `path` as text. Bytes that are no text are written as `\xNN`; in such a name,
+/// and in one that looks like it, a `\` is doubled, so that two files never
+/// share a name.
+pub(super) fn name_of(path: &Path) -> String {
+    // Elsewhere a `\` separates directories, and there are no such bytes.
+    if let Some(text) = path.to_str() {
+        return if cfg!(unix) && text.contains("\\x") {
+            text.replace('\\', "\\\\")
+        } else {
+            text.to_string()
+        };
+    }
+    path.as_os_str()
+        .as_encoded_bytes()
+        .utf8_chunks()
+        .flat_map(|chunk| {
+            let escaped = chunk.invalid().iter().map(|byte| format!("\\x{byte:02x}"));
+            std::iter::once(chunk.valid().replace('\\', "\\\\")).chain(escaped)
+        })
+        .collect()
+}
+
+/// The top of the working tree around `dir` and the files in it. An error when
+/// git knows nothing of `dir`, so that no change in it could be seen.
+pub(super) fn listing(dir: &Path) -> Result<(PathBuf, Vec<PathBuf>)> {
     let top = PathBuf::from(git::line(dir, &["rev-parse", "--show-toplevel"])?);
     let own = PathBuf::from(git::line(dir, &["rev-parse", "--show-prefix"])?);
     let mut files = Vec::new();
@@ -46,31 +102,14 @@ pub fn snapshot(dir: &Path) -> Result<Snapshot> {
             top.display()
         );
     }
-    files.sort();
-    files.dedup();
-    let seen = read_all(&top, &files)?;
-
-    let mut content = Sha256::new();
-    let mut writes = Sha256::new();
-    for (file, seen) in files.iter().zip(seen) {
-        // Tracked but deleted: as if git did not know it.
-        let Some(seen) = seen else { continue };
-        let name = file.to_string_lossy();
-        for hash in [&mut content, &mut writes] {
-            hash.update((name.len() as u64).to_le_bytes());
-            hash.update(name.as_bytes());
-        }
-        content.update(seen.content);
-        writes.update(seen.stamp.as_bytes());
-    }
-    Ok(Snapshot {
-        content: hex(content),
-        writes: hex(writes),
-    })
+    Ok((top, files))
 }
 
 fn hex(hash: Sha256) -> String {
-    let bytes = hash.finalize();
+    short(&hash.finalize())
+}
+
+fn short(bytes: &[u8]) -> String {
     bytes.iter().take(20).map(|b| format!("{b:02x}")).collect()
 }
 

@@ -143,7 +143,7 @@ EXIT CODE:
 
 ## `verify`
 
-Run a check of [commands] and record it: run <name> [--target <target>], status [<name>], isolation
+Run a check of [commands] and record it: run <name> [--target <target>], status [<name>], isolation, plan, snapshot --name <name>, changes --since <name>
 
 ```text
 handoff-mcp verify — run a check of the project and record it
@@ -153,6 +153,10 @@ USAGE:
                                   [--project-dir <path>]
     handoff-mcp verify status [<name>...] [--project-dir <path>]
     handoff-mcp verify isolation [--project-dir <path>]
+    handoff-mcp verify plan [--mode <mode>] [--red <policy>]
+                            [--task <id>]... [--project-dir <path>]
+    handoff-mcp verify snapshot --name <name> [--project-dir <path>]
+    handoff-mcp verify changes --since <name> [--project-dir <path>]
 
     run     Run a command of [commands] in .handoff/config.toml with the variables of
             [commands.env], print the result as JSON and record it. <name> is test, lint,
@@ -167,18 +171,35 @@ USAGE:
     isolation
             Say whether worktrees used at the same time write their build output to
             different places: shared, separate or unverified. Runs and writes nothing.
+    plan    Say how the work of a session is verified, as the `verification` argument
+            of the session-execute workflow: mode and red from the options,
+            else [commands.verification], else the default; which commands are defined; and for each task, whether it fixes a bug and which tests
+            cover its scope. Runs and writes nothing.
+    snapshot
+            Remember what every file of the working tree holds now. The first snapshot
+            of a name stays; the 20 newest are kept.
+    changes Say which files changed since a snapshot, whether only commands of
+            `verify run` changed them, how often each command ran since, and
+            what identifies the definition of each command now. Not seen:
+            an edit before the snapshot, and one by hand while a command runs.
 
 OPTIONS:
     --target <target>       What test_scoped tests; once per target
     --timeout <seconds>     Stop the command after this time, with all it started
                             (default: [onboarding] command_timeout_sec, else 600)
+    --mode <mode>           per_developer (default) or batched
+    --red <policy>          Tasks whose test must be seen to fail first: always
+                            (default with per_developer) or bugfix_only (with batched)
+    --task <id>             A task of the session; once per task
+    --name, --since <name>  A snapshot: letters, digits, '-', '_' and '.'
     --project-dir <path>    Project directory (default: the current directory, even
                             when CLAUDE_PROJECT_DIR names another one)
     -h, --help              Print this help
 
 EXIT CODE:
     0  run: it passed. status: every command listed passed and is fresh.
-       isolation: separate or unverified
+       isolation: separate or unverified. plan, snapshot, changes: done,
+       whether or not anything changed
     1  run: it failed. status: a command failed, or its record does not hold.
        isolation: shared
     2  nothing could be run or compared (usage, configuration or setup error)

@@ -7,6 +7,7 @@ use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use super::settings::{self, VERIFICATION};
 use super::slots;
 use crate::setup::runner::CommandLine;
 use crate::storage::config::{CommandsConfig, COMMAND_KEYS};
@@ -22,7 +23,7 @@ pub const WORKTREE_SETUP: &str = "worktree_setup";
 /// `[commands] worktree_parallel`: `false` when worktrees cannot run together.
 const WORKTREE_PARALLEL: &str = "worktree_parallel";
 /// The names `[commands]` holds that are not commands.
-const NOT_COMMANDS: &[&str] = &[ENV, WORKTREE_ENV, WORKTREE_PARALLEL];
+const NOT_COMMANDS: &[&str] = &[ENV, WORKTREE_ENV, WORKTREE_PARALLEL, VERIFICATION];
 /// Stands for one target; the command runs once for each.
 const EACH_TARGET: &str = "{target}";
 /// Stands for all targets, each an argument of its own.
@@ -118,8 +119,25 @@ pub fn has_worktree_settings(commands: &CommandsConfig) -> bool {
         .any(|name| set(commands, name).is_some())
 }
 
+/// Whether `verify run <name>` would accept the definition of `name` itself,
+/// with no other command in its place. An error says why a definition cannot
+/// be used. `linked`: in a linked worktree.
+pub(super) fn accepts(commands: &CommandsConfig, name: &str, linked: bool) -> Result<bool> {
+    if line_of(commands, name)?.is_none() {
+        return Ok(false);
+    }
+    environment(commands)?;
+    if linked {
+        worktree_environment(commands)?;
+        if has_setup(commands) {
+            line_of(commands, WORKTREE_SETUP)?;
+        }
+    }
+    Ok(true)
+}
+
 /// The value of a key of the project's own, unless it was cleared.
-fn set<'a>(commands: &'a CommandsConfig, name: &str) -> Option<&'a toml::Value> {
+pub(super) fn set<'a>(commands: &'a CommandsConfig, name: &str) -> Option<&'a toml::Value> {
     commands.extra.get(name).filter(|value| !is_blank(value))
 }
 
@@ -211,7 +229,7 @@ fn defined_names(commands: &CommandsConfig) -> String {
 }
 
 /// What clearing a key leaves behind.
-fn is_blank(value: &toml::Value) -> bool {
+pub(super) fn is_blank(value: &toml::Value) -> bool {
     value.as_str().is_some_and(|text| text.trim().is_empty())
 }
 
@@ -432,9 +450,13 @@ pub fn config_warnings(commands: &CommandsConfig) -> Vec<String> {
             worktree_parallel(commands).err(),
         ),
     ];
+    let verification = settings::problems(commands)
+        .into_iter()
+        .map(|problem| format!("Warning [INVALID_VERIFICATION]: {problem}"));
     problems
         .into_iter()
         .filter_map(|(code, problem)| Some(format!("Warning [{code}]: {}", problem?)))
+        .chain(verification)
         .collect()
 }
 

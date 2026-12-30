@@ -129,6 +129,8 @@ pub const KEYS: &[&str] = &[
     "commands.worktree_env.*",
     "commands.worktree_setup",
     "commands.worktree_parallel",
+    "commands.verification.mode",
+    "commands.verification.red",
     "onboarding.preset",
     "onboarding.preflight",
     "onboarding.next_step",

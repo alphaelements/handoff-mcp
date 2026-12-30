@@ -33,7 +33,7 @@ use crate::storage::docs::reassemble::extract_section_trusted;
 use crate::storage::docs::split::{compose_doc_hash, compute_sections, split, DEFAULT_SPLIT_LEVEL};
 use crate::storage::docs::{
     docs_dir, ensure_docs_dir, read_all_docs, read_doc, read_doc_body, read_doc_hashed,
-    validate_slug, write_doc, write_doc_body, CodeRef, DocMetadata,
+    validate_slug, write_doc, write_doc_body, CodeRef, DocMetadata, SubItem,
 };
 use crate::storage::tasks::sync_doc_task_links;
 use crate::storage::test_results::legacy_prefix_match;
@@ -3280,6 +3280,14 @@ pub(super) struct AffectedRequirement {
     pub(super) doc_slug: String,
 }
 
+/// Whether one of the item's `impl_refs` names a file `touches` accepts, given
+/// normalized ([`normalize_req_impact_path`]).
+pub(super) fn implemented_at(sub: &SubItem, touches: impl Fn(&str) -> bool) -> bool {
+    sub.impl_refs
+        .iter()
+        .any(|r| touches(&normalize_req_impact_path(&r.path)))
+}
+
 /// The file-matching core of `handoff_doc_req_impact` (P2 §5.2), factored out
 /// (M2-06, wiki/260-vmodel-m2-design.md §4.2) so `handoff_trace_impact`'s
 /// `file`/`git_diff` entry point can reuse the exact same 3-stage match
@@ -3313,11 +3321,7 @@ pub(super) fn find_affected_requirements(
                 };
 
                 let match_type = normalized_targets.iter().find_map(|target| {
-                    if sub
-                        .impl_refs
-                        .iter()
-                        .any(|r| normalize_req_impact_path(&r.path) == *target)
-                    {
+                    if implemented_at(sub, |path| path == target) {
                         Some("impl_ref")
                     } else if sub
                         .test_refs

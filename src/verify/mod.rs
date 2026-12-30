@@ -1,15 +1,17 @@
 //! `handoff-mcp verify`: the one way in which the commands of `[commands]`
 //! are run and recorded, and the check whether a record still holds
-//! (SPEC-VFY-001 to SPEC-VFY-008, SPEC-VFY-010).
+//! (SPEC-VFY-001 to SPEC-VFY-008, SPEC-VFY-010, SPEC-VFY-018).
 //!
 //! Only the CLI runs these commands. The MCP server uses this module to check
 //! the configuration and to free the slot of a worktree it removed.
 
+pub mod baseline;
 mod checkout;
 pub mod cli;
 pub mod isolation;
 pub mod plan;
 pub mod record;
+pub mod settings;
 mod setup;
 pub(crate) mod slots;
 mod tree;
@@ -25,7 +27,10 @@ use crate::setup::runner::{execute, Execution};
 use crate::storage::config::read_config;
 use checkout::Checkout;
 use plan::{Plan, WORKTREE_SETUP};
-use record::{Record, Status};
+use record::{ChangedFile, Record, Status};
+
+/// How many files changed during a run its record lists.
+const CHANGED_FILES_LIMIT: usize = 1000;
 
 /// What to run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,6 +246,8 @@ impl Job<'_> {
             finished_at: None,
             duration_ms: 0,
             tree_changed_during_run: false,
+            changed_files: Vec::new(),
+            changed_files_complete: true,
             tree: None,
             worktree: self.project_dir.to_string_lossy().into_owned(),
             env: self.env.keys().cloned().collect(),
@@ -302,6 +309,17 @@ impl Job<'_> {
             match tree::snapshot(self.project_dir) {
                 Ok(after) => {
                     record.tree_changed_during_run = before.content != after.content;
+                    let changed = baseline::differing(&before.files, &after.files);
+                    record.changed_files_complete = changed.len() <= CHANGED_FILES_LIMIT;
+                    record.changed_files = changed
+                        .into_iter()
+                        .take(CHANGED_FILES_LIMIT)
+                        .map(|path| ChangedFile {
+                            path: path.clone(),
+                            before: before.files.get(path).cloned(),
+                            after: after.files.get(path).cloned(),
+                        })
+                        .collect();
                     if before.content == after.content && before.writes != after.writes {
                         record.warnings.push(
                             "files were written during the run and hold the same content as \
@@ -312,6 +330,7 @@ impl Job<'_> {
                 }
                 Err(e) => {
                     record.tree_changed_during_run = true;
+                    record.changed_files_complete = false;
                     record.warnings.push(format!(
                         "the working tree cannot be read after the run: {e:#}"
                     ));
@@ -433,7 +452,18 @@ pub struct CommandState {
     pub reasons: Vec<Reason>,
     /// How the recorded run ended.
     pub status: Option<Status>,
+    #[serde(serialize_with = "shown")]
     pub record: Option<Record>,
+}
+
+fn shown<S: serde::Serializer>(
+    record: &Option<Record>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    let shown = record.as_ref().map(Record::shown).transpose();
+    shown
+        .map_err(serde::ser::Error::custom)?
+        .serialize(serializer)
 }
 
 #[derive(Debug, Clone, Serialize)]

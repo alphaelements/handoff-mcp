@@ -2876,7 +2876,7 @@ pub fn detect_scope_conflicts(
 /// would make the advisory too noisy to be useful (spec 4.2: "同一ディレクトリ
 /// （パスのプレフィックスが一致）"). See [`detect_scope_conflicts`] for the
 /// semantics this backs.
-fn classify_path_overlap<'a>(a: &str, b: &str) -> Option<&'a str> {
+pub(crate) fn classify_path_overlap<'a>(a: &str, b: &str) -> Option<&'a str> {
     if a == b {
         return Some("warn");
     }

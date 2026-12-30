@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`[commands] test_scoped` declares how to test some targets only** (`["npm", "test", "--", "{targets}"]`), and **`[commands.env]`** variables for the commands `verify` runs. `handoff_update_config` warns about a definition that cannot work.
 - **Git worktrees can be checked side by side.** `[commands.worktree_env]` gives the commands of `verify run` variables of their own in a linked worktree, with `{slot}`, `{slot_dir}` (a directory per worktree in your cache directory) and `{worktree}`; `[commands] worktree_setup` prepares a worktree before its first check. `handoff_worktree_merge` removes the slot directory with the worktree. See "Linked git worktrees" in the README.
 - **`handoff-mcp verify isolation` says whether worktrees would write their build output to the same place** (`shared`, `separate` or `unverified`), without running or writing anything.
+- **`handoff-mcp verify snapshot` and `verify changes` say which files changed after a certain moment**, without a commit: which were added, modified or deleted, whether only a command such as the formatter changed them, and how often each check ran since. See "What changed since a moment" in the README.
+- **`handoff-mcp verify plan` shows the verification settings of a session**, where each comes from, which commands are defined, and for each task the tests affected by its files. It runs and writes nothing.
 - **`handoff_trace_tree` marks a pass that rests on an outdated result** (`own.reverify: true`, also selectable in `fields`). The state stays `passing`.
 
 ### Changed

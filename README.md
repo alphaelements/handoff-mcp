@@ -1449,6 +1449,10 @@ test_scoped = ["npm", "test", "--", "{targets}"]
 [commands.env]             # Variables for the commands `handoff-mcp verify` runs
 CI = "1"
 
+[commands.verification]    # Who verifies the work in /session-loop (see Running checks)
+# mode = "batched"          # per_developer (default) or batched
+# red = "bugfix_only"       # always or bugfix_only; default: always, with batched bugfix_only
+
 # [commands.worktree_env]             # More variables, in a linked worktree only
 # CARGO_TARGET_DIR = "{slot_dir}/target"
 
@@ -1485,13 +1489,17 @@ never runs these commands itself.
 
 `handoff-mcp verify run <name>` runs a command of `[commands]`, prints the result as
 JSON and records it. `handoff-mcp verify status` says whether that result still holds.
-Neither has an MCP tool: the server never runs a command.
+`handoff-mcp verify plan` says how the work of a session is to be verified, and `verify snapshot`
+with `verify changes` what was changed after a certain moment. None of them has an MCP tool: the server never runs a command.
 
 ```bash
 handoff-mcp verify run test                                    # the whole suite
 handoff-mcp verify run test_scoped --target a.test --target b.test
 handoff-mcp verify status test                                 # exit code 0: passed, and nothing changed since
 handoff-mcp verify isolation                                   # can worktrees run at the same time?
+handoff-mcp verify plan --task t1 --task t2                    # verification settings of a session
+handoff-mcp verify snapshot --name before-fixes                # remember what the files hold now
+handoff-mcp verify changes --since before-fixes                # what has changed since
 ```
 
 - **`test_scoped`** is a list, the program first. `{targets}` stands for all targets, each
@@ -1519,6 +1527,35 @@ handoff-mcp verify isolation                                   # can worktrees r
 - Both work on the **current directory**, not on `CLAUDE_PROJECT_DIR`, so that a worktree is
   checked itself; the commands do not get that variable either. Each worktree has records of its own. The last 200 are kept in
   `.handoff/verify/`, which belongs in `.handoff/.gitignore`.
+
+#### What changed since a moment
+
+`verify snapshot --name <name>` remembers a hash of every file that is tracked or untracked and
+not ignored; `verify changes --since <name>` lists the files that hold something else now. In
+between nothing has to be committed, so the changes of one person or agent can be told from those
+that were there before, and compared with what was reported.
+
+- The first snapshot of a name stays, so that it cannot be replaced after the fact. The 20 newest
+  are kept in `.handoff/verify/`. A snapshot counts for the worktree it was taken in.
+- `path` is relative to the top of the git working tree, `project_prefix` leads from there to the
+  project. `at_start` says whether the checked out commit has the file.
+- `during_runs_only` is true when nothing but commands of `verify run` changed the file, such as a
+  formatter; `run_commands` names them. `run_origins` lists what the file held before the latest
+  of these commands, to compare with a later moment than the snapshot; `restored` does so for a file
+  that is as it was again. `redefined` names commands that ran under another definition than now. `runs` counts how often each command ran since.
+- **What it cannot see**: an edit made before the snapshot, which part of a changed file somebody
+  did not report, and an edit by hand while a command of `verify run` is running. Run the commands one at a time: two at once look like an edit by hand.
+
+#### The verification settings
+
+`handoff-mcp verify plan [--mode <m>] [--red <r>] [--task <id>]...` resolves
+these settings (option, else configuration, else default) and prints them with their source,
+which of `format`, `typecheck`, `lint`, `test_scoped` and `test` are defined with an identifier of
+each definition, a `run_id` for the snapshot of the session, whether `snapshots` can be taken, and for each task
+whether it has the label `bug` and which tests are affected. Affected tests are the `test_refs`
+of the requirement items whose `impl_refs` lie in the task's `scope_paths` (or contain them), and
+of the items that verify those; at most 50 are listed. It runs and writes nothing, and exits
+with 2 on a wrong value or an unknown task.
 
 #### Linked git worktrees
 

@@ -1,6 +1,7 @@
-//! `handoff-mcp verify run <name>`, `verify status` and `verify isolation`
-//! (SPEC-VFY-002, SPEC-VFY-005, SPEC-VFY-008). All print JSON on standard
-//! output.
+//! `handoff-mcp verify run <name>`, `verify status`, `verify isolation`,
+//! `verify plan`, `verify snapshot` and `verify changes` (SPEC-VFY-002,
+//! SPEC-VFY-005, SPEC-VFY-008, SPEC-VFY-011, SPEC-VFY-018). All print JSON on
+//! standard output.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -10,7 +11,8 @@ use serde_json::json;
 
 use super::isolation::Verdict;
 use super::record::Status;
-use super::Request;
+use super::settings::{self, Given};
+use super::{baseline, Request};
 
 const EXIT_OK: i32 = 0;
 const EXIT_NOT_OK: i32 = 1;
@@ -26,6 +28,10 @@ USAGE:
                                   [--project-dir <path>]
     handoff-mcp verify status [<name>...] [--project-dir <path>]
     handoff-mcp verify isolation [--project-dir <path>]
+    handoff-mcp verify plan [--mode <mode>] [--red <policy>]
+                            [--task <id>]... [--project-dir <path>]
+    handoff-mcp verify snapshot --name <name> [--project-dir <path>]
+    handoff-mcp verify changes --since <name> [--project-dir <path>]
 
     run     Run a command of [commands] in .handoff/config.toml with the variables of
             [commands.env], print the result as JSON and record it. <name> is test, lint,
@@ -40,18 +46,35 @@ USAGE:
     isolation
             Say whether worktrees used at the same time write their build output to
             different places: shared, separate or unverified. Runs and writes nothing.
+    plan    Say how the work of a session is verified, as the `verification` argument
+            of the session-execute workflow: mode and red from the options,
+            else [commands.verification], else the default; which commands are defined; and for each task, whether it fixes a bug and which tests
+            cover its scope. Runs and writes nothing.
+    snapshot
+            Remember what every file of the working tree holds now. The first snapshot
+            of a name stays; the 20 newest are kept.
+    changes Say which files changed since a snapshot, whether only commands of
+            `verify run` changed them, how often each command ran since, and
+            what identifies the definition of each command now. Not seen:
+            an edit before the snapshot, and one by hand while a command runs.
 
 OPTIONS:
     --target <target>       What test_scoped tests; once per target
     --timeout <seconds>     Stop the command after this time, with all it started
                             (default: [onboarding] command_timeout_sec, else 600)
+    --mode <mode>           per_developer (default) or batched
+    --red <policy>          Tasks whose test must be seen to fail first: always
+                            (default with per_developer) or bugfix_only (with batched)
+    --task <id>             A task of the session; once per task
+    --name, --since <name>  A snapshot: letters, digits, '-', '_' and '.'
     --project-dir <path>    Project directory (default: the current directory, even
                             when CLAUDE_PROJECT_DIR names another one)
     -h, --help              Print this help
 
 EXIT CODE:
     0  run: it passed. status: every command listed passed and is fresh.
-       isolation: separate or unverified
+       isolation: separate or unverified. plan, snapshot, changes: done,
+       whether or not anything changed
     1  run: it failed. status: a command failed, or its record does not hold.
        isolation: shared
     2  nothing could be run or compared (usage, configuration or setup error)
@@ -63,6 +86,9 @@ enum Invocation {
     Run(Request, Option<String>),
     Status(Vec<String>, Option<String>),
     Isolation(Option<String>),
+    Plan(Given, Vec<String>, Option<String>),
+    Snapshot(String, Option<String>),
+    Changes(String, Option<String>),
 }
 
 /// Parses what follows `verify`. An argument that is not known is an error:
@@ -72,16 +98,28 @@ fn parse(args: &[String]) -> Result<Invocation> {
         return Ok(Invocation::Help);
     }
     let Some((action, rest)) = args.split_first() else {
-        bail!("say what to do: `verify run <name>`, `verify status` or `verify isolation`");
+        bail!(
+            "say what to do: `verify run <name>`, `verify status`, `verify isolation`, \
+             `verify plan`, `verify snapshot` or `verify changes`"
+        );
     };
     let running = match action.as_str() {
         "run" => true,
-        "status" | "isolation" => false,
+        "status" | "isolation" | "plan" | "snapshot" | "changes" => false,
         other => bail!(
-            "unknown action '{other}': use `verify run <name>`, `verify status` or \
-             `verify isolation`"
+            "unknown action '{other}': use `verify run <name>`, `verify status`, \
+             `verify isolation`, `verify plan`, `verify snapshot` or `verify changes`"
         ),
     };
+    let planning = action == "plan";
+    let naming = match action.as_str() {
+        "snapshot" => Some("--name"),
+        "changes" => Some("--since"),
+        _ => None,
+    };
+    let mut snapshot = None;
+    let mut given = Given::default();
+    let mut tasks = Vec::new();
     let mut names: Vec<String> = Vec::new();
     let mut targets = Vec::new();
     let mut timeout = None;
@@ -100,6 +138,7 @@ fn parse(args: &[String]) -> Result<Invocation> {
         };
         match flag {
             "--project-dir" => project_dir = Some(value("a directory")?),
+            flag if naming == Some(flag) => snapshot = Some(value("a name")?),
             "--target" if running => targets.push(value("a target")?),
             "--timeout" if running => {
                 let text = value("a number of seconds")?;
@@ -112,17 +151,40 @@ fn parse(args: &[String]) -> Result<Invocation> {
                     })?;
                 timeout = Some(Duration::from_secs(seconds));
             }
+            "--mode" if planning => {
+                given.mode = Some(settings::mode(flag, &value("a mode")?)?);
+            }
+            "--red" if planning => {
+                given.red = Some(settings::red(flag, &value("a policy")?)?);
+            }
+            "--task" if planning => tasks.push(value("a task id")?),
             other if other.starts_with('-') => {
                 bail!("unknown argument '{arg}'. Run `handoff-mcp verify --help` for usage.")
             }
             _ => names.push(arg.clone()),
         }
     }
+    if let Some(flag) = naming {
+        if let Some(name) = names.first() {
+            bail!("unexpected argument '{name}': name the snapshot with {flag}");
+        }
+        let snapshot = snapshot.with_context(|| format!("name the snapshot with {flag}"))?;
+        return Ok(match action.as_str() {
+            "snapshot" => Invocation::Snapshot(snapshot, project_dir),
+            _ => Invocation::Changes(snapshot, project_dir),
+        });
+    }
     if action == "isolation" {
         if let Some(name) = names.first() {
             bail!("unexpected argument '{name}': `verify isolation` takes no name");
         }
         return Ok(Invocation::Isolation(project_dir));
+    }
+    if planning {
+        if let Some(name) = names.first() {
+            bail!("unexpected argument '{name}': name the tasks of `verify plan` with --task");
+        }
+        return Ok(Invocation::Plan(given, tasks, project_dir));
     }
     if !running {
         return Ok(Invocation::Status(names, project_dir));
@@ -169,7 +231,7 @@ fn answer(args: &[String]) -> Result<i32> {
             // read and write the data of the primary one.
             std::env::remove_var("CLAUDE_PROJECT_DIR");
             let record = super::run(&dir, &request)?;
-            crate::outln!("{}", serde_json::to_string_pretty(&record)?);
+            crate::outln!("{}", serde_json::to_string_pretty(&record.shown()?)?);
             Ok(match record.status {
                 Status::Passed => EXIT_OK,
                 Status::Failed => EXIT_NOT_OK,
@@ -181,6 +243,21 @@ fn answer(args: &[String]) -> Result<i32> {
             let report = super::status(&project_dir(dir)?, &names)?;
             crate::outln!("{}", serde_json::to_string_pretty(&report)?);
             Ok(if report.ok { EXIT_OK } else { EXIT_NOT_OK })
+        }
+        Invocation::Plan(given, tasks, dir) => {
+            let plan = settings::resolve(&project_dir(dir)?, &given, &tasks)?;
+            crate::outln!("{}", serde_json::to_string_pretty(&plan)?);
+            Ok(EXIT_OK)
+        }
+        Invocation::Snapshot(name, dir) => {
+            let taken = baseline::take(&project_dir(dir)?, &name)?;
+            crate::outln!("{}", serde_json::to_string_pretty(&taken)?);
+            Ok(EXIT_OK)
+        }
+        Invocation::Changes(name, dir) => {
+            let changes = baseline::changes(&project_dir(dir)?, &name)?;
+            crate::outln!("{}", serde_json::to_string_pretty(&changes)?);
+            Ok(EXIT_OK)
         }
         Invocation::Isolation(dir) => {
             let report = super::isolation(&project_dir(dir)?)?;
@@ -262,6 +339,16 @@ mod tests {
             &["status", "--timeout", "5"],
             &["isolation", "test"],
             &["isolation", "--target", "a"],
+            &["plan", "test"],
+            &["plan", "--target", "a"],
+            &["plan", "--mode"],
+            &["run", "test", "--mode", "batched"],
+            &["status", "--task", "t1"],
+            &["plan", "--batch-size", "2"],
+            &["snapshot"],
+            &["snapshot", "x"],
+            &["snapshot", "--since", "x"],
+            &["changes", "--name", "x"],
         ] {
             assert!(parsed(bad).is_err(), "{bad:?}");
         }

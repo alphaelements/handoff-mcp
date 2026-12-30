@@ -258,8 +258,9 @@ it for people and agents to read.
 | `worktree_env` | A table of more variables for a linked git worktree; `{slot}`, `{slot_dir}` (a directory of its own, emptied before reuse) and `{worktree}` are filled in |
 | `worktree_setup` | Command that prepares a linked worktree; `verify run` starts it first until it has passed there |
 | `worktree_parallel` | `false` when worktrees cannot be used at the same time |
+| `verification` | A table of settings for `/session-loop`: `mode` (`per_developer`, the default, or `batched`), `red` (`always` or `bugfix_only`) |
 
-- Each value but `test_scoped`, `env`, `worktree_env` (lists and tables) and `worktree_parallel` (true or false) is a shell command line (a string); every key is optional.
+- Each value but `test_scoped`, `env`, `worktree_env`, `verification` (lists and tables) and `worktree_parallel` (true or false) is a shell command line (a string); every key is optional.
 - `handoff-mcp setup` (run by the user in a terminal) detects commands from
   `package.json` scripts, `Cargo.toml` and `pyproject.toml`, writes the keys
   that have no value yet, and adds the `CLAUDE.md` sections with those values.
@@ -277,6 +278,9 @@ it for people and agents to read.
   `{slot_dir}` (`CARGO_TARGET_DIR = "{slot_dir}/target"`).
 - `handoff-mcp verify isolation` says, running and writing nothing, whether worktrees would
   share build output: `shared`, `separate` or `unverified`.
+- `handoff-mcp verify plan [--task <id>]...` prints, running and writing nothing, the
+  verification settings of a session and where each comes from, which commands are defined, and
+  the affected tests of each task. `batched` needs `test`.
 
 ## The `beginner` preset
 

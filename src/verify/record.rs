@@ -33,6 +33,16 @@ pub enum Status {
     Error,
 }
 
+/// A file a command left with other content than it found.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangedFile {
+    /// Relative to the top of the git working tree.
+    pub path: String,
+    /// A hash of the content; `None` where there was no file.
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+
 /// One `verify run`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Record {
@@ -62,6 +72,12 @@ pub struct Record {
     pub tree: Option<String>,
     #[serde(default)]
     pub tree_changed_during_run: bool,
+    /// The first files that changed during the run (SPEC-VFY-018).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_files: Vec<ChangedFile>,
+    /// `changed_files` holds all of them.
+    #[serde(default = "yes")]
+    pub changed_files_complete: bool,
     /// The directory it ran in.
     pub worktree: String,
     /// The names of the variables `[commands.env]` added, never their values.
@@ -73,6 +89,23 @@ pub struct Record {
     pub error: Option<String>,
     #[serde(default)]
     pub warnings: Vec<String>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Record {
+    /// The record as it is printed: how many files changed in place of the
+    /// list, which can be long and is only of use to `verify changes`.
+    pub fn shown(&self) -> Result<Value> {
+        let mut shown = serde_json::to_value(Self {
+            changed_files: Vec::new(),
+            ..self.clone()
+        })?;
+        shown["changed_files_count"] = self.changed_files.len().into();
+        Ok(shown)
+    }
 }
 
 fn path(handoff: &Path) -> PathBuf {
@@ -146,32 +179,37 @@ pub(super) fn lock(path: &Path, wait: Duration) -> Result<std::fs::File> {
     Ok(file)
 }
 
+/// A record for the tests.
+#[cfg(test)]
+pub(super) fn sample(id: usize) -> Record {
+    Record {
+        id: id.to_string(),
+        command: "test".into(),
+        substituted_for: None,
+        command_line: Value::from("t"),
+        definition: "d".into(),
+        targets: vec![],
+        status: Status::Passed,
+        exit_code: Some(0),
+        started_at: String::new(),
+        finished_at: None,
+        duration_ms: 1,
+        tree: None,
+        tree_changed_during_run: false,
+        changed_files: vec![],
+        changed_files_complete: true,
+        worktree: "/w".into(),
+        env: vec![],
+        output_tail: "a\nb".into(),
+        error: None,
+        warnings: vec![],
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::sample as record;
     use super::*;
-
-    fn record(id: usize) -> Record {
-        Record {
-            id: id.to_string(),
-            command: "test".into(),
-            substituted_for: None,
-            command_line: Value::from("t"),
-            definition: "d".into(),
-            targets: vec![],
-            status: Status::Passed,
-            exit_code: Some(0),
-            started_at: String::new(),
-            finished_at: None,
-            duration_ms: 1,
-            tree: None,
-            tree_changed_during_run: false,
-            worktree: "/w".into(),
-            env: vec![],
-            output_tail: "a\nb".into(),
-            error: None,
-            warnings: vec![],
-        }
-    }
 
     // FR-V0540-012 AC6
     #[test]

@@ -169,6 +169,8 @@ const SETTINGS: &[(&str, &str, &str)] = &[
     ("commands.worktree_env.*", "", "A variable `handoff-mcp verify run` adds in a linked git worktree; `{slot}`, `{slot_dir}` and `{worktree}` are filled in"),
     ("commands.worktree_setup", "", "Prepares a linked git worktree: `verify run` starts it first until it has passed there"),
     ("commands.worktree_parallel", "", "`false` when worktrees cannot be used at the same time; `verify isolation` then says `shared`"),
+    ("commands.verification.mode", "`\"per_developer\"`", "Who verifies the work in `/session-loop`: every developer (`per_developer`), or one role after the developers have written their code (`batched`)"),
+    ("commands.verification.red", "by mode", "Tasks whose test must be seen to fail before the implementation: `always` (default with `per_developer`) or `bugfix_only` (default with `batched`)"),
     ("commands.**", "", "Any other command of your own"),
     ("onboarding.preset", "", "The preset that was applied last: `beginner`"),
     ("onboarding.preflight", "`\"off\"`", "Readiness check before `/session-loop` plans: `off`, `check`, `run`"),

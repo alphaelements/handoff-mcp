@@ -1,3 +1,4 @@
+pub mod affected_tests;
 pub mod arg_check;
 pub mod assignees;
 mod auto_place;
