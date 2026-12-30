@@ -507,7 +507,7 @@ pub(super) fn load_trace_input(handoff: &Path, layers_arg: Vec<String>) -> Resul
 /// reconciles against the files on disk (e.g. right after a `git pull`) —
 /// a real write that `handoff_trace_impact` cannot perform while listed in
 /// `router.rs`'s `READ_ONLY_TOOLS` (those writes would run outside
-/// `WRITE_MUTEX`, defeating the fail-safe contract that classification
+/// the write lock, defeating the fail-safe contract that classification
 /// exists for). `trace_impact`'s only use of `TraceInput.items` is fields
 /// derived straight from document/task storage (`def_hash`, `link_baselines`,
 /// `refines`/`verifies`, `method`, `has_test_refs`) — never anything derived
@@ -1630,17 +1630,18 @@ fn read_persisted_trace_report(path: &Path) -> Option<Value> {
 
 /// Read-modify-write of the persisted `_trace_report.json` for state that is
 /// recorded into it rather than derived from the graph (today: `nfr_coverage`).
-/// Runs under the process-wide write lock so it cannot interleave with a
-/// write-classified tool's own rebuild. A missing or unreadable report is
-/// first rebuilt (the same write `handoff_trace_report` does), so the file a
-/// caller merges into is always a complete, schema-versioned report.
+/// Runs under the write lock of `handoff` so it cannot interleave with a
+/// write-classified tool's own rebuild of that project. A missing or
+/// unreadable report is first rebuilt (the same write `handoff_trace_report`
+/// does), so the file a caller merges into is always a complete,
+/// schema-versioned report.
 /// `mutate` receives the report as a JSON object and returns the caller's
 /// result; the file is rewritten only when `mutate` changed it.
 pub(super) fn with_persisted_trace_report<R>(
     handoff: &Path,
     mutate: impl FnOnce(&mut Value) -> Result<R>,
 ) -> Result<R> {
-    let _guard = crate::mcp::router::acquire_write_lock();
+    let _guard = crate::mcp::router::acquire_write_lock(handoff);
     let path = trace_report_path(handoff);
     let usable = |v: &Value| v.is_object() && v.get("schema_version").is_some();
     let mut report = read_persisted_trace_report(&path).filter(usable);

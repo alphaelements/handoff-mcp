@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A server that serves several projects no longer makes a write wait for another project's write.**
 - **A command that is stopped because its time is up takes everything it started with it**, also processes started while it is being stopped, and on Linux those whose parent has already ended. The same happens when handoff-mcp itself is told to end while a command runs (`setup --check --run`, `release-check --run`, `verify run`).
 
 ## [0.53.0] - 2026-12-30

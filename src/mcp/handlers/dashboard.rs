@@ -12,6 +12,7 @@ use super::metrics_plans::Plans;
 use super::plan_links::linked_stable_ids;
 use super::task_reader::Tasks;
 use super::HandlerContext;
+use crate::mcp::router::acquire_write_lock_extending;
 use crate::roadmap::PLAN_DOC_TYPE;
 use crate::storage::agents::{compute_status, list_agents};
 use crate::storage::config::{read_config, read_config_lenient, Config, DashboardConfig};
@@ -60,7 +61,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let mut total_active = 0u32;
     let mut total_blocked = 0u32;
 
-    let deadline = reader_deadline();
+    let mut deadline = reader_deadline();
     for scan_dir in &scan_dirs {
         // A relative directory counts from the calling project.
         let expanded = ctx.project_dir.join(expand_tilde(scan_dir));
@@ -83,7 +84,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         );
 
         for project_path in discovered {
-            if let Ok(info) = collect_project_info(&project_path, deadline) {
+            if let Ok(info) = collect_project_info(&project_path, &mut deadline) {
                 total_active += info["active_tasks"].as_u64().unwrap_or(0) as u32;
                 total_blocked += info["blocked_tasks"].as_u64().unwrap_or(0) as u32;
                 projects.push(info);
@@ -221,10 +222,13 @@ fn scan_recursive(
 }
 
 /// `deadline` bounds the waits for a documents lock over all projects of one
-/// call.
-fn collect_project_info(project_path: &Path, deadline: Instant) -> Result<Value> {
+/// call; waits for a project's writer are added to it.
+fn collect_project_info(project_path: &Path, deadline: &mut Instant) -> Result<Value> {
     let handoff_dir = project_path.join(".handoff");
     let config = read_config(&handoff_dir.join("config.toml"))?;
+    // Reclaiming leases writes into this project, which need not be the
+    // caller's; see `SELF_LOCKING_TOOLS` in the router.
+    let _write_lock = acquire_write_lock_extending(&handoff_dir, deadline);
 
     // Single pass (P-M6, wiki/240-performance-design.md §3 C6 / §4): lease
     // reclamation, the task tree, and the summary all come out of one
@@ -238,7 +242,7 @@ fn collect_project_info(project_path: &Path, deadline: Instant) -> Result<Value>
     // tree at.
     let mut expired = Vec::new();
     let built = build_task_index_with_expiry(&handoff_dir.join("tasks"), u32::MAX, &mut expired);
-    let lease_warnings = follow_up_expired_leases(&handoff_dir, &expired, deadline);
+    let lease_warnings = follow_up_expired_leases(&handoff_dir, &expired, *deadline);
     let (tree, summary) = built?;
 
     let sessions_dir = handoff_dir.join("sessions");

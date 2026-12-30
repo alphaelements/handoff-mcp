@@ -88,7 +88,7 @@ fn resolve_output_file(project_dir: &Path, handoff_dir: &Path, rel: &str) -> Res
     let resolved = project_dir.join(candidate);
     // §4.4/§6: this tool is E6 read-only for `.handoff/` — `output_file` is
     // its only write and must never land inside `.handoff/` (it would
-    // bypass `WRITE_MUTEX`, which `READ_ONLY_TOOLS` membership skips, and
+    // bypass the write lock, which `READ_ONLY_TOOLS` membership skips, and
     // could clobber task/doc/config files). The first-component check also
     // covers a case-insensitive filesystem (`.HANDOFF/...`).
     let first_is_handoff = candidate
