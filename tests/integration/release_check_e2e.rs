@@ -1138,6 +1138,188 @@ fn spec_vfy_017_ac6_every_outdated_verifier_has_to_be_recorded_again() {
     assert_eq!(item["status"], json!("pass"), "{item}");
 }
 
+/// A pass of a criterion that no longer exists backs nothing. Neither recording
+/// it again nor clearing the mark helps: the reference has to name a criterion.
+#[test]
+fn spec_vfy_017_ac8_a_removed_criterion_fails_until_the_reference_is_corrected() {
+    let at = |criterion: &str| AT_LOCK.replace("REQ-001", &format!("REQ-001#{criterion}"));
+    // The only criterion replaced, one of two removed, and the last one removed.
+    let one = lock_requirement("", LOCK_AC);
+    let two = format!("{one}- AC2: the owner is told\n");
+    let replaced = one.replace("- AC1:", "- AC2:");
+    let without = one[..one.find("受入基準").unwrap()].to_string();
+    for (before, after) in [(&one, &replaced), (&two, &replaced), (&one, &without)] {
+        let sandbox = project("");
+        let mut server = sandbox.server();
+        save_doc(&mut server, "reqs", "spec", "requirement", before);
+        save_doc(&mut server, "at", "spec", "acceptance", &at("AC1"));
+        implement(&mut server, &["REQ-001"]);
+        record_pass(&mut server, &["AT-001"]);
+        if before == &one {
+            assert_eq!(requirements(&mut server)["status"], json!("pass"));
+        }
+
+        resave_doc(&mut server, "reqs", after);
+        assert_outdated(&requirements(&mut server));
+        let suspects = server.call("handoff_trace_suspect", json!({ "action": "list" }));
+        assert_eq!(suspects["counts"]["link"], json!(1), "{suspects}");
+        assert_eq!(suspects["suspects"][0]["upstream"], json!("REQ-001#AC1"));
+        assert_eq!(
+            suspects["unbacked"][0]["reason"],
+            json!("criterion_removed")
+        );
+
+        record_pass(&mut server, &["AT-001"]);
+        assert_outdated(&requirements(&mut server));
+        let cleared = server.call(
+            "handoff_trace_suspect",
+            json!({ "action": "clear", "targets": [{ "item": "AT-001" }], "reason": "no effect" }),
+        );
+        assert_eq!(cleared["cleared"]["links"], json!(0), "{cleared}");
+        assert!(
+            cleared["warnings"]
+                .to_string()
+                .contains("REQ-001#AC1 no longer exists"),
+            "{cleared}"
+        );
+        assert_outdated(&requirements(&mut server));
+
+        if after != &replaced {
+            continue;
+        }
+        resave_doc(&mut server, "at", &at("AC2"));
+        assert_outdated(&requirements(&mut server));
+        record_pass(&mut server, &["AT-001"]);
+        let item = requirements(&mut server);
+        assert_eq!(item["status"], json!("pass"), "{item}");
+    }
+}
+
+/// The verifying document was saved before the requirement, so the link has no
+/// baseline to compare with; what the result verified is recorded all the same.
+#[test]
+fn spec_vfy_017_ac8_a_criterion_removed_or_written_later_is_noticed_without_a_baseline() {
+    let at = AT_LOCK.replace("REQ-001", "REQ-001#AC1");
+    let one = lock_requirement("", LOCK_AC);
+    let other = one.replace("- AC1:", "- AC2:");
+    for (before, after, reason) in [
+        (&one, &other, "criterion_removed"),
+        (&other, &one, "added_later"),
+    ] {
+        let sandbox = project("");
+        let mut server = sandbox.server();
+        save_doc(&mut server, "at", "spec", "acceptance", &at);
+        save_doc(&mut server, "reqs", "spec", "requirement", before);
+        implement(&mut server, &["REQ-001"]);
+        record_pass(&mut server, &["AT-001"]);
+        assert_eq!(requirements(&mut server)["status"], json!("pass"));
+
+        resave_doc(&mut server, "reqs", after);
+        let item = requirements(&mut server);
+        assert_outdated(&item);
+        assert!(item["detail"].as_str().unwrap().contains(reason), "{item}");
+        let list = server.call("handoff_trace_suspect", json!({ "action": "list" }));
+        assert_eq!(
+            list["unbacked"],
+            json!([{ "item": "AT-001", "upstream": "REQ-001#AC1", "reason": reason }]),
+            "{list}"
+        );
+        // The same count where a task is judged on its own.
+        let task = server.call("handoff_get_task", json!({ "task_id": "t1" }));
+        assert_eq!(task["trace"]["blockers"]["reverify"], json!(1), "{task}");
+
+        // Recording again verifies a criterion that is there, and no other.
+        let fail = json!({ "results": [{ "item": "AT-001", "result": "fail" }] });
+        for _ in 0..2 {
+            server.ok("handoff_trace_record", fail.clone());
+            record_pass(&mut server, &["AT-001"]);
+            let item = requirements(&mut server);
+            if reason == "added_later" {
+                assert_eq!(item["status"], json!("pass"), "{item}");
+            } else {
+                assert_outdated(&item);
+            }
+        }
+        // Back again, it is as new.
+        if reason == "criterion_removed" {
+            resave_doc(&mut server, "reqs", before);
+            assert_outdated(&requirements(&mut server));
+        }
+    }
+}
+
+/// A plan may define the id of a requirement; its criteria are the requirement's,
+/// whichever document comes first.
+#[test]
+fn a_plan_with_the_id_of_a_requirement_removes_no_criterion() {
+    for plan in ["aplan", "zplan"] {
+        let sandbox = project("");
+        let mut server = sandbox.server();
+        let at = AT_LOCK.replace("REQ-001", "REQ-001#AC1");
+        let reqs = lock_requirement("", LOCK_AC);
+        save_doc(&mut server, "reqs", "spec", "requirement", &reqs);
+        save_doc(&mut server, "at", "spec", "acceptance", &at);
+        implement(&mut server, &["REQ-001"]);
+        record_pass(&mut server, &["AT-001"]);
+
+        let body = "# Plan\n\n## REQ-001 Account lock\n\n- milestone: v1\n- order: 1\n\nFirst.\n";
+        save_doc(&mut server, plan, "plan", "requirement", body);
+        let list = server.call("handoff_trace_suspect", json!({ "action": "list" }));
+        assert_eq!(list["counts"]["link"], json!(0), "{plan}: {list}");
+        assert_eq!(list["unbacked"], json!(null), "{plan}: {list}");
+        record_pass(&mut server, &["AT-001"]);
+        let list = server.call("handoff_trace_suspect", json!({ "action": "list" }));
+        assert_eq!(list["unbacked"], json!(null), "{plan}: {list}");
+        // The same where a task is judged on its own.
+        let task = server.call("handoff_get_task", json!({ "task_id": "t1" }));
+        assert_eq!(
+            task["trace"]["blockers"]["reverify"],
+            json!(0),
+            "{plan}: {task}"
+        );
+    }
+}
+
+/// Removing a criterion says at once what it affects, before and after.
+#[test]
+fn removing_a_criterion_names_what_refers_to_it() {
+    let sandbox = project("");
+    let mut server = sandbox.server();
+    let one = lock_requirement("", LOCK_AC);
+    save_doc(&mut server, "reqs", "spec", "requirement", &one);
+    save_doc(
+        &mut server,
+        "at",
+        "spec",
+        "acceptance",
+        &AT_LOCK.replace("REQ-001", "REQ-001#AC1"),
+    );
+    record_pass(&mut server, &["AT-001"]);
+    let after = one.replace("- AC1:", "- AC2:");
+
+    let impact = server.call(
+        "handoff_trace_impact",
+        json!({ "doc": "reqs", "proposed_body": after }),
+    );
+    assert!(
+        impact["would_suspect"]["links"]
+            .to_string()
+            .contains("AT-001"),
+        "{impact}"
+    );
+    let id = server.call("handoff_doc_get", json!({ "doc_id": "reqs" }))["id"].clone();
+    let saved = server.call(
+        "handoff_doc_save",
+        json!({ "doc_id": id, "slug": "reqs", "title": "reqs", "body": after }),
+    );
+    let introduced = &saved["suspect_introduced"];
+    assert!(
+        introduced["links"].to_string().contains("REQ-001#AC1"),
+        "{saved}"
+    );
+    assert_eq!(introduced["reverify"], json!(["AT-001"]), "{saved}");
+}
+
 /// Recording reads the verified item from the current body, so a
 /// requirement edited by hand is not recorded against its old definition.
 #[test]

@@ -543,6 +543,26 @@ pub struct Suspect {
     pub current_hash: String,
 }
 
+/// Why a pass does not back a `verifies` reference (SPEC-VFY-017).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnbackedReason {
+    /// The acceptance criterion was removed: the reference has to be corrected.
+    CriterionRemoved,
+    /// The upstream changed since the result.
+    Changed,
+    /// The reference, or the criterion it names, was added after the result.
+    AddedLater,
+}
+
+/// A `verifies` reference of a passing item that its pass does not back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnbackedReference {
+    pub item: String,
+    pub upstream: String,
+    pub reason: UnbackedReason,
+}
+
 /// Per-kind unbaselined tallies (wiki/260 §3.2/§4.1/§7): a reference/link
 /// present but never given a baseline hash — never counted as a suspect,
 /// only resolved by `trace_suspect(action="baseline")`.

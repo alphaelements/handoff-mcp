@@ -22,7 +22,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::trace::adapter::collect_trace_items;
-use crate::trace::suspect::verified_hashes;
+use crate::trace::suspect::{verified_hashes, REMOVED_CRITERION};
 
 /// One `results[]` entry, as recorded by `handoff_trace_record` or
 /// `req_test_sync` (wiki/220 §2.6).
@@ -65,8 +65,9 @@ pub struct RunResultEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub carried_from: Option<String>,
     /// What a `pass` verified: the hash each `verifies` reference of `item`
-    /// resolved to at record time, filled in by the tool (SPEC-VFY-017). A
-    /// run written before this was recorded has none.
+    /// resolved to at record time, filled in by the tool (SPEC-VFY-017). Any
+    /// other result keeps what the last pass verified. A run written before
+    /// this was recorded has none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub verified_hashes: BTreeMap<String, String>,
 }
@@ -663,7 +664,18 @@ pub fn record_run(
         .filter(|r| r.result == "pass")
         .map(|r| r.item)
         .collect();
-    let verified = verified_hashes(&collect_trace_items(docs), &passed);
+    let mut verified = verified_hashes(&collect_trace_items(docs), &passed);
+    let latest = load_latest_readonly(handoff).unwrap_or_default().items;
+    let last_verified = |item: &str| latest.get(item).map(|latest| &latest.verified_hashes);
+    // The last trace of a criterion that was there: see `REMOVED_CRITERION`.
+    for (item, hashes) in &mut verified {
+        for (upstream, hash) in hashes.iter_mut().filter(|(_, hash)| hash.is_empty()) {
+            let before = last_verified(item).and_then(|last| last.get(upstream));
+            if before.is_some_and(|before| !before.is_empty()) {
+                *hash = REMOVED_CRITERION.to_string();
+            }
+        }
+    }
 
     let result_entries: Vec<RunResultEntry> = results
         .iter()
@@ -686,12 +698,14 @@ pub fn record_run(
                 note: r.note.unwrap_or("").to_string(),
                 evidence: r.evidence.clone(),
                 carried_from: None,
-                // Only a `pass` is in `passed`, but one batch may name an
-                // item twice with another result.
-                verified_hashes: (r.result == "pass")
-                    .then(|| verified.get(r.item).cloned())
-                    .flatten()
-                    .unwrap_or_default(),
+                // One batch may name an item twice with another result.
+                verified_hashes: if r.result == "pass" {
+                    verified.get(r.item)
+                } else {
+                    last_verified(r.item)
+                }
+                .cloned()
+                .unwrap_or_default(),
             }
         })
         .collect();

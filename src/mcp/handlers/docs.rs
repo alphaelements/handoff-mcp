@@ -1602,6 +1602,9 @@ pub(crate) fn suspect_introduced_summary(
     // through the parent (not the implicit `X#ACn` item) keeps AC-level links
     // reported under a profile with no implicit acceptance items.
     let mut current_hash: HashMap<String, &str> = HashMap::new();
+    // The changed items whose criteria are known: a reference to another one is
+    // to a criterion that was removed.
+    let mut labels: HashMap<&str, HashSet<&str>> = HashMap::new();
     for d in docs {
         let Some(v) = &d.verification else { continue };
         for item in &v.items {
@@ -1615,6 +1618,10 @@ pub(crate) fn suspect_introduced_summary(
                 if let Some(hash) = sub.def_hash.as_deref() {
                     current_hash.insert(id.to_string(), hash);
                 }
+                labels
+                    .entry(id)
+                    .or_default()
+                    .extend(sub.acceptance.iter().map(|ac| ac.label.as_str()));
                 for ac in &sub.acceptance {
                     if let Some(hash) = ac.ac_hash.as_deref() {
                         current_hash
@@ -1625,6 +1632,13 @@ pub(crate) fn suspect_introduced_summary(
             }
         }
     }
+
+    let criterion_removed = |raw_ref: &str| {
+        raw_ref
+            .split_once('#')
+            .and_then(|(base, label)| Some(!labels.get(base)?.contains(label)))
+            .unwrap_or(false)
+    };
 
     let mut links: Vec<(String, String, &'static str)> = Vec::new();
     let mut tasks: Vec<(String, String)> = Vec::new();
@@ -1644,10 +1658,12 @@ pub(crate) fn suspect_introduced_summary(
                     let Some(baseline) = sub.link_baselines.get(raw_ref) else {
                         continue;
                     };
-                    let Some(current) = current_hash.get(raw_ref.as_str()) else {
-                        continue;
+                    let current = match current_hash.get(raw_ref.as_str()) {
+                        Some(current) => *current,
+                        None if criterion_removed(raw_ref) => "",
+                        None => continue,
                     };
-                    if baseline != *current {
+                    if baseline != current {
                         links.push((child_id.to_string(), raw_ref.clone(), link_type));
                     }
                 }

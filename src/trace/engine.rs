@@ -28,7 +28,8 @@ use super::tree::{
 };
 use super::types::{
     CoverageStatus, Gap, GapKind, InUseLayers, ItemState, LayersSource, Suspect, TaskLinkRole,
-    TraceInput, TraceItemInput, UnbaselinedCounts, UnbaselinedLink, UnbaselinedTask, WaiverAxis,
+    TraceInput, TraceItemInput, UnbackedReference, UnbaselinedCounts, UnbaselinedLink,
+    UnbaselinedTask, WaiverAxis,
 };
 
 /// An item resolved against the project's [`LayerRegistry`](crate::storage::docs::layer::LayerRegistry)
@@ -136,6 +137,8 @@ pub struct TraceGraph {
     unbaselined_links: Vec<UnbaselinedLink>,
     unbaselined_tasks: Vec<UnbaselinedTask>,
     reverify: HashSet<String>,
+    /// See [`super::suspect::SuspectDerivation::unbacked`].
+    unbacked: Vec<UnbackedReference>,
     /// See [`super::suspect::SuspectDerivation::outdated`].
     outdated_marks: HashSet<String>,
     /// Every item's own run result, resolved independently of aggregation
@@ -453,6 +456,7 @@ impl TraceGraph {
             unbaselined_links: suspect_derivation.unbaselined_links,
             unbaselined_tasks: suspect_derivation.unbaselined_tasks,
             reverify: suspect_derivation.reverify,
+            unbacked: suspect_derivation.unbacked,
             outdated_marks: suspect_derivation.outdated,
             own_states,
             in_scope_items,
@@ -632,6 +636,11 @@ impl TraceGraph {
     /// `verifies` links is suspect). Does not affect `state` (§11 Q1).
     pub fn reverify_items(&self) -> &HashSet<String> {
         &self.reverify
+    }
+
+    /// See [`super::suspect::SuspectDerivation::unbacked`].
+    pub fn unbacked_references(&self) -> &[UnbackedReference] {
+        &self.unbacked
     }
 
     /// The `passing` items whose pass rests on an outdated result

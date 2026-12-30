@@ -319,14 +319,16 @@ handoff_trace_suspect(action?: "list"|"clear"|"baseline"="list", ...)
 ```
 (item?, task_id?, kinds?: ["link"|"task"|"result"], layers?, limit?=50)
 -> {suspects:[{kind, item, upstream?, task?, link_type?, baseline_hash, current_hash}],
-    counts:{link, task, result}, unbaselined:{links, tasks}, reverify:[id], truncated}
+    counts:{link, task, result}, unbaselined:{links, tasks}, reverify:[id], truncated,
+    unbacked?:[{item, upstream, reason}]}
 ```
 
-- `link`: a child's `refines`/`verifies` reference whose baseline no longer matches the upstream definition hash. For an `X#ACn` reference, the hash of that acceptance criterion is compared.
+- `link`: a child's `refines`/`verifies` reference whose baseline no longer matches the upstream definition hash. For an `X#ACn` reference, the hash of that acceptance criterion is compared. When the criterion was removed, `current_hash` is `""`: correct the reference; a clear is refused with a warning.
 - `task`: a task's link whose baseline no longer matches the item.
 - `result`: a verifier's latest `pass` was recorded against an older definition.
 - `unbaselined`: links with no baseline yet. These are never suspects.
-- `reverify`: passing verifiers whose own result, or one of whose `verifies` links, is suspect. Their `state` is **not** changed.
+- `unbacked` (absent when empty): `verifies` references that the recorded pass does not back, except a changed upstream that `suspects` lists already. `reason` is `criterion_removed` (correct the reference), `changed` (the link has no baseline: verify again, or set one with `action: "baseline"` when the change has no effect) or `added_later` (the reference or its criterion is newer than the result: verify again).
+- `reverify`: passing verifiers whose own result, or one of whose `verifies` links, is suspect or listed in `unbacked`. Their `state` is **not** changed.
 
 **`clear`:**
 

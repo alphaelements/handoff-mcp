@@ -194,6 +194,7 @@ For each suspect, read the upstream change (`baseline_hash` vs
 | child is still correct | clear it, with a reason |
 | child must change | edit the child, then clear the link suspect. Editing the child does not move the link's baseline |
 | a passing test may no longer hold | re-run and record. The new run carries the current hash and ends the `result` suspect. A `verifies` link suspect still needs a clear |
+| the referenced criterion (`X#ACn`) was removed: `current_hash` is empty | correct the reference in the child, then verify again and record. It cannot be cleared |
 | task scope changed | review the task (estimate, schedule), then clear the task suspect |
 
 ```

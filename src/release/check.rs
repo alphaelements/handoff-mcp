@@ -44,8 +44,10 @@ const OUTDATED_STATE: &str = "passing, needs re-verification";
 /// What to do about it, on the same line as the listing.
 const OUTDATED_ADVICE: &str = "A pass that needs re-verification rests on an outdated result: see \
     handoff_trace_suspect for the cause, then verify again and record the result, or clear the \
-    mark when the change has no effect. A changed referenced file (a `code` suspect) is not \
-    answered by a new result: set the item's impl_refs/test_refs again with handoff_trace_update";
+    mark when the change has no effect. A reference it lists under `unbacked` with \
+    `criterion_removed` has to be corrected first, one with `added_later` has to be verified. A \
+    changed referenced file (a `code` suspect) is not answered by a new result: set the item's \
+    impl_refs/test_refs again with handoff_trace_update";
 
 /// How many task or requirement ids a detail lists before summarizing. The
 /// item's `refs` always carry all of them.
