@@ -830,7 +830,9 @@ holds nothing but build output (ignored directories such as `node_modules`,
 `target`, `dist` or `.venv`) and unchanged copies of your files; otherwise it is
 kept and the files are listed. It is also kept when a hook changed the merge
 commit, or when the worktree alone knows commits made on a detached HEAD.
-`--cleanup false` keeps it always.
+`--cleanup false` keeps it always. With a removed worktree its
+[slot](#linked-git-worktrees) is freed and the slot directory removed; when that fails,
+`cleanup.note` says so and the merge stands.
 
 ### Roadmap settings
 
@@ -1440,8 +1442,15 @@ audit = "npm audit"            # Dependency audit
 # The tests of some targets only, for `handoff-mcp verify` (see Running checks). A list, run without a shell.
 test_scoped = ["npm", "test", "--", "{targets}"]
 
+# For linked git worktrees only (see Running checks)
+# worktree_setup = "npm install"      # Prepares a worktree before its first check
+# worktree_parallel = false           # Worktrees cannot be used at the same time
+
 [commands.env]             # Variables for the commands `handoff-mcp verify` runs
 CI = "1"
+
+# [commands.worktree_env]             # More variables, in a linked worktree only
+# CARGO_TARGET_DIR = "{slot_dir}/target"
 
 [release]                  # Pre-release check (see Release check)
 manual_checks = ["docs_updated", "store_listing"]   # Items a person confirms: manual:<name>
@@ -1482,6 +1491,7 @@ Neither has an MCP tool: the server never runs a command.
 handoff-mcp verify run test                                    # the whole suite
 handoff-mcp verify run test_scoped --target a.test --target b.test
 handoff-mcp verify status test                                 # exit code 0: passed, and nothing changed since
+handoff-mcp verify isolation                                   # can worktrees run at the same time?
 ```
 
 - **`test_scoped`** is a list, the program first. `{targets}` stands for all targets, each
@@ -1509,6 +1519,60 @@ handoff-mcp verify status test                                 # exit code 0: pa
 - Both work on the **current directory**, not on `CLAUDE_PROJECT_DIR`, so that a worktree is
   checked itself; the commands do not get that variable either. Each worktree has records of its own. The last 200 are kept in
   `.handoff/verify/`, which belongs in `.handoff/.gitignore`.
+
+#### Linked git worktrees
+
+Worktrees that are used at the same time get in each other's way when they build into one
+directory, or when their dependencies are those of the primary tree. Three settings keep them
+apart; `verify run` uses the first two in a linked worktree only, never in the primary tree.
+
+```toml
+[commands]
+test = "\"$VENV/bin/python\" -m pytest"
+worktree_setup = "python3 -m venv \"$VENV\" && \"$VENV/bin/pip\" install -e ."
+
+[commands.env]
+VENV = ".venv"                  # the primary tree's own environment
+
+[commands.worktree_env]
+VENV = "{slot_dir}/venv"
+CARGO_TARGET_DIR = "{slot_dir}/target"
+```
+
+- **A variable your commands need must exist in the primary tree too**, through
+  `[commands.env]`: the primary tree never gets `worktree_env`, and the full run after a merge
+  happens there.
+- **`[commands.worktree_env]`** holds more variables; one that `[commands.env]` sets too wins
+  over it. `{slot}` is the number of the worktree (from 1), `{slot_dir}` a directory
+  handoff-mcp makes for that number, and `{worktree}` the top of the worktree. No other `{`
+  or `}` can be written.
+- A worktree gets the smallest free number on its first run and keeps it; the number of a
+  worktree that is gone is used again, with its directory emptied first.
+- The directories lie in your cache directory, under `handoff-mcp/verify/`
+  (`$XDG_CACHE_HOME` or `~/.cache`; `~/Library/Caches` on macOS; `%LOCALAPPDATA%` on
+  Windows). Put output in a **subdirectory** of `{slot_dir}`, as above: handoff-mcp only
+  empties or removes a directory that holds its marker file, so a command that replaces
+  `{slot_dir}` itself makes the next run fail.
+- **`worktree_setup`** is a command (a string) that runs before the first check in a worktree,
+  and again when it or one of the variables changed, or when the slot directory is new.
+  Changed files alone do not repeat it. Until it passes, nothing else starts
+  (`status: "error"`, exit code 2). Its time, also a wait for another run that is preparing the
+  worktree, counts towards `--timeout`. `verify run worktree_setup` runs it on purpose.
+- `handoff_worktree_merge` frees the number and removes the directory together with the
+  worktree. It looks in the cache directory of its own environment, so `XDG_CACHE_HOME` has to
+  be the same there. Places you name yourself in `worktree_env` are never removed.
+
+`handoff-mcp verify isolation` says, without running or writing anything, whether two
+worktrees would write their output to the same place:
+
+| `verdict` | Meaning | Exit code |
+|---|---|---|
+| `shared` | `worktree_parallel = false`; a variable of `worktree_env` (or `CARGO_TARGET_DIR` / `CARGO_BUILD_TARGET_DIR` from anywhere) leads both to one path; or a Cargo configuration file sets such a `build.target-dir` | 1 |
+| `separate` | None of that, and `worktree_env` has an absolute path of its own for each slot | 0 |
+| `unverified` | Neither can be said | 0 |
+
+`reasons` names the source and the shared path. Sharing by other tools, and Cargo's
+`build.build-dir` and `include`, are not looked at.
 
 All configuration sections can be updated via `handoff_update_config` with dot-notation keys (e.g., `"calendar.work_hours_per_day": 7`).
 

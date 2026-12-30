@@ -11,11 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`handoff-mcp verify run <name>` runs a command of `[commands]` and records the result**: exit code, times, the end of the output, and what the working tree held. `handoff-mcp verify status` says whether the last result still holds, or whether files, the command or its variables changed since. Both work on the current directory, so a worktree is checked itself. See "Running checks" in the README.
 - **`[commands] test_scoped` declares how to test some targets only** (`["npm", "test", "--", "{targets}"]`), and **`[commands.env]`** variables for the commands `verify` runs. `handoff_update_config` warns about a definition that cannot work.
+- **Git worktrees can be checked side by side.** `[commands.worktree_env]` gives the commands of `verify run` variables of their own in a linked worktree, with `{slot}`, `{slot_dir}` (a directory per worktree in your cache directory) and `{worktree}`; `[commands] worktree_setup` prepares a worktree before its first check. `handoff_worktree_merge` removes the slot directory with the worktree. See "Linked git worktrees" in the README.
+- **`handoff-mcp verify isolation` says whether worktrees would write their build output to the same place** (`shared`, `separate` or `unverified`), without running or writing anything.
 
 ### Changed
 
 - **A server that serves several projects no longer makes a write wait for another project's write.**
 - **A command that is stopped because its time is up takes everything it started with it**, also processes started while it is being stopped, and on Linux those whose parent has already ended. The same happens when handoff-mcp itself is told to end while a command runs (`setup --check --run`, `release-check --run`, `verify run`).
+- **Parallel worktrees of the task loop are used only when their build outputs are apart** (`track_mode: worktree`). `/session-loop` runs `verify isolation` first: when the outputs are shared, the developers run one at a time in the current working tree, with no merge, and you are told why. `session-execute` takes the answer as `isolation_check` and reports `isolation` in its result.
 
 ## [0.53.0] - 2026-12-30
 

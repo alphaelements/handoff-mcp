@@ -7,6 +7,7 @@ use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use super::slots;
 use crate::setup::runner::CommandLine;
 use crate::storage::config::{CommandsConfig, COMMAND_KEYS};
 
@@ -14,6 +15,14 @@ use crate::storage::config::{CommandsConfig, COMMAND_KEYS};
 pub const TEST_SCOPED: &str = "test_scoped";
 /// `[commands.env]`: variables every command gets.
 pub const ENV: &str = "env";
+/// `[commands.worktree_env]`: more variables, in a linked worktree only.
+pub const WORKTREE_ENV: &str = "worktree_env";
+/// `[commands] worktree_setup`: what prepares a linked worktree.
+pub const WORKTREE_SETUP: &str = "worktree_setup";
+/// `[commands] worktree_parallel`: `false` when worktrees cannot run together.
+const WORKTREE_PARALLEL: &str = "worktree_parallel";
+/// The names `[commands]` holds that are not commands.
+const NOT_COMMANDS: &[&str] = &[ENV, WORKTREE_ENV, WORKTREE_PARALLEL];
 /// Stands for one target; the command runs once for each.
 const EACH_TARGET: &str = "{target}";
 /// Stands for all targets, each an argument of its own.
@@ -55,32 +64,77 @@ pub struct Plan {
     pub defined: Line,
     /// What to start, one after the other, each with the target it is for.
     pub runs: Vec<(Option<String>, Line)>,
+    /// `[commands.env]`.
     pub env: BTreeMap<String, String>,
+    /// `[commands.worktree_env]` before the placeholders are filled in; empty
+    /// outside a linked worktree.
+    pub worktree_env: BTreeMap<String, String>,
 }
 
 impl Plan {
     /// Identifies the definition, so that a later change of the command or of
     /// a variable shows. The values themselves are not kept.
     pub fn definition(&self) -> String {
-        definition(&self.defined, &self.env)
+        definition(&self.defined, &self.env, &self.worktree_env)
     }
 }
 
-fn definition(line: &Line, env: &BTreeMap<String, String>) -> String {
-    let text = json!({ "line": line.to_json(), "env": env }).to_string();
+fn definition(
+    line: &Line,
+    env: &BTreeMap<String, String>,
+    worktree_env: &BTreeMap<String, String>,
+) -> String {
+    let mut parts = json!({ "line": line.to_json(), "env": env });
+    // Left out when there is none, so that older records stay comparable.
+    if !worktree_env.is_empty() {
+        parts["worktree_env"] = json!(worktree_env);
+    }
+    let text = parts.to_string();
     let hash = Sha256::digest(text.as_bytes());
     hash.iter().take(16).map(|b| format!("{b:02x}")).collect()
 }
 
 /// The definition of `name` as `[commands]` holds it now; `None` when it is
-/// not defined any more.
-pub fn current_definition(commands: &CommandsConfig, name: &str) -> Result<Option<String>> {
+/// not defined any more. `linked`: in a linked worktree.
+pub fn current_definition(
+    commands: &CommandsConfig,
+    name: &str,
+    linked: bool,
+) -> Result<Option<String>> {
     let env = environment(commands)?;
-    Ok(line_of(commands, name)?.map(|line| definition(&line, &env)))
+    let worktree_env = if linked {
+        worktree_environment(commands)?
+    } else {
+        BTreeMap::new()
+    };
+    Ok(line_of(commands, name)?.map(|line| definition(&line, &env, &worktree_env)))
 }
 
-/// Works out what `name` runs for `targets`.
-pub fn resolve(commands: &CommandsConfig, name: &str, targets: &[String]) -> Result<Plan> {
+/// Whether `[commands]` says something about linked worktrees that a run or a
+/// check has to look for.
+pub fn has_worktree_settings(commands: &CommandsConfig) -> bool {
+    [WORKTREE_ENV, WORKTREE_SETUP]
+        .iter()
+        .any(|name| set(commands, name).is_some())
+}
+
+/// The value of a key of the project's own, unless it was cleared.
+fn set<'a>(commands: &'a CommandsConfig, name: &str) -> Option<&'a toml::Value> {
+    commands.extra.get(name).filter(|value| !is_blank(value))
+}
+
+/// Whether a setup of linked worktrees is configured.
+pub fn has_setup(commands: &CommandsConfig) -> bool {
+    set(commands, WORKTREE_SETUP).is_some()
+}
+
+/// Works out what `name` runs for `targets`. `linked`: in a linked worktree.
+pub fn resolve(
+    commands: &CommandsConfig,
+    name: &str,
+    targets: &[String],
+    linked: bool,
+) -> Result<Plan> {
     if name == TEST_SCOPED {
         if targets.is_empty() {
             bail!("name what to test: `verify run {TEST_SCOPED} --target <target>`");
@@ -90,6 +144,11 @@ pub fn resolve(commands: &CommandsConfig, name: &str, targets: &[String]) -> Res
         bail!("only `{TEST_SCOPED}` takes targets, not `{name}`");
     }
     let env = environment(commands)?;
+    let worktree_env = if linked {
+        worktree_environment(commands)?
+    } else {
+        BTreeMap::new()
+    };
     let (command, defined) = match line_of(commands, name)? {
         Some(line) => (name, line),
         None => {
@@ -124,6 +183,7 @@ pub fn resolve(commands: &CommandsConfig, name: &str, targets: &[String]) -> Res
         defined,
         runs,
         env,
+        worktree_env,
     })
 }
 
@@ -135,7 +195,7 @@ fn defined_names(commands: &CommandsConfig) -> String {
     let own = commands
         .extra
         .iter()
-        .filter(|(name, value)| *name != ENV && !is_blank(value))
+        .filter(|(name, value)| !NOT_COMMANDS.contains(&name.as_str()) && !is_blank(value))
         .map(|(name, _)| name.as_str());
     let names: Vec<&str> = COMMAND_KEYS
         .iter()
@@ -272,22 +332,46 @@ fn program_reading_a_target(args: &[String]) -> Option<&str> {
 }
 
 /// `[commands.env]`, checked.
-fn environment(commands: &CommandsConfig) -> Result<BTreeMap<String, String>> {
-    let Some(value) = commands.extra.get(ENV).filter(|value| !is_blank(value)) else {
+pub(super) fn environment(commands: &CommandsConfig) -> Result<BTreeMap<String, String>> {
+    variables(commands, ENV)
+}
+
+/// `[commands.worktree_env]`, checked, its placeholders still in place.
+pub(super) fn worktree_environment(commands: &CommandsConfig) -> Result<BTreeMap<String, String>> {
+    let variables = variables(commands, WORKTREE_ENV)?;
+    for (name, value) in &variables {
+        slots::check_placeholders(value)
+            .map_err(|e| anyhow::anyhow!("`[commands.{WORKTREE_ENV}] {name}`: {e}"))?;
+    }
+    Ok(variables)
+}
+
+/// `[commands] worktree_parallel`, checked.
+pub(super) fn worktree_parallel(commands: &CommandsConfig) -> Result<Option<bool>> {
+    match set(commands, WORKTREE_PARALLEL) {
+        None => Ok(None),
+        Some(toml::Value::Boolean(parallel)) => Ok(Some(*parallel)),
+        Some(_) => bail!("{} must be true or false", key(WORKTREE_PARALLEL)),
+    }
+}
+
+/// The table of variables `section`.
+fn variables(commands: &CommandsConfig, section: &str) -> Result<BTreeMap<String, String>> {
+    let Some(value) = set(commands, section) else {
         return Ok(BTreeMap::new());
     };
     let Some(table) = value.as_table() else {
-        bail!("`[commands.env]` must be a table of variables");
+        bail!("`[commands.{section}]` must be a table of variables");
     };
     table
         .iter()
         .map(|(name, value)| {
             if name.is_empty() || name.contains(['=', '\0']) {
-                bail!("`[commands.env]`: '{name}' is no name for a variable");
+                bail!("`[commands.{section}]`: '{name}' is no name for a variable");
             }
             match value.as_str() {
                 Some(text) if !text.contains('\0') => Ok((name.clone(), text.to_string())),
-                _ => bail!("`[commands.env] {name}` must be a string"),
+                _ => bail!("`[commands.{section}] {name}` must be a string"),
             }
         })
         .collect()
@@ -338,6 +422,15 @@ pub fn config_warnings(commands: &CommandsConfig) -> Vec<String> {
     let problems = [
         ("INVALID_TEST_SCOPED", test_scoped(commands).err()),
         ("INVALID_COMMANDS_ENV", environment(commands).err()),
+        ("INVALID_WORKTREE_ENV", worktree_environment(commands).err()),
+        (
+            "INVALID_WORKTREE_SETUP",
+            line_of(commands, WORKTREE_SETUP).err(),
+        ),
+        (
+            "INVALID_WORKTREE_PARALLEL",
+            worktree_parallel(commands).err(),
+        ),
     ];
     problems
         .into_iter()
@@ -372,14 +465,14 @@ mod tests {
     fn every_target_is_one_argument() {
         let odd = targets(&["a b", "$(x)", "c; rm -rf /"]);
         let all = commands(r#"test_scoped = ["t", "--", "{targets}", "-q"]"#);
-        let plan = resolve(&all, TEST_SCOPED, &odd).unwrap();
+        let plan = resolve(&all, TEST_SCOPED, &odd, false).unwrap();
         assert_eq!(
             args(&plan),
             [["t", "--", "a b", "$(x)", "c; rm -rf /", "-q"]]
         );
 
         let each = commands(r#"test_scoped = ["t", "--only={target}"]"#);
-        let plan = resolve(&each, TEST_SCOPED, &odd).unwrap();
+        let plan = resolve(&each, TEST_SCOPED, &odd, false).unwrap();
         assert_eq!(
             args(&plan),
             [
@@ -393,7 +486,7 @@ mod tests {
     #[test]
     fn a_target_that_names_a_placeholder_is_not_expanded_again() {
         let each = commands(r#"test_scoped = ["t", "{target}", "{target}"]"#);
-        let plan = resolve(&each, TEST_SCOPED, &targets(&["{target}x"])).unwrap();
+        let plan = resolve(&each, TEST_SCOPED, &targets(&["{target}x"]), false).unwrap();
         assert_eq!(args(&plan), [["t", "{target}x", "{target}x"]]);
     }
 
@@ -409,30 +502,30 @@ mod tests {
             vec!["a\0"],
         ] {
             assert!(
-                resolve(&all, TEST_SCOPED, &targets(&bad)).is_err(),
+                resolve(&all, TEST_SCOPED, &targets(&bad), false).is_err(),
                 "{bad:?}"
             );
         }
         let test = commands(r#"test = "t""#);
-        assert!(resolve(&test, "test", &targets(&["a"])).is_err());
+        assert!(resolve(&test, "test", &targets(&["a"]), false).is_err());
         // The same rules hold when `test` runs instead.
-        assert!(resolve(&test, TEST_SCOPED, &targets(&["-x"])).is_err());
+        assert!(resolve(&test, TEST_SCOPED, &targets(&["-x"]), false).is_err());
     }
 
     // FR-V0540-002 AC3
     #[test]
     fn a_command_that_is_not_defined_is_substituted() {
         let both = commands("test = \"t\"\nlint = \"l\"");
-        let plan = resolve(&both, TEST_SCOPED, &targets(&["a"])).unwrap();
+        let plan = resolve(&both, TEST_SCOPED, &targets(&["a"]), false).unwrap();
         assert_eq!(plan.command, "test");
         assert_eq!(plan.substituted_for.as_deref(), Some(TEST_SCOPED));
         assert_eq!(plan.runs, [(None, Line::Shell("t".into()))]);
-        let plan = resolve(&both, "typecheck", &[]).unwrap();
+        let plan = resolve(&both, "typecheck", &[], false).unwrap();
         assert_eq!(plan.command, "lint");
         // Cleared through the tool.
         let cleared = commands("test = \"t\"\ntest_scoped = \"\"");
         assert_eq!(
-            resolve(&cleared, TEST_SCOPED, &targets(&["a"]))
+            resolve(&cleared, TEST_SCOPED, &targets(&["a"]), false)
                 .unwrap()
                 .command,
             "test"
@@ -443,7 +536,10 @@ mod tests {
             } else {
                 vec![]
             };
-            assert!(resolve(&commands(""), name, &given).is_err(), "{name}");
+            assert!(
+                resolve(&commands(""), name, &given, false).is_err(),
+                "{name}"
+            );
         }
     }
 
@@ -470,7 +566,7 @@ mod tests {
         ] {
             let config = commands(&format!("test = \"t\"\ntest_scoped = {bad}"));
             assert!(
-                resolve(&config, TEST_SCOPED, &targets(&["a"])).is_err(),
+                resolve(&config, TEST_SCOPED, &targets(&["a"]), false).is_err(),
                 "{bad}"
             );
             let warnings = config_warnings(&config);
@@ -480,7 +576,7 @@ mod tests {
                 "{warnings:?}"
             );
             // The other commands still work.
-            assert!(resolve(&config, "test", &[]).is_ok(), "{bad}");
+            assert!(resolve(&config, "test", &[], false).is_ok(), "{bad}");
         }
         for bad in [
             "env = \"x\"",
@@ -488,7 +584,7 @@ mod tests {
             "env = { \"A=B\" = \"x\" }",
         ] {
             let config = commands(&format!("test = \"t\"\n{bad}"));
-            assert!(resolve(&config, "test", &[]).is_err(), "{bad}");
+            assert!(resolve(&config, "test", &[], false).is_err(), "{bad}");
             assert!(config_warnings(&config)[0].contains("[INVALID_COMMANDS_ENV]"));
         }
         for good in [
@@ -511,7 +607,7 @@ mod tests {
     #[test]
     fn the_definition_changes_with_the_command_and_the_variables() {
         let of = |text: &str| {
-            current_definition(&commands(text), "test")
+            current_definition(&commands(text), "test", false)
                 .unwrap()
                 .unwrap()
         };
@@ -520,15 +616,80 @@ mod tests {
         assert_ne!(first, of("test = \"t2\"\nenv = { A = \"1\" }"));
         assert_ne!(first, of("test = \"t\"\nenv = { A = \"2\" }"));
         assert_ne!(first, of("test = \"t\""));
-        assert_eq!(current_definition(&commands(""), "test").unwrap(), None);
-        let plan = resolve(&commands("test = \"t\"\nenv = { A = \"1\" }"), "test", &[]).unwrap();
+        assert_eq!(
+            current_definition(&commands(""), "test", false).unwrap(),
+            None
+        );
+        let plan = resolve(
+            &commands("test = \"t\"\nenv = { A = \"1\" }"),
+            "test",
+            &[],
+            false,
+        )
+        .unwrap();
         assert_eq!(plan.definition(), first);
     }
 
     #[test]
     fn a_command_of_the_projects_own_can_be_run() {
-        let plan = resolve(&commands("e2e = \"npm run e2e\""), "e2e", &[]).unwrap();
+        let plan = resolve(&commands("e2e = \"npm run e2e\""), "e2e", &[], false).unwrap();
         assert_eq!(plan.runs, [(None, Line::Shell("npm run e2e".into()))]);
-        assert!(resolve(&commands("e2e = [\"npm\"]"), "e2e", &[]).is_err());
+        assert!(resolve(&commands("e2e = [\"npm\"]"), "e2e", &[], false).is_err());
+    }
+
+    // SPEC-VFY-006 AC4
+    #[test]
+    fn worktree_settings_that_cannot_work_are_warnings() {
+        for (bad, code) in [
+            (r#"worktree_env = "x""#, "INVALID_WORKTREE_ENV"),
+            ("worktree_env = { A = 1 }", "INVALID_WORKTREE_ENV"),
+            (
+                r#"worktree_env = { A = "{slots}" }"#,
+                "INVALID_WORKTREE_ENV",
+            ),
+            (r#"worktree_env = { A = "${X}" }"#, "INVALID_WORKTREE_ENV"),
+            (r#"worktree_env = { "A=B" = "x" }"#, "INVALID_WORKTREE_ENV"),
+            ("worktree_setup = [\"make\"]", "INVALID_WORKTREE_SETUP"),
+            (r#"worktree_parallel = "no""#, "INVALID_WORKTREE_PARALLEL"),
+        ] {
+            let config = commands(&format!("test = \"t\"\n{bad}"));
+            let warnings = config_warnings(&config);
+            assert_eq!(warnings.len(), 1, "{bad}: {warnings:?}");
+            assert!(warnings[0].contains(code), "{warnings:?}");
+            // Outside a linked worktree nothing reads them.
+            assert!(resolve(&config, "test", &[], false).is_ok(), "{bad}");
+        }
+        let good = commands(
+            "worktree_setup = \"make deps\"\nworktree_parallel = false\n\
+             worktree_env = { A = \"{slot_dir}/{slot}:{worktree}\", B = \"\" }",
+        );
+        assert!(config_warnings(&good).is_empty());
+    }
+
+    #[test]
+    fn the_worktree_variables_count_in_a_linked_worktree_only() {
+        let of = |text: &str, linked: bool| {
+            current_definition(&commands(text), "test", linked)
+                .unwrap()
+                .unwrap()
+        };
+        let none = "test = \"t\"";
+        let one = "test = \"t\"\nworktree_env = { A = \"{slot}\" }";
+        let two = "test = \"t\"\nworktree_env = { A = \"x{slot}\" }";
+        assert_eq!(of(one, false), of(none, false));
+        assert_eq!(of(none, true), of(none, false));
+        assert_ne!(of(one, true), of(none, true));
+        assert_ne!(of(one, true), of(two, true));
+        let plan = resolve(&commands(one), "test", &[], true).unwrap();
+        assert_eq!(plan.definition(), of(one, true));
+    }
+
+    #[test]
+    fn a_setting_is_not_listed_as_a_command() {
+        let config = commands("worktree_env = { A = \"1\" }\nworktree_parallel = false");
+        let error = resolve(&config, "nope", &[], false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("(defined: none)"), "{error}");
     }
 }

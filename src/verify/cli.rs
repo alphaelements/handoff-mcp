@@ -1,5 +1,6 @@
-//! `handoff-mcp verify run <name>` and `handoff-mcp verify status`
-//! (SPEC-VFY-002, SPEC-VFY-005). Both print JSON on standard output.
+//! `handoff-mcp verify run <name>`, `verify status` and `verify isolation`
+//! (SPEC-VFY-002, SPEC-VFY-005, SPEC-VFY-008). All print JSON on standard
+//! output.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -7,6 +8,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use serde_json::json;
 
+use super::isolation::Verdict;
 use super::record::Status;
 use super::Request;
 
@@ -23,15 +25,21 @@ USAGE:
     handoff-mcp verify run <name> [--target <target>]... [--timeout <seconds>]
                                   [--project-dir <path>]
     handoff-mcp verify status [<name>...] [--project-dir <path>]
+    handoff-mcp verify isolation [--project-dir <path>]
 
     run     Run a command of [commands] in .handoff/config.toml with the variables of
             [commands.env], print the result as JSON and record it. <name> is test, lint,
             format, typecheck, ... or test_scoped, which tests the given targets only.
             Without test_scoped, test runs instead; without typecheck, lint.
+            In a linked git worktree it also gets [commands.worktree_env], and
+            [commands] worktree_setup runs first until it has passed there.
     status  Compare the newest record of each command with the project as it is now:
             fresh, stale (files, the command or its variables changed), missing, unknown.
             Without names: every command that was run in this directory. A failure of
             test_scoped counts until its targets are run again.
+    isolation
+            Say whether worktrees used at the same time write their build output to
+            different places: shared, separate or unverified. Runs and writes nothing.
 
 OPTIONS:
     --target <target>       What test_scoped tests; once per target
@@ -42,9 +50,11 @@ OPTIONS:
     -h, --help              Print this help
 
 EXIT CODE:
-    0  run: it passed. status: every command listed passed and is fresh
-    1  run: it failed. status: a command failed, or its record does not hold
-    2  nothing could be run or compared (usage or configuration error)
+    0  run: it passed. status: every command listed passed and is fresh.
+       isolation: separate or unverified
+    1  run: it failed. status: a command failed, or its record does not hold.
+       isolation: shared
+    2  nothing could be run or compared (usage, configuration or setup error)
     3  run: stopped because its time was up";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +62,7 @@ enum Invocation {
     Help,
     Run(Request, Option<String>),
     Status(Vec<String>, Option<String>),
+    Isolation(Option<String>),
 }
 
 /// Parses what follows `verify`. An argument that is not known is an error:
@@ -61,12 +72,15 @@ fn parse(args: &[String]) -> Result<Invocation> {
         return Ok(Invocation::Help);
     }
     let Some((action, rest)) = args.split_first() else {
-        bail!("say what to do: `verify run <name>` or `verify status`");
+        bail!("say what to do: `verify run <name>`, `verify status` or `verify isolation`");
     };
     let running = match action.as_str() {
         "run" => true,
-        "status" => false,
-        other => bail!("unknown action '{other}': use `verify run <name>` or `verify status`"),
+        "status" | "isolation" => false,
+        other => bail!(
+            "unknown action '{other}': use `verify run <name>`, `verify status` or \
+             `verify isolation`"
+        ),
     };
     let mut names: Vec<String> = Vec::new();
     let mut targets = Vec::new();
@@ -103,6 +117,12 @@ fn parse(args: &[String]) -> Result<Invocation> {
             }
             _ => names.push(arg.clone()),
         }
+    }
+    if action == "isolation" {
+        if let Some(name) = names.first() {
+            bail!("unexpected argument '{name}': `verify isolation` takes no name");
+        }
+        return Ok(Invocation::Isolation(project_dir));
     }
     if !running {
         return Ok(Invocation::Status(names, project_dir));
@@ -162,6 +182,14 @@ fn answer(args: &[String]) -> Result<i32> {
             crate::outln!("{}", serde_json::to_string_pretty(&report)?);
             Ok(if report.ok { EXIT_OK } else { EXIT_NOT_OK })
         }
+        Invocation::Isolation(dir) => {
+            let report = super::isolation(&project_dir(dir)?)?;
+            crate::outln!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(match report.verdict {
+                Verdict::Shared => EXIT_NOT_OK,
+                Verdict::Separate | Verdict::Unverified => EXIT_OK,
+            })
+        }
     }
 }
 
@@ -212,6 +240,10 @@ mod tests {
             parsed(&["status", "test", "lint"]).unwrap(),
             Invocation::Status(vec!["test".into(), "lint".into()], None)
         );
+        assert_eq!(
+            parsed(&["isolation", "--project-dir=/p"]).unwrap(),
+            Invocation::Isolation(Some("/p".into()))
+        );
         assert_eq!(parsed(&["run", "--help"]).unwrap(), Invocation::Help);
     }
 
@@ -228,6 +260,8 @@ mod tests {
             &["run", "test", "--timeout", "soon"],
             &["status", "--target", "a"],
             &["status", "--timeout", "5"],
+            &["isolation", "test"],
+            &["isolation", "--target", "a"],
         ] {
             assert!(parsed(bad).is_err(), "{bad:?}");
         }

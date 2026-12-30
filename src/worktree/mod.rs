@@ -127,8 +127,8 @@ enum Verdict {
 }
 
 /// One entry of `git worktree list`.
-struct Worktree {
-    path: PathBuf,
+pub(crate) struct Worktree {
+    pub(crate) path: PathBuf,
     /// The full name of the branch it has checked out.
     branch: Option<String>,
     /// The reason it is locked, possibly empty.
@@ -136,7 +136,7 @@ struct Worktree {
 }
 
 /// The worktrees of the repository of `dir`, the primary one first.
-fn worktrees(dir: &Path) -> Result<Vec<Worktree>> {
+pub(crate) fn worktrees(dir: &Path) -> Result<Vec<Worktree>> {
     let listing = git::run(dir, ["worktree", "list", "--porcelain"])?;
     let mut entries: Vec<Worktree> = Vec::new();
     let mut bare = false;
@@ -222,7 +222,7 @@ fn lock(dir: &Path) -> Result<Option<File>> {
 /// Checks, merges and cleans up. An `Err` is an input that names nothing, or a
 /// git command that failed; a merge that the checks forbid is a [`Report`] with
 /// [`Status::Refused`]. In both cases `into` and the working tree are as before.
-pub fn merge(project_dir: &Path, request: &Request) -> Result<Report> {
+pub fn merge(project_dir: &Path, handoff: &Path, request: &Request) -> Result<Report> {
     if let Some(commit) = &request.commit {
         let hexadecimal = commit.bytes().all(|b| b.is_ascii_hexdigit());
         if !hexadecimal || !(7..=64).contains(&commit.len()) {
@@ -333,6 +333,7 @@ pub fn merge(project_dir: &Path, request: &Request) -> Result<Report> {
     }
     if request.cleanup && !request.dry_run {
         report.cleanup = Some(cleanup::clean_up(
+            handoff,
             &primary,
             &worktrees,
             &request.branch,

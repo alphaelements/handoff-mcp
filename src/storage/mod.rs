@@ -515,6 +515,23 @@ pub fn resolve_handoff_dir(project_dir: &Path) -> Result<PathBuf> {
     Ok(local)
 }
 
+/// The `.handoff/` that [`ensure_handoff_exists`] would give, without creating
+/// or removing a link: for a check that must write nothing.
+pub fn find_handoff_dir(project_dir: &Path) -> Result<PathBuf> {
+    let local = project_dir.join(".handoff");
+    if local.exists() {
+        return Ok(local);
+    }
+    let primary = detect_worktree(project_dir).map(|info| info.primary_dir.join(".handoff"));
+    match primary.filter(|primary| primary.exists()) {
+        Some(primary) => Ok(worktree_handoff_root_override(&primary).unwrap_or(primary)),
+        None => anyhow::bail!(
+            ".handoff/ directory not found in {}. Run handoff_init first.",
+            project_dir.display()
+        ),
+    }
+}
+
 /// Classify `project_dir` into a session scope (spec §4.1 FR-2.1): `"primary"`
 /// for the checkout that owns the shared `.git`/`.handoff` (including a
 /// plain, non-worktree repo), `"worktree"` for a linked git worktree

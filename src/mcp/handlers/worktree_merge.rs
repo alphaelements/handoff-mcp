@@ -35,6 +35,6 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         dry_run: flag(arguments, "dry_run", false)?,
         cleanup: flag(arguments, "cleanup", true)?,
     };
-    let report = worktree::merge(&ctx.project_dir, &request)?;
+    let report = worktree::merge(&ctx.project_dir, &ctx.handoff_dir, &request)?;
     serde_json::to_string_pretty(&report).context("Failed to format the merge report")
 }

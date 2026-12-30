@@ -13,6 +13,7 @@ use anyhow::{bail, Context, Result};
 use serde::Serialize;
 
 use super::{checks, git, Worktree};
+use crate::verify::slots;
 
 /// Where the agent runtime makes its worktrees, below the primary one. Only
 /// worktrees there are removed.
@@ -51,19 +52,29 @@ pub struct Cleanup {
 }
 
 pub(super) fn clean_up(
+    handoff: &Path,
     primary: &Path,
     worktrees: &[Worktree],
     branch: &str,
     branch_ref: &str,
 ) -> Cleanup {
     let mut done = Cleanup::default();
-    if let Err(e) = remove(primary, worktrees, branch, branch_ref, &mut done) {
-        done.note = Some(format!("{e:#}"));
+    if let Err(e) = remove(handoff, primary, worktrees, branch, branch_ref, &mut done) {
+        note(&mut done, format!("{e:#}"));
     }
     done
 }
 
+/// Adds to what is said about the cleanup.
+fn note(done: &mut Cleanup, text: String) {
+    done.note = Some(match done.note.take() {
+        Some(earlier) => format!("{earlier}; {text}"),
+        None => text,
+    });
+}
+
 fn remove(
+    handoff: &Path,
     primary: &Path,
     worktrees: &[Worktree],
     branch: &str,
@@ -94,7 +105,9 @@ fn remove(
     let managed = MANAGED_DIRECTORY
         .iter()
         .fold(canonical(primary)?, |dir, part| dir.join(part));
-    if !canonical(&holder.path)?.starts_with(&managed) {
+    // Kept: it cannot be asked for once the worktree is gone.
+    let real = canonical(&holder.path)?;
+    if !real.starts_with(&managed) {
         done.note = Some(format!("the worktree is not under {}", managed.display()));
         return Ok(());
     }
@@ -115,8 +128,18 @@ fn remove(
         ));
         return Ok(());
     }
+    // As a real path: `handoff` may lead through the link in the worktree.
+    // Without a `.handoff` there is no slot, and the path as given finds none.
+    let state = canonical(handoff).unwrap_or_else(|_| handoff.to_path_buf());
     remove_worktree(primary, &holder.path)?;
     done.removed = true;
+    // The merge and the removal stand whatever happens to the slot.
+    if let Err(e) = slots::release(&state, &real) {
+        note(
+            done,
+            format!("the slot of the worktree was not cleared: {e:#}"),
+        );
+    }
     delete_branch(primary, branch)?;
     done.branch_deleted = true;
     Ok(())

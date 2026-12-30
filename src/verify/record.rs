@@ -18,7 +18,7 @@ const LOCK: &str = "runs.lock";
 pub const KEPT: usize = 200;
 /// Writing takes milliseconds: whoever holds the lock longer is stuck.
 const LOCK_WAIT: Duration = Duration::from_secs(10);
-const LOCK_POLL: Duration = Duration::from_millis(20);
+pub(super) const LOCK_POLL: Duration = Duration::from_millis(20);
 
 /// How a run ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,7 +86,7 @@ pub fn save(handoff: &Path, record: &Record) -> Result<()> {
     std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
     // About this machine only.
     ensure_gitignore_entry(handoff, VERIFY_DIR)?;
-    let _lock = lock(&dir.join(LOCK))?;
+    let _lock = lock(&dir.join(LOCK), LOCK_WAIT)?;
     let text = read_text(handoff)?;
     let mut lines: Vec<&str> = text
         .lines()
@@ -130,7 +130,7 @@ fn read_text(handoff: &Path) -> Result<String> {
 }
 
 /// Holds the lock until the file is dropped.
-fn lock(path: &Path) -> Result<std::fs::File> {
+pub(super) fn lock(path: &Path, wait: Duration) -> Result<std::fs::File> {
     let file = crate::storage::open_lock_file(path)
         .with_context(|| format!("cannot open {}", path.display()))?;
     let start = Instant::now();
@@ -138,7 +138,7 @@ fn lock(path: &Path) -> Result<std::fs::File> {
         if e.raw_os_error() != fs2::lock_contended_error().raw_os_error() {
             return Err(e).with_context(|| format!("cannot lock {}", path.display()));
         }
-        if start.elapsed() > LOCK_WAIT {
+        if start.elapsed() > wait {
             anyhow::bail!("another process holds {}", path.display());
         }
         std::thread::sleep(LOCK_POLL);

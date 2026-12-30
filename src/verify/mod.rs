@@ -1,23 +1,30 @@
 //! `handoff-mcp verify`: the one way in which the commands of `[commands]`
 //! are run and recorded, and the check whether a record still holds
-//! (SPEC-VFY-001 to SPEC-VFY-005).
+//! (SPEC-VFY-001 to SPEC-VFY-008, SPEC-VFY-010).
 //!
-//! Only the CLI reaches this module. The MCP server never runs a command.
+//! Only the CLI runs these commands. The MCP server uses this module to check
+//! the configuration and to free the slot of a worktree it removed.
 
+mod checkout;
 pub mod cli;
+pub mod isolation;
 pub mod plan;
 pub mod record;
+mod setup;
+pub(crate) mod slots;
 mod tree;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::Serialize;
 
 use crate::setup::runner::{execute, Execution};
 use crate::storage::config::read_config;
+use checkout::Checkout;
+use plan::{Plan, WORKTREE_SETUP};
 use record::{Record, Status};
 
 /// What to run.
@@ -31,104 +38,324 @@ pub struct Request {
 }
 
 /// Runs a command in `project_dir` and records how it went. An error means
-/// that nothing was run.
+/// that the command was not run.
+///
+/// In a linked worktree the command gets `[commands.worktree_env]` too, and
+/// `[commands] worktree_setup` runs first when it has not passed there.
 pub fn run(project_dir: &Path, request: &Request) -> Result<Record> {
+    let started = Instant::now();
     let handoff = crate::storage::ensure_handoff_exists(project_dir)?;
     let config = read_config(&handoff.join("config.toml"))?;
-    let plan = plan::resolve(&config.commands, &request.command, &request.targets)?;
-    let timeout = request
-        .timeout
-        .unwrap_or_else(|| Duration::from_secs(config.onboarding.command_timeout_sec()));
-
-    let mut warnings = Vec::new();
-    let before = match tree::snapshot(project_dir) {
-        Ok(snapshot) => Some(snapshot),
-        Err(e) => {
-            warnings.push(format!(
-                "the state of the working tree is unknown, so this record cannot be checked \
-                 later: {e:#}"
-            ));
-            None
-        }
+    let commands = &config.commands;
+    let worktree = if plan::has_worktree_settings(commands) {
+        checkout::linked(project_dir)?
+    } else {
+        None
     };
-    let mut record = Record {
-        id: format!(
-            "v-{}-{}",
-            chrono::Utc::now().format("%Y%m%d-%H%M%S-%6f"),
-            std::process::id()
-        ),
-        definition: plan.definition(),
-        command_line: plan.defined.to_json(),
-        command: plan.command,
-        substituted_for: plan.substituted_for,
-        targets: request.targets.clone(),
-        status: Status::Running,
-        exit_code: None,
-        started_at: now(),
-        finished_at: None,
-        duration_ms: 0,
-        tree_changed_during_run: false,
-        tree: before.as_ref().map(|snapshot| snapshot.content.clone()),
-        worktree: project_dir.to_string_lossy().into_owned(),
-        env: plan.env.keys().cloned().collect(),
-        output_tail: String::new(),
-        error: None,
-        warnings,
+    let linked = worktree.is_some();
+    let plan = plan::resolve(commands, &request.command, &request.targets, linked)?;
+    let prepares = request.command == WORKTREE_SETUP;
+    if prepares && !linked {
+        bail!("`[commands] {WORKTREE_SETUP}` is for a linked worktree; this is none");
+    }
+    let preparation = if linked && !prepares && plan::has_setup(commands) {
+        Some(plan::resolve(commands, WORKTREE_SETUP, &[], linked)?)
+    } else {
+        None
     };
-    // Before the command starts: if this run is interrupted, or its end cannot
-    // be written, an older pass must not go on counting.
-    record::save(&handoff, &record).context("the run cannot be recorded, so nothing was run")?;
 
-    let started = Instant::now();
-    let mut runs = Vec::new();
-    for (target, line) in &plan.runs {
-        let left = timeout.saturating_sub(started.elapsed());
-        eprintln!("  running {}: {}", record.command, line.to_json());
-        let execution = execute(line.as_command(), project_dir, &plan.env, left);
-        let stop = execution.timed_out || !execution.started;
-        runs.push((target.as_deref(), execution));
-        // The time is for all targets together, and a program that cannot be
-        // started will not start for the next one either.
-        if stop {
-            break;
+    let mut job = Job {
+        handoff: &handoff,
+        project_dir,
+        env: plan.env.clone(),
+        limit: request
+            .timeout
+            .unwrap_or_else(|| Duration::from_secs(config.onboarding.command_timeout_sec())),
+        started,
+    };
+    let mut generation = None;
+    if let Some(worktree) = &worktree {
+        if !plan.worktree_env.is_empty() {
+            generation = job.add_worktree_env(worktree, &plan.worktree_env)?;
         }
     }
-    record.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    record.finished_at = Some(now());
-    let outcome = Outcome::of(&runs);
-    record.status = outcome.status;
-    record.exit_code = outcome.exit_code;
-    record.output_tail = outcome.output_tail;
-    record.error = match outcome.status {
-        Status::TimedOut => Some(format!("timed out after {}s", timeout.as_secs())),
-        _ => outcome.error,
+    let Some(worktree) = &worktree else {
+        return job.perform(&plan, &request.targets, None);
     };
-    if let Some(before) = before {
-        match tree::snapshot(project_dir) {
-            Ok(after) => {
-                record.tree_changed_during_run = before.content != after.content;
-                if before.content == after.content && before.writes != after.writes {
-                    record.warnings.push(
-                        "files were written during the run and hold the same content as \
-                         before; if somebody changed them and put them back, run it again"
-                            .to_string(),
-                    );
+    if !prepares && preparation.is_none() {
+        return job.perform(&plan, &request.targets, None);
+    }
+    let preparation = Preparation {
+        store: setup::Store::new(worktree, &checkout::project_name(&handoff)?),
+        plan: preparation.unwrap_or_else(|| plan.clone()),
+        generation,
+    };
+    if prepares {
+        let _lock = preparation
+            .store
+            .lock(job.left())?
+            .with_context(|| job.waited_too_long())?;
+        preparation.run(&job)
+    } else {
+        job.perform(&plan, &request.targets, Some(&preparation))
+    }
+}
+
+/// What every command of one `verify run` shares.
+struct Job<'a> {
+    handoff: &'a Path,
+    project_dir: &'a Path,
+    /// The variables the commands get.
+    env: BTreeMap<String, String>,
+    /// The time for the whole call, everything it waits for included.
+    limit: Duration,
+    /// When the call started.
+    started: Instant,
+}
+
+/// `[commands] worktree_setup` in this worktree.
+struct Preparation {
+    store: setup::Store,
+    plan: Plan,
+    generation: Option<String>,
+}
+
+impl Preparation {
+    /// Runs the setup and keeps how it ended. The caller holds the lock.
+    fn run(&self, job: &Job<'_>) -> Result<Record> {
+        self.store.clear()?;
+        let record = job.perform(&self.plan, &[], None)?;
+        // Running out of time says nothing about the setup: a run that waits
+        // for this one may have more of it.
+        if record.status != Status::TimedOut {
+            self.store.write(&setup::State {
+                attempt: record.id.clone(),
+                definition: record.definition.clone(),
+                generation: self.generation.clone(),
+                failure: failure_of(&record),
+            })?;
+        }
+        Ok(record)
+    }
+
+    /// Runs the setup unless it has passed here as it is defined now. Returns
+    /// why the worktree is not ready, when it is not.
+    fn ensure(&self, job: &Job<'_>) -> Result<Option<(Status, String)>> {
+        let failed = |failure: String| {
+            let error = format!("{WORKTREE_SETUP} failed, so it did not start: {failure}");
+            Some((Status::Error, error))
+        };
+        let seen = self.store.read().map(|state| state.attempt);
+        let Some(_lock) = self.store.lock(job.left())? else {
+            return Ok(Some((Status::TimedOut, job.waited_too_long())));
+        };
+        let definition = self.plan.definition();
+        if let Some(state) = self.store.read() {
+            let current = state.definition == definition && state.generation == self.generation;
+            match state.failure {
+                None if current => return Ok(None),
+                // Another run tried while this one waited: once is enough.
+                Some(failure) if current && seen.as_ref() != Some(&state.attempt) => {
+                    return Ok(failed(failure))
+                }
+                _ => {}
+            }
+        }
+        let record = self.run(job)?;
+        Ok(failure_of(&record).and_then(failed))
+    }
+}
+
+/// Why a setup did not pass, with the end of its output.
+fn failure_of(record: &Record) -> Option<String> {
+    (record.status != Status::Passed).then(|| {
+        let why = record.error.clone().unwrap_or_else(|| {
+            let code = record.exit_code.map_or_else(String::new, |c| c.to_string());
+            format!("exit code {code}")
+        });
+        format!("{why}\n{}", record.output_tail)
+    })
+}
+
+impl Job<'_> {
+    /// What is left of the time limit.
+    fn left(&self) -> Duration {
+        self.limit.saturating_sub(self.started.elapsed())
+    }
+
+    fn waited_too_long(&self) -> String {
+        format!(
+            "timed out after {}s waiting for another run that prepares this worktree",
+            self.limit.as_secs()
+        )
+    }
+
+    /// Adds the variables of the worktree's slot, and returns which content the
+    /// slot's directory has when they name it.
+    fn add_worktree_env(
+        &mut self,
+        worktree: &Checkout,
+        wanted: &BTreeMap<String, String>,
+    ) -> Result<Option<String>> {
+        let cache = if wanted.values().any(|value| value.contains(slots::SLOT_DIR)) {
+            Some(slots::cache_base()?)
+        } else {
+            None
+        };
+        let assigned = slots::assign(self.handoff, cache.as_deref(), worktree, self.left())?;
+        let dir = assigned.dir.as_ref();
+        let slot_dir = dir.map_or_else(Default::default, |dir| dir.path.to_string_lossy());
+        let values = slots::Values {
+            slot: assigned.slot,
+            slot_dir: &slot_dir,
+            worktree: &worktree.top.to_string_lossy(),
+        };
+        for (name, value) in wanted {
+            self.env
+                .insert(name.clone(), slots::substitute(value, &values)?);
+        }
+        Ok(assigned.dir.map(|dir| dir.generation))
+    }
+
+    /// Runs one command and records it, after the setup when there is one.
+    fn perform(
+        &self,
+        plan: &Plan,
+        targets: &[String],
+        preparation: Option<&Preparation>,
+    ) -> Result<Record> {
+        let mut record = Record {
+            id: format!(
+                "v-{}-{}",
+                chrono::Utc::now().format("%Y%m%d-%H%M%S-%6f"),
+                std::process::id()
+            ),
+            definition: plan.definition(),
+            command_line: plan.defined.to_json(),
+            command: plan.command.clone(),
+            substituted_for: plan.substituted_for.clone(),
+            targets: targets.to_vec(),
+            status: Status::Running,
+            exit_code: None,
+            started_at: now(),
+            finished_at: None,
+            duration_ms: 0,
+            tree_changed_during_run: false,
+            tree: None,
+            worktree: self.project_dir.to_string_lossy().into_owned(),
+            env: self.env.keys().cloned().collect(),
+            output_tail: String::new(),
+            error: None,
+            warnings: Vec::new(),
+        };
+        let mut before = None;
+        if preparation.is_none() {
+            before = self.look(&mut record);
+        }
+        // Before anything starts: if this run is interrupted, or its end
+        // cannot be written, an older pass must not go on counting.
+        record::save(self.handoff, &record)
+            .context("the run cannot be recorded, so nothing was run")?;
+
+        if let Some(preparation) = preparation {
+            if let Some((status, error)) = preparation.ensure(self)? {
+                return Ok(self.not_started(record, status, error));
+            }
+            // The setup may have written files of its own.
+            before = self.look(&mut record);
+            record::save(self.handoff, &record)
+                .context("the run cannot be recorded, so the command was not run")?;
+        }
+
+        if self.left().is_zero() {
+            let error = format!(
+                "timed out after {}s before the command started",
+                self.limit.as_secs()
+            );
+            return Ok(self.not_started(record, Status::TimedOut, error));
+        }
+        let started = Instant::now();
+        let mut runs = Vec::new();
+        for (target, line) in &plan.runs {
+            let left = self.left();
+            eprintln!("  running {}: {}", record.command, line.to_json());
+            let execution = execute(line.as_command(), self.project_dir, &self.env, left);
+            let stop = execution.timed_out || !execution.started;
+            runs.push((target.as_deref(), execution));
+            // The time is for all targets together, and a program that cannot
+            // be started will not start for the next one either.
+            if stop {
+                break;
+            }
+        }
+        record.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        record.finished_at = Some(now());
+        let outcome = Outcome::of(&runs);
+        record.status = outcome.status;
+        record.exit_code = outcome.exit_code;
+        record.output_tail = outcome.output_tail;
+        record.error = match outcome.status {
+            Status::TimedOut => Some(format!("timed out after {}s", self.limit.as_secs())),
+            _ => outcome.error,
+        };
+        if let Some(before) = before {
+            match tree::snapshot(self.project_dir) {
+                Ok(after) => {
+                    record.tree_changed_during_run = before.content != after.content;
+                    if before.content == after.content && before.writes != after.writes {
+                        record.warnings.push(
+                            "files were written during the run and hold the same content as \
+                             before; if somebody changed them and put them back, run it again"
+                                .to_string(),
+                        );
+                    }
+                }
+                Err(e) => {
+                    record.tree_changed_during_run = true;
+                    record.warnings.push(format!(
+                        "the working tree cannot be read after the run: {e:#}"
+                    ));
                 }
             }
+        }
+        self.keep(&mut record);
+        Ok(record)
+    }
+
+    /// Records that the command of `record` was never started.
+    fn not_started(&self, mut record: Record, status: Status, error: String) -> Record {
+        record.status = status;
+        record.finished_at = Some(now());
+        record.error = Some(error);
+        self.keep(&mut record);
+        record
+    }
+
+    /// Puts the state of the working tree into `record`.
+    fn look(&self, record: &mut Record) -> Option<tree::Snapshot> {
+        match tree::snapshot(self.project_dir) {
+            Ok(snapshot) => {
+                record.tree = Some(snapshot.content.clone());
+                Some(snapshot)
+            }
             Err(e) => {
-                record.tree_changed_during_run = true;
                 record.warnings.push(format!(
-                    "the working tree cannot be read after the run: {e:#}"
+                    "the state of the working tree is unknown, so this record cannot be checked \
+                     later: {e:#}"
                 ));
+                None
             }
         }
     }
-    if let Err(e) = record::save(&handoff, &record) {
-        record
-            .warnings
-            .push(format!("the end of the run was not recorded: {e:#}"));
+
+    /// Records the end of a run.
+    fn keep(&self, record: &mut Record) {
+        if let Err(e) = record::save(self.handoff, record) {
+            record
+                .warnings
+                .push(format!("the end of the run was not recorded: {e:#}"));
+        }
     }
-    Ok(record)
 }
 
 fn now() -> String {
@@ -218,6 +445,13 @@ pub struct Report {
     pub warnings: Vec<String>,
 }
 
+/// Whether worktrees of the project can be used at the same time without
+/// sharing build output. Runs no command and writes nothing.
+pub fn isolation(project_dir: &Path) -> Result<isolation::Isolation> {
+    let handoff = crate::storage::find_handoff_dir(project_dir)?;
+    isolation::check(project_dir, &handoff)
+}
+
 /// Compares the newest record of each of `names` with the project as it is
 /// now; without names, of every command that has a record in this directory.
 pub fn status(project_dir: &Path, names: &[String]) -> Result<Report> {
@@ -237,6 +471,8 @@ pub fn status(project_dir: &Path, names: &[String]) -> Result<Report> {
         .into_iter()
         .filter(|record| record.worktree == here)
         .collect();
+    let linked =
+        plan::has_worktree_settings(&config.commands) && checkout::linked(project_dir)?.is_some();
     let mut wanted: Vec<String> = Vec::new();
     if names.is_empty() {
         let all: BTreeSet<&str> = records.iter().map(|r| r.command.as_str()).collect();
@@ -259,8 +495,8 @@ pub fn status(project_dir: &Path, names: &[String]) -> Result<Report> {
         .into_iter()
         .map(|command| {
             let own: Vec<&Record> = records.iter().filter(|r| r.command == command).collect();
-            let definition =
-                plan::current_definition(&config.commands, &command).unwrap_or_else(|e| {
+            let definition = plan::current_definition(&config.commands, &command, linked)
+                .unwrap_or_else(|e| {
                     warnings.push(format!("{e:#}"));
                     None
                 });
@@ -323,6 +559,14 @@ fn deciding<'a>(
 
 fn judge(record: &Record, tree: Option<&str>, definition: Option<&str>) -> (State, Vec<Reason>) {
     let mut reasons = Vec::new();
+    // A setup is not repeated because files changed (SPEC-VFY-007), so only
+    // its definition can make its record stale.
+    if record.command == WORKTREE_SETUP {
+        return match definition == Some(record.definition.as_str()) {
+            true => (State::Fresh, reasons),
+            false => (State::Stale, vec![Reason::CommandChanged]),
+        };
+    }
     let known = match (record.tree.as_deref(), tree) {
         (Some(then), Some(now)) => {
             if then != now {
