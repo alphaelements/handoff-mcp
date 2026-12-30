@@ -142,7 +142,7 @@ believing it was intentional, so it will not appear in their report either.
 | `?? 0` / `\|\| []` / over-used `?.` | `undefined` / `null` becomes a real value |
 | Retry that returns a default on final failure | A permanent outage looks like "just slow" |
 | Log the error, then continue | The caller proceeds believing it succeeded |
-| `#[allow(...)]` / `eslint-disable` | The defect the linter pointed at |
+| a comment or attribute that switches a lint off | The defect the linter pointed at |
 
 For each one you find:
 

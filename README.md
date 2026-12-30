@@ -1546,7 +1546,23 @@ that were there before, and compared with what was reported.
 - **What it cannot see**: an edit made before the snapshot, which part of a changed file somebody
   did not report, and an edit by hand while a command of `verify run` is running. Run the commands one at a time: two at once look like an edit by hand.
 
-#### The verification settings
+#### Who verifies the work of a session
+
+`/session-loop` of the task loop plugin verifies in one of two modes. `per_developer`, the
+default, has every developer check its own scope. With `batched` the developers write code and
+tests side by side and run nothing; then one role formats, checks and tests all of it and fixes what
+fails, until the whole suite passes. Findings of a review go to one role too, which fixes them and
+checks again. What these roles changed is compared with what they reported. The mode is meant for projects whose checks are slow; how the two
+compare has not been measured. It needs `[commands] test` and a git repository that lists the
+files of the project. `express`, `elite`, a single
+developer, developers in worktrees and a CLI without `verify plan` run `per_developer`, and the
+result says why.
+
+```toml
+[commands.verification]
+mode = "batched"          # or `verify_mode: batched` for one run of /session-loop
+# red = "always"          # Tasks whose test must be seen to fail first; batched: only bugs
+```
 
 `handoff-mcp verify plan [--mode <m>] [--red <r>] [--task <id>]...` resolves
 these settings (option, else configuration, else default) and prints them with their source,

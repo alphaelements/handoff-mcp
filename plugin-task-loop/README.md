@@ -18,6 +18,7 @@ implementation, adversarial testing, and architectural review.
 ### Development loop
 - **Agents** — session-developer (Sonnet), session-tester (Sonnet),
   session-integration-tester (Sonnet), session-reviewer (Opus),
+  session-review-fixer (Opus — `batched` verification: fixes every finding of a rejected review across the tasks and runs the checks again),
   session-spec-writer (Sonnet — Stage 0: derives missing basic_spec from requirements, scaffolds system_test (full: + detailed_spec/unit_test), self-checks with confidence + checker_result),
   session-spec-reconciler (Sonnet — Stage 3.5: syncs basic_spec/system_test with the implementation, reports contract_ambiguity),
   session-closer (Sonnet — automates Step 6 close-out: done_criteria, trace_update, status; a task with no requirement link is closed as `review`, never `done`),
@@ -106,6 +107,32 @@ Session Manager (main agent, /loop /session-loop)
  |   commits
  +-- Hands off to next session
 ```
+
+### Verification mode
+
+Who runs the checks is `per_developer` (the default: each developer checks its own scope) or
+`batched`: developers write code and tests side by side and run nothing. Then one integration
+tester formats, checks and tests all of it, and fixes what fails until the whole test suite passes.
+When a review rejects the work, one review-fixer (Opus) fixes the findings of all tasks and checks
+again, and only it and the reviewer alternate from there.
+
+What the tester changed is compared with what it reported. Under `standard`, which has no review,
+one runs when existing tests, public behaviour or a stored format changed, or something changed that
+nobody reported. An edit by hand while a check is running can go unnoticed.
+
+Choose it for one run with `verify_mode: per_developer|batched`, or for the project with
+`[commands.verification]` in `.handoff/config.toml`:
+
+```toml
+[commands.verification]
+mode = "batched"   # red = "always" | "bugfix_only"
+```
+
+`express`, `elite`, a single developer, developers in worktrees and a CLI without
+`handoff-mcp verify plan` run `per_developer`; the result says why. So does a project whose files
+git does not list, because changes cannot be compared there. `batched` needs
+`[commands] test`, and its result is `passed: true` only when that suite is recorded as passed
+for the files as they are at the end. `/bugfix-loop` does not use it.
 
 ### Checks before a session (opt-in)
 
@@ -402,6 +429,8 @@ Model selection and loop behavior are tuned per session through the workflow's
 | `dev_isolation`            | —          | `worktree`: each developer works in a git worktree of its own, a merger merges their branches, and test and review run on the merged tree. Needs `base_sha`; takes `integration_branch` and `allow_default_branch`. Ignored under `elite`; any other value is an error |
 | `isolation_check`          | —          | `{ verdict, reasons }` as `handoff-mcp verify isolation` prints it; read only with `dev_isolation`. `shared`: no worktrees, the developers run one at a time in the current working tree; `separate` or `unverified`: worktrees. The result's `isolation` names it. Any other verdict is an error |
 | `dev_model`                | `sonnet`   | Model for developers (not used under `elite`)           |
+| `verification`             | —          | What `handoff-mcp verify plan` prints (see Verification mode). Without it: `per_developer` |
+| `review_fixer_model`       | `opus`     | Model for the review-fixer (`batched` only)             |
 | `elite_model`              | `fable`    | Model for the elite-developer (`elite` only; omit unless the user names a model) |
 | `tester_model`             | `sonnet`   | Model for testers (unused under `express`)              |
 | `integration_tester_model` | `sonnet`   | Model for the integration tester (unused under `express`) |

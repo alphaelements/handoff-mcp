@@ -37,5 +37,100 @@
       "closer-verifier a937526f62a3ec9b 2da960fc8e4d8d98"
     ],
     "result": "df77edd6eb3ca980"
+  },
+  "express": {
+    "launches": [
+      "dev:A 1a3af6d360393eaa 34b84aac72a25496"
+    ],
+    "result": "da768265f607e43e"
+  },
+  "elite": {
+    "launches": [
+      "spec-writer 771492e985faa95c 3bc28ea591c886e7",
+      "elite-developer 3196227002ad44c5 e8a9eabe3d4b0f09",
+      "spec-reconciler ebdb51f1a9c59269 509b7b885304ac11",
+      "closer 7942d86083373481 f78b12e90bad4b87",
+      "closer-verifier ffa4bd974b81f0cd 2da960fc8e4d8d98"
+    ],
+    "result": "caffb28227e46cca"
+  },
+  "reviewRework": {
+    "launches": [
+      "spec-writer 7f9e9b9810bc11ff 3bc28ea591c886e7",
+      "dev:A 17110e250f2d7b2a 96402b5d603a351d",
+      "tester 11203a48d549df96 708dc68d151cba7b",
+      "reviewer ce7efba6ac9bb19c 0bc4c01bbfe187c8",
+      "dev:A 979b4a91ffb86193 96402b5d603a351d",
+      "tester c31dbcdf4abc0acf 708dc68d151cba7b",
+      "reviewer 0e5f7d51c58b50b4 0bc4c01bbfe187c8",
+      "spec-reconciler 0a36c24350814175 509b7b885304ac11",
+      "closer 6d047949b564f32b f78b12e90bad4b87",
+      "closer-verifier ffa4bd974b81f0cd 2da960fc8e4d8d98"
+    ],
+    "result": "6b246129ebb66705"
+  },
+  "reviewExhausted": {
+    "launches": [
+      "spec-writer 7f9e9b9810bc11ff 3bc28ea591c886e7",
+      "dev:A da2b2a4e1f66a4be 96402b5d603a351d",
+      "tester 3d1de94434e33fbe 708dc68d151cba7b",
+      "reviewer 5f8337b5952b0125 0bc4c01bbfe187c8",
+      "dev:A 096725f2012aea8e 96402b5d603a351d",
+      "tester af8c7252212c3dc6 708dc68d151cba7b",
+      "reviewer e0ca54f9945d1b97 0bc4c01bbfe187c8",
+      "spec-reconciler 0f5fe1f222e961c9 509b7b885304ac11",
+      "closer 91638d55be5d74cf f78b12e90bad4b87",
+      "closer-verifier ffa4bd974b81f0cd 2da960fc8e4d8d98"
+    ],
+    "result": "370e923b2bc3b0c7"
+  },
+  "testExhausted": {
+    "launches": [
+      "spec-writer a50787918deeb18b 3bc28ea591c886e7",
+      "dev:A bd86c0c233f0c4f4 96402b5d603a351d",
+      "tester 11203a48d549df96 708dc68d151cba7b",
+      "dev:A 8bee383a3281514e 96402b5d603a351d",
+      "tester 50a6fae2f39977bf 708dc68d151cba7b",
+      "spec-reconciler 6f3363c60992aaa0 509b7b885304ac11",
+      "closer 63de023ea4f3bbe2 f78b12e90bad4b87",
+      "closer-verifier ffa4bd974b81f0cd 2da960fc8e4d8d98"
+    ],
+    "result": "d90ecd313e44e47b"
+  },
+  "developerCrash": {
+    "launches": [
+      "spec-writer a50787918deeb18b 3bc28ea591c886e7",
+      "dev:A a5ea3592ab0207c6 96402b5d603a351d"
+    ],
+    "result": "867bac2fd11b4046"
+  },
+  "testerCrash": {
+    "launches": [
+      "spec-writer a50787918deeb18b 3bc28ea591c886e7",
+      "dev:A a5ea3592ab0207c6 96402b5d603a351d",
+      "tester 11203a48d549df96 708dc68d151cba7b"
+    ],
+    "result": "737ca648f45362bc"
+  },
+  "reviewerCrash": {
+    "launches": [
+      "spec-writer 7f9e9b9810bc11ff 3bc28ea591c886e7",
+      "dev:A a5ea3592ab0207c6 96402b5d603a351d",
+      "tester 11203a48d549df96 708dc68d151cba7b",
+      "reviewer ce7efba6ac9bb19c 0bc4c01bbfe187c8"
+    ],
+    "result": "9d3fa4a04d5f1317"
+  },
+  "sharedTree": {
+    "launches": [
+      "spec-writer 58ab2a7c15b4d1e6 3bc28ea591c886e7",
+      "dev:d1 8f3fba7acc5cbb1c e686ef578298438c",
+      "dev:d2 8a69243c8043a674 8a524813f47d66d9",
+      "tester cf09ab32e01b917c 708dc68d151cba7b",
+      "spec-reconciler 74f8502b051b043c 509b7b885304ac11",
+      "closer 0904a87fcf8de95a f78b12e90bad4b87",
+      "closer-verifier ffa4bd974b81f0cd 2da960fc8e4d8d98"
+    ],
+    "result": "c3e213c09fe5e6c9"
   }
 }

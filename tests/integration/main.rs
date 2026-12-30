@@ -235,6 +235,7 @@ mod unknown_milestone_warning_e2e;
 mod unreadable_docs_links_e2e;
 mod unreadable_tasks_e2e;
 mod update_task_done_guard_e2e;
+mod verify_batched_e2e;
 mod verify_e2e;
 mod verify_plan_e2e;
 mod verify_snapshot_e2e;

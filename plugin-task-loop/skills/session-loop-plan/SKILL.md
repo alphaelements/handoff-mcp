@@ -327,7 +327,7 @@ With both:
    (ask), or run the tracks in the current working tree.
 5. Claim the tasks (section 7), then launch one `session-execute` with `session_plan` (the plan of
    item 2 as you wrote it to the user), `dev_isolation: "worktree"`,
-   `isolation_check: {verdict, reasons}` (item 1),
+   `isolation_check: {verdict, reasons}` (item 1), `verification` (step 2h of `session-loop`),
    `base_sha` (`git rev-parse HEAD` on the target now), `integration_branch` (the target), and
    `allow_default_branch: true` only after the user approved the merge into a default branch. The
    agent runtime starts a worktree from the remote's default branch unless the Claude Code setting

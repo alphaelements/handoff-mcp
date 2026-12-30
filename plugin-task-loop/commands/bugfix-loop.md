@@ -424,6 +424,9 @@ A run that fixes the bug leaves these entries in the task notes, in this order:
 ## Rules
 
 - **One bug per run.** Another bug found on the way is filed, not fixed.
+- **The failure before the fix is always confirmed**, whatever the verification settings say, `red`
+  and `mode` included. This loop does not use `batched`: its commands are run as written here,
+  and its agents get no `## Verification` section, so they check their own work.
 - **No product code changes before the Gate is passed** (or skipped with `delegate`). Until
   then only test code and `.handoff/` state change.
 - **Never change the reproduction test to make it pass.** The test that failed in Stage 2

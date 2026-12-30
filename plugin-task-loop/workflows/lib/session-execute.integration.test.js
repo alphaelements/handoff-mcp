@@ -4127,6 +4127,32 @@ const GOLDEN_RUNS = {
       },
     ),
   worktrees: () => runWorkflow(isolatedArgs(), { devReply: ownBranches, closerResult: CLOSED }),
+  express: () => runWorkflow({ ...baseArgs(), profile: 'express' }),
+  elite: () => runWorkflow({ ...baseArgs(), profile: 'elite' }),
+  reviewRework: () =>
+    runWorkflow(
+      { ...baseArgs(), profile: 'full', decision_mode: 'ask' },
+      {
+        verdictReply: (who, launch) =>
+          who === 'reviewer' && launch === 1
+            ? { verdict: 'REQUEST_CHANGES', findings: [{ task_id: 't1', severity: 'MAJOR', problem: 'wrong', location: 'a:2' }], report: 'r' }
+            : undefined,
+      },
+    ),
+  reviewExhausted: () =>
+    runWorkflow(
+      { ...baseArgs(), profile: 'full', max_rounds: 2, budgets: {} },
+      { reviewVerdict: 'REQUEST_CHANGES', reviewFindings: [{ task_id: '*', severity: 'MAJOR', problem: 'still wrong', location: 'a:3' }] },
+    ),
+  testExhausted: () =>
+    runWorkflow(
+      { ...baseArgs(), max_rounds: 2 },
+      { testerVerdict: 'FAIL', testerFindings: [{ task_id: 't1', severity: 'MAJOR', problem: 'still broken', location: 'a:4' }] },
+    ),
+  developerCrash: () => runWorkflow(baseArgs(), { crashDevelopers: true }),
+  testerCrash: () => runWorkflow(baseArgs(), { crashTester: true }),
+  reviewerCrash: () => runWorkflow({ ...baseArgs(), profile: 'full' }, { crashReviewer: true }),
+  sharedTree: () => runWorkflow(isolatedArgs({ isolation_check: SHARED_CHECK })),
 };
 
 /** Take out what a session with `dev_isolation` reports about its isolation. */
