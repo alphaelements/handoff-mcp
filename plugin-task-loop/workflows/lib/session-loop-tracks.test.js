@@ -121,6 +121,29 @@ test('the plan run isolates the developers and names the units and the target fi
   assert.match(s, /`elite`[^.]*one after the other/);
 });
 
+test('the output places are checked before worktrees are chosen, and the verdict is passed on', () => {
+  const s = section(SKILL, '## Tracks');
+  const check = s.indexOf('`handoff-mcp verify isolation`');
+  assert.ok(check >= 0 && check < s.indexOf('**Show the plan before anything starts**'), s);
+  assert.match(s, /before you choose worktrees/i);
+  assert.match(s, /`isolation_check: \{verdict, reasons\}`/);
+  assert.match(s, /`shared`[^.]*one after the other in the current working tree/);
+  assert.match(s, /reasons[^.]*in the plan/);
+  assert.match(s, /older CLI[^.]*(pass no|without) `isolation_check`/i);
+});
+
+test('session-loop documents the isolation_check argument and the isolation result', () => {
+  assert.match(SESSION_LOOP, /^\s*\/\/ isolation_check: \{ verdict, reasons \}.*$/m);
+  const row = SESSION_LOOP.match(/^\| `isolation` \|.*$/m);
+  assert.ok(row, 'an `isolation` result row');
+  assert.match(row[0], /`separate`/);
+  assert.match(row[0], /`unverified`/);
+  assert.match(row[0], /`shared`/);
+  assert.match(row[0], /`warnings`/);
+  assert.match(SESSION_LOOP, /^\| `warnings` \|.*An `isolation:` line/m);
+  assert.match(read(PLUGIN, 'README.md'), /^\| `isolation_check` +\|.*`shared`.*$/m);
+});
+
 test('waiting branches are merged with the tool only, and done comes after the tests', () => {
   const s = section(SKILL, '### Merging waiting branches');
   assert.match(s, /handoff_worktree_merge\(branch="<branch>", into="<target>"\)/);

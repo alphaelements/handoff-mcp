@@ -119,7 +119,8 @@ any other answer needs no follow-up: record the recommendation.
 How should that work run beside the planned work?
    a. Take turns: one session for the plan, the next for the fixes (recommended)
    b. In the same session, with separate agents, for work that touches different files
-   c. Each in a separate git worktree, merged when the developers finish
+   c. Each in a separate git worktree, merged when the developers finish (in turn in one tree
+      instead if their build outputs would be shared)
 ```
 
 For c, ask in the same message:

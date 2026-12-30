@@ -11,7 +11,8 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
@@ -3952,4 +3953,197 @@ test('an absent setting needs no plan, and the plan may quote the setting', asyn
   for (const session_plan of ['`decision_mode`: `ask`', '"decision_mode": "ask"']) {
     await runWorkflow({ ...baseArgs(), decision_mode: 'board', session_plan });
   }
+});
+
+// ============================================================
+// isolation_check — worktrees chosen by the verdict of `verify isolation`
+// (SPEC-VFY-009)
+// ============================================================
+const SHARED_CHECK = {
+  verdict: 'shared',
+  reasons: [{ source: 'environment', detail: 'CARGO_TARGET_DIR is one place', path: '/tmp/out' }],
+};
+const WORKTREE_KEYS = ['dev_isolation', 'unmerged_tasks', 'merge_report', 'merged_head'];
+
+/** Developer replies that take a tick, and how many developers ran at once. */
+function developerClock() {
+  const clock = { running: 0, most: 0, order: [] };
+  clock.reply = async (label, launch) => {
+    clock.running += 1;
+    clock.most = Math.max(clock.most, clock.running);
+    clock.order.push(`start ${label}`);
+    await new Promise((resolve) => setImmediate(resolve));
+    clock.order.push(`end ${label}`);
+    clock.running -= 1;
+    return ownBranches(label, launch);
+  };
+  return clock;
+}
+
+test('isolation_check shared: developers run one at a time in this tree, and nothing is merged', async () => {
+  const clock = developerClock();
+  const r = await runWorkflow(isolatedArgs({ isolation_check: SHARED_CHECK }), { devReply: clock.reply, closerResult: CLOSED });
+  assert.deepEqual(clock.order, ['start dev:d1', 'end dev:d1', 'start dev:d2', 'end dev:d2']);
+  assert.deepEqual(stageCalls(r), ['dev:d1', 'dev:d2', 'tester']);
+  for (const opts of r.agentOpts) assert.equal(opts.isolation, undefined, opts.label);
+  for (const label of ['dev:d1', 'dev:d2']) {
+    assert.doesNotMatch(promptFor(r, label), /dev_isolation|### Worktree|your own git worktree/i, label);
+    assert.match(promptFor(r, label), /uncommitted changes of the developers who ran before you/, label);
+  }
+  for (const { label, prompt } of r.prompts) {
+    assert.doesNotMatch(prompt, /dev_isolation|Unmerged tasks|awaiting/, label);
+  }
+  assert.equal(r.isolation, 'shared');
+  for (const key of WORKTREE_KEYS) assert.ok(!(key in r), key);
+  const warning = r.warnings.find((w) => w.startsWith('isolation: shared'));
+  assert.match(warning, /worktrees were not used/);
+  assert.match(warning, /environment: CARGO_TARGET_DIR is one place \(\/tmp\/out\)/);
+  assert.equal(r.passed, true);
+  assert.deepEqual(r.closer_failed_tasks, []);
+});
+
+test('isolation_check shared: a rework round runs the same way', async () => {
+  const clock = developerClock();
+  const r = await runWorkflow(isolatedArgs({ isolation_check: SHARED_CHECK }), {
+    devReply: clock.reply,
+    closerResult: CLOSED,
+    verdictReply: (who, launch) =>
+      who === 'tester' && launch === 1
+        ? {
+            verdict: 'FAIL',
+            findings: ['t1', 't2'].map((task_id) => ({ task_id, severity: 'MAJOR', problem: 'broken', location: 'a:1' })),
+            report: 'r',
+          }
+        : undefined,
+  });
+  assert.equal(r.rounds, 2);
+  assert.equal(clock.most, 1);
+  assert.deepEqual(stageCalls(r), ['dev:d1', 'dev:d2', 'tester', 'dev:d1', 'dev:d2', 'tester']);
+  for (const { label, prompt } of r.prompts.filter((p) => p.label.startsWith('dev:'))) {
+    assert.match(prompt, /run one at a time in this working tree/, label);
+    assert.doesNotMatch(prompt, /dev_isolation|### Worktree/, label);
+  }
+});
+
+test('isolation_check shared: express runs one developer after the other and merges nothing', async () => {
+  const clock = developerClock();
+  const r = await runWorkflow(isolatedArgs({ profile: 'express', isolation_check: SHARED_CHECK }), { devReply: clock.reply });
+  assert.equal(clock.most, 1);
+  assert.deepEqual(stageCalls(r), ['dev:d1', 'dev:d2']);
+  assert.equal(r.isolation, 'shared');
+});
+
+test('isolation_check shared: a developer without a report fails the round, with the reasons kept', async () => {
+  const r = await runWorkflow(isolatedArgs({ isolation_check: SHARED_CHECK }), { crashDevLabels: ['dev:d1'] });
+  assert.deepEqual(r.calls.filter((c) => c.startsWith('dev:')), ['dev:d1', 'dev:d2']);
+  assert.equal(r.passed, false);
+  assert.ok(!r.calls.includes('tester'));
+  assert.ok(!('unmerged_tasks' in r));
+  assert.ok(r.warnings.some((w) => w.startsWith('isolation: shared')), JSON.stringify(r.warnings));
+});
+
+test('dev_isolation without isolation_check runs side by side and says the separation is unchecked', async () => {
+  const clock = developerClock();
+  const r = await runWorkflow(isolatedArgs(), { devReply: clock.reply, closerResult: CLOSED });
+  assert.equal(clock.most, 2);
+  assert.deepEqual(stageCalls(r), ['dev:d1', 'dev:d2', 'merger', 'tester']);
+  assert.equal(r.isolation, 'unverified');
+  assert.equal(r.dev_isolation, 'worktree');
+  assert.ok(r.warnings.some((w) => /^isolation: unverified .*not confirmed/.test(w)), JSON.stringify(r.warnings));
+});
+
+test('isolation_check separate or unverified: the same launches, reported by name', async () => {
+  const without = await runWorkflow(isolatedArgs(), { devReply: ownBranches, closerResult: CLOSED });
+  for (const verdict of ['separate', 'unverified']) {
+    const r = await runWorkflow(isolatedArgs({ isolation_check: { verdict, reasons: [] } }), {
+      devReply: ownBranches,
+      closerResult: CLOSED,
+    });
+    assert.deepEqual(launches(r), launches(without), verdict);
+    assert.equal(r.isolation, verdict);
+    assert.ok(stageCalls(r).includes('tester'), 'the test after the merge is not skipped');
+    assert.equal(r.warnings.some((w) => w.startsWith('isolation:')), verdict === 'unverified', verdict);
+  }
+});
+
+test('isolation_check without dev_isolation changes nothing', async () => {
+  const args = { ...isolatedArgs(), dev_isolation: undefined, base_sha: undefined };
+  const without = await runWorkflow(args);
+  const r = await runWorkflow({ ...args, isolation_check: SHARED_CHECK });
+  assert.deepEqual(launches(r), launches(without));
+  assert.equal(comparableResult(r), comparableResult(without));
+  assert.ok(!('isolation' in r));
+});
+
+test('isolation_check under elite: nothing is isolated, so no isolation is reported', async () => {
+  const r = await runWorkflow({ ...isolatedArgs({ profile: 'elite', isolation_check: SHARED_CHECK }), elite_confirmed: true });
+  assert.ok(!('isolation' in r));
+  assert.ok(!r.warnings.some((w) => w.startsWith('isolation:')), JSON.stringify(r.warnings));
+  assert.ok(r.warnings.some((w) => /dev_isolation was not applied/.test(w)));
+});
+
+test('isolation_check: a bad value is an error before any agent is launched', async () => {
+  for (const args of [
+    isolatedArgs({ isolation_check: { verdict: 'maybe' } }),
+    isolatedArgs({ isolation_check: 'shared' }),
+    { ...baseArgs(), isolation_check: { verdict: 'maybe' } },
+  ]) {
+    let launched = 0;
+    await assert.rejects(
+      runWorkflow(args, { onAgentCall: () => (launched += 1) }),
+      /shared, separate or unverified/,
+    );
+    assert.equal(launched, 0);
+  }
+});
+
+// ============================================================
+// Golden: without isolation_check, nothing changes
+// ============================================================
+// Hashes of every prompt, launch option and of the result. They were recorded
+// before isolation_check existed. A deliberate change of a prompt records them
+// again: `UPDATE_GOLDEN=1 node --test <this file>`.
+const GOLDEN = join(HERE, 'session-execute.golden.json');
+const sha = (value) => createHash('sha256').update(value).digest('hex').slice(0, 16);
+
+/** The result without what the harness adds and what differs from run to run. */
+function comparableResult({ calls, prompts, agentOpts, ...result }) {
+  return JSON.stringify(result, (key, value) => (key.endsWith('_ms') || key === 'observer_log_path' ? undefined : value));
+}
+
+const launches = (r) =>
+  r.prompts.map(({ label, prompt }, i) => `${label} ${sha(prompt)} ${sha(JSON.stringify(r.agentOpts[i]))}`);
+
+const GOLDEN_RUNS = {
+  plain: () => runWorkflow({ ...isolatedArgs(), dev_isolation: undefined, base_sha: undefined }),
+  rework: () =>
+    runWorkflow(
+      { ...baseArgs(), profile: 'full' },
+      {
+        verdictReply: (who, launch) =>
+          who === 'tester' && launch === 1
+            ? { verdict: 'FAIL', findings: [{ task_id: 't1', severity: 'MAJOR', problem: 'broken', location: 'a:1' }], report: 'r' }
+            : undefined,
+      },
+    ),
+  worktrees: () => runWorkflow(isolatedArgs(), { devReply: ownBranches, closerResult: CLOSED }),
+};
+
+/** Take out what a session with `dev_isolation` reports about its isolation. */
+function withoutIsolationReport(r) {
+  const { isolation, warnings, ...rest } = r;
+  return { ...rest, warnings: warnings.filter((w) => !w.startsWith('isolation')) };
+}
+
+test('golden: without isolation_check the prompts, launches and results are as before', async () => {
+  const actual = {};
+  for (const [name, run] of Object.entries(GOLDEN_RUNS)) {
+    const r = await run();
+    actual[name] = {
+      launches: launches(r),
+      result: sha(comparableResult(name === 'worktrees' ? withoutIsolationReport(r) : r)),
+    };
+  }
+  if (process.env.UPDATE_GOLDEN) writeFileSync(GOLDEN, `${JSON.stringify(actual, null, 2)}\n`);
+  assert.deepEqual(actual, JSON.parse(readFileSync(GOLDEN, 'utf8')));
 });

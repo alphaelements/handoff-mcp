@@ -105,6 +105,11 @@ export const meta = {
 //   integration_branch?: string,       // merge target; default context.branch
 //   allow_default_branch?: boolean,    // the user approved merging into a default
 //                                      // branch for this session
+//   isolation_check?: {                // what `handoff-mcp verify isolation`
+//     verdict: 'shared'|'separate'|'unverified', //   answered; only read with
+//     reasons?: object[],              // dev_isolation. shared: no worktrees, the
+//   },                                 // developers run one at a time in this tree;
+//                                      // any other verdict is an error
 //
 //   // --- Session context (fetched ONCE by the manager, injected into every agent) ---
 //   context: {
@@ -2003,6 +2008,9 @@ function compareCloserClaimsWithDisk(claims, observed, options) {
 /** The only value of `args.dev_isolation`. */
 const DEV_ISOLATION_WORKTREE = 'worktree';
 
+/** The verdicts of `handoff-mcp verify isolation`, the values of `args.isolation_check`. */
+const ISOLATION_VERDICTS = ['shared', 'separate', 'unverified'];
+
 /** Refusals of `handoff_worktree_merge` that the developer of the branch can fix. */
 const DEVELOPER_REFUSALS = ['conflict', 'branch_uncommitted', 'commit_missing'];
 
@@ -2064,6 +2072,66 @@ function resolveIsolation(args, sessionBranch) {
     fail(`allow_default_branch must be true or false, got ${JSON.stringify(allow)}.`);
   }
   return { baseSha: args.base_sha, into, allowDefaultBranch: allow === true };
+}
+
+/** One reason of `verify isolation` (`{ source, detail, path }`) as one line. */
+function reasonLine(reason) {
+  if (typeof reason === 'string') return reason;
+  const { source, detail, path } = reason || {};
+  const text = [source, detail].filter(Boolean).join(': ');
+  if (!text && !path) return JSON.stringify(reason);
+  return [text, path ? `(${path})` : ''].filter(Boolean).join(' ');
+}
+
+/**
+ * Read `args.isolation_check`, what `handoff-mcp verify isolation` answered:
+ * `null` when not given, else `{ verdict, reasons }` with one line per reason.
+ * Anything else throws before an agent is launched.
+ */
+function resolveIsolationCheck(args) {
+  const check = args.isolation_check;
+  if (check === undefined || check === null) return null;
+  const fail = (message) => {
+    throw new Error(`session-execute: ${message}`);
+  };
+  const valid = `${ISOLATION_VERDICTS.slice(0, -1).join(', ')} or ${ISOLATION_VERDICTS[ISOLATION_VERDICTS.length - 1]}`;
+  if (typeof check !== 'object' || Array.isArray(check)) {
+    fail(`isolation_check must be an object { verdict, reasons } with the verdict ${valid}, got ${JSON.stringify(check)}. Pass what \`handoff-mcp verify isolation\` answered, or omit it.`);
+  }
+  if (!ISOLATION_VERDICTS.includes(check.verdict)) {
+    fail(`unknown isolation_check.verdict ${JSON.stringify(check.verdict)}. Expected ${valid} (the answer of \`handoff-mcp verify isolation\`), or omit isolation_check.`);
+  }
+  const reasons = check.reasons === undefined || check.reasons === null ? [] : check.reasons;
+  if (!Array.isArray(reasons)) fail(`isolation_check.reasons must be an array, got ${JSON.stringify(reasons)}.`);
+  return { verdict: check.verdict, reasons: reasons.map(reasonLine) };
+}
+
+/**
+ * Decide from the check whether the worktrees of `isolation` (as
+ * `resolveIsolation` gives it) are used: `{ worktrees, verdict, warnings }`.
+ * `worktrees` is null for a shared output place; `verdict` is what the result
+ * reports, null without `dev_isolation`. No check counts as unverified.
+ */
+function applyIsolationCheck(isolation, check) {
+  if (!isolation) return { worktrees: null, verdict: null, warnings: [] };
+  const verdict = check ? check.verdict : 'unverified';
+  const reasons = check ? check.reasons.join('; ') : '';
+  if (verdict === 'shared') {
+    return {
+      worktrees: null,
+      verdict,
+      warnings: [
+        `isolation: shared — the worktrees were not used: the developers ran one at a time, in order, in the current working tree. Reasons: ${reasons || 'no reason was given'}`,
+      ],
+    };
+  }
+  const warnings =
+    verdict === 'unverified'
+      ? [
+          `isolation: unverified — the developers worked side by side in worktrees, and it is not confirmed that their build outputs are apart.${reasons ? ` Reasons: ${reasons}` : ''}`,
+        ]
+      : [];
+  return { worktrees: isolation, verdict, warnings };
 }
 
 /**
@@ -2207,6 +2275,14 @@ function buildIsolationSection({ baseSha, into, previous }) {
     `## Your own git worktree (dev_isolation: worktree)`,
     `Other developers work in worktrees of their own at the same time. Only committed files are here (and what \`.worktreeinclude\` names): install or build what you need inside your worktree.`,
     ...steps.map((step, i) => `${i + 1}. ${step}`),
+  ].join('\n');
+}
+
+/** The part of the developer prompt when a shared output place keeps the developers in one tree. */
+function buildSharedTreeSection() {
+  return [
+    `## Shared working tree`,
+    `The developers of this session run one at a time in this working tree: it holds the uncommitted changes of the developers who ran before you (in a rework round, of all of them). Build on them; never revert, stash, overwrite or delete them.`,
   ].join('\n');
 }
 
@@ -2759,13 +2835,23 @@ if (SESSION_PLAN && isGiven(_args.decision_mode)) {
 }
 if (SESSION_PLAN) log(SESSION_PLAN);
 // Developers in worktrees of their own (SPEC-RMAP-017); null without
-// dev_isolation, and under a single-agent profile, which has one tree.
+// dev_isolation, under a single-agent profile, which has one tree, and when
+// their output places are shared (SPEC-VFY-009).
 const REQUESTED_ISOLATION = resolveIsolation(_args, sessionContext && sessionContext.branch);
-const ISOLATION = SINGLE_AGENT_MODE ? null : REQUESTED_ISOLATION;
-const isolationWarnings =
-  REQUESTED_ISOLATION && !ISOLATION
+const ISOLATION_CHOICE = applyIsolationCheck(
+  SINGLE_AGENT_MODE ? null : REQUESTED_ISOLATION,
+  resolveIsolationCheck(_args),
+);
+const ISOLATION = ISOLATION_CHOICE.worktrees;
+/** A shared output place: the developers run one at a time in this tree. */
+const SHARED_TREE = ISOLATION_CHOICE.verdict === 'shared';
+const isolationWarnings = [
+  ...(REQUESTED_ISOLATION && SINGLE_AGENT_MODE
     ? [`dev_isolation was not applied: the ${PROFILE} profile runs one agent in the current working tree.`]
-    : [];
+    : []),
+  ...ISOLATION_CHOICE.warnings,
+];
+for (const warning of ISOLATION_CHOICE.warnings) log(warning);
 const mergeState = ISOLATION ? createMergeState(dev_assignments.length, ISOLATION.baseSha) : null;
 const mergeReport = [];
 
@@ -2860,6 +2946,7 @@ function buildDevPrompt(assignment, currentRound, maxRound, reworkSource) {
           previous: mergeState.devs[dev_assignments.indexOf(assignment)].pending.map((p) => p.branch),
         })}`
       : '',
+    ...(SHARED_TREE ? [`\n${buildSharedTreeSection()}`] : []),
     ``,
     `## Assigned tasks`,
     taskBriefs,
@@ -3795,6 +3882,13 @@ function launchDeveloper(devIndex, currentRound, maxRound, reworkSource, phaseLa
     effort: effortForRole(PROFILE, 'developer'),
     ...(ISOLATION ? { isolation: 'worktree' } : {}),
   }, { round: currentRound, stage: 'implement', role: 'developer', task_ids: assignment.tasks });
+}
+
+/** Like `parallel`, but each thunk starts when the one before it has ended. */
+async function oneAtATime(thunks) {
+  const results = [];
+  for (const thunk of thunks) results.push(...(await parallel([thunk])));
+  return results;
 }
 
 /**
@@ -5422,7 +5516,7 @@ while (!SINGLE_AGENT_MODE && mainRound < EFFECTIVE_MAX_ROUNDS && !sessionPassed)
   log(`--- Round ${mainRound}/${EFFECTIVE_MAX_ROUNDS} | Implement | Session ${session_id} | profile ${PROFILE} | ${devsToLaunch.length}/${dev_assignments.length} devs | ${tasks.length} tasks ---`);
 
   if (devsToLaunch.length > 0) {
-    const reworkResults = await parallel(
+    const reworkResults = await (SHARED_TREE ? oneAtATime : parallel)(
       devsToLaunch.map((i) => () =>
         launchDeveloper(i, mainRound, EFFECTIVE_MAX_ROUNDS, reworkSource, 'Implement'),
       ),
@@ -5881,6 +5975,9 @@ return {
   // lacks a part, which `review_item_missing` then names.
   decision_mode: DECISION_MODE,
   design_decisions: withReviewItems(designDecisions, DECISION_MODE, RESPONSE_LANGUAGE),
+  // Present only with `dev_isolation` (not under elite): 'separate' or
+  // 'unverified' (worktrees were used) or 'shared' (they were not).
+  ...(ISOLATION_CHOICE.verdict ? { isolation: ISOLATION_CHOICE.verdict } : {}),
   // Present only with `dev_isolation`: the tasks whose branch is not merged
   // ({ task_id, branches, reason, files }; not `done` before the merge, also
   // when the manager closes them by hand), the merger's answers per round, and

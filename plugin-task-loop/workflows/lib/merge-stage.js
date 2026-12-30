@@ -15,6 +15,9 @@
 /** The only value of `args.dev_isolation`. */
 const DEV_ISOLATION_WORKTREE = 'worktree';
 
+/** The verdicts of `handoff-mcp verify isolation`, the values of `args.isolation_check`. */
+const ISOLATION_VERDICTS = ['shared', 'separate', 'unverified'];
+
 /** Refusals of `handoff_worktree_merge` that the developer of the branch can fix. */
 const DEVELOPER_REFUSALS = ['conflict', 'branch_uncommitted', 'commit_missing'];
 
@@ -76,6 +79,66 @@ function resolveIsolation(args, sessionBranch) {
     fail(`allow_default_branch must be true or false, got ${JSON.stringify(allow)}.`);
   }
   return { baseSha: args.base_sha, into, allowDefaultBranch: allow === true };
+}
+
+/** One reason of `verify isolation` (`{ source, detail, path }`) as one line. */
+function reasonLine(reason) {
+  if (typeof reason === 'string') return reason;
+  const { source, detail, path } = reason || {};
+  const text = [source, detail].filter(Boolean).join(': ');
+  if (!text && !path) return JSON.stringify(reason);
+  return [text, path ? `(${path})` : ''].filter(Boolean).join(' ');
+}
+
+/**
+ * Read `args.isolation_check`, what `handoff-mcp verify isolation` answered:
+ * `null` when not given, else `{ verdict, reasons }` with one line per reason.
+ * Anything else throws before an agent is launched.
+ */
+function resolveIsolationCheck(args) {
+  const check = args.isolation_check;
+  if (check === undefined || check === null) return null;
+  const fail = (message) => {
+    throw new Error(`session-execute: ${message}`);
+  };
+  const valid = `${ISOLATION_VERDICTS.slice(0, -1).join(', ')} or ${ISOLATION_VERDICTS[ISOLATION_VERDICTS.length - 1]}`;
+  if (typeof check !== 'object' || Array.isArray(check)) {
+    fail(`isolation_check must be an object { verdict, reasons } with the verdict ${valid}, got ${JSON.stringify(check)}. Pass what \`handoff-mcp verify isolation\` answered, or omit it.`);
+  }
+  if (!ISOLATION_VERDICTS.includes(check.verdict)) {
+    fail(`unknown isolation_check.verdict ${JSON.stringify(check.verdict)}. Expected ${valid} (the answer of \`handoff-mcp verify isolation\`), or omit isolation_check.`);
+  }
+  const reasons = check.reasons === undefined || check.reasons === null ? [] : check.reasons;
+  if (!Array.isArray(reasons)) fail(`isolation_check.reasons must be an array, got ${JSON.stringify(reasons)}.`);
+  return { verdict: check.verdict, reasons: reasons.map(reasonLine) };
+}
+
+/**
+ * Decide from the check whether the worktrees of `isolation` (as
+ * `resolveIsolation` gives it) are used: `{ worktrees, verdict, warnings }`.
+ * `worktrees` is null for a shared output place; `verdict` is what the result
+ * reports, null without `dev_isolation`. No check counts as unverified.
+ */
+function applyIsolationCheck(isolation, check) {
+  if (!isolation) return { worktrees: null, verdict: null, warnings: [] };
+  const verdict = check ? check.verdict : 'unverified';
+  const reasons = check ? check.reasons.join('; ') : '';
+  if (verdict === 'shared') {
+    return {
+      worktrees: null,
+      verdict,
+      warnings: [
+        `isolation: shared — the worktrees were not used: the developers ran one at a time, in order, in the current working tree. Reasons: ${reasons || 'no reason was given'}`,
+      ],
+    };
+  }
+  const warnings =
+    verdict === 'unverified'
+      ? [
+          `isolation: unverified — the developers worked side by side in worktrees, and it is not confirmed that their build outputs are apart.${reasons ? ` Reasons: ${reasons}` : ''}`,
+        ]
+      : [];
+  return { worktrees: isolation, verdict, warnings };
 }
 
 /**
@@ -222,6 +285,14 @@ function buildIsolationSection({ baseSha, into, previous }) {
   ].join('\n');
 }
 
+/** The part of the developer prompt when a shared output place keeps the developers in one tree. */
+function buildSharedTreeSection() {
+  return [
+    `## Shared working tree`,
+    `The developers of this session run one at a time in this working tree: it holds the uncommitted changes of the developers who ran before you (in a rework round, of all of them). Build on them; never revert, stash, overwrite or delete them.`,
+  ].join('\n');
+}
+
 /** The prompt of the session-merger; `branches` as `pendingBranches` gives them. */
 function buildMergePrompt({ into, allowDefaultBranch, branches }) {
   const allow = allowDefaultBranch ? ', allow_default_branch=true' : '';
@@ -280,9 +351,11 @@ function buildUnmergedCloserSection({ into, unmerged }) {
 export {
   DEV_ISOLATION_WORKTREE,
   MERGE_SCHEMA,
+  applyIsolationCheck,
   buildIsolationSection,
   buildMergePrompt,
   buildMergedWorkSection,
+  buildSharedTreeSection,
   buildUnmergedCloserSection,
   createMergeState,
   foldMergeResult,
@@ -291,5 +364,6 @@ export {
   pendingBranches,
   recordBranches,
   resolveIsolation,
+  resolveIsolationCheck,
   unmergedTasks,
 };

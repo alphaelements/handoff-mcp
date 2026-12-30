@@ -254,6 +254,11 @@ section): there you commit your work on your own branch, never push, and never m
 another branch. Follow that section, and end your report with the `### Worktree` section it asks
 for.
 
+In that worktree, when the project defines `[commands] test` or `test_scoped`
+(`handoff-mcp config get` shows them), run its checks with `handoff-mcp verify run <name>` from inside
+your worktree (`test_scoped` with `--target <target>`, once per target), not with the command
+itself: run directly, a command gets neither the worktree's variables nor its setup.
+
 ## Return format
 
 ```

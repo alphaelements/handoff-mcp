@@ -1,0 +1,41 @@
+{
+  "plain": {
+    "launches": [
+      "spec-writer 58ab2a7c15b4d1e6 3bc28ea591c886e7",
+      "dev:d1 29ec79398c1eb220 e686ef578298438c",
+      "dev:d2 a65937e066b900bd 8a524813f47d66d9",
+      "tester cf09ab32e01b917c 708dc68d151cba7b",
+      "spec-reconciler 74f8502b051b043c 509b7b885304ac11",
+      "closer 0904a87fcf8de95a f78b12e90bad4b87",
+      "closer-verifier ffa4bd974b81f0cd 2da960fc8e4d8d98"
+    ],
+    "result": "2cb48d4548c7f22a"
+  },
+  "rework": {
+    "launches": [
+      "spec-writer 7f9e9b9810bc11ff 3bc28ea591c886e7",
+      "dev:A a5ea3592ab0207c6 96402b5d603a351d",
+      "tester 11203a48d549df96 708dc68d151cba7b",
+      "dev:A 13f61be157611699 96402b5d603a351d",
+      "tester 564cbfbd5e8e79e2 708dc68d151cba7b",
+      "reviewer 0e5f7d51c58b50b4 0bc4c01bbfe187c8",
+      "spec-reconciler 0a36c24350814175 509b7b885304ac11",
+      "closer 6d047949b564f32b f78b12e90bad4b87",
+      "closer-verifier ffa4bd974b81f0cd 2da960fc8e4d8d98"
+    ],
+    "result": "cc64cfd9690e1a33"
+  },
+  "worktrees": {
+    "launches": [
+      "spec-writer 58ab2a7c15b4d1e6 3bc28ea591c886e7",
+      "dev:d1 bfed6a319e1c9e34 e64e1f049c5c059c",
+      "dev:d2 06be29c08f298e71 9e11ca9580227a80",
+      "merger deccf7aa95a5a935 f0bc4e30a959109b",
+      "tester 6cd432e860372adc 708dc68d151cba7b",
+      "spec-reconciler 70b5068ac6d2a8e2 509b7b885304ac11",
+      "closer f9599ddb55853347 f78b12e90bad4b87",
+      "closer-verifier a937526f62a3ec9b 2da960fc8e4d8d98"
+    ],
+    "result": "df77edd6eb3ca980"
+  }
+}

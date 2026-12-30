@@ -274,7 +274,7 @@ A plan whose settings send bugs or improvements beside the main work has two tra
 |---|---|
 | `alternate` (default) | `resume` and `batch` of `suggested_track` only, so the tracks take turns |
 | `agents` | Both tracks at once in this working tree, as far as their files are apart |
-| `worktree` | Both tracks at once, each developer in a git worktree of its own that the agent runtime makes |
+| `worktree` | Both tracks at once, each developer in a git worktree of its own that the agent runtime makes (one after the other when their build outputs are shared) |
 
 Name the mode in the session plan, and the tasks of the other track that are left out, with why.
 
@@ -305,25 +305,36 @@ other in the current working tree. Never make, reuse, rebase or remove a worktre
 
 With both:
 
-1. **Show the plan before anything starts**: the parallel units (each developer with its track and
+1. **Check the output places before you choose worktrees**: run `handoff-mcp verify isolation` in
+   the project (it runs no command and writes nothing) and keep the `verdict` and `reasons` it
+   prints, for the `isolation_check` of item 5. Exit code 1 is the answer `shared`, not a failure.
+   - `shared`: the developers run one after the other in the current working tree, without
+     worktrees or a merge. Put the reasons in the plan. No merge approval is needed, and
+     uncommitted changes need not be committed first. Never delete an existing output directory.
+   - `unverified`: say in the plan that the separation of the build outputs is not confirmed, with
+     the `warnings` it printed.
+   - Exit code 2 (it could not tell: show the user the error) or an older CLI without this
+     command: pass no `isolation_check`.
+2. **Show the plan before anything starts**: the parallel units (each developer with its track and
    tasks), the integration target, and the files both tracks touch (from `scope_paths`). No
    assignment and no bundle crosses the tracks.
-2. **Integration target**: the `integration_branch` in the `settings` of the plan, else the current
+3. **Integration target**: the `integration_branch` in the `settings` of the plan, else the current
    branch. When the setting names another branch, switch to it before anything starts (create it
    from the current commit when it does not exist). When it is a default branch (`main`, `master`,
    `init.defaultBranch`, a remote's default), ask for approval of this merge; without it, do not
    start in worktrees.
-3. Uncommitted changes in files the tasks use are not visible in a worktree: commit them first
+4. Uncommitted changes in files the tasks use are not visible in a worktree: commit them first
    (ask), or run the tracks in the current working tree.
-4. Claim the tasks (section 7), then launch one `session-execute` with `session_plan` (the plan of
-   item 1 as you wrote it to the user), `dev_isolation: "worktree"`,
+5. Claim the tasks (section 7), then launch one `session-execute` with `session_plan` (the plan of
+   item 2 as you wrote it to the user), `dev_isolation: "worktree"`,
+   `isolation_check: {verdict, reasons}` (item 1),
    `base_sha` (`git rev-parse HEAD` on the target now), `integration_branch` (the target), and
    `allow_default_branch: true` only after the user approved the merge into a default branch. The
    agent runtime starts a worktree from the remote's default branch unless the Claude Code setting
    `worktree.baseRef` is `head`; each developer checks its start against `base_sha` and moves
    there, so no setting is required. A worktree holds committed files only: ignored files such as
    `.env` are copied only when `.worktreeinclude` names them.
-5. The workflow merges the branches with `handoff_worktree_merge`, tests and reviews the merged
+6. The workflow merges the branches with `handoff_worktree_merge`, tests and reviews the merged
    tree, and reworks from the merged commit. Record `track="both"`. A task in `unmerged_tasks`
    waits in `review` with `awaiting-merge` (see "Unmerged tasks" of `session-loop`): show the user
    the reason and the files, and never move or delete them.
@@ -334,7 +345,7 @@ For each task that waits with reason `merge` (label `awaiting-merge`), its notes
 Only `handoff_worktree_merge` merges: never write `git merge`, `git worktree remove` or
 `git reset` by hand.
 
-1. The target (rule 2 above) has to be checked out in the primary worktree.
+1. The target (rule 3 above) has to be checked out in the primary worktree.
 2. `handoff_worktree_merge(branch="<branch>", into="<target>")` (CLI `handoff-mcp worktree merge
    --branch <branch> --into <target>`); `dry_run: true` shows the answer without merging. A merge
    into a default branch needs its own approval, which a `per_plan` approval does not cover it

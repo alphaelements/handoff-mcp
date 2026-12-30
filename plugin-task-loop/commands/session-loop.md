@@ -50,7 +50,8 @@ Session N:
 ```
 
 > **Parallel work in worktrees.** Only a plan run with `track_mode: worktree` uses git worktrees:
-> the agent runtime makes one for each developer (`dev_isolation`: `worktree`), as "Tracks" of
+> the agent runtime makes one for each developer (`dev_isolation`: `worktree`), unless
+> `handoff-mcp verify isolation` finds their build outputs shared, as "Tracks" of
 > `session-loop-plan` says, and everything else runs in the current working tree. Their branches are
 > merged with `handoff_worktree_merge` only: never write `git merge`, `git worktree remove` or
 > `git reset` by hand. A `[worktree.session_loop]` section in `config.toml` is no longer used.
@@ -690,7 +691,7 @@ the workflow does not start without it. Then call `Workflow()` without waiting. 
 ```
 Session plan
 - Tasks: <id title, id title>
-- Side by side: <A: t1 (plan) | B: t2 (bug)>, each in a worktree of its own   (or: one after the other)
+- Side by side: <A: t1 (plan) | B: t2 (bug)>, each in a worktree of its own   (or: one after the other, and why)
 - Merged into: <branch>                                                       (worktrees only)
 - Checks: <profile>, set by <source>
 - Stops when: <stop conditions of the plan, or none>
@@ -724,6 +725,7 @@ Workflow({
     session_plan: 'Session plan\n- Tasks: ...\nTo change: this run, `decision_mode: ask`; ...', // the text you just wrote to the user
     decision_mode: 'board',      // 'board' | 'ask' — as resolved in step 2 (item 6)
     // dev_isolation: 'worktree', base_sha: '<sha>', // parallel tracks: session-loop-plan, Tracks
+    // isolation_check: { verdict, reasons }, // with dev_isolation: what `handoff-mcp verify isolation` printed
     trace_profile: 'standard',   // see step 2f (omit for minimal/bugfix)
     tasks: [
       {
@@ -783,7 +785,8 @@ The workflow returns:
 | `profile` | string | resolved profile |
 | `stages_run` | object | `{ specPrep, implement, test, integrate, review, reconcile }` |
 | `decision_mode` | string | `board` or `ask`, the mode the agents worked under |
-| `dev_isolation` | string | `worktree`, present only when it was passed (and the profile is not `elite`), with the three fields below |
+| `isolation` | string | Present only when `dev_isolation` was passed (and the profile is not `elite`). `separate`: worktrees, build outputs apart. `unverified`: worktrees, separation not confirmed (also without `isolation_check`). `shared`: no worktrees were used, the developers ran one at a time in the current working tree, and the next four fields are absent. For `shared` and `unverified`, `warnings` says so with the reasons |
+| `dev_isolation` | string | `worktree`, present only when worktrees were used, with the three fields below |
 | `unmerged_tasks` | object[] | `{ task_id, branches[], reason, files[] }`: the tasks whose branch is not merged into the integration branch: see "Unmerged tasks" |
 | `merge_report` | object[] | Per round the merger's answers: `{ round, results[{ branch, status, reason, files, message, before, after, worktree_removed, kept_files }], error? }` |
 | `merged_head` | string | Commit of the integration branch after the last merge |
@@ -795,7 +798,7 @@ The workflow returns:
 | `spec_reconcile_report` | object\|null | Stage 3.5 (Spec-Reconcile, `standard`/`full`/`elite`) result: `{ mode: audit\|apply, reconciled[], contract_ambiguities[], trace_updates[], verification_impacts[], error? }`. Each `contract_ambiguity` is also appended to `pending_followups` (source `spec-reconciler`) and each `verification_impact` to `warnings`. `null` under `express` or when `passed: false` |
 | `closer_report` | object\|null | Close stage result: `{ tasks_processed[{ task_id, status_set, criteria_checked, hours_logged, trace_updated, requirement_ids_linked, requirement_link_missing, plan_updates[{ doc_id, stable_id, dev_stage, applied }], schedule_stale, ops_failed[{ op, error }], unexecuted_ops[{ op, reason }], notes }], warnings[], error? }`. `requirement_link_missing: true` = the closer left the task in `review` because it has no requirement link (see below). `null` under `express` or when `passed: false` |
 | `closer_failed_tasks` | string[] | Task ids whose close-out the closer reported as failed or incomplete (`ops_failed` / `unexecuted_ops` non-empty), session tasks missing from `closer_report.tasks_processed` (the closer reported no error but skipped them), or every session task when the closer itself failed (`closer_report.error`). A reported-failed/incomplete task has a `closer_failed:` entry in `warnings`; a skipped task has a `Closer did not report on task …` entry. A task whose `status_set` is `unchanged` (the closer could not process it) is always included. Also included: a task whose claimed `status_set` or `criteria_checked` the workflow could not confirm on disk — after the closer, a read-only `session-closer-verifier` reads every claimed task back (`handoff_get_task`) and the workflow compares status and checked criteria deterministically; a mismatch (`status expected done got todo`, `criterion index N claimed checked but unchecked on disk`) or a task/verifier that could not be read back (fail closed) gets a `closer_failed:` warning naming what differs. Criteria checked on disk but not claimed are not a mismatch. `time_log` is not verified here. Close these by hand; never trust their `status_set`. Not included: a task the closer left in `review` because it has no requirement link (`requirement_link_missing: true`), once the verifier has read `orphan: true` for it back from disk — that is a finished close-out, reported under `warnings`. Included: a missing-link claim the disk does not bear out (the task is not an orphan, or its `orphan` value could not be read back), and a task closed as `done` although it is an orphan on disk. Empty when the closer ran clean or did not run |
-| `warnings` | string[] | Close-stage problems (closer crashed, a task not processed, per-task errors). A non-empty list means Step 6 was NOT fully automated, except for three kinds of entry. A `design_decisions:` line says that a report's decision section could not be read, or that a report contradicts the decision rules (read the report; never commit a stop-list operation before the user answers). A `requirement_link_missing:` line names a task the closer closed as `review` on purpose because it has no requirement link (see "Tasks left in review for a missing requirement link"). An `empty_rejection:` line says that the tester or the reviewer rejected without a finding or a usable report and was asked once more (not counted in `rounds`), and how that ended: its second verdict was used, or it counts as crashed and the session did not pass. The line quotes the discarded report and names files the reviewer had edited. In `stage_telemetry` the second request has the label `tester:retry` / `reviewer:retry` |
+| `warnings` | string[] | Close-stage problems (closer crashed, a task not processed, per-task errors). A non-empty list means Step 6 was NOT fully automated, except for four kinds of entry. An `isolation:` line says that the worktrees were not used (`shared`) or that their separation was not confirmed (`unverified`), with the reasons: tell the user. A `design_decisions:` line says that a report's decision section could not be read, or that a report contradicts the decision rules (read the report; never commit a stop-list operation before the user answers). A `requirement_link_missing:` line names a task the closer closed as `review` on purpose because it has no requirement link (see "Tasks left in review for a missing requirement link"). An `empty_rejection:` line says that the tester or the reviewer rejected without a finding or a usable report and was asked once more (not counted in `rounds`), and how that ended: its second verdict was used, or it counts as crashed and the session did not pass. The line quotes the discarded report and names files the reviewer had edited. In `stage_telemetry` the second request has the label `tester:retry` / `reviewer:retry` |
 | `pending_followups` | object[] | `{ source, task_id, severity, location, problem, crashed }`. Empty when converged. Under `elite` the `source` is `elite-developer` |
 | `elite_report` | string\|null | `elite` only (absent otherwise): the last elite-developer report as returned, before it was cut into `dev_reports`. Read it when a `dev_reports` entry is `null` |
 | `model` | string | `elite` only (absent otherwise): the model the elite-developer ran on (`elite_model`, default `fable`). Name it when you report what the session cost |
