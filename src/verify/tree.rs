@@ -313,6 +313,8 @@ mod tests {
         let output = git::command(dir)
             .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
             .args(["-c", "protocol.file.allow=always"])
+            // Or a commit leaves maintenance running, which writes to `.git` later.
+            .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
             .args(args)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
