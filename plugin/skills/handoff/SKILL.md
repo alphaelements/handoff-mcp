@@ -72,7 +72,7 @@ description: "Session handoff — load context at start, save at end, track task
      `suspect_summary`, `requirements_health` and `docs_health` carry
      structured warnings (e.g. `DIAG-R001`). `has_data: false` (and
      `suspect_summary: null`) means the V-model is not in use yet — see the `handoff-trace` skill's
-     "First-time setup" if the user wants it.
+     "First-time setup". `suspect_summary` lists what needs a look; `how_to_clear` ends a mark.
 7. Briefly summarize the current state to the user and start working
    immediately from the suggestion — do not repeat completed verification.
 8. **Asked to continue a plan or the roadmap?** Follow
@@ -119,7 +119,8 @@ that failed:
 - When completing a task, update it with all `done_criteria` set to `checked: true`
   and status `done` in a single call. The server enforces that all criteria must be
   checked before accepting a `done` transition — omitting them causes an error.
-- When a task is blocked, set status to `blocked` with notes explaining why.
+- When a task is blocked, set status to `blocked` with notes explaining why (for a user decision:
+  the board item, `waiting for R-nnn`). Set it back to `todo` yourself once the answer is in.
 - **When work reaches a point requiring user confirmation** (e.g. "push this?",
   "approve this design?"), set the task status to `review`. This signals to the
   user that their input is needed before proceeding.
@@ -234,22 +235,21 @@ Use `handoff_log_time` to record hours worked on a task:
   `schedule: { milestone: "v2" }` updates only the milestone and preserves
   `actual_hours`/`remaining_hours`. It never replaces the whole schedule object.
 
-### Timer Coordination (MCP ⇄ VSCode)
+### Timer
 
 Use `handoff_timer_start` / `handoff_timer_stop` / `handoff_timer_get_time` to
-track task time with automatic VSCode extension coordination:
+track task time:
 
-- **`handoff_timer_start`** — if the VSCode extension is running (live authority
-  heartbeat), the request is delegated via `.handoff/timer/requests/`. If absent,
-  MCP starts a fallback internal timer.
-- **`handoff_timer_stop`** — if delegated, creates a stop request for the extension.
-  If MCP is the fallback, stops the timer and atomically logs elapsed hours to
-  `actual_hours` (same as `handoff_log_time`).
+- **`handoff_timer_start`** starts a timer of the server.
+- **`handoff_timer_stop`** stops it and adds the elapsed hours to `actual_hours` (same
+  as `handoff_log_time`).
+- While a VSCode extension up to v0.18.5 is running, both are handed to its own timer; later
+  ones have none. A record it left behind is dropped, never counted.
 - **`handoff_timer_get_time`** — reads `.handoff/timer/state.json` to show
   elapsed time, state (tracking/paused/stopped), and current authority (vscode/mcp).
-- The `timer_provider` config setting controls behavior: `"auto"` (default) uses
-  the authority protocol, `"vscode"` always delegates, `"mcp"` always uses
-  fallback, `"off"` disables timer tools entirely.
+- `timer_provider` in the config: `"auto"` (default) as above, `"mcp"` always the
+  server, `"off"` no timer tools. `"vscode"` always hands over, which needs an
+  extension up to v0.18.5: with a later one the requests only pile up.
 
 ### Brainstorming Sessions
 

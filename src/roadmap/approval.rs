@@ -117,7 +117,7 @@ pub fn record(
         item_ids: items
             .iter()
             .map(|&i| &roadmap.items[i])
-            .filter(|item| item.open && item.is_unlinked())
+            .filter(|item| item.open && item.lacks_tasks())
             .map(|item| item.id.clone())
             .collect(),
         hashes: scope

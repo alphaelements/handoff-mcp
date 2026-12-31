@@ -50,6 +50,7 @@ impl BoardLock {
         let path = lock_path(handoff_dir);
         let file = crate::storage::open_lock_file(&path)
             .with_context(|| format!("Failed to open lock file {}", path.display()))?;
+        let max_wait = crate::storage::wait_lock::patience(MAX_WAIT);
         let start = Instant::now();
         while let Err(e) = file.try_lock_exclusive() {
             if e.raw_os_error() != fs2::lock_contended_error().raw_os_error() {
@@ -61,11 +62,11 @@ impl BoardLock {
                     path.display()
                 );
             }
-            if start.elapsed() >= MAX_WAIT {
+            if start.elapsed() >= max_wait {
                 anyhow::bail!(
                     "timed out after {}s waiting for {}: another handoff-mcp process is holding \
                      it. Stop that process if it is stuck (do not delete the lock file)",
-                    MAX_WAIT.as_secs(),
+                    max_wait.as_secs(),
                     path.display()
                 );
             }
@@ -135,7 +136,7 @@ mod tests {
             "second writer must block while the first holds the lock"
         );
         drop(first);
-        rx.recv_timeout(Duration::from_secs(10))
+        rx.recv_timeout(Duration::from_secs(120))
             .expect("second writer acquires after release");
         handle.join().unwrap();
     }

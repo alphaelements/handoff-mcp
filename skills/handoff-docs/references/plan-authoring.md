@@ -8,11 +8,13 @@ work is done; it refers to requirement and spec ids instead of restating them.
 
 The order is fixed:
 
-1. `/brainstorm-loop` — what to build and for whom (brainstorm report)
+1. `/brainstorm-loop` — what to build and for whom (brainstorm report), and
+   **the plan document** with the steps, still without requirements
 2. `/spec-loop` — optional; only when behaviour needs a specification first
-3. `/requirement-loop` — requirements, tasks, and **the plan document** (written
-   at the end of its roadmap phase, Phase 5)
-4. plan document — read by `/session-loop` Step 2e to order tasks
+3. `/requirement-loop` — the requirements of the item that is next, named in its
+   `covers`; without a plan document, it writes one in Phase 5
+4. `/session-loop` takes up one item after the other and makes the
+   tasks of an item when it is started
 
 `/session-loop` works without a plan document: when `handoff_doc_list(doc_type="plan")`
 is empty, Step 2e is skipped and tasks are ordered by their own `schedule.order`
@@ -26,7 +28,7 @@ can still create a plan by hand with the procedure in
 |---|---|---|
 | requirement (`spec` doc, layer `requirement`) | defines WHAT must be true: functional and non-functional requirements with acceptance criteria | `FR-001`, `NFR-001` |
 | spec (`basic_spec` / `detailed_spec`) | makes a requirement concrete: how it behaves externally (interfaces, behaviour) | `SPEC-001` |
-| plan (`plan`) | the implementation roadmap: phases, order, milestones and the split into tasks | `PL-001` |
+| plan (`plan`) | the implementation roadmap: phases, order, milestones and which requirements each phase carries out | `PL-001` |
 
 A plan item points at requirement/spec ids in its text; it never copies their
 acceptance criteria.
@@ -39,6 +41,9 @@ acceptance criteria.
 | H2 | overview: purpose and scope (exactly one, no id) |
 | H2 | one per Phase/Item, heading starts with `PL-<NUMBER>`: `## PL-001 Phase 1: <name>` |
 | H3 | under each item: `### Content` (what is done) and `### Completion criteria` |
+
+Ids are unique in the project, so with more than one plan put a short name of
+the plan into them (`PL-AUTH-001`, `PL-PAY-001`).
 
 The `PL-` prefix is a built-in requirement-layer id prefix. A heading that
 starts with `PL-<NUMBER>` becomes a SubItem with a `stable_id`; the dashboard
@@ -54,6 +59,7 @@ Write `- <name>: <value>` lines directly under the `PL-` heading, before any H3:
 | `- order: 1` | number | order in the Roadmap and of the work; `handoff_auto_schedule` dates the linked tasks in this order (it never writes the `order` of a task, and a task that has one of its own keeps it) |
 | `- milestone: v0.51.0` | string | a `[milestones.<name>]` key of config.toml. Set it once for the whole document with the `milestone` argument of `doc_save`, or per item |
 | `- priority: P1` | `P0` / `P1` / `P2` | priority of the phase |
+| `- covers: FR-001, FR-002` | requirement ids, several lines possible | what the item is there to carry out. It stays unfinished while one of them has no task (`missing` in `unlinked_items` of `handoff_roadmap`). A requirement with children stands for its leaves. An id that is no requirement is warned about (`PLAN_COVERS_UNKNOWN`) |
 
 **`dev_stage` and `depends_on` are NOT body attribute lines.** Do not write them
 under a heading:
@@ -81,6 +87,7 @@ Refines FR-PLA-001..013.
 - order: 1
 - milestone: v0.51.0
 - priority: P0
+- covers: FR-PLA-001, FR-PLA-002, FR-PLA-003
 
 ### Content
 PL- prefix, DIAG-D004 validation, dashboard `item_progress` (FR-PLA-001..005).
@@ -173,7 +180,7 @@ Nothing is applied automatically; each is a suggestion:
 
 | field | meaning | do |
 |---|---|---|
-| `scaffold_suggestions` | `PL-` items no task links to yet | link an existing task, or create one with `plan_items` |
+| `scaffold_suggestions` | `PL-` items no task links to yet | nothing until the item is started; link a task that exists already with `plan_items` |
 | `schedule_stale` | task links changed; dates should be recomputed | `handoff_auto_schedule(dry_run: true)`, then apply |
 | `DIAG-D004` (warning, with `affected_items`) | a plan item has no `order`, or no milestone (own or document-level) | add the missing line (or the `milestone` argument); the save is never blocked |
 | `UNKNOWN_PLAN_SECTION` (warning) | a `- section:` value is not `rules`, `decisions`, `stop` or `done` | fix the value; until then the text is not part of the guidance |
@@ -183,7 +190,15 @@ linked to. See "Plan lifecycle notifications" in the `handoff-docs` skill.
 
 ## After saving
 
-Link tasks with `handoff_update_task(task={id, plan_items: ["PL-001"]})`, which
+Make no tasks yet, except for the item that is started now: what is learned on
+the way changes the later ones. When an item is up,
+`handoff_trace_tasks(mode="propose", plan_item="PL-001")` gathers what its
+tasks need; write one per deliverable.
+
+To drop a requirement, take it out of `covers` and write the reason into the text
+of the item.
+
+Link tasks that exist already with `handoff_update_task(task={id, plan_items: ["PL-001"]})`, which
 leaves the links to requirements (`requirement_ids`) alone,
 run `handoff_auto_schedule`, and check `handoff_dashboard` (`roadmap.source`
 should be `plan_subitems`). Full steps: [milestones.md](../../handoff/references/milestones.md#plan-document-procedure).

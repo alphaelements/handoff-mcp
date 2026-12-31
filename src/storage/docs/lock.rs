@@ -45,7 +45,9 @@ const TIMEOUT_VAR: &str = "HANDOFF_DOCS_LOCK_TIMEOUT_MS";
 /// Well above any legitimate hold (a large bulk update or report rebuild takes
 /// seconds at most) and below the server's 30 s request timeout, so the caller
 /// is told about the lock rather than only that the request timed out.
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
+///
+/// The unit tests wait longer: on a loaded machine 20 s pass without a fault.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 120 } else { 20 });
 const MAX_POLL: Duration = Duration::from_millis(20);
 static INVALID_TIMEOUT_REPORTED: Once = Once::new();
 

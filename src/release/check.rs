@@ -23,6 +23,8 @@ pub const TASKS_DONE: &str = "tasks_done";
 pub const NO_OPEN_BUGS: &str = "no_open_bugs";
 /// Every requirement item of the milestone is verified.
 pub const REQUIREMENTS_VERIFIED: &str = "requirements_verified";
+/// No open plan item of the milestone still lacks tasks for what it is about.
+pub const PLAN_ITEMS_READY: &str = "plan_items_ready";
 /// `[commands] test` succeeded.
 pub const TESTS_PASS: &str = "tests_pass";
 /// `[commands] smoke` succeeded.
@@ -135,6 +137,9 @@ pub struct ReleaseInputs<'a> {
     pub tasks: &'a [TaskFact],
     /// The milestone's requirement items, or why they could not be read.
     pub requirements: Result<&'a RequirementFacts, &'a str>,
+    /// The milestone's open plan items with work no task of them stands for, or
+    /// why the plans could not be judged.
+    pub plan_items: Result<&'a [String], &'a str>,
     /// The outcome of the `secrets_untracked` check.
     pub secrets: Check,
     /// What is on record for the milestone.
@@ -164,6 +169,7 @@ pub fn evaluate(inputs: &ReleaseInputs<'_>) -> Evaluation {
         tasks_done(inputs.tasks),
         no_open_bugs(inputs.tasks),
         requirements_verified(inputs.requirements),
+        plan_items_ready(inputs.plan_items),
     ];
     let mut commands_to_run = Vec::new();
     let mut judged = Vec::new();
@@ -403,6 +409,40 @@ fn requirements_verified(requirements: Result<&RequirementFacts, &str>) -> Relea
     }
 }
 
+fn plan_items_ready(items: Result<&[String], &str>) -> ReleaseItem {
+    let unplanned = match items {
+        Ok(items) => items,
+        Err(reason) => {
+            return plain_item(
+                PLAN_ITEMS_READY,
+                CheckStatus::Fail,
+                format!("the plans could not be judged: {reason}"),
+            )
+        }
+    };
+    if unplanned.is_empty() {
+        return plain_item(
+            PLAN_ITEMS_READY,
+            CheckStatus::Pass,
+            "no plan item of the milestone lacks tasks",
+        );
+    }
+    ReleaseItem {
+        refs: Some(unplanned.to_vec()),
+        ..plain_item(
+            PLAN_ITEMS_READY,
+            CheckStatus::Fail,
+            format!(
+                "{} plan item(s) of the milestone still lack tasks, or have them outside the \
+                 item: {}. handoff_roadmap(action=\"next\") lists what is missing under \
+                 unlinked_items",
+                unplanned.len(),
+                unplanned.join(", ")
+            ),
+        )
+    }
+}
+
 /// A release item from a judged [`Check`]. An item has no `next_step` field,
 /// so what to do about a failure goes into its detail.
 fn item_from_check(check: Check, now: &str) -> ReleaseItem {
@@ -576,6 +616,7 @@ mod tests {
         config: Config,
         tasks: Vec<TaskFact>,
         requirements: Result<RequirementFacts, String>,
+        plan_items: Result<Vec<String>, String>,
         secrets: Check,
         record: Option<ReleaseRecord>,
         results: Vec<CommandResult>,
@@ -588,6 +629,7 @@ mod tests {
                 config: full_config(),
                 tasks: vec![task("t1", "done"), task("t2", "skipped")],
                 requirements: Ok(verified()),
+                plan_items: Ok(Vec::new()),
                 secrets: secrets(CheckStatus::Pass),
                 record: Some(confirmed_record()),
                 results: all_passing_results(),
@@ -600,6 +642,10 @@ mod tests {
                 config: &self.config,
                 tasks: &self.tasks,
                 requirements: self.requirements.as_ref().map_err(String::as_str),
+                plan_items: match &self.plan_items {
+                    Ok(items) => Ok(items),
+                    Err(reason) => Err(reason),
+                },
                 secrets: self.secrets.clone(),
                 record: self.record.as_ref(),
                 evidence,
@@ -652,6 +698,7 @@ mod tests {
                 "tasks_done",
                 "no_open_bugs",
                 "requirements_verified",
+                "plan_items_ready",
                 "tests_pass",
                 "smoke_pass",
                 "secrets_untracked",
@@ -712,12 +759,28 @@ mod tests {
     #[test]
     fn ok_is_true_only_when_every_item_passes() {
         let report = Case::passing().report();
-        assert_eq!(report.items.len(), 8);
+        assert_eq!(report.items.len(), 9);
         for item in &report.items {
             assert_eq!(item.status, CheckStatus::Pass, "{item:?}");
         }
         assert!(report.ok);
         assert!(report.commands_to_run.is_empty());
+    }
+
+    #[test]
+    fn a_plan_item_without_its_tasks_holds_the_release_back() {
+        let mut case = Case::passing();
+        case.plan_items = Ok(vec!["PL-002".to_string()]);
+        let report = case.report();
+        let of = |report: &ReleaseReport| {
+            let mut items = report.items.iter();
+            items.find(|i| i.id == PLAN_ITEMS_READY).unwrap().clone()
+        };
+        assert_eq!(of(&report).status, CheckStatus::Fail);
+        assert_eq!(of(&report).refs, Some(vec!["PL-002".to_string()]));
+        assert!(!report.ok);
+        case.plan_items = Err("broken".to_string());
+        assert_eq!(of(&case.report()).status, CheckStatus::Fail);
     }
 
     // SPEC-ONB-092 AC3

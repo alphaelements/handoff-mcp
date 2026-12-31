@@ -136,11 +136,27 @@ handoff_trace_suspect {"action": "baseline", "scope": {"layer": "basic_spec"}, "
 |---|---|---|
 | `link` | a child's `refines`/`verifies` baseline differs from the upstream's current hash | the parent requirement or spec was edited |
 | `task` | a task link's `baseline_hash` differs from the item's current `def_hash` | the item a task implements or executes was edited |
+| `code` | a file named by the item's `impl_refs`/`test_refs` changed since its hash was recorded | the implementation was edited |
 | `result` | an item's latest result is `pass` and the recorded `def_hash` (or `body_hash`) differs from the current one | the verification item itself was edited after it passed |
 
 - **One hop only.** Suspects never propagate. If `REQ-1` changes, `SPEC-1`
   (which refines it) becomes link-suspect. `ST-1` (which verifies `SPEC-1`)
   becomes suspect only when `SPEC-1` itself changes.
+- **Most suspects ask for nothing.** One is `actionable` when what changed is
+  being worked on or relied on; the others are kept for information:
+
+  | kind | `actionable` when |
+  |---|---|
+  | `link` (`refines`) | a task that is in progress, in review or blocked implements the item |
+  | `link` (`verifies`) | the item's recorded pass was made against the older upstream. Repeating the verification ends it |
+  | `task` | the task is in progress, in review or blocked, and the item is not a plan item |
+  | `result` | always |
+  | `code` | the item's latest result is a pass |
+
+  Only actionable suspects are listed by default, shown at session start,
+  counted by the done guard and `trace_next`, and warnings in the lint (the
+  others are `info`). A task that is started later is told then what changed
+  (`REQUIREMENT_CHANGED`). `[trace] suspect_notice = "all"` reports all alike.
 - **`reverify`** lists items whose `state` is `passing` and whose own result
   is suspect, or one of whose `verifies` links is suspect. `state` itself
   never changes because of a suspect.
@@ -167,8 +183,14 @@ moved:
                        "approval_reset": ["REQ-003"],
                        "links": [{"child": "SPEC-020", "upstream": "REQ-003", "type": "refines"}],
                        "tasks": [{"task": "t12", "item": "REQ-003"}],
-                       "reverify": ["AT-REQ-003-1"]}
+                       "reverify": ["AT-REQ-003-1"],
+                       "actionable": 2}
 ```
+
+`actionable` counts the marks that affect work in progress or a recorded pass,
+`informational` the others.
+`done_tasks` (absent when empty) names finished tasks whose requirement
+changed: decide now whether they need a new task, they are not reported again.
 
 It is a cheap summary. It covers only baselined references and leaves out
 some fallback cases. `handoff_trace_suspect {"action": "list"}` is the
@@ -193,7 +215,7 @@ For each suspect, read the upstream change (`baseline_hash` vs
 |---|---|
 | child is still correct | clear it, with a reason |
 | child must change | edit the child, then clear the link suspect. Editing the child does not move the link's baseline |
-| a passing test may no longer hold | re-run and record. The new run carries the current hash and ends the `result` suspect. A `verifies` link suspect still needs a clear |
+| a passing test may no longer hold | re-run and record. The new run carries the current hash and ends the `result` suspect. A `verifies` link suspect is then no longer actionable |
 | the referenced criterion (`X#ACn`) was removed: `current_hash` is empty | correct the reference in the child, then verify again and record. It cannot be cleared |
 | task scope changed | review the task (estimate, schedule), then clear the task suspect |
 
@@ -211,14 +233,17 @@ Target forms (several targets are unioned):
 | target | selects |
 |---|---|
 | `{item, upstream}` | one link |
-| `{item}` | every suspect link of that item |
-| `{upstream}` | every suspect link pointing at that upstream (bulk) |
+| `{item}` | every suspect link of that item, and its code suspect |
+| `{upstream}` | every mark one change left, of all tasks and passes (use it only after looking at all of them): links to that item or its criteria, task links to it, and its own result |
 | `{task_id, item?}` | that task's suspect link(s) |
 | `{layer}` | every suspect whose item is in that layer, all kinds |
 | `{result: item}` | that item's result suspect |
 
 - `reason` is required.
 - A link or task clear moves the baseline to the current hash.
+- A code clear records the present content of the item's files. It is refused
+  when one of them no longer exists: correct the reference instead.
+- `by_upstream` in the reply counts the cleared marks per changed item.
 - A result clear does **not** edit history. It writes a new run that carries
   the last result forward against the current hashes (`carried_from`
   records the original run). Only clear a result when the change cannot

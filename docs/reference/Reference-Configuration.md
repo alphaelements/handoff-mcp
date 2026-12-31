@@ -101,7 +101,7 @@ A key is written with dots: `settings.done_task_limit` is the key `done_task_lim
 
 | Key | Default | Meaning |
 |---|---|---|
-| `roadmap.*` | not set | `auto_place` and `[roadmap.defaults]`, see [Roadmap](Roadmap) |
+| `roadmap.*` | not set | `auto_place`, `task_gate` and `[roadmap.defaults]`, see [Roadmap](Roadmap) |
 
 ## `[trace]`
 
@@ -114,6 +114,7 @@ A key is written with dots: `settings.done_task_limit` is the key `done_task_lim
 | `trace.done_guard.check_suspects` | `true` | Count links that need another look |
 | `trace.done_guard.check_profile_layers` | `true` | Count layers that the profile asks for and nobody wrote |
 | `trace.done_guard.check_code_drift` | `true` | Count code that changed after its test ran |
+| `trace.suspect_notice.*` | `"actionable"` | Which suspects are reported unasked: `actionable` (those that affect work in progress or a recorded pass) or `all` |
 | `trace.orphan_guard.*` | `"warn"` | What happens when a task without a requirement reaches `review` or `done`: `off`, `warn`, `block` |
 | `trace.auto_layer` | `false` | Choose the layer of a document from its type |
 | `trace.plan_default_layer` | `"detailed_spec"` | The layer `auto_layer` gives to a plan |

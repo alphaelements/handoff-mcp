@@ -20,6 +20,9 @@ env:
   # rustc reports the resulting kill as a misleading "can't find crate" /
   # "rlib format" error rather than an OOM. Cap parallelism explicitly.
   CARGO_BUILD_JOBS: 2
+  # A registry or a mirror that is slow for a moment must not fail the run.
+  CARGO_NET_RETRY: 10
+  RUSTUP_MAX_RETRIES: 10
 
 jobs:
   # Rust fmt + clippy + test across the OS matrix, plus the declared MSRV.
@@ -112,7 +115,7 @@ jobs:
       # The time limit keeps the log of a test that hangs: a runner that is lost
       # leaves none.
       - name: cargo test
-        timeout-minutes: 35
+        timeout-minutes: 60
         run: cargo test --no-fail-fast
 
       # Bundled Typst compiler (wiki/390, REQ-PDF-040/041): the release binaries
@@ -248,6 +251,11 @@ jobs:
 
       - name: perf budget — scale M
         run: cargo test --release --test integration -- --ignored --test-threads=1 --nocapture perf_budget_scale_m
+
+      # The response times of single tools. Timed, so they run here, alone,
+      # and not among the tests that share a loaded machine.
+      - name: response budgets
+        run: cargo test --release --test integration -- --ignored --test-threads=1 --nocapture response_budget
 
   # Nightly perf gate: scales L and JA, plus the PR-9 scale-ratio checks
   # (N: 200->3,000 tasks, D: 20->100 docs). These regenerate a large fixture

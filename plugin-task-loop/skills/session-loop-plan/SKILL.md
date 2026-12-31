@@ -109,16 +109,59 @@ records a choice of the user: call it only after the user told you the value. A 
 the bugs first") changes that one setting: apply it as section 7 of the reference says, report the
 change, and call `next` again.
 
-## 4. Make tasks for items that have none
+## 4. Make the tasks of the item that is up
 
-`unlinked_items` are plan items with no task. For each one marked `before_batch: true`:
+`unlinked_items` are plan items that lack tasks: they have none, or `missing` names requirements
+they cover (`covers`) that nobody has a task for, or `outside_tasks` names unfinished tasks for
+these that are not on the item. For each one marked `before_batch: true`, one after the other:
 
-1. Read the item: `handoff_doc_get(doc_id="<doc_id>", format="meta")`, then its section.
-2. Create the leaf tasks with `handoff_update_task`: `plan_items: ["<item id>"]`, `title`,
-   `done_criteria`, `schedule.estimate_hours`, and `requirement_ids` or the label `no-trace`.
-3. Then call `next` again, and use the new answer.
+1. **Read** the item (`handoff_doc_get(doc_id="<doc_id>", format="meta")`, then its section), the
+   requirements in `covers`, and what the items before it left: finished tasks, decisions, open
+   issues.
+2. **Judge whether the item still holds.** When it is no longer needed, or what it rests on has
+   changed, show the user what changed with your proposal, and wait for the answer. An item that is
+   not needed any more, or whose work was done elsewhere, is closed with the user's agreement: write
+   the reason into its text, then `handoff_doc_verify(action="set_dev_stage", doc_id=...,
+   sub_item_id="<item id>", dev_stage="verified")`.
+3. **No requirements yet** (`covers` is empty): offer
+   `/requirement-loop plan: <plan slug> item: <item id>` and stop. For a small item the user may
+   agree to go on without: then write its tasks from the text of the item, labelled `no-trace`.
+4. **Verification items for these requirements only**:
+   `handoff_trace_scaffold(items=[<ids of missing>], target_doc="<acceptance document>", mode="preview")`,
+   then `mode="apply"`. When the project has no document of the layer `acceptance` yet, save one first
+   (`handoff_doc_save(slug=..., title=..., layer="acceptance", body="# <title>\n")`). A group in `covers`
+   takes no verification item; `missing` names its leaves. Leave this out under the trace profiles `minimal` and `bugfix`. Missing
+   basic specs and system tests are written by Stage 0 of `session-execute`; without a Workflow run
+   (direct work), write them here.
+5. **Settle `outside_tasks`**: put a task that is on no item (`items: []`) on this one with
+   `plan_items`; for a task on another item, ask the user which of the two is to do it. This item: add
+   it to `plan_items` of the task. The other one: move the requirement from `covers` of this item to
+   `covers` of that one (`handoff_doc_update_section`), or the question comes back with every `next`.
+   When nothing is left on this item then, close it as in step 2.
+6. **Gather and write**: `handoff_trace_tasks(mode="propose", plan_item="<item id>")` returns the
+   text, acceptance criteria, specs, tests, code and similar tasks of what is missing. Read the
+   code it names, then create one task per deliverable that can be reviewed on its own with
+   `handoff_update_task`, filling in every one of: `title`, `notes` (purpose, approach, what to
+   watch out for), `done_criteria`, `scope_paths`, `schedule.estimate_hours`, `requirement_ids`,
+   `plan_items`. One task may carry out several requirements. Never call it with `mode="apply"`:
+   that makes one task per requirement from the title alone, for a user who asked for exactly that.
+   - An automated test gets no task: write its name into the `- test:` line of the verifying item.
+   - Checks by hand go into one task per plan item, linked to the verification items of step 4 with
+     `requirement_roles: {"<id>": "executes"}`.
+   - A screen requirement with a `mock` gets one more task, which takes the golden screenshot and
+     compares the screen with it (labels `vrt`, `gui-verification`).
+   - Nine tasks or more: propose to split the plan item first.
+7. Call `next` again, and use the new answer. `missing` has to be empty: a requirement still in it
+   got no task.
+
+Show the new tasks with the session plan (section 6), each with the requirements it carries out.
+Under a `per_plan` approval that holds, do not ask again: list them and go on.
 
 Leave items without `before_batch` alone: they are split when the run reaches them.
+
+**`needs_detail: true`** on a task of `resume` or `batch` means that nothing but its title says what
+to do. Read its requirements and verification items, and add `notes` and `scope_paths` before it is
+started.
 
 ## 5. The tasks of this session
 
@@ -141,7 +184,7 @@ The session plan always names **the stop conditions of the plan**: the `stop` te
 per plan, or that the plan has none. It also shows **the other items**: when `item_heads` (given
 when several items of the scope are open) holds an entry whose `task_id` is not one of this
 session's tasks, or that has none, list it with its next task, or with its `state` (`ready` with
-`remaining` 0: its tasks are not made yet). One batch holds one item, so this is where the user
+`remaining` 0: its tasks are made when it is started). One batch holds one item, so this is where the user
 sees every lane; naming the item (`plan: <item id>`) works it. Do not add these tasks to this
 session.
 

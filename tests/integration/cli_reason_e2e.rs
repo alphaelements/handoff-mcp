@@ -8,7 +8,6 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::mpsc;
-use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -57,8 +56,8 @@ fn setup_calls(calls: &[(&str, Value)]) -> Vec<Value> {
         writeln!(stdin, "{req}").expect("write request");
         stdin.flush().expect("flush");
         let line = rx
-            .recv_timeout(Duration::from_secs(10))
-            .unwrap_or_else(|_| panic!("no response for {name} within 10s"));
+            .recv_timeout(crate::support::wait::ANSWER)
+            .unwrap_or_else(|_| panic!("no response for {name}"));
         let resp: Value = serde_json::from_str(&line).expect("JSON-RPC response");
         assert_eq!(resp["id"], id);
         let text = resp["result"]["content"][0]["text"].as_str().unwrap_or("");

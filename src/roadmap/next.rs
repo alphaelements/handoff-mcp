@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 use super::health::stranded_issues;
 use super::selector::ScopePart;
 use super::settings::{Resolved, Setting};
-use super::{OffRoadmap, PlanState, Roadmap, RoadmapTask, TaskKind};
+use super::{OffRoadmap, OutsideTask, PlanState, Roadmap, RoadmapTask, TaskKind};
 use crate::storage::natural::natural_order;
 use crate::storage::review_autosync::AWAITING_MERGE_LABEL;
 use crate::storage::tasks::{is_terminal_status, TaskIndex, TaskLock, UNKNOWN_IDENTITY};
@@ -193,6 +193,10 @@ pub struct Entry {
     /// The session that was working on it and is no longer live.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_session_id: Option<String>,
+    /// Nothing but its title says what is to be done. Set by the caller, which
+    /// reads the task files.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub needs_detail: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -308,7 +312,9 @@ pub struct Discovered {
     pub off_roadmap: Option<&'static str>,
 }
 
-/// An unfinished plan item without any task.
+/// An unfinished plan item with work that no task of it stands for: it has no
+/// task at all, or requirements it covers are `missing` one, or have theirs
+/// elsewhere (`outside_tasks`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Unlinked {
     pub id: String,
@@ -317,6 +323,12 @@ pub struct Unlinked {
     /// Make its tasks before starting the batch.
     #[serde(skip_serializing_if = "is_false")]
     pub before_batch: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub covers: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub outside_tasks: Vec<OutsideTask>,
 }
 
 /// Unfinished tasks of the scope by kind; rework counts as mainline.
@@ -387,6 +399,13 @@ pub struct Next {
 }
 
 impl Next {
+    /// Every task the response tells to work on.
+    pub fn entries_mut(&mut self) -> impl Iterator<Item = &mut Entry> {
+        std::iter::once(&mut self.main)
+            .chain(self.bugs.as_mut())
+            .flat_map(|track| track.resume.iter_mut().chain(track.batch.iter_mut()))
+    }
+
     pub fn empty(state: State) -> Self {
         Self {
             state,
@@ -533,6 +552,7 @@ impl Candidate<'_> {
             priority: self.node.priority.clone(),
             estimate_hours: self.node.schedule.as_ref().and_then(|s| s.estimate_hours),
             previous_session_id,
+            needs_detail: false,
         }
     }
 
@@ -990,6 +1010,9 @@ fn judge(inputs: &Inputs<'_>, stranded: Vec<(&RoadmapTask, OffRoadmap)>) -> Next
                     Some(batch) => key < batch,
                     None => idle && n == 0,
                 },
+                covers: item.covers.clone(),
+                missing: item.missing.clone(),
+                outside_tasks: item.outside_tasks.clone(),
             }
         })
         .collect();
@@ -1954,6 +1977,26 @@ t6 todo PL-3 #bug order=1",
         // Only blocked work: the first one.
         let got = world(&three, "t1 blocked PL-2").run();
         assert_eq!(unlinked(&got), [("PL-1", true), ("PL-3", false)]);
+    }
+
+    #[test]
+    fn an_item_with_only_missing_requirements_is_ready_to_be_started() {
+        let mut w = world(
+            &[
+                "PL-1 One | order=1 | covers=FR-1,FR-2",
+                "PL-2 Two | order=2",
+            ],
+            "t1 done PL-1 FR-1\nt2 done PL-2",
+        );
+        w.docs
+            .push(fixture::doc("spec", "r", "R", &["FR-1 F", "FR-2 G"]));
+        let got = w.run();
+        assert_eq!(got.state, State::Ready);
+        assert_eq!(unlinked(&got), [("PL-1", true)]);
+        let first = &got.to_json()["unlinked_items"][0];
+        assert_eq!(first["missing"], json!(["FR-2"]));
+        assert_eq!(first["covers"], json!(["FR-1", "FR-2"]));
+        assert!(first.get("outside_tasks").is_none());
     }
 
     #[test]

@@ -39,7 +39,13 @@ The loop does the rest: it shows the plan, asks for the approval, and goes on or
 4. Show what `tracks.<suggested_track or main>` holds in `resume` and `batch`, what waits or is
    blocked, and the issues in `discovered` (ask: do it, later, or drop it; one that is put off
    and has `off_roadmap` goes on an open plan item, never under `no-roadmap`). Items in
-   `unlinked_items` marked `before_batch` are split into tasks first, then ask `next` again.
+   `unlinked_items` marked `before_batch` get their tasks first, then ask `next` again: call
+   `handoff_trace_tasks(mode="propose", plan_item=...)` and write one task per deliverable
+   (`title`, `notes`, `done_criteria`, `scope_paths`, `estimate_hours`, `requirement_ids`,
+   `plan_items`). Put a task listed in `outside_tasks` on the item with `plan_items`, or ask which
+   item is to do it when it is on another one (if the other: move the requirement to its `covers`). The approval of step 5 comes after the tasks were made, so that
+   the user approves what will be done. Fill in `notes` and `scope_paths` of a task with
+   `needs_detail` from its requirements before starting it.
    Name the stop conditions of the plan too (`guidance`, `stop`). A batch holds one item, so list
    each entry of `item_heads` (given when several items are open) whose task is not among these,
    with its next task or its `state`: with one item per lane, this shows every lane.

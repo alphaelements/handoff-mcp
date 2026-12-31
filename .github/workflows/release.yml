@@ -344,7 +344,7 @@ jobs:
   ci-passed:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-22.04
-    timeout-minutes: 150
+    timeout-minutes: 300
     permissions:
       contents: read
       actions: read
@@ -356,19 +356,32 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for attempt in $(seq 1 140); do
-            run="$(gh run list --workflow ci.yml --event push --commit "$GITHUB_SHA" --limit 1 \
-              --json status,conclusion,url --jq '.[] | "\(.status) \(.conclusion) \(.url)"' || true)"
+          # Time for a full run and for one more, after rerun-lost-runners.yml
+          # started it again because GitHub had lost a runner.
+          failed=0
+          missing=0
+          for attempt in $(seq 1 280); do
+            # An answer that did not come says nothing about CI.
+            if ! run="$(gh run list --workflow ci.yml --event push --commit "$GITHUB_SHA" --limit 1 \
+              --json status,conclusion,url --jq '.[] | "\(.status) \(.conclusion) \(.url)"')"; then
+              echo "attempt $attempt: GitHub did not answer"
+              sleep 60
+              continue
+            fi
             echo "attempt $attempt: ${run:-no CI run yet}"
             case "$run" in
               "completed success "*) exit 0 ;;
-              "completed "*)
-                echo "::error::CI did not pass for $GITHUB_SHA: $run"
-                exit 1
-                ;;
+              # Counts once it has stayed: the run may be started again.
+              "completed "*) failed=$((failed + 1)) ;;
+              # The tag can arrive before the run of main is created.
+              "") missing=$((missing + 1)) ;;
+              *) failed=0 ;;
             esac
-            # The tag can arrive before the run of main is created.
-            if [ -z "$run" ] && [ "$attempt" -ge 15 ]; then
+            if [ "$failed" -ge 20 ]; then
+              echo "::error::CI did not pass for $GITHUB_SHA: $run"
+              exit 1
+            fi
+            if [ "$missing" -ge 15 ]; then
               echo "::error::no CI run of main for $GITHUB_SHA"
               exit 1
             fi
@@ -535,12 +548,13 @@ jobs:
 
       # Propagation lag is real: v0.41.0 needed ~6 min for linux-x64 to become
       # visible, which a 3.5 min window missed (the wrapper and the GitHub
-      # Release were then skipped). 15 min covers the observed worst case with
-      # margin; the script polls the registry API directly, uncached.
+      # Release were then skipped), and v0.54.0 needed ~19 min for darwin-x64.
+      # 45 min leaves room beyond that; a package that is live ends the wait at
+      # once. The script polls the registry API directly, uncached.
       - name: All six platform packages must be live at this version
         shell: bash
         env:
-          NPM_WAIT_TIMEOUT_SECONDS: "900"
+          NPM_WAIT_TIMEOUT_SECONDS: "2700"
           NPM_WAIT_INTERVAL_SECONDS: "15"
         run: |
           set -euo pipefail
@@ -615,7 +629,7 @@ jobs:
       - name: Wrapper must be live at this version
         shell: bash
         env:
-          NPM_WAIT_TIMEOUT_SECONDS: "900"
+          NPM_WAIT_TIMEOUT_SECONDS: "2700"
           NPM_WAIT_INTERVAL_SECONDS: "15"
         run: |
           set -euo pipefail

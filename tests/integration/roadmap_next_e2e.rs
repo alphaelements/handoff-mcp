@@ -151,7 +151,7 @@ impl Project {
     }
 
     fn with_config(config: &str) -> Self {
-        let sandbox = Sandbox::initialized(config);
+        let sandbox = Sandbox::ungated(config);
         let mut server = sandbox.server();
         save_plan(&mut server, "alpha", "A", "Keep tests first.");
         Self { sandbox, server }
@@ -366,7 +366,7 @@ fn wrong_arguments_are_errors_that_say_what_exists() {
     assert_eq!(p.cli(&["--limit", "99"]).code, 1);
 
     // A project without a plan has nothing to continue.
-    let sandbox = Sandbox::initialized("");
+    let sandbox = Sandbox::ungated("");
     let out = sandbox.cli(&["roadmap", "next"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert_eq!(out.json()["state"], "no_plan");
@@ -1036,7 +1036,7 @@ fn head_tasks(response: &Value) -> Vec<(&str, &str)> {
 /// work of every lane is named, though the batch holds one lane alone.
 #[test]
 fn every_lane_of_a_plan_names_its_next_work() {
-    let sandbox = Sandbox::initialized("");
+    let sandbox = Sandbox::ungated("");
     let mut server = sandbox.server();
     save_lanes(&mut server);
     task(&mut server, "a1", &[LANES[0]], json!({ "order": 1 }));
@@ -1081,7 +1081,7 @@ fn every_lane_of_a_plan_names_its_next_work() {
 /// for that item alone, also beside a plan that is asked about every time.
 #[test]
 fn the_head_of_an_item_keeps_to_the_approval_of_its_plan() {
-    let sandbox = Sandbox::initialized("");
+    let sandbox = Sandbox::ungated("");
     let mut server = sandbox.server();
     save_lanes(&mut server);
     save_plan(&mut server, "beta", "B", "Small steps.");
@@ -1115,4 +1115,38 @@ fn the_head_of_an_item_keeps_to_the_approval_of_its_plan() {
     assert_eq!(heads[2], (LANES[2], "-"), "{all}");
     assert_eq!(all["item_heads"][2]["state"], "approval_needed", "{all}");
     assert_heads_match_each_item(&mut server, &all);
+}
+
+/// SPEC-PLN-003: tasks made when an item is started are within the approval of
+/// its plan, although some of its work had tasks when it was approved.
+#[test]
+fn an_approval_covers_the_tasks_made_for_missing_requirements() {
+    let (mut p, _) = Project::approved(|server| {
+        server.ok(
+            "handoff_doc_save",
+            json!({ "slug": "reqs", "title": "R", "layer": "requirement",
+                    "body": "# R\n\n## FR-001 A\n\na\n\n## FR-002 B\n\nb\n" }),
+        );
+        server.ok(
+            "handoff_trace_update",
+            json!({ "ops": [{ "op": "upsert_item", "doc": "alpha", "id": "PL-A-1",
+                              "attrs": { "covers": "FR-001, FR-002" } }] }),
+        );
+        task(
+            server,
+            "t1",
+            &["PL-A-1"],
+            json!({ "requirement_ids": ["FR-001"] }),
+        );
+    });
+    task(
+        &mut p.server,
+        "t2",
+        &["PL-A-1"],
+        json!({ "requirement_ids": ["FR-002"] }),
+    );
+    let got = next(&mut p.server, json!({}));
+    assert_eq!(got["approval"]["valid"], true, "{got}");
+    assert_eq!(batch(&got), ["t1", "t2"], "{got}");
+    assert!(unapproved(&got).is_empty(), "{got}");
 }

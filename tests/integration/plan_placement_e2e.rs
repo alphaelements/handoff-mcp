@@ -47,7 +47,7 @@ struct Project {
 
 impl Project {
     fn empty(config: &str) -> Self {
-        let sandbox = Sandbox::initialized(&format!("{config}\n{MILESTONES}"));
+        let sandbox = Sandbox::ungated(&format!("{config}\n{MILESTONES}"));
         let server = sandbox.server();
         Self { sandbox, server }
     }

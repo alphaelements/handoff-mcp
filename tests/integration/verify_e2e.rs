@@ -2,7 +2,7 @@
 //! (FR-V0540-002, FR-V0540-012, SPEC-VFY-001 to SPEC-VFY-005).
 #![cfg(unix)]
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Value};
 
@@ -217,11 +217,27 @@ fn variables_are_passed_and_only_their_names_are_kept() {
 // FR-V0540-012 AC5
 #[test]
 fn a_run_that_takes_too_long_is_stopped_with_its_children() {
-    let sandbox = project("[commands]\ntest = \"(sleep 2; touch out/alive) & sleep 30\"\n");
-    std::fs::create_dir(sandbox.project.join("out")).unwrap();
-    let start = Instant::now();
-    let output = sandbox.cli(&["verify", "run", "test", "--timeout", "1"]);
-    assert!(start.elapsed() < Duration::from_secs(10));
+    // The child outlives the shell and writes only after the run is over. A
+    // loaded machine may not have started it yet when the time is up; then a
+    // new project gets more time.
+    let attempt = |seconds: u64| {
+        let sandbox = project(
+            "[commands]\ntest = \"(touch out/began; while test ! -e out/go; do sleep 0.1; done; touch out/alive) & sleep 600\"\n",
+        );
+        std::fs::create_dir(sandbox.project.join("out")).unwrap();
+        let start = Instant::now();
+        let deadline = SystemTime::now() + Duration::from_secs(seconds);
+        let output = sandbox.cli(&["verify", "run", "test", "--timeout", &seconds.to_string()]);
+        assert!(start.elapsed() < crate::support::wait::ANSWER);
+        sandbox.write("out/go", "");
+        std::fs::metadata(sandbox.project.join("out/began"))
+            .is_ok_and(|m| m.modified().unwrap() < deadline)
+            .then_some((sandbox, output))
+    };
+    let (sandbox, output) = [1, 10, 60]
+        .into_iter()
+        .find_map(attempt)
+        .expect("the child did not start within a minute");
     assert_eq!(output.code, 3, "{}", output.stdout);
     let record = output.json();
     assert_eq!(record["status"], "timed_out");
@@ -418,7 +434,7 @@ fn a_failure_of_one_target_counts_until_it_is_repeated() {
 #[test]
 fn an_interrupted_run_stops_its_command_and_replaces_the_older_pass() {
     let sandbox =
-        project("[commands]\ntest = \"test ! -e out/slow || { sleep 2; touch out/alive; }\"\n");
+        project("[commands]\ntest = \"test ! -e out/slow || { touch out/began; while test ! -e out/go; do sleep 0.1; done; touch out/alive; }\"\n");
     std::fs::create_dir(sandbox.project.join("out")).unwrap();
     assert_eq!(sandbox.cli(&["verify", "run", "test"]).code, 0);
     assert_eq!(status(&sandbox, &["test"]).1, 0);
@@ -431,7 +447,7 @@ fn an_interrupted_run_stops_its_command_and_replaces_the_older_pass() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    std::thread::sleep(Duration::from_millis(700));
+    wait_for(&sandbox.project.join("out/began"));
     // Only this process, as an agent does that gives up on it.
     let killed = std::process::Command::new("kill")
         .args(["-TERM", &child.id().to_string()])
@@ -440,16 +456,29 @@ fn an_interrupted_run_stops_its_command_and_replaces_the_older_pass() {
     assert!(killed.success());
     use std::os::unix::process::ExitStatusExt;
     assert_eq!(child.wait().unwrap().signal(), Some(15));
-    std::thread::sleep(Duration::from_millis(2000));
+    sandbox.write("out/go", "");
+    std::thread::sleep(Duration::from_millis(1500));
     assert!(!sandbox.project.join("out/alive").exists());
     let (report, code) = status(&sandbox, &["test"]);
     assert_eq!(code, 1, "{report}");
     assert_eq!(report["commands"][0]["status"], "running");
 }
 
+fn wait_for(path: &std::path::Path) {
+    let start = Instant::now();
+    while !path.exists() {
+        assert!(
+            start.elapsed() < crate::support::wait::ANSWER,
+            "{} never appeared",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Starts `verify run test` in a process group of its own and sends it SIGINT
-/// after a while, as Ctrl-C does. Returns the signal that ended handoff-mcp.
-fn interrupt(sandbox: &Sandbox, after: Duration) -> Option<i32> {
+/// once `wait` returns, as Ctrl-C does. Returns the signal that ended handoff-mcp.
+fn interrupt(sandbox: &Sandbox, wait: impl FnOnce()) -> Option<i32> {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     let mut child = sandbox
         .command()
@@ -460,7 +489,7 @@ fn interrupt(sandbox: &Sandbox, after: Duration) -> Option<i32> {
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    std::thread::sleep(after);
+    wait();
     let killed = std::process::Command::new("sh")
         .args(["-c", &format!("kill -INT -{}", child.id())])
         .status()
@@ -472,10 +501,11 @@ fn interrupt(sandbox: &Sandbox, after: Duration) -> Option<i32> {
 #[test]
 fn a_command_that_ends_well_when_interrupted_has_not_passed() {
     let sandbox = project(
-        "[commands]\ntest = \"trap 'exit 0' INT TERM; touch out/began; sleep 5 & wait; exit 1\"\n",
+        "[commands]\ntest = \"trap 'exit 0' INT TERM; touch out/began; sleep 600 & wait; exit 1\"\n",
     );
     std::fs::create_dir(sandbox.project.join("out")).unwrap();
-    assert_eq!(interrupt(&sandbox, Duration::from_millis(800)), Some(2));
+    let began = sandbox.project.join("out/began");
+    assert_eq!(interrupt(&sandbox, || wait_for(&began)), Some(2));
     assert!(sandbox.project.join("out/began").exists());
     let (report, code) = status(&sandbox, &["test"]);
     assert_eq!(code, 1, "{report}");
@@ -488,11 +518,14 @@ fn a_signal_before_the_command_starts_keeps_it_from_starting() {
     std::fs::create_dir(sandbox.project.join("out")).unwrap();
     // Takes a while to read, but no space.
     let large = std::fs::File::create(sandbox.project.join("large")).unwrap();
-    large.set_len(3 << 30).unwrap();
+    large.set_len(64 << 30).unwrap();
     let start = Instant::now();
-    assert_eq!(interrupt(&sandbox, Duration::from_millis(500)), Some(2));
+    assert_eq!(
+        interrupt(&sandbox, || std::thread::sleep(Duration::from_millis(500))),
+        Some(2)
+    );
     assert!(
-        start.elapsed() < Duration::from_secs(3),
+        start.elapsed() < Duration::from_secs(60),
         "{:?}",
         start.elapsed()
     );

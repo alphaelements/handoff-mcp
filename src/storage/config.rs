@@ -482,10 +482,25 @@ impl ReleaseConfig {
     }
 }
 
+/// `[roadmap] task_gate`: what happens to a new task that would be on no plan
+/// item while a plan is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskGate {
+    /// It is refused.
+    Block,
+    /// It is made, and the response says that it is on no item.
+    Warn,
+    /// It is made, and nothing is said.
+    Off,
+}
+
 /// Values of `[roadmap] auto_place`, the default first.
 pub const AUTO_PLACE_MODES: &[&str] = &["auto", "suggest", "off"];
 
 const ROADMAP_AUTO_PLACE: &str = "auto_place";
+/// Values of `[roadmap] task_gate`, the default first.
+pub const TASK_GATE_MODES: &[&str] = &["block", "warn", "off"];
+const ROADMAP_TASK_GATE: &str = "task_gate";
 const ROADMAP_DEFAULTS: &str = "defaults";
 
 /// `[roadmap]` section (SPEC-RMAP-010): `auto_place`, and `[roadmap.defaults]`
@@ -513,6 +528,21 @@ impl RoadmapConfig {
         self.0.as_ref()?.get(ROADMAP_AUTO_PLACE)?.as_str()
     }
 
+    /// `[roadmap] task_gate`; an unknown value counts as the default.
+    pub fn task_gate(&self) -> TaskGate {
+        let value = self.0.as_ref().and_then(|v| v.get(ROADMAP_TASK_GATE));
+        match value.and_then(toml::Value::as_str) {
+            Some("warn") => TaskGate::Warn,
+            Some("off") => TaskGate::Off,
+            _ => TaskGate::Block,
+        }
+    }
+
+    /// Why `task_gate` as written is ignored, when it is.
+    pub fn task_gate_problem(&self) -> Option<String> {
+        self.mode_problem(ROADMAP_TASK_GATE, TASK_GATE_MODES)
+    }
+
     /// `[roadmap.defaults] <name>` as written.
     pub fn default_value(&self, name: &str) -> Option<&toml::Value> {
         self.0.as_ref()?.get(ROADMAP_DEFAULTS)?.get(name)
@@ -520,14 +550,16 @@ impl RoadmapConfig {
 
     /// Why `auto_place` as written is ignored, when it is.
     pub fn auto_place_problem(&self) -> Option<String> {
-        let value = self.0.as_ref()?.get(ROADMAP_AUTO_PLACE)?;
-        let known = value
-            .as_str()
-            .is_some_and(|v| AUTO_PLACE_MODES.contains(&v));
+        self.mode_problem(ROADMAP_AUTO_PLACE, AUTO_PLACE_MODES)
+    }
+
+    fn mode_problem(&self, key: &str, modes: &[&str]) -> Option<String> {
+        let value = self.0.as_ref()?.get(key)?;
+        let known = value.as_str().is_some_and(|v| modes.contains(&v));
         (!known && !is_unset(value)).then(|| {
             format!(
-                "invalid roadmap.auto_place {value}: expected one of {}",
-                AUTO_PLACE_MODES.join(", ")
+                "invalid roadmap.{key} {value}: expected one of {}",
+                modes.join(", ")
             )
         })
     }
@@ -544,6 +576,7 @@ impl RoadmapConfig {
         for (key, value) in table.iter().filter(|(_, v)| !is_unset(v)) {
             match key.as_str() {
                 ROADMAP_AUTO_PLACE => problems.extend(self.auto_place_problem()),
+                ROADMAP_TASK_GATE => problems.extend(self.task_gate_problem()),
                 ROADMAP_DEFAULTS => match value.as_table() {
                     Some(defaults) => problems.extend(
                         defaults
@@ -554,7 +587,7 @@ impl RoadmapConfig {
                     None => problems.push(format!("[roadmap.defaults] is not a table: {value}")),
                 },
                 other => problems.push(format!(
-                    "unknown key roadmap.{other}: [roadmap] holds auto_place and defaults"
+                    "unknown key roadmap.{other}: [roadmap] holds auto_place, task_gate and defaults"
                 )),
             }
         }
@@ -1179,6 +1212,11 @@ pub struct TraceConfig {
     /// `done_guard`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orphan_guard: Option<String>,
+    /// `[trace] suspect_notice` (SPEC-SUS-002): which suspects are reported
+    /// unasked. One of [`SUSPECT_NOTICE_MODES`], stored as written; read it
+    /// through [`TraceConfig::notices_all_suspects`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspect_notice: Option<String>,
     /// `[trace.profiles.<name>]` project-defined profiles (wiki/260 §2.1).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub profiles: HashMap<String, TraceProfileConfig>,
@@ -1289,6 +1327,9 @@ pub const DONE_GUARD_MODES: &[&str] = &["off", "warn", "block"];
 
 /// Accepted `[trace] orphan_guard` values.
 pub const ORPHAN_GUARD_MODES: &[&str] = &["off", "warn", "block"];
+
+/// Accepted `[trace] suspect_notice` values, the default first.
+pub const SUSPECT_NOTICE_MODES: &[&str] = &["actionable", "all"];
 
 /// `[trace] orphan_guard` when the key is not set.
 pub const DEFAULT_ORPHAN_GUARD_MODE: &str = "warn";
@@ -1555,6 +1596,24 @@ impl TraceConfig {
         }
     }
 
+    /// Whether suspects that are only for information are reported like those
+    /// that call for something. Any `[trace] suspect_notice` but `all` reads
+    /// as the default.
+    pub fn notices_all_suspects(&self) -> bool {
+        self.suspect_notice.as_deref() == Some("all")
+    }
+
+    /// What to say about a `[trace] suspect_notice` that is not a known mode.
+    pub fn suspect_notice_warning(&self) -> Option<String> {
+        let mode = self.suspect_notice.as_deref()?;
+        (!SUSPECT_NOTICE_MODES.contains(&mode)).then(|| {
+            format!(
+                "unknown [trace] suspect_notice {mode:?} is read as \"actionable\" (expected {})",
+                SUSPECT_NOTICE_MODES.join("/")
+            )
+        })
+    }
+
     pub fn is_empty(&self) -> bool {
         self.layers.is_empty()
             && self.id_prefixes.is_empty()
@@ -1562,6 +1621,7 @@ impl TraceConfig {
             && self.profile.is_none()
             && self.done_guard.is_default()
             && self.orphan_guard.is_none()
+            && self.suspect_notice.is_none()
             && self.profiles.is_empty()
             && self.lint.is_empty()
             && !self.auto_layer

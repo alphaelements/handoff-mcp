@@ -123,7 +123,10 @@ pub(super) fn prepare_dir(handoff: &Path) -> Result<()> {
 /// and drops the oldest ones beyond [`KEPT`].
 pub fn save(handoff: &Path, record: &Record) -> Result<()> {
     prepare_dir(handoff)?;
-    let _lock = lock(&handoff.join(DIR).join(LOCK), LOCK_WAIT)?;
+    let _lock = lock(
+        &handoff.join(DIR).join(LOCK),
+        crate::storage::wait_lock::patience(LOCK_WAIT),
+    )?;
     let text = read_text(handoff)?;
     let mut lines: Vec<&str> = text
         .lines()

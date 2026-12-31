@@ -6,7 +6,7 @@
 //! `priority`/`test_refs` on a non-layer item only), `record` (one merged
 //! `runs/<id>.json`, via `trace::handle_trace_record`), `clear_suspect` (one
 //! `trace_suspect(action="clear")` call per op, via
-//! `trace_suspect::handle_trace_suspect`).
+//! `trace_suspect::clear_suspects`).
 //!
 //! **E15 (atomicity)**: every op is validated — input shape, enum values
 //! (`role` ∈ implements/executes, `priority` ∈ P0-P3, `result`, `dev_stage`,
@@ -67,10 +67,11 @@ use serde_json::{json, Value};
 use super::docs::{
     change_requirement_links, plain_requirement_messages, preview_link_change,
     resolve_pending_cross_doc_baselines_with_bodies, suspect_introduced_summary,
-    sync_layer_items_local, write_requirements_summary, SyncChanges,
+    sync_layer_items_local, unknown_covers_warning, write_requirements_summary, SyncChanges,
 };
+use super::suspect_summary;
 use super::trace::{current_base_layer_statuses, handle_trace_record, refresh_trace_report};
-use super::trace_suspect::handle_trace_suspect;
+use super::trace_suspect::clear_suspects;
 use super::tree_guard::{
     node_from_parsed, nodes_from_corpus, nodes_from_stored_doc, orphaned_children,
     previous_from_parsed, TreeValidationFailed,
@@ -628,6 +629,16 @@ fn trace_update_attempt(
         suspect_introduced_summary(handoff, &fresh_docs, &all_def_changed)?.unwrap_or(Value::Null)
     };
 
+    let sets_covers = |op: &Value| op["attrs"].get("covers").is_some();
+    let ops = arguments.get("ops").and_then(Value::as_array);
+    if ops.is_some_and(|ops| ops.iter().any(sets_covers)) {
+        let docs = read_all_docs(handoff)?;
+        let told = docs
+            .iter()
+            .filter_map(|doc| unknown_covers_warning(&docs, &doc.id));
+        warnings.extend(told);
+    }
+
     let mut out = json!({
         "applied": applied,
         "warnings": warnings,
@@ -1062,7 +1073,7 @@ fn validate_tree_attrs(op_index: usize, attrs: Option<&Value>) -> Result<()> {
 /// Every `attrs` key `upsert_item` understands (the `order@<parent>` /
 /// `condition@<parent>` families are matched by prefix in
 /// [`unknown_attr_keys`]).
-const KNOWN_ATTR_KEYS: [&str; 23] = [
+const KNOWN_ATTR_KEYS: [&str; 24] = [
     "layer",
     "refines",
     "verifies",
@@ -1082,6 +1093,7 @@ const KNOWN_ATTR_KEYS: [&str; 23] = [
     "from",
     "environment",
     "milestone",
+    "covers",
     "mock",
     "golden",
     "viewport",
@@ -1267,6 +1279,7 @@ fn build_render_attrs(
             method: item.attrs.method.clone(),
             environment: item.ext_attrs.environment.clone(),
             milestone: item.ext_attrs.milestone.clone(),
+            covers: item.ext_attrs.covers.clone(),
             mock: item.ext_attrs.mock.clone(),
             golden: item.ext_attrs.golden.clone(),
             viewport: item.ext_attrs.viewport.clone(),
@@ -1322,6 +1335,9 @@ fn build_render_attrs(
         }
         if let Some(v) = attrs.get("milestone") {
             out.milestone = str_or_none(v);
+        }
+        if let Some(v) = attrs.get("covers") {
+            out.covers = parent_list(v);
         }
         if let Some(v) = attrs.get("mock") {
             out.mock = str_or_none(v);
@@ -2992,8 +3008,7 @@ fn apply_clear_ops(
             "executor_kind": executor_kind,
             "executor_id": executor_id,
         });
-        let out = handle_trace_suspect(ctx, &args)?;
-        let parsed: Value = serde_json::from_str(&out).unwrap_or(Value::Null);
+        let parsed = clear_suspects(ctx, &args)?;
         if let Some(ws) = parsed.get("warnings").and_then(|v| v.as_array()) {
             for w in ws {
                 if let Some(s) = w.as_str() {
@@ -3009,6 +3024,13 @@ fn apply_clear_ops(
                 "clear_id": parsed.get("clear_id").cloned().unwrap_or(Value::Null),
             },
         }));
+    }
+    if !plans.is_empty() {
+        if let Err(e) = suspect_summary::refresh(&ctx.handoff_dir) {
+            warnings.push(format!(
+                "the suspects shown at session start were not updated: {e:#}"
+            ));
+        }
     }
     Ok(())
 }

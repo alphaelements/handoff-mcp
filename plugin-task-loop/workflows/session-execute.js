@@ -4625,7 +4625,7 @@ function buildSpecReconcilerPrompt(mode) {
     ``,
     `## Rules`,
     `- Follow agents/session-spec-reconciler.md: find drift with \`handoff_trace_lint(rules: ["code_drift"])\``,
-    `  and \`handoff_trace_suspect\`, compare basic_spec items with the code, and detect right-hand`,
+    `  and \`handoff_trace_suspect(include_informational: true)\`, compare basic_spec items with the code, and detect right-hand`,
     `  impact (system_test / acceptance) as \`verification_impacts\`.`,
     `- Update a spec only with evidence of an intended change in the task's requirement,`,
     `  done_criteria, or instructions below. Code that contradicts a spec with no such evidence is`,

@@ -622,3 +622,58 @@ fn turn_attachments_flow_into_log_status_and_section_eight_through_the_real_serv
         "{report}"
     );
 }
+
+/// SPEC-PLN-002: the plans made from a report are found by their link to it.
+#[test]
+fn status_lists_the_plans_made_from_the_report() {
+    let mut s = Session::spawn();
+    let project = init_project(&mut s);
+    let p = project.path();
+    let started = start(&mut s, p);
+    let (id, report) = (
+        started["brainstorm_id"].clone(),
+        started["report_doc_id"].clone(),
+    );
+    let plans = |s: &mut Session| {
+        let status = s.ok(
+            p,
+            "handoff_brainstorm_status",
+            json!({ "brainstorm_id": id }),
+        );
+        let slugs: Vec<String> = status["plans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|plan| plan["slug"].as_str().unwrap().to_string())
+            .collect();
+        (slugs, status.get("warnings").cloned())
+    };
+    assert_eq!(plans(&mut s), (vec![], None));
+    for (n, slug, rel) in [
+        (1, "one", "implements"),
+        (2, "two", "implements"),
+        (3, "x", "references"),
+    ] {
+        s.ok(
+            p,
+            "handoff_doc_save",
+            json!({ "slug": slug, "title": slug, "doc_type": "plan", "layer": "requirement",
+                    "related": [{ "id": report, "rel": rel }],
+                    "body": format!("# P\n\n## PL-00{n} A\n- order: 1\n") }),
+        );
+    }
+    assert_eq!(
+        plans(&mut s),
+        (vec!["one".to_string(), "two".to_string()], None)
+    );
+
+    // A plan that cannot be read may be the one that is looked for.
+    std::fs::write(
+        p.join(".handoff/docs/_doc.two.md"),
+        "---\nid: [\ndoc_type: plan\n---\n# P\n",
+    )
+    .unwrap();
+    let (slugs, warnings) = plans(&mut s);
+    assert_eq!(slugs, ["one"]);
+    assert!(warnings.unwrap().to_string().contains("two"));
+}

@@ -176,6 +176,7 @@ pub(crate) fn check_against_record(
 struct Facts {
     tasks: Vec<TaskFact>,
     requirements: std::result::Result<RequirementFacts, String>,
+    plan_items: std::result::Result<Vec<String>, String>,
     secrets: crate::setup::doctor::Check,
 }
 
@@ -193,6 +194,10 @@ impl Facts {
             config,
             tasks: &self.tasks,
             requirements: self.requirements.as_ref().map_err(String::as_str),
+            plan_items: match &self.plan_items {
+                Ok(items) => Ok(items),
+                Err(reason) => Err(reason),
+            },
             secrets: self.secrets.clone(),
             record,
             evidence,
@@ -212,8 +217,32 @@ fn gather(
         // Documents that cannot be read are a finding of the check, not a
         // reason to answer nothing about the tasks and the commands.
         requirements: milestone_requirements(handoff_dir, milestone).map_err(|e| format!("{e:#}")),
+        plan_items: unplanned_items(handoff_dir, milestone).map_err(|e| format!("{e:#}")),
         secrets: check_secrets_untracked(project_dir, &config.onboarding.secret_file_patterns()),
     })
+}
+
+/// The open plan items of `milestone` with work no task of them stands for.
+fn unplanned_items(handoff_dir: &Path, milestone: &str) -> Result<Vec<String>> {
+    let docs = crate::storage::docs::DocSet::load(handoff_dir)?;
+    if let Some(warning) =
+        super::auto_place::unreadable_plans_warning(handoff_dir, docs.unreadable())
+    {
+        anyhow::bail!(warning);
+    }
+    let mut roadmap = super::roadmap_health::read_roadmap(handoff_dir, docs.docs())?;
+    if let Some(warning) =
+        super::auto_place::doubt_unread_covers(&mut roadmap, docs.docs(), docs.unreadable())
+    {
+        anyhow::bail!(warning);
+    }
+    Ok(roadmap
+        .items
+        .iter()
+        .filter(|item| item.milestone.as_deref() == Some(milestone))
+        .filter(|item| item.open && item.is_unlinked())
+        .map(|item| item.id.clone())
+        .collect())
 }
 
 fn require_milestone(config: &Config, milestone: &str) -> Result<()> {
@@ -917,6 +946,7 @@ mod tests {
                 ("tasks_done", "pass"),
                 ("no_open_bugs", "pass"),
                 ("requirements_verified", "pass"),
+                ("plan_items_ready", "pass"),
                 ("tests_pass", "pass"),
                 ("smoke_pass", "pass"),
                 ("secrets_untracked", "pass"),

@@ -957,7 +957,10 @@ fn read_doc_with_body_impl(
     Ok(Some((doc, body)))
 }
 
-/// Recomputes `doc.sections` from `body` (t123.2): sections are never
+/// Fills in what is not stored but read from `body` each time. Every read that
+/// may be cached goes through here.
+///
+/// `covers` of plan items ([`layer_parse::read_covers`]), and `doc.sections` (t123.2): sections are never
 /// trusted from frontmatter (always empty there). When `compute_hash` is
 /// `true`, also recomputes `doc.content_hash` (and every section's
 /// `content_hash`) from `body`'s actual current bytes rather than trusting
@@ -978,6 +981,7 @@ fn read_doc_with_body_impl(
 /// was, same as before this change), falls back to hashing `body` directly so
 /// a value is still available.
 fn recompute_sections_and_hash(doc: &mut DocMetadata, body: &str, compute_hash: bool) {
+    layer_parse::read_covers(doc, body);
     match split::split(body, doc.split_level) {
         Ok(split_doc) => {
             doc.sections = split::compute_sections(&split_doc, compute_hash);

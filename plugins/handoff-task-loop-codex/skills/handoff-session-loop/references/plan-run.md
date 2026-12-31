@@ -55,11 +55,33 @@ tells you a value: `handoff_roadmap(action="configure", ..., confirmed=true)` re
 choice. A later wish changes that one setting (section 7 of the reference); report the change and
 call `next` again.
 
-## 4. Make tasks for items that have none
+## 4. Make the tasks of the item that is up
 
-For each of `unlinked_items` marked `before_batch`, read the item and create its leaf tasks with
-`plan_items`, done criteria, an estimate and `requirement_ids` or the label `no-trace`. Then call
-`next` again. Leave items without `before_batch` alone: they are split when the run reaches them.
+For each of `unlinked_items` marked `before_batch: true` (it has no tasks, `missing` names requirements
+nobody has a task for, or `outside_tasks` names tasks for them that are not on the item):
+
+1. Read the item, the requirements in `covers`, and what the items before it left. When the item no
+   longer holds, propose the change and wait for the user. An item with nothing left to do is closed
+   with the user's agreement: `handoff_doc_verify(action="set_dev_stage", doc_id=...,
+   sub_item_id="<item id>", dev_stage="verified")`, and the reason in its text.
+2. Without requirements (`covers` is empty), say that they are to be written first and stop; for a
+   small item the user may agree to tasks labelled `no-trace`.
+3. Unless the trace profile is `minimal` or `bugfix`, make the acceptance items of these requirements
+   only: `handoff_trace_scaffold(items=[<ids of missing>], target_doc=..., mode="preview")`, then
+   `"apply"`. Without a document of the layer `acceptance`, save an empty one first.
+4. Put a task of `outside_tasks` that is on no item on this one with `plan_items`; ask about one that
+   is on another item. When the other item is to do it, move the requirement from `covers` of this item
+   to `covers` of that one.
+5. `handoff_trace_tasks(mode="propose", plan_item="<item id>")` gathers the material. Create one task
+   per deliverable with `title`, `notes`, `done_criteria`, `scope_paths`, an estimate,
+   `requirement_ids` and `plan_items`. An automated test gets no task; checks by hand share one,
+   linked with `requirement_roles` as `executes`. A screen with a `mock` gets a task that compares it
+   with its golden screenshot. Nine tasks or more: propose to split the item.
+6. Call `next` again; `missing` has to be empty. Show the tasks with the session plan.
+
+A task with `needs_detail: true` has nothing but its title: add `notes` and `scope_paths` from its
+requirements before starting it. Leave items without `before_batch` alone: they are split when the run
+reaches them.
 
 ## 5. The tasks of this session
 

@@ -119,11 +119,24 @@ fn review_suspect_fires_for_a_link_suspect_only() {
         link_baselines: baselines,
         ..item("SPEC-001", "basic_spec", &["REQ-001"], &[])
     };
-    let inp = input(vec![upstream, child]);
-    let graph = TraceGraph::build(&inp);
-    let meta = HashMap::new();
-
-    let (actions, _) = derive_next_actions(&graph, &inp, &meta, None, &[], None, None, 10);
+    let mut inp = input(vec![upstream, child]);
+    let next = |inp: &TraceInput| {
+        let graph = TraceGraph::build(inp);
+        derive_next_actions(&graph, inp, &HashMap::new(), None, &[], None, None, 10).0
+    };
+    assert!(
+        next(&inp)
+            .iter()
+            .all(|a| a.kind != NextActionKind::ReviewSuspect),
+        "nobody works on SPEC-001"
+    );
+    inp.task_requirement_links = vec![TaskRequirementLink {
+        task_id: "t1".to_string(),
+        stable_id: "SPEC-001".to_string(),
+        role: TaskLinkRole::Implements,
+        baseline_hash: None,
+    }];
+    let actions = next(&inp);
     assert_eq!(actions[0].kind, NextActionKind::ReviewSuspect);
     assert_eq!(actions[0].item.as_deref(), Some("SPEC-001"));
     assert_eq!(actions[0].suggest.tool, "handoff_trace_impact");
@@ -996,7 +1009,8 @@ fn every_kind_corpus() -> (TraceInput, HashMap<String, ItemNextMeta>) {
 }
 
 fn every_kind_actions() -> Vec<NextAction> {
-    let (inp, meta) = every_kind_corpus();
+    let (mut inp, meta) = every_kind_corpus();
+    inp.notice_all_suspects = true;
     let graph = TraceGraph::build(&inp);
     derive_next_actions(&graph, &inp, &meta, None, &[], None, None, 1000).0
 }

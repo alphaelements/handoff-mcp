@@ -25,6 +25,7 @@ const baseArgs = (over = {}) => ({
   scopes: SCOPES,
   max_rounds: 2,
   checker_types: ['iso29148', 'nfr', 'completeness'],
+  task_creation: 'all',
   parent_task_id: 't-parent',
   context: { branch: 'main', nfr_doc_id: null, requirement_gate: null },
   ...over,
@@ -178,7 +179,6 @@ test('requirement-loop.md Phase 5: bulk update uses the real schema; dependencie
   assert.match(md, /handoff_bulk_update_tasks\(updates=\[\{task_id, schedule:\{estimate_hours/);
   assert.match(md, /handoff_bulk_update_tasks\(updates=\[\{task_id, schedule:\{milestone/);
   assert.match(md, /handoff_update_task\(task=\{id, dependencies:/);
-  assert.match(md, /Auto-computed: N tasks total/);
 });
 
 test('requirement-loop.md Phase 5: milestone integration (REQ-MS-PIPE-002) sits before task registration', () => {
@@ -198,7 +198,12 @@ test('requirement-loop.md Phase 5: milestone integration (REQ-MS-PIPE-002) sits 
   // AC3: trace_tasks apply passes default_milestone
   assert.match(phase5, /handoff_trace_tasks\([^)]*default_milestone/);
   // ordering: milestone integration comes before the Tasks step and before the apply guidance
-  assert.ok(step < phase5.indexOf('3. **Tasks**'), 'milestone step precedes Tasks');
+  assert.ok(step < phase5.indexOf('3. **Assign the requirements to the plan**'), 'milestone step precedes the plan');
+  assert.ok(step < phase5.indexOf('4. **Tasks**'), 'milestone step precedes Tasks');
+  assert.match(phase5, /Under `tasks: on_start` do steps 1, 3 and 6 only/);
+  for (const apply of phase5.match(/handoff_trace_tasks\([^)]*mode="apply"[^)]*\)/g)) {
+    assert.match(apply, /allow_bulk=true, plan_item=/);
+  }
 });
 
 // ---------------- gate loop ----------------
@@ -588,6 +593,7 @@ for (const [name, mutate, re] of [
   ['empty scopes', (a) => { a.scopes = []; }, /scopes/],
   ['scope without title', (a) => { a.scopes = [{ id: 'x' }]; }, /title/],
   ['duplicate scope id', (a) => { a.scopes = [SCOPES[0], SCOPES[0]]; }, /duplicate/],
+  ['bad task_creation', (a) => { a.task_creation = 'later'; }, /task_creation/],
   ['missing parent_task_id', (a) => { delete a.parent_task_id; }, /parent_task_id/],
   ['max_rounds 0', (a) => { a.max_rounds = 0; }, /max_rounds/],
   ['max_rounds non-integer', (a) => { a.max_rounds = '2'; }, /max_rounds/],
@@ -603,6 +609,29 @@ for (const [name, mutate, re] of [
     await assert.rejects(() => run(a), re);
   });
 }
+
+test('by default the registrar is told to create nothing and needs no parent task', async () => {
+  const { task_creation, parent_task_id, ...args } = baseArgs();
+  const r = await run(args);
+  const registrar = roleCalls(r, 'registrar')[0].prompt;
+  assert.match(registrar, /"task_creation": "on_start"/);
+  assert.doesNotMatch(registrar, /parent_task_id/);
+  assert.equal(r.registered, true);
+});
+
+test('on_start: what the registrar created or found broken becomes a follow-up', async () => {
+  const { task_creation, parent_task_id, ...args } = baseArgs();
+  const clean = { tasks_created: 0, links_created: 0, lint_result: 'clean', scaffold_docs: [], warnings: [] };
+  const quiet = await run(args, { registrar: () => clean });
+  assert.equal(quiet.registered, true);
+  assert.deepEqual(quiet.pending_followups, []);
+
+  const made = await run(args, { registrar: () => ({ ...clean, tasks_created: 7 }) });
+  assert.ok(made.pending_followups.some((f) => f.severity === 'BLOCKER' && /7 task\(s\).*on_start/.test(f.message)));
+
+  const broken = await run(args, { registrar: () => ({ ...clean, warnings: ['dangling: REQ-9'] }) });
+  assert.deepEqual(broken.pending_followups, [{ source: 'registrar', severity: 'MAJOR', message: 'dangling: REQ-9' }]);
+});
 
 test('args may arrive as a JSON string', async () => {
   const r = await run(JSON.stringify(baseArgs()));

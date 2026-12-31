@@ -139,6 +139,12 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         if find_task_dir_by_id(&tasks_dir, existing_id)?.is_some() {
             return update(&mut reads);
         }
+        super::task_gate::check(
+            ctx,
+            task_val,
+            arguments.get("parent_id").and_then(Value::as_str),
+            &mut reads.docs,
+        )?;
         let creation = lock_task_creation(&tasks_dir)?;
         // Another process may have created it before the lock was taken.
         if find_task_dir_by_id(&tasks_dir, existing_id)?.is_some() {
@@ -160,7 +166,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             caller_session_id(ctx).as_deref(),
         )
         .map(|msg| with_creation_guidance(handoff, existing_id, task_val, &mut reads.docs, msg))
-        .map(|msg| with_roadmap_placement(ctx, existing_id, &mut reads.docs, msg));
+        .map(|msg| with_roadmap_placement(ctx, existing_id, task_val, &mut reads.docs, msg));
     }
 
     let title = task_val
@@ -168,6 +174,12 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("'task.title' is required for new tasks"))?;
 
+    super::task_gate::check(
+        ctx,
+        task_val,
+        arguments.get("parent_id").and_then(Value::as_str),
+        &mut reads.docs,
+    )?;
     handle_create(
         &tasks_dir,
         title,
@@ -183,7 +195,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     )
     .map(|(new_id, msg)| {
         let msg = with_creation_guidance(handoff, &new_id, task_val, &mut reads.docs, msg);
-        with_roadmap_placement(ctx, &new_id, &mut reads.docs, msg)
+        with_roadmap_placement(ctx, &new_id, task_val, &mut reads.docs, msg)
     })
 }
 
@@ -348,6 +360,9 @@ fn with_creation_guidance(
     msg
 }
 
+/// Start of the response line of a task that is on a plan item.
+const PLACED_LINE: &str = "roadmap_placement: {\"placed\":true";
+
 /// Puts the task `handoff_update_task` has created on the roadmap and appends
 /// what came of it (SPEC-RMAP-005). Like [`with_creation_guidance`], applied at
 /// the tool's own entry point: the other creating tools place their tasks in
@@ -355,10 +370,17 @@ fn with_creation_guidance(
 fn with_roadmap_placement(
     ctx: &HandlerContext,
     task_id: &str,
+    task_val: &Value,
     docs: &mut Option<DocSet>,
     mut msg: String,
 ) -> String {
-    for line in auto_place::lines_for_created_task(ctx, task_id, docs) {
+    let mut lines = auto_place::lines_for_created_task(ctx, task_id, docs);
+    if let Some(at) = lines.iter().position(|l| l.starts_with(PLACED_LINE)) {
+        if let Some(thin) = super::task_gate::thin_line(task_val) {
+            lines.insert(at, thin);
+        }
+    }
+    for line in lines {
         msg.push('\n');
         msg.push_str(&line);
     }
@@ -1463,6 +1485,7 @@ fn handle_update(
             let followups = StatusFollowups {
                 schedule_stale,
                 entered_done: status_changed && requested_status == Some("done"),
+                started: status_changed && requested_status == Some("in_progress"),
                 scan: propagated.scan.as_ref(),
                 review_transition,
                 docs: propagated.docs.as_ref(),
@@ -1510,6 +1533,7 @@ fn handle_update(
     let followups = StatusFollowups {
         schedule_stale,
         entered_done: status_changed && requested_status == Some("done"),
+        started: status_changed && requested_status == Some("in_progress"),
         scan: propagated.scan.as_ref(),
         review_transition,
         docs: propagated.docs.as_ref(),
@@ -1526,6 +1550,8 @@ pub(super) struct StatusFollowups<'a> {
     pub schedule_stale: bool,
     /// This call moved the task to `done`.
     pub entered_done: bool,
+    /// This call moved the task to `in_progress`.
+    pub started: bool,
     /// The task scan of the dev_stage propagation, when there was one.
     pub scan: Option<&'a TaskScan>,
     /// The change the Review Board follows, if any.
@@ -1543,6 +1569,11 @@ impl StatusFollowups<'_> {
         task_id: &str,
         msg: &mut String,
     ) {
+        if self.started {
+            if let Some(notice) = super::changed_requirements::notice(handoff_dir, task_id) {
+                msg.push_str(&format!("\n{notice}"));
+            }
+        }
         append_schedule_stale(handoff_dir, self.schedule_stale, msg);
         append_plan_update_needed(
             handoff_dir,
@@ -3633,8 +3664,8 @@ mod flock_released_before_propagate_tests {
             )
         });
 
-        // Below the 20 s after which the propagation gives up on its lock.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        // Below the 120 s (in tests) after which the propagation gives up on its lock.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(100);
         loop {
             let probe = open_lock_file(&task_dir).unwrap();
             let free = probe.try_lock_exclusive().is_ok();
@@ -3850,7 +3881,7 @@ mod concurrent_requirement_ids_tests {
 
         // Bounded polling confirms *that* the worker holds the flock before
         // the waiter is spawned, guaranteeing worker-then-waiter ordering.
-        let confirm_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let confirm_deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         loop {
             let probe = open_lock_file(&task_dir).unwrap();
             if probe.try_lock_exclusive().is_err() {

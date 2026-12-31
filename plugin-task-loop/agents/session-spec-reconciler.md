@@ -70,7 +70,7 @@ Run from the project root. Nested arguments (`ops`) are passed as JSON, exactly 
 | `handoff_get_task` | `handoff-mcp task get --task-id <id> --project-dir .` | read-only |
 | `handoff_doc_query` | `handoff-mcp doc query --task-id <id> --project-dir .` | read-only; add `--file-paths '["a","b"]'` to find items linked to changed files |
 | `handoff_trace_lint` | `handoff-mcp trace lint --rules code_drift --project-dir .` | read-only; exit code 0 clean, 1 findings at the `--fail-on` level, 2 usage/config error |
-| `handoff_trace_suspect` | `handoff-mcp trace suspect --action list --project-dir .` | read-only |
+| `handoff_trace_suspect` | `handoff-mcp trace suspect --action list --include-informational --project-dir .` | read-only |
 | `handoff_doc_update_section` | `handoff-mcp doc update-section --doc-id <doc_id> --seq <n> --new-content "$(cat /tmp/section.md)" --project-dir .` | apply mode only; `<n>` is the section sequence number |
 | `handoff_trace_update` | `handoff-mcp trace update --task-id <id> --ops '[{"op":"set","item":"<stable_id>","impl_refs":[{"path":"<file>"}]}]' --project-dir .` | apply mode only; exits with exit code 1 when any op `failed` (see below) |
 
@@ -102,7 +102,8 @@ How to read a CLI result:
    - `handoff_trace_lint(rules: ["code_drift"])` lists items whose `impl_refs` /
      `test_refs` files changed since their `content_hash` was recorded. These are the
      authoritative drift targets (the server computes them with `collect_code_drift_items`).
-   - `handoff_trace_suspect` lists items carrying a `code` / `upstream` suspect.
+     With `truncated: true` the list was cut: repeat with a larger `limit`.
+   - `handoff_trace_suspect(include_informational: true)` lists items carrying a `code` / `upstream` suspect.
    - `handoff_doc_query(task_id, file_paths)` finds the `basic_spec` / `system_test`
      (and, under full, `detailed_spec` / `unit_test`) items linked to the changed files.
    Intersect these with the session's changed files. Ignore drift unrelated to this session.

@@ -74,8 +74,8 @@ impl Server {
         self.stdin.flush().expect("flush");
         let line = self
             .responses
-            .recv_timeout(Duration::from_secs(20))
-            .unwrap_or_else(|_| panic!("no response for {name} within 20s"));
+            .recv_timeout(crate::support::wait::ANSWER)
+            .unwrap_or_else(|_| panic!("no response for {name}"));
         let response: Value = serde_json::from_str(&line).expect("JSON-RPC response");
         assert_eq!(response["id"], self.next_id);
         if let Some(error) = response.get("error").filter(|e| !e.is_null()) {
@@ -206,7 +206,7 @@ fn tool_schemas_advertise_the_preset_arguments() {
     server.stdin.flush().unwrap();
     let line = server
         .responses
-        .recv_timeout(Duration::from_secs(20))
+        .recv_timeout(crate::support::wait::ANSWER)
         .expect("tools/list response");
     let response: Value = serde_json::from_str(&line).unwrap();
     let tools = response["result"]["tools"].as_array().expect("tools");

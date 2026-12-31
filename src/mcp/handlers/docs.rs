@@ -33,7 +33,7 @@ use crate::storage::docs::code_hash;
 use crate::storage::docs::doc_type::infer_doc_type;
 use crate::storage::docs::docset::DOC_SET_MAX_RETRIES;
 use crate::storage::docs::filter::DocFilter;
-use crate::storage::docs::layer::LayerRegistry;
+use crate::storage::docs::layer::{LayerRegistry, LayerSide};
 use crate::storage::docs::layer_parse::{
     default_prefix_table, id_prefix_of, parse_layer_body, ParsedItem,
 };
@@ -59,6 +59,7 @@ use crate::storage::tasks::{
     check_task_writable, find_task_dir_by_id, lock_task, read_modify_write_task, read_task,
     scan_task_links, sync_doc_task_links, TaskData, TaskFlock, TaskLink,
 };
+use crate::trace::adapter::collect_plan_item_ids;
 use crate::trace::dev_stage::{
     dev_stage_change, follows_tasks, link_counts, recorded_dev_stage, LinkedTask, RequirementOwners,
 };
@@ -395,6 +396,8 @@ pub(crate) fn plain_requirement_messages_read_only(warnings: &[StructuredWarning
 
 /// Warning code for a stable_id that newly appeared in a layer document.
 const CODE_NEW_REQUIREMENT: &str = "NEW_REQUIREMENT_DETECTED";
+/// Level of the layers requirements are written in.
+const REQUIREMENT_LEVEL: u8 = 1;
 /// Warning code for a stable_id that vanished from a layer document.
 const CODE_REQUIREMENT_REMOVED: &str = "REQUIREMENT_REMOVED";
 
@@ -589,9 +592,9 @@ fn unlink_task_from(handoff: &Path, task_id: &str, labels: &[&str]) -> Result<Op
 /// t391.3 (DS-P4-004/005): builds the structured diagnostics for one layer
 /// sync's `added`/`removed` stable_ids.
 ///
-/// - `NEW_REQUIREMENT_DETECTED` (info) for every added id that no task links
-///   yet. An id that already has task links is a requirement that *reappeared*
-///   (moved from another document, or an undone removal) — nothing to
+/// - one `NEW_REQUIREMENT_DETECTED` (info) with every added id that no task
+///   links yet: a task per requirement is not what is asked for. An id that
+///   already has task links is a requirement that *reappeared* (moved from another document, or an undone removal) — nothing to
 ///   "consider creating" for it.
 /// - `REQUIREMENT_REMOVED` (warning) for every removed id, naming every task
 ///   whose `task_links` still reference it (the union of the dropped
@@ -599,35 +602,31 @@ fn unlink_task_from(handoff: &Path, task_id: &str, labels: &[&str]) -> Result<Op
 ///   deleted here (see the rework-round-2 note in [`sync_layer_items_local`]).
 fn requirement_change_warnings(
     doc_id: &str,
-    doc_type: &str,
     added: &[String],
     removed: &[String],
     removed_task_ids: &HashMap<String, Vec<String>>,
     by_stable_id: &HashMap<String, std::collections::BTreeSet<String>>,
 ) -> Vec<StructuredWarning> {
-    // The argument of handoff_update_task that links an item of this document.
-    let link_argument = if doc_type == crate::roadmap::PLAN_DOC_TYPE {
-        "plan_items"
-    } else {
-        "requirement_ids"
-    };
     let mut out = Vec::new();
-    for stable_id in added {
-        if by_stable_id.get(stable_id).is_some_and(|t| !t.is_empty()) {
-            continue;
-        }
+    let unlinked: Vec<String> = added
+        .iter()
+        .filter(|id| by_stable_id.get(*id).is_none_or(|tasks| tasks.is_empty()))
+        .cloned()
+        .collect();
+    if !unlinked.is_empty() {
+        // The documents are being written here, so that they cannot be read to
+        // tell whether there is a plan.
+        let hint = "With a plan: name them in `- covers:` of the item that is to carry them out; \
+                    its tasks are made when it is started. Without one: \
+                    handoff_trace_tasks(mode: \"propose\", items: [...]) gathers what the tasks \
+                    need; one task may carry out several requirements.";
         out.push(StructuredWarning {
             severity: "info".to_string(),
             code: CODE_NEW_REQUIREMENT.to_string(),
-            message: format!(
-                "New requirement {stable_id} detected. Consider creating a task to implement it."
-            ),
-            fix_hint: Some(format!(
-                "Create a task and link it with handoff_update_task(task={{title, {link_argument}: \
-                 [\"{stable_id}\"]}})."
-            )),
+            message: format!("{} new requirement(s) have no task yet.", unlinked.len()),
+            fix_hint: Some(hint.to_string()),
             affected_doc_ids: vec![doc_id.to_string()],
-            affected_items: Vec::new(),
+            affected_items: unlinked,
         });
     }
     for stable_id in removed {
@@ -658,6 +657,36 @@ fn requirement_change_warnings(
         });
     }
     out
+}
+
+/// Those of `ids` that are requirements: not the steps of a plan, and nothing
+/// that details or verifies a requirement. Work is planned from these.
+fn requirements_among(
+    doc: &DocMetadata,
+    registry: &LayerRegistry,
+    ids: Vec<String>,
+) -> Vec<String> {
+    if doc.doc_type == crate::roadmap::PLAN_DOC_TYPE {
+        return Vec::new();
+    }
+    let layers: HashMap<&str, &str> = doc
+        .verification
+        .iter()
+        .flat_map(|v| &v.items)
+        .flat_map(|item| &item.sub_items)
+        .filter_map(|s| {
+            let layer = s.layer.as_deref().or(doc.layer.as_deref())?;
+            Some((s.stable_id.as_deref()?, layer))
+        })
+        .collect();
+    ids.into_iter()
+        .filter(|id| {
+            layers
+                .get(id.as_str())
+                .and_then(|layer| registry.get(layer))
+                .is_some_and(|l| l.side == LayerSide::Left && l.level == REQUIREMENT_LEVEL)
+        })
+        .collect()
 }
 
 /// The subset of `added` (stable_ids that newly appeared in `doc`) that
@@ -840,6 +869,23 @@ pub(crate) fn sync_layer_items_local(
         }
     }
 
+    // SPEC-PLN-003: only a plan item covers requirements.
+    if doc.doc_type != crate::roadmap::PLAN_DOC_TYPE {
+        let subs = doc
+            .verification
+            .iter_mut()
+            .flat_map(|v| &mut v.items)
+            .flat_map(|item| &mut item.sub_items);
+        for sub in subs.filter(|sub| !sub.covers.is_empty()) {
+            sub.covers.clear();
+            warnings.push(format!(
+                "item {}: `- covers:` has no effect, because this document is not a plan \
+                 (doc_type plan)",
+                sub.stable_id.as_deref().unwrap_or("?")
+            ));
+        }
+    }
+
     // REQ-MS-ITEM-001 (AC4): every `- milestone: <name>` this sync just
     // (re)parsed must name a `[milestones.<name>]` definition in
     // `config.toml`; an unknown name is stored as authored but warns.
@@ -969,11 +1015,10 @@ pub(crate) fn sync_layer_items_local(
     let announced = if task_scan_failed {
         Vec::new()
     } else {
-        leaf_definition_ids(doc, &outcome.added)
+        requirements_among(doc, &registry, leaf_definition_ids(doc, &outcome.added))
     };
     let requirement_warnings = requirement_change_warnings(
         &doc.id,
-        &doc.doc_type,
         &announced,
         &outcome.removed,
         &outcome.removed_task_ids,
@@ -1084,8 +1129,9 @@ const CODE_PLAN_ITEM_ATTRS: &str = "DIAG-D004";
 /// a `stable_id`) have no `order`, or no effective `milestone` (the item's own
 /// or the document-level one). One warning per missing attribute, listing the
 /// `stable_id`s in `affected_items`. Informational only — the save is never
-/// blocked — and never emitted for other `doc_type`s.
-fn plan_item_attribute_warnings(doc: &DocMetadata) -> Vec<StructuredWarning> {
+/// blocked — and never emitted for other `doc_type`s. A project that defines no
+/// milestone (`has_milestones`) is not asked for one.
+fn plan_item_attribute_warnings(doc: &DocMetadata, has_milestones: bool) -> Vec<StructuredWarning> {
     if doc.doc_type != "plan" {
         return Vec::new();
     }
@@ -1115,7 +1161,7 @@ fn plan_item_attribute_warnings(doc: &DocMetadata) -> Vec<StructuredWarning> {
             missing_order,
         ));
     }
-    if !missing_milestone.is_empty() {
+    if has_milestones && !missing_milestone.is_empty() {
         out.push(plan_attr_warning(
             doc,
             "milestone",
@@ -1125,6 +1171,12 @@ fn plan_item_attribute_warnings(doc: &DocMetadata) -> Vec<StructuredWarning> {
         ));
     }
     out
+}
+
+/// Whether config.toml defines a milestone; true when that cannot be told.
+fn defines_milestones(handoff: &Path) -> bool {
+    let (config, problem) = crate::storage::config::read_config_lenient(handoff);
+    problem.is_some() || config.is_none_or(|c| !c.milestones.is_empty())
 }
 
 fn plan_attr_warning(
@@ -1508,6 +1560,37 @@ pub(crate) fn unreadable_doc_warnings(unreadable: &[UnreadableDoc]) -> Vec<Strin
         .collect()
 }
 
+/// `PLAN_COVERS_UNKNOWN`: what the items of the plan `own_doc_id` cover that is
+/// no requirement, and so is never found missing.
+pub(super) fn unknown_covers_warning(docs: &[DocMetadata], own_doc_id: &str) -> Option<String> {
+    let subs = |doc: &'_ DocMetadata| -> Vec<SubItem> {
+        doc.verification
+            .iter()
+            .flat_map(|v| &v.items)
+            .flat_map(|item| &item.sub_items)
+            .cloned()
+            .collect()
+    };
+    let plan = docs.iter().find(|d| d.id == own_doc_id)?;
+    let covered: BTreeSet<String> = subs(plan).into_iter().flat_map(|sub| sub.covers).collect();
+    if covered.is_empty() {
+        return None;
+    }
+    let requirements = crate::roadmap::requirement_ids(docs);
+    let unknown: Vec<&str> = covered
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !requirements.contains(id))
+        .collect();
+    (!unknown.is_empty()).then(|| {
+        format!(
+            "Warning [PLAN_COVERS_UNKNOWN]: `covers` names what is no requirement: {}. Name the \
+             ids of requirements, not of plan items, acceptance criteria or tests.",
+            unknown.join(", ")
+        )
+    })
+}
+
 fn refresh_after_layer_sync(
     handoff: &Path,
     own_doc_id: &str,
@@ -1543,6 +1626,7 @@ fn refresh_after_layer_sync(
             others.join(", ")
         ));
     }
+    warnings.extend(unknown_covers_warning(doc_set.docs(), own_doc_id));
     let suspect_introduced = suspect_introduced_summary(handoff, doc_set.docs(), changes)?;
     write_requirements_summary(handoff, doc_set.docs())?;
     Ok(suspect_introduced)
@@ -1693,6 +1777,7 @@ pub(crate) fn suspect_introduced_summary(
         .and_then(|s| serde_json::from_str::<crate::storage::runs::LatestCache>(&s).ok())
         .unwrap_or_default();
     let mut reverify: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut stale_results = 0;
     for id in changed_ids {
         if let Some(latest_item) = latest.items.get(id) {
             if latest_item.result == "pass" {
@@ -1701,6 +1786,7 @@ pub(crate) fn suspect_introduced_summary(
                     None => false,
                 };
                 if stale {
+                    stale_results += 1;
                     reverify.insert(id.clone());
                 }
             }
@@ -1730,7 +1816,11 @@ pub(crate) fn suspect_introduced_summary(
     let approval_reset: std::collections::BTreeSet<&String> =
         changes.approval_reset.iter().collect();
 
-    Ok(Some(json!({
+    let affected = !(links.is_empty() && tasks.is_empty() && reverify.is_empty());
+    let marks =
+        affected.then(|| change_marks(handoff, docs, &links, &tasks, stale_results, &reverify));
+
+    let mut summary = json!({
         "changed": changed,
         "created": created,
         "approval_reset": approval_reset,
@@ -1747,7 +1837,121 @@ pub(crate) fn suspect_introduced_summary(
             .map(|(task, item)| json!({"task": task, "item": item}))
             .collect::<Vec<_>>(),
         "reverify": reverify.into_iter().collect::<Vec<_>>(),
-    })))
+    });
+    if let Some(marks) = marks {
+        summary["actionable"] = json!(marks.actionable);
+        summary["informational"] = json!(marks.informational);
+        if !marks.done_tasks.is_empty() {
+            summary["done_tasks"] = marks
+                .done_tasks
+                .iter()
+                .map(|(task, item)| json!({"task": task, "item": item}))
+                .collect();
+            summary["note"] = json!(DONE_TASKS_NOTE);
+        }
+    }
+    Ok(Some(summary))
+}
+
+const DONE_TASKS_NOTE: &str =
+    "done_tasks: finished work whose requirement changed. Decide whether \
+     it needs a new task; it is not reported again.";
+
+/// What the marks a change left mean now.
+#[derive(Default)]
+struct ChangeMarks {
+    /// How many of them affect work in progress or a recorded pass.
+    actionable: usize,
+    /// How many do not.
+    informational: usize,
+    /// Finished tasks that implement something the change is about.
+    done_tasks: std::collections::BTreeSet<(String, String)>,
+}
+
+impl ChangeMarks {
+    fn add(&mut self, actionable: bool) {
+        if actionable {
+            self.actionable += 1;
+        } else {
+            self.informational += 1;
+        }
+    }
+}
+
+/// Sorts the marks a change left as `handoff_trace_suspect` does
+/// (SPEC-SUS-001). `stale_results` counts the passes of the changed items
+/// themselves, `passed` holds the verifications with a pass.
+fn change_marks(
+    handoff: &Path,
+    docs: &[DocMetadata],
+    links: &[(String, String, &'static str)],
+    tasks: &[(String, String)],
+    stale_results: usize,
+    passed: &std::collections::BTreeSet<String>,
+) -> ChangeMarks {
+    let tasks_dir = handoff.join("tasks");
+    let mut read: HashMap<String, Option<(TaskData, String)>> = HashMap::new();
+    // The status of a task and its link to `item`; `None` when either is gone.
+    let mut linked = |task: &str, item: &str| -> Option<(String, TaskLink)> {
+        let (data, status) = read
+            .entry(task.to_string())
+            .or_insert_with(|| {
+                let dir = find_task_dir_by_id(&tasks_dir, task).ok()??;
+                read_task(&dir).ok()?
+            })
+            .as_ref()?;
+        let link = data
+            .links()
+            .into_iter()
+            .find(|l| l.link_type == "requirement" && l.label.as_deref() == Some(item))?;
+        Some((status.clone(), link))
+    };
+    let in_progress = |status: &str| !matches!(status, "todo" | "done" | "skipped");
+    let implements = |link: &TaskLink| link.role.as_deref() != Some("executes");
+    let plan_items = collect_plan_item_ids(docs);
+    let tasks_of: HashMap<&str, &Vec<String>> = docs
+        .iter()
+        .flat_map(|d| d.verification.iter())
+        .flat_map(|v| &v.items)
+        .flat_map(|i| &i.sub_items)
+        .filter_map(|s| Some((s.stable_id.as_deref()?, &s.task_ids)))
+        .collect();
+
+    let mut marks = ChangeMarks {
+        actionable: stale_results,
+        ..Default::default()
+    };
+    for (task, item) in tasks {
+        let Some((status, link)) = linked(task, item) else {
+            continue;
+        };
+        if link.baseline_hash.is_some() {
+            marks.add(in_progress(&status) && !plan_items.contains(item));
+        }
+        if status == "done" && implements(&link) && !plan_items.contains(item) {
+            marks.done_tasks.insert((task.clone(), item.clone()));
+        }
+    }
+    for (child, _, link_type) in links {
+        if *link_type == "verifies" {
+            marks.add(passed.contains(child));
+            continue;
+        }
+        let mut worked_on = false;
+        for task in tasks_of.get(child.as_str()).into_iter().copied().flatten() {
+            let Some((status, link)) = linked(task, child) else {
+                continue;
+            };
+            if implements(&link) {
+                worked_on |= in_progress(&status);
+                if status == "done" {
+                    marks.done_tasks.insert((task.clone(), child.clone()));
+                }
+            }
+        }
+        marks.add(worked_on);
+    }
+    marks
 }
 
 /// The exact refusal message every write-guarded `doc_verify` action on a
@@ -2651,7 +2855,7 @@ pub fn handle_doc_save(ctx: &HandlerContext, arguments: &Value) -> Result<String
     response_warnings.extend(layer_missing_warning.map(Warning::from));
     response_warnings.extend(plan_roadmap_warning(&doc).map(Warning::from));
     response_warnings.extend(
-        plan_item_attribute_warnings(&doc)
+        plan_item_attribute_warnings(&doc, defines_milestones(handoff))
             .into_iter()
             .map(Warning::from),
     );
@@ -2973,7 +3177,7 @@ pub fn handle_doc_update_section(ctx: &HandlerContext, arguments: &Value) -> Res
         // t478: the same plan-item validation as `doc_save` (FR-PLA-003); the
         // edit is already written, so it only informs.
         .chain(
-            plan_item_attribute_warnings(&doc)
+            plan_item_attribute_warnings(&doc, defines_milestones(handoff))
                 .into_iter()
                 .map(Warning::from),
         )
@@ -16081,21 +16285,30 @@ mod requirement_change_warning_tests {
         save(
             &handoff,
             "spec",
-            "# Spec\n\n### SPEC-001 First\n\nBody.\n",
-            Some("basic_spec"),
+            "# Spec\n\n### REQ-001 First\n\nBody.\n",
+            Some("requirement"),
         );
         let out = save(
             &handoff,
             "spec",
-            "# Spec\n\n### SPEC-001 First\n\nBody.\n\n### SPEC-002 Second\n\nBody.\n",
+            "# Spec\n\n### REQ-001 First\n\nBody.\n\n### REQ-002 Second\n\nBody.\n",
             None,
         );
         let hits = with_code(&out, "NEW_REQUIREMENT_DETECTED");
         assert_eq!(hits.len(), 1, "{out}");
         assert_eq!(hits[0]["severity"], "info");
-        assert_eq!(
-            hits[0]["message"],
-            "New requirement SPEC-002 detected. Consider creating a task to implement it."
+        assert_eq!(hits[0]["affected_items"], json!(["REQ-002"]));
+    }
+
+    /// What details a requirement is not work of its own to plan.
+    #[test]
+    fn a_new_spec_is_not_announced() {
+        let (_tmp, handoff) = setup();
+        let body = "# Spec\n\n### SPEC-001 First\n\nBody.\n";
+        let out = save(&handoff, "spec", body, Some("basic_spec"));
+        assert!(
+            with_code(&out, "NEW_REQUIREMENT_DETECTED").is_empty(),
+            "{out}"
         );
     }
 
@@ -16110,10 +16323,9 @@ mod requirement_change_warning_tests {
     fn new_requirement_ids(out: &Value) -> Vec<String> {
         let mut ids: Vec<String> = with_code(out, "NEW_REQUIREMENT_DETECTED")
             .iter()
-            .filter_map(|w| w["message"].as_str())
-            .filter_map(|m| m.strip_prefix("New requirement "))
-            .filter_map(|m| m.split_whitespace().next())
-            .map(String::from)
+            .filter_map(|w| w["affected_items"].as_array())
+            .flatten()
+            .filter_map(|id| id.as_str().map(String::from))
             .collect();
         ids.sort();
         ids
@@ -16287,7 +16499,7 @@ mod requirement_change_warning_tests {
             &handoff,
             "spec",
             "# Spec\n\n## Section A\n\nOld.\n",
-            Some("basic_spec"),
+            Some("requirement"),
         );
         let doc_id = saved["doc_id"].as_str().unwrap().to_string();
         let doc = read_doc_hashed(&handoff, "spec").unwrap().unwrap();
@@ -16303,7 +16515,7 @@ mod requirement_change_warning_tests {
                 &json!({
                     "doc_id": doc_id,
                     "seq": seq,
-                    "new_content": "## Section A\n\n### SPEC-002 New item\n\nDetails.\n",
+                    "new_content": "## Section A\n\n### REQ-002 New item\n\nDetails.\n",
                 }),
             )
             .unwrap(),
@@ -16414,7 +16626,7 @@ mod requirement_change_diag_tests {
         sync.requirement_warnings
             .iter()
             .filter(|w| w.code == CODE_NEW_REQUIREMENT)
-            .map(|w| w.message.clone())
+            .flat_map(|w| w.affected_items.clone())
             .collect()
     }
 
@@ -16426,18 +16638,12 @@ mod requirement_change_diag_tests {
             .or_default()
             .insert("t1".to_string());
 
-        let out = requirement_change_warnings(
-            "doc-1",
-            "spec",
-            &["REQ-001".to_string(), "REQ-002".to_string()],
-            &[],
-            &HashMap::new(),
-            &by_stable_id,
-        );
+        let added = ["REQ-001", "REQ-002", "REQ-003"].map(str::to_string);
+        let out = requirement_change_warnings("doc-1", &added, &[], &HashMap::new(), &by_stable_id);
 
         assert_eq!(out.len(), 1, "{out:?}");
         assert_eq!(out[0].code, CODE_NEW_REQUIREMENT);
-        assert!(out[0].message.contains("REQ-002"), "{out:?}");
+        assert_eq!(out[0].affected_items, ["REQ-002", "REQ-003"]);
     }
 
     #[test]
@@ -16625,7 +16831,7 @@ mod plan_item_attribute_warning_tests {
     #[test]
     fn complete_items_yield_no_warning() {
         let d = doc("plan", None, vec![item(Some("PL-001"), Some(1), Some("m"))]);
-        assert!(plan_item_attribute_warnings(&d).is_empty());
+        assert!(plan_item_attribute_warnings(&d, true).is_empty());
     }
 
     #[test]
@@ -16633,7 +16839,7 @@ mod plan_item_attribute_warning_tests {
         let mut s = item(Some("PL-001"), None, Some("m"));
         s.tree_order_per_parent.insert("PL-000".to_string(), 3);
         let d = doc("plan", None, vec![s]);
-        assert!(plan_item_attribute_warnings(&d).is_empty());
+        assert!(plan_item_attribute_warnings(&d, true).is_empty());
     }
 
     #[test]
@@ -16647,7 +16853,7 @@ mod plan_item_attribute_warning_tests {
                 item(Some("PL-003"), None, Some("m")),
             ],
         );
-        let ws = plan_item_attribute_warnings(&d);
+        let ws = plan_item_attribute_warnings(&d, true);
         assert_eq!(ws.len(), 2);
         assert!(ws
             .iter()
@@ -16657,26 +16863,28 @@ mod plan_item_attribute_warning_tests {
         assert_eq!(ws[1].affected_items, vec!["PL-001", "PL-002"]);
         assert!(ws[1].message.contains("milestone"));
         assert!(ws[1].fix_hint.as_deref().unwrap().contains("- milestone:"));
+        // Without milestones there is none to name.
+        assert_eq!(plan_item_attribute_warnings(&d, false).len(), 1);
     }
 
     #[test]
     fn document_level_milestone_satisfies_the_milestone_check() {
         let d = doc("plan", Some("m"), vec![item(Some("PL-001"), Some(1), None)]);
-        assert!(plan_item_attribute_warnings(&d).is_empty());
+        assert!(plan_item_attribute_warnings(&d, true).is_empty());
     }
 
     #[test]
     fn items_without_stable_id_and_non_plan_docs_are_ignored() {
         let d = doc("plan", None, vec![item(None, None, None)]);
-        assert!(plan_item_attribute_warnings(&d).is_empty());
+        assert!(plan_item_attribute_warnings(&d, true).is_empty());
         let d = doc("spec", None, vec![item(Some("SPEC-1"), None, None)]);
-        assert!(plan_item_attribute_warnings(&d).is_empty());
+        assert!(plan_item_attribute_warnings(&d, true).is_empty());
     }
 
     #[test]
     fn plan_without_verification_matrix_yields_nothing() {
         let mut d = doc("plan", None, vec![]);
         d.verification = None;
-        assert!(plan_item_attribute_warnings(&d).is_empty());
+        assert!(plan_item_attribute_warnings(&d, true).is_empty());
     }
 }

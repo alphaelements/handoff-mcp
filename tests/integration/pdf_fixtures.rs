@@ -129,13 +129,14 @@ fn invalid_and_empty_mermaid_in_edge_cases_fall_back_with_per_block_warnings() {
 
     let cache = tools.path().join("cache");
     let md = read("edge_cases.md");
-    let mut out = convert_mermaid_blocks_with(&md, &cache, Some(&mmdc), Duration::from_secs(5));
+    let mut out =
+        convert_mermaid_blocks_with(&md, &cache, Some(&mmdc), crate::support::wait::ANSWER);
     assert_eq!(out.markdown, md);
     assert_eq!(out.warnings.len(), 2);
 
     // Valid diagrams convert and clean up fully.
     let md = read("mermaid_diagrams.md");
-    out = convert_mermaid_blocks_with(&md, &cache, Some(&mmdc), Duration::from_secs(5));
+    out = convert_mermaid_blocks_with(&md, &cache, Some(&mmdc), crate::support::wait::ANSWER);
     assert!(out.warnings.is_empty(), "{:?}", out.warnings);
     assert_eq!(out.generated_files().len(), 3);
     assert!(!out.markdown.contains("```mermaid"));

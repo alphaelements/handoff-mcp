@@ -5,7 +5,7 @@ use chrono::Utc;
 use serde_json::Value;
 
 use super::session_roadmap::{self, LazyProject, SaveArgs};
-use super::{lineage, roadmap_health, HandlerContext};
+use super::{lineage, roadmap_health, suspect_summary, HandlerContext};
 use crate::roadmap::approval::SessionRoadmap;
 use crate::storage::config::read_config;
 use crate::storage::git::capture_git_state;
@@ -474,6 +474,14 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         )),
     }
 
+    if !keep_active {
+        if let Err(e) = suspect_summary::refresh(handoff) {
+            notes.push(format!(
+                "Warning: the suspects shown at session start were not updated: {e:#}"
+            ));
+        }
+    }
+
     let prune_lines = prune_sessions_per_config(handoff, ctx.agent_id.as_deref())?;
 
     let file_display = path
@@ -536,7 +544,14 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         let text = std::fs::read_to_string(p).ok()?;
         serde_json::from_str::<SessionData>(&text).ok()
     });
-    for w in collect_save_warnings(stored.as_ref().unwrap_or(&handoff_updates), project_dir) {
+    // What the next session needs is asked for when this one ends.
+    let notes = stored.as_ref().unwrap_or(&handoff_updates);
+    let gaps = if keep_active {
+        Vec::new()
+    } else {
+        collect_save_warnings(notes, project_dir)
+    };
+    for w in gaps {
         msg.push_str(&format!("\n{w}"));
     }
 

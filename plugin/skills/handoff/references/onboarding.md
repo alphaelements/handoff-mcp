@@ -26,11 +26,12 @@ The states are checked in this order; the first that applies is the answer.
 | 3 | `review_pending` | a task is in `review` | `handoff_get_task(task_id: "...")`: confirm it with the user |
 | 4 | `in_progress` | a task is `in_progress`, or a session is active | `handoff_get_task(...)`, or `handoff_get_session(...)` when only a session is active |
 | 5 | `no_brainstorm` | no finalized brainstorm report and no requirement item | `/brainstorm-loop` |
-| 6 | `no_requirements` | the requirement layer has no item | `/requirement-loop` |
-| 7 | `no_tasks` | requirement items exist, but the project has no task | `handoff_trace_tasks(select: {layers: ["requirement"]})` previews the tasks to make; add `mode: "apply"` and `estimate_hours` to create them |
+| 6 | `no_requirements` | the requirement layer has no item, or only those of a plan made from a brainstorm and no task exists | `/requirement-loop` (with the first plan item) |
+| 7 | `no_tasks` | requirement items exist, but the project has no task | with an active plan `handoff_roadmap(action: "next")`, else `handoff_trace_tasks(mode: "propose", select: {layers: ["requirement"]})`, which gathers what you need to write the tasks |
 | 8 | `ready_tasks` | a `todo` task whose dependencies are all done or skipped | `/session-loop` |
-| 9 | `release_ready` | no unfinished task, and a milestone that is neither released nor cancelled | `handoff_release_check(milestone: "...")` |
-| 10 | `all_done` | none of the above | `/brainstorm-loop` to plan what comes next; `handoff_list_tasks()` when unfinished tasks remain that cannot start (blocked, or waiting for a dependency) |
+| 9 | `plan_unfinished` | no task can be started, and an active plan has unfinished items | `handoff_roadmap(action: "next")` |
+| 10 | `release_ready` | no unfinished task, and a milestone that is neither released nor cancelled | `handoff_release_check(milestone: "...")` |
+| 11 | `all_done` | none of the above | `/brainstorm-loop` to plan what comes next; `handoff_list_tasks()` when unfinished tasks remain that cannot start (blocked, or waiting for a dependency) |
 
 How to use the answer:
 
@@ -183,6 +184,7 @@ handoff_release_check(milestone: "v1.0")
 | `tasks_done` | every leaf task of the milestone is `done` or `skipped`; `refs` = the unfinished task ids. A subtask without a milestone of its own belongs to its parent's |
 | `no_open_bugs` | no task of the milestone labelled `bug` is open; `refs` = the open ones |
 | `requirements_verified` | every requirement-layer item planned for the milestone is `passing` without resting on an outdated result (a `reverify` mark of `handoff_trace_suspect` that no later recorded pass has answered); `refs` = the others. Items only plan documents define do not count. `skip` when the milestone has no requirement item |
+| `plan_items_ready` | no open plan item of the milestone lacks tasks (`unlinked_items` of `handoff_roadmap`); `refs` = those that do |
 | `tests_pass` | the reported result of `[commands] test` has exit code 0 |
 | `smoke_pass` | the reported result of `[commands] smoke` has exit code 0 |
 | `secrets_untracked` | see above |
@@ -378,7 +380,7 @@ With `release_guard = "warn"` or `"block"`,
 release check before it changes the status. It never runs a command and writes
 no record:
 
-- `tasks_done`, `no_open_bugs`, `requirements_verified`, `secrets_untracked`
+- `tasks_done`, `no_open_bugs`, `requirements_verified`, `plan_items_ready`, `secrets_untracked`
   and `manual:*` are judged on the spot.
 - `tests_pass`, `smoke_pass` and `dependencies_audited` are read from the last
   result recorded in `.handoff/release/<milestone>.json`. No record, or a

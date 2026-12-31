@@ -25,7 +25,7 @@ struct Project {
 
 impl Project {
     fn empty() -> Self {
-        let sandbox = Sandbox::initialized("");
+        let sandbox = Sandbox::ungated("");
         let server = sandbox.server();
         Self { sandbox, server }
     }
@@ -311,7 +311,7 @@ fn an_import_names_the_task_of_each_link_warning() {
 /// advisory about the milestone is what says which task joined it.
 #[test]
 fn an_import_names_the_task_of_each_frozen_milestone_warning() {
-    let sandbox = Sandbox::initialized("\n[milestones.cold]\nstatus = \"frozen\"\n");
+    let sandbox = Sandbox::ungated("\n[milestones.cold]\nstatus = \"frozen\"\n");
     let server = sandbox.server();
     let mut p = Project { sandbox, server };
     p.doc(
@@ -363,7 +363,7 @@ fn an_import_that_fails_half_way_leaves_no_link_on_one_side() {
 }
 
 #[test]
-fn generated_tasks_inherit_the_items_of_their_parent() {
+fn generated_tasks_go_on_the_named_plan_item() {
     let mut p = Project::new();
     p.doc(
         "reqs",
@@ -379,8 +379,8 @@ fn generated_tasks_inherit_the_items_of_their_parent() {
 
     let out = p.server.call(
         "handoff_trace_tasks",
-        json!({ "mode": "apply", "estimate_hours": 1, "parent_id": "t1",
-                "items": ["REQ-001", "REQ-002", "AT-001"] }),
+        json!({ "mode": "apply", "allow_bulk": true, "estimate_hours": 1, "parent_id": "t1",
+                "plan_item": "PL-A-1", "items": ["REQ-001", "REQ-002", "AT-001"] }),
     );
 
     let created = out["created"].as_array().expect("created");
@@ -395,7 +395,7 @@ fn generated_tasks_inherit_the_items_of_their_parent() {
     assert_eq!((implements.len(), executes.len()), (2, 1), "{out}");
     let expected: Vec<Value> = implements
         .iter()
-        .map(|id| placed(id, &["PL-A-2"], "inherited"))
+        .map(|id| placed(id, &["PL-A-1"], "explicit"))
         .collect();
     // The test run is neither placed nor reported.
     assert_eq!(
@@ -403,44 +403,9 @@ fn generated_tasks_inherit_the_items_of_their_parent() {
         json!({ "placed": expected, "unplaced": [] }),
         "{out}"
     );
-    // Inherited: no new link.
-    assert_eq!(p.links(implements[0]).len(), 1, "{out}");
-    assert_eq!(p.item_tasks("PL-A-2"), ["t1"]);
-}
-
-#[test]
-fn generated_tasks_without_a_place_are_named_in_one_warning() {
-    let mut p = Project::new();
-    p.doc(
-        "reqs",
-        "spec",
-        "# Reqs\n\n### REQ-001 Lock\n\nIt locks.\n\n### REQ-002 Open\n\nIt opens.\n",
-    );
-
-    let out = p.server.call(
-        "handoff_trace_tasks",
-        json!({ "mode": "apply", "estimate_hours": 1, "items": ["REQ-001", "REQ-002"] }),
-    );
-
-    assert_eq!(
-        out["roadmap"],
-        json!({ "placed": [], "unplaced": ["t1", "t2"] }),
-        "{out}"
-    );
-    let notices: Vec<&str> = out["warnings"]
-        .as_array()
-        .expect("warnings")
-        .iter()
-        .filter_map(Value::as_str)
-        .filter(|w| w.contains("ROADMAP_UNPLACED"))
-        .collect();
-    assert_eq!(notices.len(), 1, "{out}");
-    assert!(
-        notices[0].contains("t1") && notices[0].contains("t2"),
-        "{out}"
-    );
-    let preview = p.server.call("handoff_trace_tasks", json!({}));
-    assert_eq!(preview.get("roadmap"), None, "{preview}");
+    assert_eq!(p.links(implements[0]).len(), 2, "{out}");
+    assert_eq!(p.links(executes[0]), ["AT-001"], "{out}");
+    assert_eq!(p.item_tasks("PL-A-1"), implements);
 }
 
 #[test]
@@ -506,7 +471,7 @@ fn a_project_without_plan_items_is_told_nothing_new() {
 
     let out = p.server.call(
         "handoff_trace_tasks",
-        json!({ "mode": "apply", "estimate_hours": 1 }),
+        json!({ "mode": "apply", "allow_bulk": true, "estimate_hours": 1 }),
     );
     assert_eq!(out.get("roadmap"), None, "{out}");
 

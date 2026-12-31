@@ -195,26 +195,43 @@ fn suspect_link_is_reported_as_a_warning_finding() {
         link_baselines: baselines,
         ..item("SPEC-001")
     };
-    let input = TraceInput {
+    let mut input = TraceInput {
         items: vec![upstream, child],
         ..Default::default()
     };
-    let graph = TraceGraph::build(&input);
     let ctx = empty_ctx();
     let config = crate::storage::config::TraceLintConfig::default();
+    let find = |input: &TraceInput| {
+        evaluate(&TraceGraph::build(input), input, &ctx, &config, None)
+            .into_iter()
+            .find(|f| f.rule == "suspect_link")
+            .expect("suspect_link finding")
+    };
 
-    let findings = evaluate(&graph, &input, &ctx, &config, None);
-    let f = findings
-        .iter()
-        .find(|f| f.rule == "suspect_link")
-        .expect("suspect_link finding");
+    assert_eq!(find(&input).severity, Severity::Info, "nobody works on it");
+    input.notice_all_suspects = true;
+    assert_eq!(
+        find(&input).severity,
+        Severity::Warning,
+        "all are asked for"
+    );
+    input.notice_all_suspects = false;
+    input.task_requirement_links = vec![crate::trace::types::TaskRequirementLink {
+        task_id: "t1".to_string(),
+        stable_id: "SPEC-001".to_string(),
+        role: crate::trace::types::TaskLinkRole::Implements,
+        baseline_hash: None,
+    }];
+    let f = find(&input);
     assert_eq!(f.severity, Severity::Warning);
     assert_eq!(f.item.as_deref(), Some("SPEC-001"));
     // t-vfix.6: the message reads child -> upstream (the upstream is what
     // changed), not "REQ-001 refines SPEC-001".
     assert_eq!(
         f.message,
-        "SPEC-001 refines REQ-001, which has changed since this refines link's baseline was recorded"
+        "SPEC-001 refines REQ-001, which has changed since this refines link's baseline was recorded. \
+         Once checked, clear it: handoff_trace_suspect clear \
+         {\"item\":\"SPEC-001\",\"upstream\":\"REQ-001\"}"
     );
 }
 

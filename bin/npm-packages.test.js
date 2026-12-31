@@ -214,13 +214,13 @@ test("wait-npm-live requires a version and at least one package", () => {
   assert.notEqual(runWait({ args: ["1.2.3"], liveAfter: 0 }).status, 0);
 });
 
-test("release.yml waits long enough (10-20 min) for npm propagation, for platform packages and the wrapper", () => {
+test("release.yml waits long enough (20-60 min) for npm propagation, for platform packages and the wrapper", () => {
   const yml = releaseYml();
   const m = yml.match(/NPM_WAIT_TIMEOUT_SECONDS:\s*"?(\d+)"?/g) || [];
   assert.ok(m.length >= 2, "both the platform-package and wrapper checks must set a timeout");
   for (const line of m) {
     const secs = Number(line.match(/(\d+)/)[1]);
-    assert.ok(secs >= 600 && secs <= 1200, `timeout ${secs}s outside 600..1200`);
+    assert.ok(secs >= 1200 && secs <= 3600, `timeout ${secs}s outside 1200..3600`);
   }
   // A call is the command line plus any backslash-continued lines.
   const calls = [...yml.matchAll(/wait-npm-live\.sh "\$version"(?:[^\n]*\\\n)*[^\n]*/g)];

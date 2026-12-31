@@ -3,22 +3,31 @@
 //! integration-test process gets a short wait. The request is still written and
 //! polled and still times out, unlike with `0`, which skips it.
 //!
-//! The variable is set before `main`, while the process has one thread, so no
+//! The limits of [`super::wait::PATIENT_ENV`] are set here as well.
+//!
+//! The variables are set before `main`, while the process has one thread, so no
 //! test can read the environment while it is written. A value given by the
 //! caller, or set by a test for itself, stays.
 
 use handoff_mcp::charts::file_channel::CHART_TIMEOUT_ENV;
 
+use super::wait::PATIENT_ENV;
+
 /// Milliseconds a test waits for a chart.
 const TEST_CHART_TIMEOUT_MS: &str = "200";
 
-extern "C" fn shorten_chart_timeout() {
+extern "C" fn set_time_limits() {
+    for (name, value) in PATIENT_ENV {
+        if std::env::var_os(name).is_none() {
+            std::env::set_var(name, value);
+        }
+    }
     if std::env::var_os(CHART_TIMEOUT_ENV).is_none() {
         std::env::set_var(CHART_TIMEOUT_ENV, TEST_CHART_TIMEOUT_MS);
     }
 }
 
-/// Has the loader call [`shorten_chart_timeout`] before `main`.
+/// Has the loader call [`set_time_limits`] before `main`.
 #[used]
 #[cfg_attr(
     any(target_os = "linux", target_os = "freebsd"),
@@ -26,7 +35,7 @@ extern "C" fn shorten_chart_timeout() {
 )]
 #[cfg_attr(target_vendor = "apple", link_section = "__DATA,__mod_init_func")]
 #[cfg_attr(windows, link_section = ".CRT$XCU")]
-static BEFORE_MAIN: extern "C" fn() = shorten_chart_timeout;
+static BEFORE_MAIN: extern "C" fn() = set_time_limits;
 
 /// Each case runs this test binary again, so that neither the caller's
 /// environment nor a test that chose a value for itself decides the outcome.

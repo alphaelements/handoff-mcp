@@ -727,6 +727,12 @@ pub struct SubItem {
     /// once `origin=body`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub milestone: Option<String>,
+    /// `- covers: <id>[, <id>...]` of a plan item: the requirements the item is
+    /// there to carry out (SPEC-PLN-003). Read from the body every time and
+    /// never stored: an older version drops keys it does not know when it
+    /// rewrites a document, and leaves nothing to notice that by.
+    #[serde(skip)]
+    pub covers: Vec<String>,
     /// REQ-GUI-REQ-001: `- mock: <path>` attribute line — the HTML mock this
     /// GUI requirement is verified against. Body-owned once `origin=body`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -967,6 +973,7 @@ impl Default for SubItem {
             reserved_attrs: BTreeMap::new(),
             assignee: None,
             milestone: None,
+            covers: Vec::new(),
             mock: None,
             golden: None,
             viewport: None,

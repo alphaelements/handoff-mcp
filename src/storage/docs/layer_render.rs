@@ -59,6 +59,8 @@ pub struct ItemRenderAttrs {
     pub environment: Option<String>,
     /// `- milestone: <name>` (REQ-MS-ITEM-001).
     pub milestone: Option<String>,
+    /// `- covers: <id>[, <id>...]` of a plan item.
+    pub covers: Vec<String>,
     /// `- mock: <path>` (REQ-GUI-REQ-001).
     pub mock: Option<String>,
     /// `- golden: <path>` (REQ-GUI-REQ-001).
@@ -142,6 +144,9 @@ pub fn render_attrs_block(attrs: &ItemRenderAttrs) -> String {
     }
     if let Some(milestone) = &attrs.milestone {
         out.push_str(&format!("- milestone: {milestone}\n"));
+    }
+    if !attrs.covers.is_empty() {
+        out.push_str(&format!("- covers: {}\n", attrs.covers.join(", ")));
     }
     if let Some(mock) = &attrs.mock {
         out.push_str(&format!("- mock: {mock}\n"));

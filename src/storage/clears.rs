@@ -70,6 +70,14 @@ pub struct ClearedResult {
     pub run_id: String,
 }
 
+/// One cleared `code`-kind suspect: the files whose present content is now the
+/// recorded one.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ClearedCode {
+    pub item: String,
+    pub files: Vec<String>,
+}
+
 /// One `.handoff/trace/clears/<clear_id>.json` file's full contents
 /// (wiki/260 §4.1).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -87,6 +95,8 @@ pub struct ClearRecord {
     pub tasks: Vec<ClearedTask>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub results: Vec<ClearedResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub code: Vec<ClearedCode>,
 }
 
 /// Mirrors `storage::runs`'s own collision-avoidance random suffix
@@ -188,6 +198,7 @@ mod tests {
             }],
             tasks: vec![],
             results: vec![],
+            code: vec![],
         };
 
         let path = write_clear_record(&handoff, &mut record).unwrap();
@@ -223,6 +234,7 @@ mod tests {
             links: vec![],
             tasks: vec![],
             results: vec![],
+            code: vec![],
         };
 
         let mut first = base.clone();

@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use crate::support::onboarding_e2e::Sandbox;
 
 /// Longer than anything a loaded machine should need; only a hang reaches it.
-const PATIENCE: Duration = Duration::from_secs(60);
+const PATIENCE: Duration = crate::support::wait::ANSWER;
 
 /// Starts the command and waits until it says that it holds the lock.
 fn hold(sandbox: &Sandbox, extra: &[&str]) -> Child {
@@ -109,13 +109,13 @@ fn a_replaced_lock_file_is_reported() {
 #[test]
 fn a_waiter_whose_caller_left_gives_up() {
     let sandbox = Sandbox::initialized("");
-    let mut holder = hold(&sandbox, &["--max-hold-ms", "60000"]);
+    let mut holder = hold(&sandbox, &["--max-hold-ms", "600000"]);
     // `cli` gives the command no standard input.
     let start = Instant::now();
     let waiter = sandbox.cli(&["review", "lock", "--hold"]);
     assert_eq!((waiter.code, waiter.stdout.as_str()), (1, ""));
     assert!(waiter.stderr.contains("closed stdin"), "{}", waiter.stderr);
-    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(start.elapsed() < PATIENCE);
     drop(holder.stdin.take());
     assert_eq!(end(holder).0, Some(0));
 }

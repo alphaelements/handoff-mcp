@@ -16,7 +16,7 @@ struct Project {
 
 impl Project {
     fn new() -> Self {
-        let sandbox = Sandbox::initialized("");
+        let sandbox = Sandbox::ungated("");
         let mut server = sandbox.server();
         server.ok(
             "handoff_update_config",
@@ -437,9 +437,10 @@ fn a_suspect_on_a_plan_item_is_listed_but_not_counted() {
     );
 
     // The plan item's link is suspect ...
-    let listed = p
-        .server
-        .call("handoff_trace_suspect", json!({ "action": "list" }));
+    let listed = p.server.call(
+        "handoff_trace_suspect",
+        json!({ "action": "list", "include_informational": true }),
+    );
     assert!(listed.to_string().contains("PL-001"), "{listed}");
     // ... and only the requirement's is counted.
     let report = p.server.call("handoff_trace_report", json!({}));

@@ -823,3 +823,139 @@ fn verified_hashes_are_the_current_ones_and_empty_for_a_criterion_there_is_not()
         )])
     );
 }
+
+/// `SPEC-001` refines and `ST-001` verifies `REQ-001`, which changed after both
+/// links and the link of task `t1` were made.
+fn changed_with_a_task(linked_item: &str, role: TaskLinkRole, status: Option<&str>) -> TraceInput {
+    let baselines = BTreeMap::from([("REQ-001".to_string(), "old".to_string())]);
+    TraceInput {
+        items: vec![
+            TraceItemInput {
+                def_hash: Some("new".to_string()),
+                ..item("REQ-001")
+            },
+            TraceItemInput {
+                refines: vec!["REQ-001".to_string()],
+                link_baselines: baselines.clone(),
+                def_hash: Some("spec".to_string()),
+                ..item("SPEC-001")
+            },
+            TraceItemInput {
+                verifies: vec!["REQ-001".to_string()],
+                link_baselines: baselines,
+                def_hash: Some("test".to_string()),
+                ..item("ST-001")
+            },
+        ],
+        task_requirement_links: vec![TaskRequirementLink {
+            task_id: "t1".to_string(),
+            stable_id: linked_item.to_string(),
+            role,
+            baseline_hash: Some("old".to_string()),
+        }],
+        task_status: status
+            .map(|s| ("t1".to_string(), s.to_string()))
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// The suspects to act on, as `kind item`.
+fn to_act_on(input: &TraceInput, states: &HashMap<String, ItemState>) -> Vec<String> {
+    compute(input, states)
+        .suspects
+        .iter()
+        .filter(|s| s.actionable)
+        .map(|s| format!("{:?} {}", s.kind, s.item))
+        .collect()
+}
+
+#[test]
+fn a_change_matters_to_a_task_only_while_it_is_being_worked_on() {
+    for (status, expected) in [
+        (Some("todo"), false),
+        (Some("in_progress"), true),
+        (Some("review"), true),
+        (Some("blocked"), true),
+        (Some("done"), false),
+        (Some("skipped"), false),
+        (None, true),
+    ] {
+        let input = changed_with_a_task("REQ-001", TaskLinkRole::Implements, status);
+        let out = to_act_on(&input, &HashMap::new());
+        assert_eq!(
+            out.contains(&"Task REQ-001".to_string()),
+            expected,
+            "{status:?}: {out:?}"
+        );
+
+        let input = changed_with_a_task("SPEC-001", TaskLinkRole::Implements, status);
+        let out = to_act_on(&input, &HashMap::new());
+        assert_eq!(
+            out.contains(&"Link SPEC-001".to_string()),
+            expected,
+            "{status:?}: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn the_upstream_of_a_spec_matters_to_who_implements_it_not_to_who_runs_it() {
+    let input = changed_with_a_task("SPEC-001", TaskLinkRole::Executes, Some("in_progress"));
+    let out = to_act_on(&input, &HashMap::new());
+    assert!(!out.contains(&"Link SPEC-001".to_string()), "{out:?}");
+}
+
+#[test]
+fn a_change_of_the_plan_is_nothing_to_act_on() {
+    let mut input = changed_with_a_task("REQ-001", TaskLinkRole::Implements, Some("in_progress"));
+    input.plan_item_ids = ["REQ-001".to_string()].into();
+    assert_eq!(to_act_on(&input, &HashMap::new()), Vec::<String>::new());
+}
+
+#[test]
+fn a_verification_never_run_has_nothing_to_repeat() {
+    let input = changed_with_a_task("SPEC-001", TaskLinkRole::Implements, Some("todo"));
+    let not_run = states(&[("ST-001", ItemState::NotRun)]);
+    assert_eq!(to_act_on(&input, &not_run), Vec::<String>::new());
+    let passing = states(&[("ST-001", ItemState::Passing)]);
+    assert_eq!(to_act_on(&input, &passing), ["Link ST-001"]);
+}
+
+#[test]
+fn a_repeated_verification_ends_its_link_mark_though_a_file_changed_too() {
+    let mut input = changed_with_a_task("SPEC-001", TaskLinkRole::Implements, Some("todo"));
+    input.runs_latest = HashMap::from([("ST-001".to_string(), "pass".to_string())]);
+    input.runs_latest_verified_hashes = HashMap::from([(
+        "ST-001".to_string(),
+        BTreeMap::from([("REQ-001".to_string(), "new".to_string())]),
+    )]);
+    input.code_drift_items = ["ST-001".to_string()].into();
+    let passing = states(&[("ST-001", ItemState::Passing)]);
+    assert_eq!(to_act_on(&input, &passing), ["Code ST-001"]);
+}
+
+#[test]
+fn a_pass_of_an_older_definition_matters_whatever_the_state() {
+    let mut input = changed_with_a_task("SPEC-001", TaskLinkRole::Implements, Some("todo"));
+    input.runs_latest = HashMap::from([("SPEC-001".to_string(), "pass".to_string())]);
+    input.runs_latest_hashes = HashMap::from([(
+        "SPEC-001".to_string(),
+        RunResultHashes {
+            def_hash: Some("before".to_string()),
+            body_hash: None,
+        },
+    )]);
+    let uncovered = states(&[("SPEC-001", ItemState::Uncovered)]);
+    assert_eq!(to_act_on(&input, &uncovered), ["Result SPEC-001"]);
+}
+
+#[test]
+fn a_changed_file_matters_to_a_pass_only() {
+    let mut input = changed_with_a_task("SPEC-001", TaskLinkRole::Implements, Some("todo"));
+    input.code_drift_items = ["SPEC-001".to_string()].into();
+    assert_eq!(to_act_on(&input, &HashMap::new()), Vec::<String>::new());
+    input.runs_latest = HashMap::from([("SPEC-001".to_string(), "pass".to_string())]);
+    assert_eq!(to_act_on(&input, &HashMap::new()), ["Code SPEC-001"]);
+}

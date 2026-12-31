@@ -322,7 +322,7 @@ fn the_server_does_not_wait_for_the_index_and_catches_up() {
         if answer.get("index_pending").is_none() {
             break;
         }
-        assert!(started.elapsed() < Duration::from_secs(60), "{answer}");
+        assert!(started.elapsed() < crate::support::wait::ANSWER, "{answer}");
         std::thread::sleep(Duration::from_millis(50));
         answer = server.query();
     }
@@ -356,7 +356,7 @@ fn a_query_that_takes_too_long_is_answered_empty_and_records_nothing() {
     // The index is completed all the same.
     let started = Instant::now();
     while cache_files(&dir).len() < DOCS.len() {
-        assert!(started.elapsed() < Duration::from_secs(60));
+        assert!(started.elapsed() < crate::support::wait::ANSWER);
         std::thread::sleep(Duration::from_millis(50));
     }
     server.stop();

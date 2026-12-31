@@ -12,7 +12,6 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -79,8 +78,8 @@ impl Server {
 
         let line = self
             .lines
-            .recv_timeout(Duration::from_secs(10))
-            .unwrap_or_else(|_| panic!("no response for {name} within 10s"));
+            .recv_timeout(crate::support::wait::ANSWER)
+            .unwrap_or_else(|_| panic!("no response for {name}"));
         let resp: Value = serde_json::from_str(&line).expect("valid JSON-RPC response");
         assert_eq!(resp["id"], id, "response id must match request id");
         assert!(
@@ -145,7 +144,7 @@ impl Fixture {
         });
         match doc_id {
             Some(id) => args["doc_id"] = json!(id),
-            None => args["layer"] = json!("basic_spec"),
+            None => args["layer"] = json!("requirement"),
         }
         self.server.call("handoff_doc_save", args)
     }
@@ -205,10 +204,7 @@ fn adding_a_sub_item_warns_new_requirement_detected() {
     );
     let hits = warnings_with_code(&added, "NEW_REQUIREMENT_DETECTED");
     assert_eq!(hits.len(), 1, "{added}");
-    assert!(hits[0]["message"]
-        .as_str()
-        .unwrap()
-        .contains("New requirement REQ-303 detected"));
+    assert_eq!(hits[0]["affected_items"], json!(["REQ-303"]));
 }
 
 #[test]
@@ -274,7 +270,7 @@ fn load_context_suspect_summary_null_then_populated() {
     assert!(ctx["suspect_summary"].is_null(), "{ctx}");
 
     // Link a task (records its baseline), then change the requirement's
-    // definition: the task-kind suspect shows up once trace_report persists.
+    // definition: the task-kind suspect shows up once a session was closed.
     let task = f.create_task("Implements REQ-301");
     f.link(&task, "REQ-301");
     f.save_doc(
@@ -284,12 +280,27 @@ fn load_context_suspect_summary_null_then_populated() {
             "### REQ-301 First\n\nRewritten.",
         ),
     );
-    f.server.call(
-        "handoff_trace_report",
-        json!({ "project_dir": f.dir.to_string_lossy() }),
-    );
+    assert!(f.load_context()["suspect_summary_hint"].is_string());
+    let project = f.dir.to_string_lossy().to_string();
+    for (tool, arguments) in [
+        (
+            "handoff_update_task",
+            json!({ "project_dir": project, "task": { "id": task, "status": "in_progress" } }),
+        ),
+        (
+            "handoff_save_context",
+            json!({ "project_dir": project, "summary": "s", "session_status": "active" }),
+        ),
+        (
+            "handoff_save_context",
+            json!({ "project_dir": project, "summary": "s" }),
+        ),
+    ] {
+        f.server.call_raw(tool, arguments);
+    }
 
     let ctx = f.load_context();
+    assert!(ctx.get("suspect_summary_hint").is_none(), "{ctx}");
     let summary = &ctx["suspect_summary"];
     assert!(!summary.is_null(), "{ctx}");
     assert!(summary["total"].as_u64().unwrap() >= 1, "{summary}");

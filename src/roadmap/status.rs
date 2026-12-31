@@ -71,6 +71,14 @@ pub struct ItemStatus {
     pub open: bool,
     pub complete: bool,
     pub counts: Counts,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub covers: Vec<String>,
+    /// Of these, what nobody has made a task for yet.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
+    /// Unfinished tasks for what it covers that are not on it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub outside_tasks: Vec<super::OutsideTask>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
@@ -233,6 +241,9 @@ pub fn plan_status(
                 open: item.open,
                 complete: item.complete,
                 counts: counts_of(roadmap, i, tasks),
+                covers: item.covers.clone(),
+                missing: item.missing.clone(),
+                outside_tasks: item.outside_tasks.clone(),
             }
         })
         .collect();

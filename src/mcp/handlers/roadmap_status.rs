@@ -161,17 +161,19 @@ pub(super) fn status(ctx: &HandlerContext, arguments: &Value) -> Result<String> 
 
     let Loaded {
         docs,
+        unreadable,
         config,
         config_warning,
         tasks,
     } = Loaded::read(handoff, &mut warnings)?;
-    let project = Project::build(
+    let mut project = Project::build(
         handoff,
         docs,
         config.as_ref(),
         config_warning,
         Some(&tasks.tree),
     )?;
+    warnings.extend(project.doubt_unread_covers(&unreadable));
     let sessions_dir = handoff.join("sessions");
     let entries = read_session_entries(&sessions_dir)?;
 

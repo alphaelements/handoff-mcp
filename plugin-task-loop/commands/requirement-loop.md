@@ -1,6 +1,6 @@
 ---
 description: Requirements-authoring loop — profile selection, architecture, NFR, parallel scope decomposition, adversarial verification, roadmap and baseline, with a user approval gate between every phase
-argument-hint: '<project or feature description> | resume'
+argument-hint: '<project or feature description> | plan: <slug> item: <PL id> | tasks: on_start|all | resume'
 ---
 
 # Requirement Loop (Requirements Coordinator)
@@ -23,7 +23,7 @@ Phase 1  Architecture design         (coordinator + user)   -> Gate #1  system c
 Phase 2  Shared contracts (NFR)      (coordinator + user)   -> Gate #2  NFR checklist result
 Phase 3  Basic requirements          (Workflow: DRAFT+CHECK)-> Gate #3  tree + coverage + lint
 Phase 4  Adversarial verification    (Workflow: REVIEW loop)-> Gate #4  final requirements + quality
-Phase 5  Roadmap                     (coordinator)          -> Gate #5  tasks + schedule + plan + settings
+Phase 5  Roadmap                     (coordinator)          -> Gate #5  plan with covers + settings
 Phase 6  Baseline and handoff        (coordinator)          -> /session-loop
 ```
 
@@ -37,7 +37,7 @@ without an explicit "approved" answer.
 |---|---|---|
 | 0-2 | coordinator (you) with the user | needs user decisions; no agent can answer them |
 | 3-4 | `requirement-execute` Workflow | per-scope work is independent and parallel; review needs a fresh Opus context |
-| 5-6 | coordinator (you) | short, mechanical, and need the user's approval of tasks and schedule |
+| 5-6 | coordinator (you) | short, mechanical, and need the user's approval of the plan |
 
 > **One Workflow run covers Phases 3 and 4.** `requirement-execute` runs
 > DRAFT -> CHECK -> REVIEW (-> REWORK, up to `max_rounds`) -> REGISTER (registrar ->
@@ -57,6 +57,9 @@ without an explicit "approved" answer.
 | `elite_model` | `fable` | Model of the `elite-requirement-author`; read under `elite` only. Omit it unless the user names a model for this run |
 | `max_rounds` | `2` | Max DRAFT/CHECK/REVIEW gate-loop rounds. Prefer `[trace.requirement_gate]` in config |
 | `checker_types` | `['iso29148','nfr','completeness']` | Checks each `requirement-checker` runs |
+| `plan` | the plan made from the brainstorm report | Slug or id of the plan document the requirements are for |
+| `item` | the first unfinished item | `PL-` id: write the requirements of this item only |
+| `tasks` | `on_start` | `on_start` = make no tasks and no verification items here: requirements are assigned to plan items (`covers`), and `/session-loop` makes the tasks of an item when it is started. `all` = one task per requirement now; only when the user asks for it |
 | `skip_register` | `false` | `true` = skip the registrar stage (register only after the approval gates) |
 | `stop_after` | `register` | `elicit` / `check` / `review` / `register`: stop once that stage has completed |
 | `response_language` | the user's language | Passed to the workflow so agent reports match the user |
@@ -72,6 +75,24 @@ skip_checks = []
 
 Read it with `handoff_get_config` and pass it through to the workflow **verbatim**
 (see Phase 3). Never translate or pre-filter it yourself.
+
+### Requirements for a plan item (`plan`, `item`)
+
+The work is planned as a roadmap whose items are detailed one after the other, so requirements are
+written for the item that comes next and not for everything at once.
+
+- **Which plan.** `plan` names it, and so does `item`: an item is in one plan. Without either, look
+  for the plans made from the brainstorm report: `handoff_doc_list(doc_type="plan")`, then
+  `handoff_doc_get(doc_id=..., format="meta")`, whose `related` names the id of the report with
+  `implements`. Use the only one and say so; with several, ask. With none, Phase 5 makes one.
+- **Which item.** `item` names it. Without it, recommend the first unfinished item of the plan
+  (`handoff_roadmap(action="next", selector="<plan>")`) and offer the whole scope as the other choice.
+- **The second item and later ones.** When the project has a profile, an architecture (`SYS-*`) and
+  an NFR document, Phases 0 to 2 only check whether something changed for this item, without gates of
+  their own. **There is one approval, at the end of Phase 5**: it takes the place of Gates #0 to #5 and
+  shows what changed, the requirements, the review, and their assignment to the plan. Stop earlier
+  only for something the user has to decide before the requirements can be written.
+- **The baseline** of Phase 6 is tagged `reqflow-<project>-<PL id>`.
 
 ### Pipeline profile (`elite` is opt-in)
 
@@ -128,6 +149,9 @@ content lives in handoff documents (`doc_id`).
       { "id": "billing", "status": "registered", "doc_id": "doc-yyy" }
     ],
     "nfr_doc_id": "doc-zzz",
+    "plan_doc_id": "<plan document or null>",
+    "plan_item": "<PL id or null>",
+    "task_creation": "on_start",
     "parent_task_id": "<task id or null>",
     "workflow_run_id": "<Workflow run id or null>",
     "round": 1
@@ -138,10 +162,12 @@ content lives in handoff documents (`doc_id`).
 | Field | Meaning |
 |---|---|
 | `current_phase` | The phase to **re-enter** on resume (0-6): the phase in progress, or waiting at its gate, when the flow stopped. |
-| `completed_phases` | Phases whose gate passed. Never shrinks; a re-entered phase is not listed until its gate passes. |
+| `completed_phases` | Phases whose gate passed; in a run with a single approval (see "Requirements for a plan item"), phases that are finished. Never shrinks; a re-entered phase is not listed until its gate passes. |
 | `gate_results` | Per-phase gate outcome keyed by the phase number as a string: `{ "passed": true }`, plus `"notes"` for a conditional pass. |
 | `scopes[]` | One entry per scope: stable unique `id`, `title`, `doc_id` (the scope's requirement document once one exists, else `null`), `status` (below). |
 | `nfr_doc_id` | The NFR document from Phase 2 (`null` before then). |
+| `plan_doc_id`, `plan_item` | The plan and the item this run writes requirements for (`null`: none yet, or the whole scope). |
+| `task_creation` | `on_start` or `all`, as asked for at the start. |
 | `parent_task_id` | The `reqflow` parent task created in Phase 3 (`null` before then). |
 | `workflow_run_id` | Run id of the last `requirement-execute` launch. Record it as soon as the launch returns. |
 | `round` | Workflow gate-loop round reached in the current Phase 3-4 cycle (`0` before Phase 3). |
@@ -154,7 +180,7 @@ content lives in handoff documents (`doc_id`).
 | `drafted` | Phase 3: worker wrote a usable document (`doc_id` set) |
 | `checked` | Phase 3: checker verdict `PASS` (or the user accepted the findings at Gate #3) |
 | `approved` | Phase 4: reviewer passed this scope / the user accepted it at Gate #4 |
-| `registered` | Phase 4: the run returned `registered: true` and the registrar covered this scope |
+| `registered` | `tasks: on_start`: Phase 5 named the requirements of this scope in `covers` (or put them off). `tasks: all`: the run returned `registered: true` and the registrar covered this scope |
 
 A scope is **complete** only when its status is `registered`. **`pending_scopes`** is not
 stored; it is derived on resume as every scope whose status is not `registered`. If the
@@ -225,7 +251,8 @@ Done in Step 0, after `handoff_load_context`:
    the scope to `defined` (no usable document remains); report the demotion.
 5. Show a one-screen summary (current phase, completed phases, scope table id / status, `round`)
    and ask for confirmation, with "start over" as the alternative.
-6. Re-enter `current_phase`, re-running its preflight checklist and re-asking its gate. Skip every
+6. Take `plan_doc_id`, `plan_item` and `task_creation` from the state as if they had been passed: do
+   not ask for them again. Re-enter `current_phase`, re-running its preflight checklist and re-asking its gate (with a single approval, only the one at the end). Skip every
    phase in `completed_phases` unless the user explicitly asks for it:
    - **Phases 0-2** (dialog): keep approved decisions; do not re-ask what `gate_results` records
      as passed.
@@ -391,6 +418,8 @@ Save `reqflow_state` (`completed_phases: [0]`, `current_phase: 1`).
    - Embed the **system-context diagram** (Mermaid in a fenced block) showing actors and
      external systems.
    - Pass `layer` explicitly on every `handoff_doc_save`.
+   With an `item`, write only what this item needs: its `BS-SCOPE-*` entries and the text of the
+   item say how far it goes.
 4. **Split into scopes**: each scope owns one ID prefix and one root requirement, and becomes
    the unit of parallel work in Phase 3. Register new prefixes before use:
 
@@ -506,8 +535,10 @@ Save `reqflow_state` (`nfr_doc_id`, `completed_phases: [0,1,2]`, `current_phase:
 
 **Executor**: `requirement-execute` Workflow.
 
-1. **Create the parent task** that the registrar will attach everything to, outside the
-   workflow, so the whole batch can be reviewed or cancelled as a unit:
+1. **Only under `tasks: all`: create the parent task** that the registrar will attach everything to,
+   outside the workflow, so the whole batch can be reviewed or cancelled as a unit. Under
+   `on_start` no task is made in this loop, and `parent_task_id` is left out below. While a plan is
+   active, add `plan_items: ["<PL id>"]`:
 
    ```
    handoff_update_task(task={ title: "Requirements: <project>", status: "in_progress",
@@ -540,7 +571,8 @@ Save `reqflow_state` (`nfr_doc_id`, `completed_phases: [0,1,2]`, `current_phase:
      args: {
        profile: '<pipeline profile>',        // as resolved under "Pipeline profile"; omit or 'standard' = the multi-agent pipeline
        // elite_model: '<model>',            // elite only, and only when the user names a model for this run
-       parent_task_id: '<parent task id>',
+       task_creation: 'on_start',            // 'all' only when the user asked for a task per requirement
+       // parent_task_id: '<parent task id>', plan_item: '<PL id>',   // 'all' only
        scopes: [
          {
            id: 'auth',                       // unique scope id
@@ -591,7 +623,8 @@ Save `reqflow_state` (`nfr_doc_id`, `completed_phases: [0,1,2]`, `current_phase:
       normal task of every item that has a `mock` line. In Phase 5 these come out of the same
       preview/apply call as the other tasks (the registrar's stage also creates them); do not
       create VRT tasks manually and do not apply a second time for scopes already registered
-      (see Phase 5, step 2).
+      (see Phase 5, step 4). This and point 4 are for `tasks: all`. Under `on_start` the tasks,
+      those for VRT included, are written when the plan item is started.
    4. **Tie the generated tasks to the release scope.** Pass the scope's milestone as
       `default_milestone` on every `handoff_trace_tasks(mode="apply")` call so the normal and VRT
       tasks both get `schedule.milestone` (an item's own `- milestone:` line, else its document's
@@ -610,7 +643,7 @@ Save `reqflow_state` (`nfr_doc_id`, `completed_phases: [0,1,2]`, `current_phase:
    | `worker_reports[{round, scope_id, report}]` | `report: null` = the worker crashed |
    | `checker_reports[{round, scope_id, doc_id, report}]` | `{findings[], verdict: PASS|REDO}` |
    | `review_report` | `{verdict, findings[], rework_notes}` or `null` |
-   | `registrar_report` | `{tasks_created, links_created, lint_result, scaffold_docs[]}` or `null` |
+   | `registrar_report` | `{tasks_created, links_created, lint_result, warnings[], scaffold_docs[]}` or `null` |
    | `test_spec_report` | `{items_completed, items_flagged, remaining_tbd, warnings[]}` from the test-spec-worker, or `null` (not run / crashed) |
    | `test_spec_check_reports[{round, doc_id, report}]` | ISO 29119 check of each scaffolded test-specification document: `report` is `{findings[], verdict}`, `null` = the checker crashed; `[]` when nothing was scaffolded |
    | `pending_followups[]` | unresolved BLOCKER/MAJOR findings, including `source: 'workflow'` crashes |
@@ -641,13 +674,15 @@ checker verdict and findings, and lint counts; options "Approve / Send a scope b
 
 > **Registration must follow approval.** `requirement-execute` accepts `skip_register: true`
 > (the gate loop runs but the registrar stage does not) and `stop_after`
-> (`elicit` | `check` | `review` | `register`; default `register`). Launch with
+> (`elicit` | `check` | `review` | `register`; default `register`). Under `tasks: on_start` the
+> register stage creates nothing, so leave both out. Under `tasks: all` launch with
 > `skip_register: true` (or `stop_after: "review"`) so no tasks or verification items exist before
 > Gate #3/#4 is approved, then register after approval. A targeted re-run ("Send a scope back" /
 > "Run another targeted round") still gives the reviewer only the named scope's documents, so run a
 > full-scope pass afterwards for cross-scope review; and if an earlier run already registered,
 > list the existing tasks under `parent_task_id` and cancel or reuse them first, because a new
-> registrar run can create duplicates.
+> registrar run can create duplicates (`tasks: all`; under `on_start` a run creates nothing to
+> duplicate).
 
 Save `reqflow_state` (`scopes[].status` set to `drafted` / `checked` per the status table, `completed_phases: [0..3]`, `current_phase: 4`).
 
@@ -675,8 +710,8 @@ After the run returns, read `review_report`, `pending_followups`, `requirement_l
 
 File each follow-up, and any other issue you discover, by
 `agents/_bug-report-protocol.md` (duplicate-check against `handoff_list_tasks` first) with
-`handoff_update_task` (omit `id`): title `[req-followup] <message>`, `origin_task_id` = the
-`reqflow` `parent_task_id`, `labels: ["found-during-loop", "req-followup", "<kind>"]` with the
+`handoff_update_task` (omit `id`): title `[req-followup] <message>`, `plan_items` = the plan item
+the requirements are for (under `tasks: all`, `origin_task_id` = the `reqflow` `parent_task_id`), `labels: ["found-during-loop", "req-followup", "<kind>"]` with the
 kind `bug` for a defect, else `improvement` or `spec`, `triage` as the protocol says, priority
 `high` for BLOCKER, `medium` for MAJOR, notes with scope, item, source stage and the run id, and
 `requirement_ids` of the item it is about (or the label `no-trace`, or `needs a requirement:` in
@@ -686,27 +721,34 @@ with the reason in the notes.
 **Gate #4 — preflight "Gate 4 to 5"** (detailed requirements and verification design).
 Apply it according to the project profile: for `minimal`/`bugfix`, acceptance criteria already
 yield verification items, so the basic-spec/system-test rows are N/A — say so explicitly.
-Under `standard`/`full`, `handoff_trace_report` must show horizontal coverage and the reviewer
-(this run's `review_report`) must have passed.
+Under `tasks: on_start` the gate asks for one thing: the reviewer (this run's `review_report`)
+passed. The assignment to the plan is judged at Gate #5; verification items and coverage are checked
+when the item is started.
+Under `tasks: all` with `standard`/`full`, `handoff_trace_report` must also show horizontal coverage.
 
 `AskUserQuestion`: show the final requirement list per scope, the quality report
 (checker verdicts, review findings, follow-ups filed), and `rounds` used; options
 "Approve / Run another targeted round / Suspend / Stop". Read the "Registration must follow approval" note under Gate #3
 before offering the targeted round (duplicate registration, no cross-scope review).
 
-Save `reqflow_state` (`round`, `scopes[].status` set to `approved`, or `registered` for scopes the run
-registered with `registered: true`, `completed_phases: [0..4]`, `current_phase: 5`).
+Save `reqflow_state` (`round`, `scopes[].status` set to `approved`, or under `tasks: all` `registered`
+for scopes the run registered with `registered: true`, `completed_phases: [0..4]`, `current_phase: 5`).
 
 #### Workflow behaviors you must account for
 
-- **The registrar runs inside the workflow, before Gate #4.** On `passed: true` the run ends with
+- **Under `task_creation: 'on_start'` the registrar creates nothing.** It checks the links of the
+  documents and runs the lint; `tasks_created` is 0 and `scaffold_docs` is empty. What it finds broken
+  is in `pending_followups` (`source: 'registrar'`): fix it before Phase 5. The points below
+  about created tasks concern `all`.
+- **The registrar runs inside the workflow, before Gate #4.** Under `all`, on `passed: true` the run ends with
   `requirement-registrar` creating verification items (`trace_scaffold`) and tasks
   (`trace_tasks`) under `parent_task_id`. Treat those tasks as **proposed until Gate #5**:
   Phase 5 verifies them rather than creating them again, and if the user rejects at Gate #4 or
   #5, cancel them as a unit through the `reqflow` parent task. This is why Phase 3 creates a
   dedicated parent task.
 - **`registered: false` with `passed: true`** means the documents were approved but nothing was
-  registered. Phase 5 performs the registration itself.
+  registered. Phase 5 performs the registration itself (under `on_start`: run
+  `handoff_trace_lint(limit=500)` and fix the errors in these documents).
 - **`passed: false` registers nothing.** Do not enter Phase 5 until the user resolves Gate #4.
 
 #### Register stage
@@ -714,7 +756,8 @@ registered with `registered: true`, `completed_phases: [0..4]`, `current_phase: 
 The Register stage is **one stage of the same workflow run** (phase numbering is unchanged:
 Phase 5 Roadmap and Phase 6 Baseline stay exactly as they are). It runs four steps in order,
 only when the gate loop converged (`passed: true`) and registration is not skipped
-(`skip_register` / `stop_after`):
+(`skip_register` / `stop_after`). Under `task_creation: 'on_start'` only the link check and step 4
+run:
 
 1. **`requirement-registrar`** scaffolds verification items into the `acceptance` layer and,
    under `standard` / `full`, the `system_test` layer (`trace_scaffold`), then generates the
@@ -777,9 +820,10 @@ Phase 3 applies unchanged: independently verify the trees and lint counts yourse
 
 ### Phase 5: Roadmap
 
-**Executor**: you. Registration was proposed by the workflow; you verify, schedule and document it.
+**Executor**: you. **Under `tasks: on_start` do steps 1, 3 and 6 only**; steps 2, 4 and 5 are for
+`tasks: all`, where registration was proposed by the workflow and you verify and schedule it.
 
-1. **Milestone integration** (REQ-MS-PIPE-002) - do this **before** any task is applied, so the
+1. **Milestone integration** (REQ-MS-PIPE-002) - do this **before** the plan is written or any task is applied, so the
    milestone names that tasks inherit are registered and the requirement items carry them:
    1. **Collect** the milestone names the scopes use: the roadmap/scope documents from Phase 3 and
       every requirement item's `- milestone: <name>` attribute line
@@ -800,8 +844,8 @@ Phase 3 applies unchanged: independently verify the trees and lint counts yourse
       `handoff_doc_req_list(category=<prefix>, milestone_filter=<name>)` per scope to confirm the count
       matches; an item with no effective milestone is a gap - ask the user rather than guessing.
    5. **Remember the default**: choose the milestone that most of a scope's tasks belong to as that
-      scope's `default_milestone`; step 2 passes it to `handoff_trace_tasks` when it applies tasks.
-2. **Scaffold verification items** (only when `registered` is `false` — the registrar already
+      scope's `default_milestone`; step 4 passes it to `handoff_trace_tasks` when it applies tasks.
+2. **Scaffold verification items** (`tasks: all` only, and only when `registered` is `false` — the registrar already
    did this when `registered: true`):
    - Read the trace profile: `handoff_get_config` → `[trace] profile`.
    - **`minimal`/`bugfix`**: skip scaffolding entirely (AC items are the verification items).
@@ -815,8 +859,45 @@ Phase 3 applies unchanged: independently verify the trees and lint counts yourse
    - Run the test-spec-worker pattern: for each scaffolded document, complete `(TBD)`
      placeholders in the generated items (preconditions, steps, environment) — or file a
      follow-up task if time-constrained.
-   - Run `trace_lint` to confirm no `task_unlinked` findings.
-3. **Tasks**:
+   - Run `handoff_trace_lint(rules=["task_unlinked"])` to confirm there is no finding.
+3. **Assign the requirements to the plan** (the plan document is written by brainstorm-loop, or is
+   an output of this loop; lifecycle: brainstorm-loop, optional spec-loop, requirement-loop, then `/session-loop`).
+
+   **A plan exists**: add `- covers: <ids>` to the item the requirements are for, below its other
+   attribute lines, with `handoff_doc_update_section`. Name the leaves, or the parent of a group that
+   belongs to the item as a whole. When a requirement fits another item better, put it there.
+
+   **No plan yet**: write one, with the user's agreement on its items:
+   ```
+   handoff_doc_save(doc_type="plan", layer="requirement", slug="<project>-roadmap", title="<Project> Roadmap", body="...")
+   ```
+   Structure (details and a full example: the `handoff-docs` skill's `references/plan-authoring.md`):
+   H1 title, one H2 overview, then one H2 per phase headed `PL-<SHORT>-<NUMBER> <name>` with the attribute
+   lines `- order: <n>`, `- covers: <requirement ids>`, `- milestone: <name>` (a `[milestones.<name>]` key, or the `milestone`
+   argument once for the whole document) and `- priority: P0|P1|P2` directly under the heading, and
+   H3 content / completion criteria below. Do not write `dev_stage` or `depends_on` lines — they are
+   not body attributes. Pass `layer="requirement"` so the Roadmap can read the `PL-` items (a
+   layer inferred from `plan_default_layer` is `detailed_spec`); a `DIAG-D004` warning in the response
+   names items still missing `order` or a milestone — fix them before Gate #5.
+
+   Then set the scopes whose requirements are assigned to `registered` in `reqflow_state` (under
+   `tasks: on_start`; it is the whole registration there).
+
+   **Check the assignment.** Read the save response: `PLAN_COVERS_UNKNOWN` names ids that are no
+   requirement. Compare `covers` of all plan items (`handoff_doc_req_list(category="PL")`) with the
+   requirements of this run, and list every requirement that is in none of them at Gate #5: the user
+   says which item takes it, or that it is put off (write that into the overview, with the reason).
+
+   **Estimate per plan item**, as a range ("6-10h"), in the text of the item. Under
+   `tasks: on_start` make no tasks, no estimates per task and no schedule: they would be guesses about
+   work that is detailed only when the item is started.
+
+   Contents besides the items: milestones, why this order, and the open follow-ups from Phase 4.
+   A bug fix planned from the start gets the label `mainline` when its task is made (beside `bug`;
+   `labels` replaces the list), so that it is worked in the order of the plan and not as a newly
+   found issue.
+
+4. **Tasks** (`tasks: all` only: one task per requirement, because the user asked for it):
    - `handoff_trace_tasks(select={layers:["requirement"]}, parent_id=<parent_task_id>, mode="preview")`.
    - **If the run returned `registered: true` for a scope, call `trace_tasks` for that scope in
      `mode="preview"` only — never `mode="apply"`.** The registrar already created its tasks;
@@ -828,14 +909,16 @@ Phase 3 applies unchanged: independently verify the trees and lint counts yourse
      Anything in `planned` is a requirement still missing a task — show it to the user and,
      on approval, `mode="apply"` **for those specific items only** (`items=[...]`). If
      `registered` was `false`, this preview is the whole task list: review it with the user,
-     then `mode="apply"`. Every apply call passes the scope's milestone:
-     `handoff_trace_tasks(items=[...], parent_id=<parent_task_id>, mode="apply", default_milestone="<name>")`,
+     then `mode="apply"`, one call per plan item with the requirements of its `covers`. Every apply
+     call passes the scope's milestone:
+     `handoff_trace_tasks(items=[...], parent_id=<parent_task_id>, mode="apply", allow_bulk=true, plan_item="<PL id>", default_milestone="<name>")`,
      so each created task gets `schedule.milestone` automatically. Tasks the registrar already created
      inside the workflow have no milestone yet - the "Assign milestones" bullet below backfills them.
    - **Executes tasks** (only when scaffolding ran — step 2 above or `registered: true`):
      generate `executes` tasks for the scaffolded verification items (acceptance/system_test):
      `handoff_trace_tasks(select={layers:["acceptance","system_test"]}, parent_id=<parent_task_id>, mode="preview")`.
-     Review with the user, then `mode="apply"` for planned items. Under `minimal`/`bugfix` (no
+     Review with the user, then `mode="apply"` for planned items (`items=[...]`, `allow_bulk=true`,
+     `plan_item`; the test runs are not put on the plan item). Under `minimal`/`bugfix` (no
      scaffold), skip this step.
    - Link tasks to requirements: `trace_tasks` already writes the requirement link; additionally
      set `requirement_ids` with `handoff_update_task(task={id, requirement_ids:[...]})` for any task
@@ -869,34 +952,11 @@ Phase 3 applies unchanged: independently verify the trees and lint counts yourse
    - Then ask the user for priorities and any remaining dependencies; apply them with
      `handoff_update_task` (dependencies always via `handoff_update_task`; priorities may use
      `handoff_bulk_update_tasks(updates=[{task_id, priority}, ...])`).
-4. **Schedule**:
+5. **Schedule** (`tasks: all` only):
    - `handoff_auto_schedule(dry_run=true)`, show the proposed dates, get approval, then
      `handoff_auto_schedule(dry_run=false)` — **after the last task change**.
    **Note**: `auto_schedule` uses raw `estimate_hours` directly. The `settings.ai_estimate_multiplier`
    is applied only in `handoff_get_metrics` / `handoff_get_capacity` reports, never during scheduling.
-5. **Roadmap document** (the plan document — an output of this loop; lifecycle: brainstorm-loop,
-   optional spec-loop, requirement-loop, plan document, then `/session-loop`):
-   ```
-   handoff_doc_save(doc_type="plan", layer="requirement", slug="<project>-roadmap", title="<Project> Roadmap", body="...")
-   ```
-   Structure (details and a full example: the `handoff-docs` skill's `references/plan-authoring.md`):
-   H1 title, one H2 overview, then one H2 per phase headed `PL-<NUMBER> <name>` with the attribute
-   lines `- order: <n>`, `- milestone: <name>` (a `[milestones.<name>]` key, or the `milestone`
-   argument once for the whole document) and `- priority: P0|P1|P2` directly under the heading, and
-   H3 content / completion criteria below. Do not write `dev_stage` or `depends_on` lines — they are
-   not body attributes. Pass `layer="requirement"` so the Roadmap can read the `PL-` items (a
-   layer inferred from `plan_default_layer` is `detailed_spec`); a `DIAG-D004` warning in the response
-   names items still missing `order` or a milestone — fix them before Gate #5.
-   **Never hard-code the task count.** Fetch it with `handoff_list_tasks(ids=["<parent_task_id>"], include_descendants=true)` and
-   write it into the plan document as `Auto-computed: N tasks total (X todo, Y done)`. A hand-typed
-   number drifts from the real task list and causes inconsistencies.
-
-   Contents: milestones, task ordering rationale, a Mermaid `gantt` of the scheduled tasks, the
-   dependency list, and the open follow-ups from Phase 4. Add a SubItem per task and link it
-   (task order/priority is propagated from the plan's SubItem order by `auto_schedule`).
-   A bug fix planned from the start gets the label `mainline` (beside `bug`; `labels` replaces the
-   list), so that it is worked in the order of the plan and not as a newly found issue.
-
 6. **Plan settings** - before asking for the approval, ask the user how this plan is to be worked.
    A plan that is already confirmed (a resumed flow) is not asked again. Do these in order:
    1. **Load the questionnaire now**: `Skill(handoff-task-loop:plan-settings)`. It is this plugin's
@@ -910,13 +970,15 @@ Phase 3 applies unchanged: independently verify the trees and lint counts yourse
       confirmed=true, questionnaire=true)`). Without a reply, record nothing and leave the question
       open for the first `/session-loop` run.
 
-**Gate #5 — preflight "Gate 5"** except the baseline row (taken in Phase 6): plan document
-exists, every requirement that needs implementation has a task, schedule computed after the
+**Gate #5 — preflight "Gate 5"** except the baseline row (taken in Phase 6): the plan document
+exists and every requirement that needs implementation is named in `covers` of one of its items.
+Under `tasks: all`, also: every such requirement has a task, and the schedule was computed after the
 last task change.
 
-`AskUserQuestion`: show the task list with priorities, the Gantt chart, the plan document id and
-the plan settings in force, in plain words; options "Approve and baseline / Adjust roadmap /
-Suspend / Stop". Record the approval in the plan document or the session decisions.
+`AskUserQuestion`: show the plan items with the requirements each covers and its estimate, the
+requirements in no item, the plan document id and the plan settings in force, in plain words (under
+`tasks: all` also the task list with priorities and the Gantt chart); options "Approve and baseline /
+Adjust roadmap / Suspend / Stop". Record the approval in the plan document or the session decisions.
 
 Save `reqflow_state` (`completed_phases: [0..5]`, `current_phase: 6`).
 
@@ -927,10 +989,10 @@ Save `reqflow_state` (`completed_phases: [0..5]`, `current_phase: 6`).
 **Executor**: you. **No further user gate** — Gate #5 already approved the plan.
 
 1. `handoff_trace_report` — confirm final coverage and that no layer regressed.
-2. `handoff_trace_baseline(action="list")` — if a baseline tagged `reqflow-<project>-v1` already
+2. `handoff_trace_baseline(action="list")` — if a baseline tagged `reqflow-<project>-<PL id>` (without an `item`: `reqflow-<project>-v1`) already
    exists (a resumed Phase 6), reuse it; otherwise
-   `handoff_trace_baseline(action="create", tag="reqflow-<project>-v1")` and list again to confirm.
-3. Add the baseline id and the plan doc id to the `reqflow` parent task (`notes_append`) and set it
+   `handoff_trace_baseline(action="create", tag="<that tag>")` and list again to confirm.
+3. Under `tasks: all`, add the baseline id and the plan doc id to the `reqflow` parent task (`notes_append`) and set it
    back to `todo`. It cannot be `done` while its children are open; `/session-loop` closes it after
    the last one.
 4. Close the session so `/session-loop` can pick up cleanly:
@@ -938,17 +1000,17 @@ Save `reqflow_state` (`completed_phases: [0..5]`, `current_phase: 6`).
    ```
    handoff_save_context(
      session_status="closed",
-     summary="Requirements phase complete: <N> requirements, <M> tasks, baseline <id>",
+     summary="Requirements phase complete: <N> requirements in <K> plan items, baseline <id>",
      environment=<existing environment with the reqflow_state key REMOVED>,
      decisions=[{ decision: "<profile, scope split, NFR scope>", confidence: "confirmed", reason: "<why>" }],
      handoff_notes=[
        { category: "suggestion",
-         note: "Requirements done and baselined (<baseline_id>). Plan doc <doc_id>. Next: run /session-loop; consume todo tasks in plan order." },
+         note: "Requirements done and baselined (<baseline_id>). Plan doc <doc_id>. Next: /session-loop plan: <plan slug>; it makes the tasks of the item that is up." },
        { category: "caution", note: "<open req-followup tasks, unresolved findings>" },
        { category: "context", note: "<profile, id prefixes, NFR doc id, gate settings>" }
      ],
      context_pointers=[{ path: "<plan doc path>", reason: "roadmap and task order" }],
-     related_task_ids=["<parent task id>"])
+     related_task_ids=["<parent task id>"])            // tasks: all only
    ```
 
    The flow is finished, so `reqflow_state` is deliberately dropped from the saved environment
@@ -956,14 +1018,14 @@ Save `reqflow_state` (`completed_phases: [0..5]`, `current_phase: 6`).
    re-entering Phase 6 and creating a second baseline.
 
 5. Tell the user what `/session-loop` will consume and in what form:
-   1. the `todo` tasks (requirement-linked, ordered and scheduled);
-   2. the plan document (`doc_type: "plan"`);
+   1. the plan document (`doc_type: "plan"`) with the requirements each item covers;
+   2. under `tasks: all`, the `todo` tasks (requirement-linked, ordered and scheduled);
    3. the requirement / basic-spec / acceptance layer documents;
    4. the baseline snapshot;
    5. `config.toml` (profile, done_guard, lint policy);
    6. the `suggestion` handoff note with the plan doc id and the start instruction.
 
-   `/session-loop` then uses the plan to prioritize (its Step 2), checks `plan_update_needed`
+   `/session-loop` then takes up the first unfinished item, makes its tasks, checks `plan_update_needed`
    when it closes tasks (Step 6) and re-runs `auto_schedule` when `schedule_stale` appears (Step 7).
 
 ## Preflight checklist usage
@@ -982,10 +1044,14 @@ back to fix the phase, not forward with a known gap. Mapping:
 | Gate #4 | Gate 4 to 5 |
 | Gate #5 | Gate 5 (baseline row completed in Phase 6) |
 
+The rows marked `on_start` replace the ones about verification items, tasks and schedule unless
+`tasks: all` was asked for.
+
 ## Rules
 
 - **No phase starts without the previous gate's user approval** (`AskUserQuestion`) and a
-  passing preflight checklist. A "No" or "Revise" answer keeps you in the current phase.
+  passing preflight checklist. The one exception is the second plan item and later ones, which have a
+  single approval at the end (see "Requirements for a plan item"). A "No" or "Revise" answer keeps you in the current phase.
 - **Never author requirement text for Phases 3-4 yourself.** Workers write, checkers read,
   the reviewer judges; you only orchestrate, verify, and report.
 - **Always launch `name: "handoff-task-loop:requirement-execute"`.** Never an inline script.

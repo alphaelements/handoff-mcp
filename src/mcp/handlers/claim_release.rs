@@ -80,6 +80,12 @@ pub fn handle_claim(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     warnings.extend(session_warning);
     warnings.extend(missing_estimate_warning(&ctx.handoff_dir, &task_dir, &data));
 
+    if status_changed {
+        if let Some(message) = super::changed_requirements::notice(&ctx.handoff_dir, task_id) {
+            warnings.push(serde_json::json!({ "level": "info", "message": message }));
+        }
+    }
+
     let mut response = serde_json::to_value(&data)?;
     if !warnings.is_empty() {
         response["warnings"] = Value::Array(warnings);
@@ -321,6 +327,7 @@ pub fn handle_release(ctx: &HandlerContext, arguments: &Value) -> Result<String>
         let followups = update_task::StatusFollowups {
             schedule_stale: true,
             entered_done: revert_status == "done",
+            started: false,
             scan: propagated.scan.as_ref(),
             review_transition: update_task::ReviewTransition::of(&from, revert_status, &data),
             docs: propagated.docs.as_ref(),
@@ -447,6 +454,7 @@ fn back_to_todo(from: &str, data: &TaskData) -> update_task::StatusFollowups<'st
     update_task::StatusFollowups {
         schedule_stale: true,
         entered_done: false,
+        started: false,
         scan: None,
         review_transition: update_task::ReviewTransition::of(from, "todo", data),
         docs: None,

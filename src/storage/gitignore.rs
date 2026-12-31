@@ -43,6 +43,8 @@ pub(crate) const DOCS_TRACE_REPORT: &str = "/docs/_trace_report.json";
 pub(crate) const RUNS_LATEST: &str = "/runs/_latest.json";
 /// Derived: trace baseline index (the baseline records themselves are tracked).
 pub(crate) const TRACE_BASELINES_INDEX: &str = "/trace/baselines/_index.json";
+/// Derived: the suspects shown at session start.
+pub(crate) const TRACE_SUSPECT_SUMMARY: &str = "/trace/suspect_summary.json";
 /// Generated PDFs and their Typst sources.
 pub(crate) const EXPORTS_DIR: &str = "/exports/";
 /// Transient mermaid render cache (under `exports/`; listed on its own for
@@ -67,6 +69,7 @@ pub const RECOMMENDED_GITIGNORE_ENTRIES: &[&str] = &[
     DOCS_TRACE_REPORT,
     RUNS_LATEST,
     TRACE_BASELINES_INDEX,
+    TRACE_SUSPECT_SUMMARY,
     EXPORTS_DIR,
     MERMAID_CACHE_DIR,
     CHARTS_DIR,

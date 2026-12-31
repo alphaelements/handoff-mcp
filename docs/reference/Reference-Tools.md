@@ -531,7 +531,7 @@ Remove a team member from config.toml and unassign them from every task.
 
 ### `handoff_timer_start`
 
-Start a timer for a task. If VSCode extension is running (authority alive), delegates to the extension via a request file. Otherwise starts an MCP fallback timer.
+Start a timer for a task. The server keeps it. Only a running VSCode extension up to v0.18.5 (live heartbeat), which has a timer of its own, is asked by a request file instead; later extensions have no timer. A record such an extension left behind is dropped.
 
 | Argument | Values | Meaning |
 |---|---|---|
@@ -539,7 +539,7 @@ Start a timer for a task. If VSCode extension is running (authority alive), dele
 
 ### `handoff_timer_stop`
 
-Stop the timer for a task. If VSCode extension is the authority, delegates the stop command. If MCP is the authority (fallback), stops the internal timer and adds elapsed time to the task's actual_hours (with optimistic locking).
+Stop the timer for a task and add the elapsed time to its actual_hours. While a VSCode extension up to v0.18.5 is running, the stop is handed to it. A record such an extension left behind is dropped without adding time.
 
 | Argument | Values | Meaning |
 |---|---|---|
@@ -923,7 +923,7 @@ Show how far requirements are covered by specs, tests and results, and what is m
 
 ### `handoff_trace_next`
 
-List what to do next for the requirements and tests, most urgent first, each with the call to make. Call it without arguments. For the next task of a plan use handoff_roadmap.
+List what to do next for the requirements and tests, most urgent first, each with the call to make. Call it without arguments.
 
 | Argument | Values | Meaning |
 |---|---|---|
@@ -945,7 +945,7 @@ Check the items and links for problems, such as requirements without a test. Cal
 | `fail_on` | `error`, `warning` | action='lint' only. Severity that makes exit_code 1 (CLI). Default 'error'; 'warning' when changed_only=true. |
 | `format` | `json`, `text` | action='lint' only. 'json' (default) \| 'text' (adds a rendered text field, for CLI display). |
 | `items` | array | action='quality_prompt' or 'nfr_check'. Explicit stable_ids to generate prompts for. Omitted = every requirement-layer item. |
-| `limit` | integer | action='lint' only. Maximum findings[] entries returned (counts/exit_code still reflect every match). |
+| `limit` | integer | action='lint' only. Maximum findings[] entries returned (counts, counts_by_rule and exit_code still reflect every match; the command line lists all). |
 | `review` | object | action='nfr_check' only. Record review decisions per category, e.g. {"portability": "not_applicable"}. Persisted; not_reviewed clears a recorded decision. |
 | `rules` | array | action='lint' only. Restrict evaluation to these rule/require ids. Omitted = every rule. |
 
@@ -1055,6 +1055,7 @@ List what has to be looked at again because something it depends on changed, and
 | `evidence` | object | action=clear: optional {run_id?,commit?,note?} recorded in the audit file. |
 | `executor_id` | string | Identifier of the executor (e.g. an agent id). |
 | `executor_kind` | `ai`, `human` | Who/what is clearing this. |
+| `include_informational` | boolean | action=list: also list suspects that affect neither a task in progress nor a recorded pass. |
 | `item` | string | action=list: restrict to suspects about this stable_id. |
 | `kinds` | array | action=list: restrict to these suspect kinds. |
 | `layers` | array | action=list: restrict to suspects whose item is in one of these layers. |
@@ -1078,16 +1079,18 @@ Make test items from the acceptance criteria of requirements or specs. Start wit
 
 ### `handoff_trace_tasks`
 
-Make the tasks for requirements that nobody implements yet and tests that nobody runs. Give items or select={layers: [...]}; it only previews until mode="apply" with estimate_hours. Generates one task per V-model item still missing the task role it needs.
+Gather what is needed to write the tasks for requirements that nobody implements yet. Call it with mode="propose" and plan_item (or items); then write one task per deliverable with handoff_update_task.
 
 | Argument | Values | Meaning |
 |---|---|---|
+| `allow_bulk` | boolean | Required for mode="apply": the user wants one task per item. |
 | `default_milestone` | string | Milestone id set on every generated task whose item has no effective milestone of its own (the item's `- milestone:` attribute, else its document's milestone, always wins). |
 | `estimate_hours` | number | Applied to every task this call creates (schedule.estimate_hours). Required for mode="apply" when [settings] require_estimate_hours is enabled. |
 | `items` | array | Explicit stable_ids to consider. Mutually exclusive with 'select'. Omitting both scans every item in the project. |
 | `limit` | integer | Maximum generated/planned entries (skipped items don't count against it). |
-| `mode` | `preview`, `apply` | 'preview' (default) computes without writing; 'apply' creates the tasks. |
+| `mode` | `propose`, `preview`, `apply` | 'propose' gathers what the tasks need, for you to write them. |
 | `parent_id` | string | Every generated task becomes a child of this task, if given. |
+| `plan_item` | string | Id of an open plan item. Without 'items', selects the requirements it covers that have no task. Implementing tasks made by mode="apply" go on it. |
 | `select` | object | Restricts the scan. Mutually exclusive with 'items'. |
 
 ### `handoff_trace_propose`
@@ -1294,7 +1297,7 @@ Record one dialogue turn: appends 'Turn N' (timestamp, [topic_tag], summary, dec
 
 ### `handoff_brainstorm_status`
 
-Read the current state of a brainstorming session from .handoff/brainstorm/&lt;brainstorm_id>.json (survives process restarts): {brainstorm_id, topic, phase (dialogue/research/convergence/finalized), turn_count, attachments_count, coverage, uncovered_topics, required_covered, decisions, open_questions, topics:[{topic, required, status, turns, decisions}], log_doc_id, report_doc_id}.
+Read the current state of a brainstorming session from .handoff/brainstorm/&lt;brainstorm_id>.json (survives process restarts): {brainstorm_id, topic, phase (dialogue/research/convergence/finalized), turn_count, attachments_count, coverage, uncovered_topics, ...
 
 | Argument | Values | Meaning |
 |---|---|---|

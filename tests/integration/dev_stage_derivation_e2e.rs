@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+const RESPONSE_TIMEOUT: Duration = crate::support::wait::ANSWER;
 
 fn binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_handoff-mcp"))
@@ -466,7 +466,7 @@ fn trace_tasks_generated_task_recomputes() {
 
     let out = p.call(
         "handoff_trace_tasks",
-        json!({ "items": ["FR-001"], "mode": "apply", "estimate_hours": 1.0 }),
+        json!({ "items": ["FR-001"], "mode": "apply", "allow_bulk": true, "estimate_hours": 1.0 }),
     );
 
     assert_eq!(

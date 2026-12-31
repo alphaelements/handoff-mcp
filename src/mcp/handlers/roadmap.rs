@@ -42,7 +42,7 @@ use crate::storage::config::{read_config_lenient, Config};
 use crate::storage::detect_session_scope;
 use crate::storage::docs::{
     find_doc_by_id_fresh, list_doc_slugs, read_all_docs_with_unreadable, read_doc,
-    write_doc_roadmap, DocMetadata,
+    write_doc_roadmap, DocMetadata, UnreadableDoc,
 };
 use crate::storage::events::{append_event, EventRecord, EVENT_ROADMAP_CONFIGURED};
 use crate::storage::review_board::board_path;
@@ -562,6 +562,70 @@ impl Plans {
     }
 }
 
+/// What `ready` means when no task can be started: those of the item that is up
+/// have to be made.
+fn tasks_to_make(roadmap: &Roadmap, judged: &Next) -> Option<String> {
+    let has_work = |t: &crate::roadmap::next::Track| !t.resume.is_empty() || !t.batch.is_empty();
+    if judged.state != State::Ready || has_work(&judged.main) || judged.bugs.iter().any(has_work) {
+        return None;
+    }
+    let mut up = judged.unlinked_items.iter();
+    let up = up.find(|item| item.before_batch)?;
+    let item = roadmap.items.iter().find(|item| item.id == up.id)?;
+    let (id, title) = (&up.id, &up.title);
+    if roadmap.doubted {
+        return Some(
+            "No task can be started. Repair the document(s) that could not be read first (see \
+             warnings), then call next again."
+                .to_string(),
+        );
+    }
+    if item.frozen {
+        return Some(format!(
+            "No task can be started. {id} ({title}) is next, but its milestone is frozen: ask the \
+             user before making tasks for it."
+        ));
+    }
+    if roadmap.lacks_requirements(item) {
+        return Some(format!(
+            "No task can be started yet. {id} ({title}) has no requirements: write them first with \
+             `/requirement-loop plan: {} item: {id}`. When the user wants to go on without, make its \
+             tasks from its text with plan_items: [\"{id}\"]. When nothing is left to do for it, \
+             close it: handoff_doc_verify(action=\"set_dev_stage\", doc_id=\"{}\", \
+             sub_item_id=\"{id}\", dev_stage=\"verified\").",
+            roadmap.plans[item.plan].slug, up.doc_id
+        ));
+    }
+    let mut how = Vec::new();
+    if !up.missing.is_empty() {
+        how.push(format!(
+            "handoff_trace_tasks(mode=\"propose\", plan_item=\"{id}\") gathers what they need"
+        ));
+    }
+    if up.outside_tasks.iter().any(|t| t.items.is_empty()) {
+        how.push("put the outside_tasks that are on no item on it with plan_items".to_string());
+    }
+    if up.outside_tasks.iter().any(|t| !t.items.is_empty()) {
+        how.push(
+            "ask the user which item is to do the outside_tasks that are on another one: put them \
+             on this item, or move their requirements to `covers` of the other"
+                .to_string(),
+        );
+    }
+    if how.is_empty() {
+        how.push(format!(
+            "read it with handoff_doc_get(doc_id=\"{}\") and create them with plan_items: \
+             [\"{id}\"]",
+            up.doc_id
+        ));
+    }
+    Some(format!(
+        "No task can be started yet. Make the tasks of {id} ({title}) first: {}. Then call next \
+         again.",
+        how.join("; ")
+    ))
+}
+
 /// `approval` of a response: whether the approval of each plan of `parts`
 /// holds (`valid` names those that do, `valid` of the response says all), and
 /// whether it covers what each track offers.
@@ -620,6 +684,7 @@ pub(super) fn has_plan_item(doc: &DocMetadata) -> bool {
 /// the task tree.
 pub(super) struct Loaded {
     pub docs: Vec<DocMetadata>,
+    pub unreadable: Vec<UnreadableDoc>,
     pub config: Option<Config>,
     pub config_warning: Option<String>,
     pub tasks: Tasks,
@@ -654,6 +719,7 @@ impl Loaded {
         }));
         Ok(Self {
             docs,
+            unreadable: unreadable_docs,
             config,
             config_warning,
             tasks,
@@ -710,17 +776,19 @@ fn next(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
 
     let Loaded {
         docs,
+        unreadable,
         config,
         config_warning,
         tasks,
     } = Loaded::read(handoff, &mut warnings)?;
-    let project = Project::build(
+    let mut project = Project::build(
         handoff,
         docs,
         config.as_ref(),
         config_warning,
         Some(&tasks.tree),
     )?;
+    warnings.extend(project.doubt_unread_covers(&unreadable));
 
     let sessions_dir = handoff.join("sessions");
     let entries = read_session_entries(&sessions_dir)?;
@@ -835,7 +903,10 @@ fn next(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         limit: args.limit,
         last_track: last_track(roadmap, &parts, &history),
     };
-    let judged = crate::roadmap::next::next(&inputs);
+    let mut judged = crate::roadmap::next::next(&inputs);
+    for entry in judged.entries_mut() {
+        entry.needs_detail = super::task_gate::needs_detail(handoff, project.docs(), &entry.id);
+    }
 
     let settings: Vec<Value> = parts
         .iter()
@@ -853,6 +924,9 @@ fn next(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     }
 
     let mut response = judged.to_json();
+    if let Some(step) = tasks_to_make(roadmap, &judged) {
+        response.insert("next_step".to_string(), json!(step));
+    }
     item_heads(&inputs, covered_in).insert_into(&mut response);
     let scope: Vec<Value> = parts.iter().map(|p| part_json(roadmap, p)).collect();
     response.insert("scope".to_string(), Value::Array(scope));

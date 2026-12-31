@@ -96,6 +96,7 @@ pub const KEYS: &[&str] = &[
     "trace.done_guard.check_code_drift",
     // Its own check says that it takes a word.
     "trace.orphan_guard.**",
+    "trace.suspect_notice.**",
     "trace.profiles.*.extends",
     "trace.profiles.*.layers",
     "trace.profiles.*.implicit_acceptance",

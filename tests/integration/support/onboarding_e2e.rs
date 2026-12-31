@@ -10,7 +10,6 @@ use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -68,6 +67,17 @@ impl Sandbox {
         assert_eq!(init.code, 0, "init failed: {}{}", init.stdout, init.stderr);
         sandbox.append_config(config_tail);
         sandbox
+    }
+
+    /// Like [`Self::initialized`], with `[roadmap] task_gate = "warn"`: for tests
+    /// that make tasks an active plan does not hold.
+    pub fn ungated(config_tail: &str) -> Self {
+        let gate = "[roadmap]\ntask_gate = \"warn\"\n";
+        if config_tail.contains("[roadmap]\n") {
+            Self::initialized(&config_tail.replacen("[roadmap]\n", gate, 1))
+        } else {
+            Self::initialized(&format!("{gate}\n{config_tail}"))
+        }
     }
 
     /// The sandbox as a real path: the temporary directory may be reached
@@ -287,8 +297,8 @@ impl Server {
         self.stdin.flush().expect("flush");
         let line = self
             .responses
-            .recv_timeout(Duration::from_secs(20))
-            .unwrap_or_else(|_| panic!("no response to {method} within 20s"));
+            .recv_timeout(crate::support::wait::ANSWER)
+            .unwrap_or_else(|_| panic!("no response to {method}"));
         let response: Value = serde_json::from_str(&line).expect("JSON-RPC response");
         assert_eq!(response["id"], self.next_id);
         response

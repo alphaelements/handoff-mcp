@@ -389,7 +389,7 @@ fn review_suspect_candidates(ctx: &Ctx, ids: &HashSet<String>) -> Vec<Candidate>
     let mut seen: HashSet<&str> = HashSet::new();
     let mut out = Vec::new();
     for s in ctx.graph.suspects() {
-        if s.kind != SuspectKind::Link {
+        if s.kind != SuspectKind::Link || !ctx.graph.is_noticed(s) {
             continue;
         }
         if !ids.contains(s.item.as_str()) || !seen.insert(s.item.as_str()) {
@@ -450,8 +450,8 @@ fn rerun_candidates(ctx: &Ctx, ids: &HashSet<String>) -> Vec<Candidate> {
         if !ids.contains(id.as_str()) || !is_verifier(item, ctx.registry) {
             continue;
         }
-        let needs_rerun = ctx.graph.reverify_items().contains(id.as_str())
-            || ctx.graph.state(id) == Some(ItemState::NotRun);
+        let needs_rerun =
+            ctx.graph.needs_reverification(id) || ctx.graph.state(id) == Some(ItemState::NotRun);
         if !needs_rerun {
             continue;
         }

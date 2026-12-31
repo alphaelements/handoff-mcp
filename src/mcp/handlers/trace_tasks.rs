@@ -237,17 +237,27 @@ impl TargetItem {
     }
 }
 
+/// The criterion of a task made from an item without acceptance criteria.
+pub(super) fn title_criterion(title: &str) -> String {
+    format!("{title} の実装と検証")
+}
+
+/// The criterion a task takes over from an acceptance criterion.
+pub(super) fn copied_criterion(label: &str, text: &str) -> String {
+    format!("{label}: {text}")
+}
+
 /// The generated task's `done_criteria`: one unchecked entry per acceptance
 /// criterion (`"<label>: <text>"`), or — for an item with no stored AC text —
 /// a single title-based criterion so the task is never created without any.
 fn done_criteria_json(acceptance_texts: &[(String, String)], title: &str) -> Value {
     if acceptance_texts.is_empty() {
-        return json!([{ "item": format!("{title} の実装と検証"), "checked": false }]);
+        return json!([{ "item": title_criterion(title), "checked": false }]);
     }
     Value::Array(
         acceptance_texts
             .iter()
-            .map(|(label, text)| json!({ "item": format!("{label}: {text}"), "checked": false }))
+            .map(|(label, text)| json!({ "item": copied_criterion(label, text), "checked": false }))
             .collect(),
     )
 }
@@ -314,8 +324,15 @@ pub fn handle_trace_tasks(ctx: &HandlerContext, arguments: &Value) -> Result<Str
     if items_key_present && select_key_present {
         bail!("'items' and 'select' are mutually exclusive");
     }
+    let plan_item = match arguments.get("plan_item") {
+        None => None,
+        Some(v) => match v.as_str().map(str::trim) {
+            Some(id) if !id.is_empty() => Some(id),
+            _ => bail!("plan_item: must be the id of a plan item, got {v}"),
+        },
+    };
 
-    let items_arg: Option<Vec<String>> = match arguments.get("items") {
+    let mut items_arg: Option<Vec<String>> = match arguments.get("items") {
         None => None,
         Some(v) => Some(string_array("items", "stable ids", v)?),
     };
@@ -385,8 +402,16 @@ pub fn handle_trace_tasks(ctx: &HandlerContext, arguments: &Value) -> Result<Str
         .get("mode")
         .and_then(|v| v.as_str())
         .unwrap_or("preview");
-    if mode != "preview" && mode != "apply" {
-        bail!("Unknown mode '{mode}'; expected 'preview' or 'apply'.");
+    if !["preview", "propose", "apply"].contains(&mode) {
+        bail!("Unknown mode '{mode}'; expected 'preview', 'propose' or 'apply'.");
+    }
+    if mode == "apply" && arguments.get("allow_bulk").and_then(Value::as_bool) != Some(true) {
+        bail!(
+            "mode=\"apply\" makes one task per item from its title alone. Use mode=\"propose\" \
+             instead: it gathers the text, specs, tests and code of the items, and you write one \
+             task per deliverable with handoff_update_task. Pass allow_bulk: true only when the \
+             user asked for a task per item. Nothing was created."
+        );
     }
     let limit = arguments
         .get("limit")
@@ -433,6 +458,33 @@ pub fn handle_trace_tasks(ctx: &HandlerContext, arguments: &Value) -> Result<Str
     if mode == "apply" {
         reads.docs = Some(documents.clone());
     }
+    let mut plan_active = false;
+    // Without a plan item in the call, a roadmap that cannot be read is told of
+    // when the tasks are placed.
+    let roadmap = if plan_item.is_some() || mode == "apply" {
+        super::roadmap_health::read_roadmap(handoff, documents.docs())
+            .map(Some)
+            .or_else(|e| plan_item.is_none().then_some(None).ok_or(e))?
+    } else {
+        None
+    };
+    if let Some(roadmap) = roadmap {
+        match plan_item {
+            Some(id) => {
+                let Some(item) = roadmap.items.iter().find(|item| item.id == id) else {
+                    bail!("plan_item: '{id}' is no plan item. Nothing was created.");
+                };
+                if !item.open {
+                    bail!("plan_item: '{id}' is closed and takes no more work.");
+                }
+                // Without `items`: what the plan item covers and nobody does yet.
+                if !select_key_present {
+                    items_arg.get_or_insert_with(|| item.missing.clone());
+                }
+            }
+            None => plan_active = roadmap.active_plans().next().is_some(),
+        }
+    }
     let read_only = load_trace_input_over(documents, handoff, Vec::new(), HiddenTasks::Refuse)?;
     let mut warnings = read_only.warnings.clone();
     warnings.extend(read_only.loaded.config_warnings.clone());
@@ -443,7 +495,21 @@ pub fn handle_trace_tasks(ctx: &HandlerContext, arguments: &Value) -> Result<Str
     // exactly what makes an item's existing task "the same role" skip
     // idempotent (§4.9: "同じ role のタスクがある項目は skipped").
     let mut existing_roles: HashMap<String, HashMap<&'static str, String>> = HashMap::new();
+    // The plan calls a requirement missing when its only task was dropped. A scan
+    // of the whole project does not bring dropped work back.
+    let proposing = mode == "propose";
+    let dropped_counts = !proposing && plan_item.is_none();
+    let task_status = &read_only.loaded.trace_input.task_status;
+    let counts = |task_id: &str| {
+        dropped_counts
+            || task_status
+                .get(task_id)
+                .is_none_or(|status| status != "skipped")
+    };
     for link in &read_only.loaded.trace_input.task_requirement_links {
+        if !counts(&link.task_id) {
+            continue;
+        }
         let role = match link.role {
             TaskLinkRole::Implements => "implements",
             TaskLinkRole::Executes => "executes",
@@ -469,7 +535,7 @@ pub fn handle_trace_tasks(ctx: &HandlerContext, arguments: &Value) -> Result<Str
         .items
         .iter()
         .any(|i| !i.tree.parents.is_empty());
-    let graph: Option<TraceGraph> = (select_gap_kinds.is_some() || has_tree)
+    let graph: Option<TraceGraph> = (select_gap_kinds.is_some() || has_tree || proposing)
         .then(|| TraceGraph::build(&read_only.loaded.trace_input));
     let gap_map: Option<HashMap<String, HashSet<&'static str>>> = select_gap_kinds
         .as_ref()
@@ -575,7 +641,9 @@ pub fn handle_trace_tasks(ctx: &HandlerContext, arguments: &Value) -> Result<Str
                         }));
                         break 'ordinary;
                     }
-                    if let Some(existing_task_id) = title_index.by_token.get(&stable_id) {
+                    // A proposal names such a task under similar_tasks.
+                    let by_title = title_index.by_token.get(&stable_id);
+                    if let Some(existing_task_id) = by_title.filter(|id| !proposing && counts(id)) {
                         skipped.push(json!({
                             "item": stable_id,
                             "role": role,
@@ -649,6 +717,18 @@ pub fn handle_trace_tasks(ctx: &HandlerContext, arguments: &Value) -> Result<Str
         }
     }
 
+    // Test runs do not go on the plan, and a plan item that is named itself gets
+    // its task on itself.
+    let is_work = |t: &TargetItem| {
+        !t.vrt && t.role == "implements" && link_argument(docs, &t.stable_id) != "plan_items"
+    };
+    if mode == "apply" && plan_active && targets.iter().any(is_work) {
+        bail!(
+            "a plan is active, so the tasks have to go on one of its items: pass plan_item. \
+             Nothing was created."
+        );
+    }
+
     // t402: audit trail for the idempotency guard. Apply only — preview is
     // read-only and must leave the project untouched.
     if mode == "apply" {
@@ -682,6 +762,31 @@ pub fn handle_trace_tasks(ctx: &HandlerContext, arguments: &Value) -> Result<Str
                 warnings.push(format!("item '{id}' not found in the project"));
             }
         }
+    }
+
+    if let (true, Some(graph)) = (proposing, &graph) {
+        targets.retain(|target| !target.vrt);
+        let items: Vec<super::trace_tasks_propose::Target<'_>> = targets
+            .iter()
+            .map(|t| super::trace_tasks_propose::Target {
+                id: &t.stable_id,
+                role: t.role,
+            })
+            .collect();
+        let mut response =
+            super::trace_tasks_propose::propose(handoff, &read_only.loaded, graph, &items, limit)?;
+        if let Some(id) = plan_item {
+            response["plan_item"] = json!(id);
+        }
+        if let (Some(id), true) = (plan_item, targets.is_empty() && !items_key_present) {
+            warnings.push(format!(
+                "{id} covers no requirement without a task. When it names none at all (`- covers:`), \
+                 write its requirements first, or make its tasks from the text of the item."
+            ));
+        }
+        response["skipped"] = json!(skipped);
+        response["warnings"] = json!(warnings);
+        return Ok(to_json(&response));
     }
 
     let total_targets = targets.len();
@@ -744,7 +849,13 @@ pub fn handle_trace_tasks(ctx: &HandlerContext, arguments: &Value) -> Result<Str
                 "done_criteria": done_criteria_json(&target.acceptance_texts, &title),
             });
             // A named plan item goes into `plan_items`.
-            linked[link_argument(docs, &target.stable_id)] = json!([target.stable_id]);
+            let argument = link_argument(docs, &target.stable_id);
+            linked[argument] = json!([target.stable_id]);
+            // Work goes on the plan item the call names; test runs do not.
+            let work = target.role == "implements" && argument != "plan_items";
+            if let Some(id) = plan_item.filter(|_| work) {
+                linked["plan_items"] = json!([id]);
+            }
             linked
         };
         let mut schedule = serde_json::Map::new();
@@ -962,7 +1073,10 @@ mod tests {
                 "{out}"
             );
         }
-        let out = run(json!({ "mode": "apply", "estimate_hours": 1.0 }));
+        let out = run(
+            json!({ "mode": "apply", "allow_bulk": true, "estimate_hours": 1.0,
+                              "plan_item": "PL-1", "items": ["REQ-001"] }),
+        );
         assert_eq!(entries(&out, "created"), [pair("REQ-001", "implements")]);
         assert_eq!(count_tasks(&handoff), 1);
     }
@@ -973,7 +1087,7 @@ mod tests {
         let out: Value = serde_json::from_str(
             &handle_trace_tasks(
                 &c,
-                &json!({ "items": ["PL-1", "PL-2"], "mode": "apply", "estimate_hours": 1.0 }),
+                &json!({ "items": ["PL-1", "PL-2"], "mode": "apply", "allow_bulk": true, "estimate_hours": 1.0 }),
             )
             .unwrap(),
         )
@@ -1052,7 +1166,7 @@ mod tests {
 
         let err = handle_trace_tasks(
             &c,
-            &json!({ "items": "REQ-001", "mode": "apply", "estimate_hours": 1.0 }),
+            &json!({ "items": "REQ-001", "mode": "apply", "allow_bulk": true, "estimate_hours": 1.0 }),
         );
         let msg = err.unwrap_err().to_string();
         assert!(msg.contains("items"), "{msg}");
@@ -1424,7 +1538,11 @@ mod tests {
         );
 
         let out: Value = serde_json::from_str(
-            &handle_trace_tasks(&c, &json!({ "mode": "apply", "estimate_hours": 2.0 })).unwrap(),
+            &handle_trace_tasks(
+                &c,
+                &json!({ "mode": "apply", "allow_bulk": true, "estimate_hours": 2.0 }),
+            )
+            .unwrap(),
         )
         .unwrap();
         assert_eq!(out["mode"], "apply", "{out}");
@@ -1452,7 +1570,11 @@ mod tests {
         // Second apply call: REQ-001 already has an `implements` task ->
         // skipped, nothing new created (idempotent).
         let second: Value = serde_json::from_str(
-            &handle_trace_tasks(&c, &json!({ "mode": "apply", "estimate_hours": 2.0 })).unwrap(),
+            &handle_trace_tasks(
+                &c,
+                &json!({ "mode": "apply", "allow_bulk": true, "estimate_hours": 2.0 }),
+            )
+            .unwrap(),
         )
         .unwrap();
         assert!(second["created"].as_array().unwrap().is_empty(), "{second}");
@@ -1512,7 +1634,11 @@ mod tests {
         assert_eq!(count_tasks(&handoff), 1);
 
         let out: Value = serde_json::from_str(
-            &handle_trace_tasks(&c, &json!({ "mode": "apply", "estimate_hours": 1.0 })).unwrap(),
+            &handle_trace_tasks(
+                &c,
+                &json!({ "mode": "apply", "allow_bulk": true, "estimate_hours": 1.0 }),
+            )
+            .unwrap(),
         )
         .unwrap();
         assert!(out["created"].as_array().unwrap().is_empty(), "{out}");
@@ -1535,7 +1661,11 @@ mod tests {
         )
         .unwrap();
         let out: Value = serde_json::from_str(
-            &handle_trace_tasks(&c, &json!({ "mode": "apply", "estimate_hours": 1.0 })).unwrap(),
+            &handle_trace_tasks(
+                &c,
+                &json!({ "mode": "apply", "allow_bulk": true, "estimate_hours": 1.0 }),
+            )
+            .unwrap(),
         )
         .unwrap();
         assert_eq!(out["created"].as_array().unwrap().len(), 1, "{out}");
@@ -1563,7 +1693,7 @@ mod tests {
         let (_tmp, handoff, c) = req_doc_setup(
             "# Requirements\n\n### REQ-001 A\n\nStatement.\n\n### REQ-002 B\n\nStatement.\n",
         );
-        let args = json!({ "select": { "layers": ["requirement"] }, "mode": "apply", "estimate_hours": 1.0 });
+        let args = json!({ "select": { "layers": ["requirement"] }, "mode": "apply", "allow_bulk": true, "estimate_hours": 1.0 });
         let first: Value = serde_json::from_str(&handle_trace_tasks(&c, &args).unwrap()).unwrap();
         assert_eq!(first["created"].as_array().unwrap().len(), 2, "{first}");
         let second: Value = serde_json::from_str(&handle_trace_tasks(&c, &args).unwrap()).unwrap();
@@ -1618,7 +1748,11 @@ mod tests {
         );
 
         let out: Value = serde_json::from_str(
-            &handle_trace_tasks(&c, &json!({ "mode": "apply", "estimate_hours": 1.0 })).unwrap(),
+            &handle_trace_tasks(
+                &c,
+                &json!({ "mode": "apply", "allow_bulk": true, "estimate_hours": 1.0 }),
+            )
+            .unwrap(),
         )
         .unwrap();
         let created = out["created"].as_array().unwrap();
@@ -1657,7 +1791,7 @@ mod tests {
         let out: Value = serde_json::from_str(
             &handle_trace_tasks(
                 &c,
-                &json!({ "mode": "apply", "estimate_hours": 1.0, "limit": 1 }),
+                &json!({ "mode": "apply", "allow_bulk": true, "estimate_hours": 1.0, "limit": 1 }),
             )
             .unwrap(),
         )
@@ -1753,7 +1887,7 @@ mod tests {
             "# Requirements\n\n### REQ-001 A\n\nStatement.\n",
         );
 
-        let err = handle_trace_tasks(&c, &json!({ "mode": "apply" }));
+        let err = handle_trace_tasks(&c, &json!({ "mode": "apply", "allow_bulk": true }));
         assert!(err.is_err());
         assert!(err.unwrap_err().to_string().contains("estimate_hours"));
     }
@@ -1801,7 +1935,7 @@ mod tests {
         let out: Value = serde_json::from_str(
             &handle_trace_tasks(
                 &c,
-                &json!({ "mode": "apply", "parent_id": "1", "estimate_hours": 1.0 }),
+                &json!({ "mode": "apply", "allow_bulk": true, "parent_id": "1", "estimate_hours": 1.0 }),
             )
             .unwrap(),
         )
@@ -1833,7 +1967,11 @@ mod tests {
 - AC3: 15分後に解除される\n",
         );
         let out: Value = serde_json::from_str(
-            &handle_trace_tasks(&c, &json!({ "mode": "apply", "estimate_hours": 1.0 })).unwrap(),
+            &handle_trace_tasks(
+                &c,
+                &json!({ "mode": "apply", "allow_bulk": true, "estimate_hours": 1.0 }),
+            )
+            .unwrap(),
         )
         .unwrap();
         assert_eq!(
@@ -1859,7 +1997,11 @@ mod tests {
         let (_tmp, handoff, c) =
             req_doc_setup("# Requirements\n\n### REQ-001 Lockout\n\nStatement.\n");
         let out: Value = serde_json::from_str(
-            &handle_trace_tasks(&c, &json!({ "mode": "apply", "estimate_hours": 1.0 })).unwrap(),
+            &handle_trace_tasks(
+                &c,
+                &json!({ "mode": "apply", "allow_bulk": true, "estimate_hours": 1.0 }),
+            )
+            .unwrap(),
         )
         .unwrap();
         assert_eq!(
@@ -1927,7 +2069,11 @@ mod tests {
             let c = ctx(handoff.clone());
             doc_with_unbackfilled_acceptance(&handoff, [None, None]);
             let out: Value = serde_json::from_str(
-                &handle_trace_tasks(&c, &json!({ "mode": mode, "estimate_hours": 1.0 })).unwrap(),
+                &handle_trace_tasks(
+                    &c,
+                    &json!({ "mode": mode, "allow_bulk": true, "estimate_hours": 1.0 }),
+                )
+                .unwrap(),
             )
             .unwrap();
             assert_eq!(
@@ -1972,7 +2118,7 @@ mod tests {
     // ---- REQ-GUI-REQ-002 (VRT task generation) / REQ-MS-PIPE-003 (default_milestone) ----
 
     fn apply_args() -> Value {
-        json!({ "mode": "apply", "estimate_hours": 1.0 })
+        json!({ "mode": "apply", "allow_bulk": true, "estimate_hours": 1.0 })
     }
 
     fn run(c: &HandlerContext, args: Value) -> Value {

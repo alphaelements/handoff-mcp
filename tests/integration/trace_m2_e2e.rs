@@ -22,7 +22,6 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -98,8 +97,8 @@ impl Server {
 
         let line = self
             .lines
-            .recv_timeout(Duration::from_secs(10))
-            .unwrap_or_else(|_| panic!("no response for {name} within 10s"));
+            .recv_timeout(crate::support::wait::ANSWER)
+            .unwrap_or_else(|_| panic!("no response for {name}"));
         let resp: Value = serde_json::from_str(&line).expect("valid JSON-RPC response");
         assert_eq!(resp["id"], id, "response id must match request id");
         let is_error = resp["result"]["isError"].as_bool().unwrap_or(false);
@@ -316,7 +315,7 @@ fn standard_profile_suspect_spreads_one_hop_then_deeper_and_clear_leaves_an_audi
     // as it was created, §2.5).
     let list0 = server.call(
         "handoff_trace_suspect",
-        json!({ "project_dir": dir.to_string_lossy(), "action": "list" }),
+        json!({ "project_dir": dir.to_string_lossy(), "action": "list", "include_informational": true }),
     );
     assert!(
         list0["suspects"].as_array().unwrap().is_empty(),
@@ -337,7 +336,7 @@ fn standard_profile_suspect_spreads_one_hop_then_deeper_and_clear_leaves_an_audi
     );
     let list1 = server.call(
         "handoff_trace_suspect",
-        json!({ "project_dir": dir.to_string_lossy(), "action": "list" }),
+        json!({ "project_dir": dir.to_string_lossy(), "action": "list", "include_informational": true }),
     );
     assert_eq!(
         suspect_items(&list1, "link"),
@@ -362,7 +361,7 @@ fn standard_profile_suspect_spreads_one_hop_then_deeper_and_clear_leaves_an_audi
     );
     let list2 = server.call(
         "handoff_trace_suspect",
-        json!({ "project_dir": dir.to_string_lossy(), "action": "list" }),
+        json!({ "project_dir": dir.to_string_lossy(), "action": "list", "include_informational": true }),
     );
     assert_eq!(
         suspect_items(&list2, "link"),
@@ -395,7 +394,7 @@ fn standard_profile_suspect_spreads_one_hop_then_deeper_and_clear_leaves_an_audi
 
     let list3 = server.call(
         "handoff_trace_suspect",
-        json!({ "project_dir": dir.to_string_lossy(), "action": "list" }),
+        json!({ "project_dir": dir.to_string_lossy(), "action": "list", "include_informational": true }),
     );
     assert!(
         list3["suspects"].as_array().unwrap().is_empty(),
@@ -690,7 +689,7 @@ fn readonly_tools_leave_handoff_bytes_byte_for_byte_unchanged() {
     );
     server.call(
         "handoff_trace_suspect",
-        json!({ "project_dir": pd, "action": "list" }),
+        json!({ "project_dir": pd, "action": "list", "include_informational": true }),
     );
     server.call(
         "handoff_trace_history",
@@ -762,7 +761,14 @@ fn trace_next_ranks_review_suspect_above_write_verification() {
             "body": "# Acceptance\n\n### AT-600 Check\n\n- verifies: REQ-600\n- method: manual\n\nCheck it.\n",
         }),
     );
-    // Introduce a link suspect on AT-600 by editing REQ-600 after creation.
+    server.call(
+        "handoff_trace_record",
+        json!({
+            "project_dir": dir.to_string_lossy(),
+            "results": [{ "item": "AT-600", "result": "pass" }],
+        }),
+    );
+    // The pass of AT-600 rests on a text of REQ-600 that then changes.
     server.call(
         "handoff_doc_save",
         json!({

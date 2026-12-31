@@ -106,8 +106,10 @@ The attributes: `necessary`, `implementation_free`, `consistent`, `singular`, `v
    `unverified`, `orphan`, `dangling`, ...):
 
    ```
-   handoff_trace_lint(action="lint")
+   handoff_trace_lint(action="lint", rules=["ambiguous_word", "missing_acceptance", "passive_voice_hint", "unverified", "orphan", "dangling"])
    ```
+
+   `truncated: true` means findings are missing, possibly yours: repeat with a larger `limit`.
 
 2. Fetch the prompt templates for this document's items. The tool returns one prompt per
    item per aspect; **you** answer each prompt by judging the item text, then record a

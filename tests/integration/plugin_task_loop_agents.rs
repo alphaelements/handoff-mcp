@@ -635,3 +635,25 @@ fn session_closer_verifier_is_a_read_only_agent_the_workflow_launches() {
         "README.md does not mention session-closer-verifier"
     );
 }
+
+/// `handoff_trace_lint` lists 50 findings unless told otherwise: a role that
+/// judges by the list has to notice when it was cut.
+#[test]
+fn roles_that_read_lint_findings_notice_a_cut_list() {
+    for name in [
+        "requirement-checker",
+        "requirement-registrar",
+        "requirement-reviewer",
+        "requirement-worker",
+        "elite-requirement-author",
+        "session-spec-reconciler",
+        "test-spec-worker",
+    ] {
+        let text = agent_text(name);
+        assert!(text.contains("handoff_trace_lint"), "{name}");
+        assert!(
+            text.contains("truncated"),
+            "{name} does not say what a cut list means"
+        );
+    }
+}

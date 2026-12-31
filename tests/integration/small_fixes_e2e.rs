@@ -131,7 +131,7 @@ fn closing_a_session_counts_what_was_recorded_during_it() {
         ];
         ok(dir.path(), &args).stdout
     };
-    assert!(save("active").contains("No decisions recorded"));
+    assert!(!save("active").contains("No decisions recorded"));
     let update = |flag: &str, value: Value| {
         ok(dir.path(), &["session", "update", flag, &value.to_string()]);
     };
@@ -357,4 +357,30 @@ fn long_tool_descriptions_begin_in_plain_words() {
             );
         }
     }
+}
+
+/// The first save of a layer document reads nothing back half-written, which
+/// would be told on stderr.
+#[test]
+fn the_first_save_of_a_document_is_silent() {
+    let dir = project();
+    let body = "# R\n\n### REQ-001 T\n\nx\n";
+    let args = [
+        "doc",
+        "save",
+        "--slug",
+        "r",
+        "--title",
+        "R",
+        "--layer",
+        "requirement",
+    ];
+    let output = handoff_mcp()
+        .current_dir(dir.path())
+        .args(args)
+        .args(["--body", body])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
 }

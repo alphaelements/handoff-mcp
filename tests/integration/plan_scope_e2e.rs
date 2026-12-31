@@ -125,7 +125,7 @@ struct Project {
 
 impl Project {
     fn new() -> Self {
-        let sandbox = Sandbox::initialized("");
+        let sandbox = Sandbox::ungated("");
         let mut server = sandbox.server();
         save_plan(&mut server, "alpha", "A", "Keep tests first.");
         save_plan(&mut server, "beta", "B", "Keep it small.");
@@ -631,7 +631,7 @@ fn items_that_disappear_are_left_out_with_a_warning() {
 
 #[test]
 fn a_large_scope_keeps_the_resume_small() {
-    let sandbox = Sandbox::initialized("");
+    let sandbox = Sandbox::ungated("");
     let mut server = sandbox.server();
     let mut scope = Vec::new();
     for plan in 0..8 {
@@ -818,7 +818,8 @@ fn task_changes_record_the_session_of_the_caller() {
     );
     let generated = p.server.call(
         "handoff_trace_tasks",
-        json!({ "mode": "apply", "estimate_hours": 1 }),
+        json!({ "mode": "apply", "allow_bulk": true, "estimate_hours": 1,
+                "plan_item": "PL-A-1", "items": ["REQ-001"] }),
     );
     let task = generated["created"][0]["task_id"]
         .as_str()

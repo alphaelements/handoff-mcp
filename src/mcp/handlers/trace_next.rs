@@ -10,6 +10,7 @@
 //! argument parsing/validation, and JSON shaping.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
@@ -20,7 +21,9 @@ use super::HandlerContext;
 use crate::storage::docs::model::UNSET_DEV_STAGE;
 use crate::storage::docs::DocMetadata;
 use crate::storage::tasks::TaskData;
-use crate::trace::next::{derive_next_actions, ItemNextMeta, NextActionKind, PlanUpdateRef};
+use crate::trace::next::{
+    derive_next_actions, ItemNextMeta, NextAction, NextActionKind, PlanUpdateRef,
+};
 use crate::trace::TraceGraph;
 
 /// stable_id -> `{priority, dev_stage}` from `docs` — [`crate::trace::next`]
@@ -127,6 +130,33 @@ fn string_array_arg(arguments: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Takes out what asks for work on requirements whose plan item was not started
+/// yet: that is worked out when it is. Returns how many requirements wait, or 0
+/// when nothing was taken out.
+pub(super) fn leave_out_awaiting(
+    handoff: &Path,
+    docs: &[DocMetadata],
+    actions: &mut Vec<NextAction>,
+) -> usize {
+    let awaiting = super::roadmap_health::awaiting_start(handoff, docs);
+    let before = actions.len();
+    actions.retain(|action| {
+        let waits = matches!(
+            action.kind,
+            NextActionKind::CreateTask | NextActionKind::WriteVerification | NextActionKind::Refine
+        );
+        match &action.item {
+            Some(id) => !(waits && awaiting.contains(id)),
+            None => true,
+        }
+    });
+    if actions.len() < before {
+        awaiting.len()
+    } else {
+        0
+    }
+}
+
 pub fn handle_trace_next(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let handoff = &ctx.handoff_dir;
 
@@ -205,7 +235,7 @@ pub fn handle_trace_next(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
         }
     };
 
-    let (actions, truncated) = derive_next_actions(
+    let (mut actions, _) = derive_next_actions(
         &graph,
         &read_only.loaded.trace_input,
         &meta,
@@ -213,14 +243,26 @@ pub fn handle_trace_next(ctx: &HandlerContext, arguments: &Value) -> Result<Stri
         &layers_filter,
         assignee_filter,
         kinds_filter.as_ref(),
-        limit,
+        usize::MAX,
     );
+    let awaited = leave_out_awaiting(handoff, &read_only.loaded.docs, &mut actions);
+    // The trace report, whose values are a fixed contract, keeps "preview".
+    for action in &mut actions {
+        if action.kind == NextActionKind::CreateTask {
+            action.suggest.arguments["mode"] = json!("propose");
+        }
+    }
+    let truncated = actions.len() > limit;
+    actions.truncate(limit);
 
-    let out = json!({
+    let mut out = json!({
         "actions": actions,
         "truncated": truncated,
         "warnings": read_only.warnings,
     });
+    if awaited > 0 {
+        out["awaiting_start"] = json!(awaited);
+    }
 
     Ok(serde_json::to_string_pretty(&out).unwrap_or_else(|_| out.to_string()))
 }

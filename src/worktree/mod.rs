@@ -208,7 +208,7 @@ fn lock(dir: &Path) -> Result<Option<File>> {
         .write(true)
         .open(&path)
         .with_context(|| format!("cannot open {}", path.display()))?;
-    let deadline = Instant::now() + LOCK_WAIT;
+    let deadline = Instant::now() + crate::storage::wait_lock::patience(LOCK_WAIT);
     loop {
         match fs2::FileExt::try_lock_exclusive(&file) {
             Ok(()) => return Ok(Some(file)),

@@ -35,7 +35,7 @@ struct Project {
 impl Project {
     /// No plan, one requirement `FR-001`.
     fn without_plan(config: &str) -> Self {
-        let sandbox = Sandbox::initialized(config);
+        let sandbox = Sandbox::ungated(config);
         let mut server = sandbox.server();
         server.ok(
             DOC_SAVE,

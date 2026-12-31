@@ -9,7 +9,6 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -76,8 +75,8 @@ impl Server {
 
         let line = self
             .lines
-            .recv_timeout(Duration::from_secs(10))
-            .unwrap_or_else(|_| panic!("no response for {name} within 10s"));
+            .recv_timeout(crate::support::wait::ANSWER)
+            .unwrap_or_else(|_| panic!("no response for {name}"));
         let resp: Value = serde_json::from_str(&line).expect("valid JSON-RPC response");
         assert_eq!(resp["id"], id, "response id must match request id");
         assert!(
@@ -128,6 +127,14 @@ fn drift_project() -> (tempfile::TempDir, PathBuf, Server, String) {
         "handoff_init",
         json!({ "project_dir": pd(&dir), "project_name": "drift-next" }),
     );
+    // The tasks of these tests are linked to the plan after they are made.
+    let config = dir.join(".handoff/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        format!("{text}\n[roadmap]\ntask_gate = \"warn\"\n"),
+    )
+    .unwrap();
     server.call(
         "handoff_doc_save",
         json!({

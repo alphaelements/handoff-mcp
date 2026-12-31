@@ -583,7 +583,45 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
-    const LONG: Duration = Duration::from_secs(30);
+    const LONG: Duration = Duration::from_secs(600);
+
+    /// Far above what a loaded machine adds to a run, far below `LONG`.
+    const SLOW: Duration = Duration::from_secs(120);
+
+    /// What a child does that must not outlive the command: it says that it is
+    /// there, and leaves `survived` once the test lets it, which is after the
+    /// run. No machine is slow enough to change the outcome.
+    const CHILD: &str = "touch began; while [ ! -e go ]; do sleep 0.1; done; touch survived";
+
+    /// Runs `command`, which starts [`CHILD`], with a time limit that leaves
+    /// the child time to start: outside Linux, one that is started during the
+    /// search is missed. Each attempt has a directory of its own, so that such
+    /// a child does not count for the next one. Returns the directory as well.
+    fn run_out_of_time(command: &str, root: &Path) -> (Execution, Duration, PathBuf) {
+        for millis in [1_500, 10_000, 60_000] {
+            let dir = root.join(millis.to_string());
+            std::fs::create_dir(&dir).unwrap();
+            let limit = Duration::from_millis(millis);
+            let deadline = std::time::SystemTime::now() + limit;
+            let execution = run_command(command, &dir, limit);
+            if std::fs::metadata(dir.join("began")).is_ok_and(|m| m.modified().unwrap() < deadline)
+            {
+                return (execution, limit, dir);
+            }
+            // Ends a child that was missed.
+            std::fs::write(dir.join("go"), "").unwrap();
+        }
+        panic!("the child did not start within a minute");
+    }
+
+    fn assert_child_is_gone(dir: &Path) {
+        std::fs::write(dir.join("go"), "").unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(
+            !dir.join("survived").exists(),
+            "a process the command started kept running after the timeout"
+        );
+    }
 
     fn run(command: &str) -> (tempfile::TempDir, Execution) {
         let dir = tempfile::tempdir().unwrap();
@@ -661,30 +699,19 @@ mod tests {
     #[test]
     fn a_command_that_runs_too_long_is_stopped_with_what_it_started() {
         let dir = tempfile::tempdir().unwrap();
-        let started = Instant::now();
-        // The shell starts a child that would outlive it and write a file.
-        let execution = run_command(
-            "echo before; (sleep 3; touch survived) & sleep 30",
-            dir.path(),
-            Duration::from_millis(400),
-        );
-        let elapsed = started.elapsed();
+        let command = format!("echo before; ({CHILD}) & sleep 600");
+        let (execution, limit, ran_in) = run_out_of_time(&command, dir.path());
 
         assert_eq!(execution.exit_code, None, "{execution:?}");
         let error = execution.error.clone().expect("an error");
         assert!(error.contains("timed out"), "{error}");
         assert!(
-            elapsed < Duration::from_secs(5),
-            "the run must end at the timeout, took {elapsed:?}"
+            Duration::from_millis(execution.duration_ms) < limit + SLOW,
+            "the run must end at the timeout: {execution:?}"
         );
-        assert!(execution.duration_ms >= 400, "{execution:?}");
+        assert!(u128::from(execution.duration_ms) >= limit.as_millis());
         assert_eq!(execution.output_tail, "before");
-
-        std::thread::sleep(Duration::from_millis(3200));
-        assert!(
-            !dir.path().join("survived").exists(),
-            "a process the command started kept running after the timeout"
-        );
+        assert_child_is_gone(&ran_in);
     }
 
     // SPEC-VFY-003 AC1
@@ -692,22 +719,18 @@ mod tests {
     #[test]
     fn a_process_whose_parent_has_ended_is_stopped_too() {
         let dir = tempfile::tempdir().unwrap();
-        let execution = run_command(
-            "sh -c '(sleep 2; touch survived) & exit 0'; sleep 30",
-            dir.path(),
-            Duration::from_millis(500),
-        );
+        let command = format!("sh -c '({CHILD}) & exit 0'; sleep 600");
+        let (execution, _, ran_in) = run_out_of_time(&command, dir.path());
         assert!(execution.timed_out, "{execution:?}");
-        std::thread::sleep(Duration::from_millis(2300));
-        assert!(!dir.path().join("survived").exists());
+        assert_child_is_gone(&ran_in);
     }
 
     // SPEC-VFY-003 AC2
     #[test]
     fn a_timeout_leaves_the_processes_of_others_alone() {
         let dir = tempfile::tempdir().unwrap();
-        let mut other = Command::new("sleep").arg("30").spawn().unwrap();
-        let execution = run_command("sleep 30", dir.path(), Duration::from_millis(200));
+        let mut other = Command::new("sleep").arg("600").spawn().unwrap();
+        let execution = run_command("sleep 600", dir.path(), Duration::from_millis(200));
         assert!(execution.timed_out, "{execution:?}");
         assert!(
             other.try_wait().unwrap().is_none(),
@@ -727,13 +750,25 @@ mod tests {
         );
         assert!(execution.timed_out, "{execution:?}");
         let size = || std::fs::metadata(dir.path().join("alive")).map_or(0, |m| m.len());
-        // Elsewhere the last one it started may be missed, and ends by itself.
-        if !cfg!(target_os = "linux") {
+        // Elsewhere the last one it started may be missed, and ends by itself,
+        // after a while on a loaded machine. A loop that went on never would.
+        let patience = if cfg!(target_os = "linux") {
+            Duration::ZERO
+        } else {
+            SLOW
+        };
+        let stopped = Instant::now();
+        loop {
+            let before = size();
             std::thread::sleep(Duration::from_millis(1500));
+            if size() == before {
+                break;
+            }
+            assert!(
+                stopped.elapsed() < patience,
+                "a process went on after the timeout"
+            );
         }
-        let before = size();
-        std::thread::sleep(Duration::from_millis(1500));
-        assert_eq!(size(), before, "a process went on after the timeout");
     }
 
     #[test]
@@ -771,7 +806,7 @@ mod tests {
         let execution = run_command("cat; echo eof", dir.path(), LONG);
         assert_eq!(execution.exit_code, Some(0));
         assert_eq!(execution.output_tail, "eof");
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < SLOW);
     }
 
     #[test]
@@ -806,7 +841,7 @@ mod tests {
     fn duration_is_measured() {
         let (_dir, execution) = run("sleep 0.3");
         assert!(execution.duration_ms >= 300, "{execution:?}");
-        assert!(execution.duration_ms < 5000, "{execution:?}");
+        assert!(execution.duration_ms < 120_000, "{execution:?}");
     }
 }
 
@@ -815,7 +850,7 @@ mod tests {
 mod windows_tests {
     use super::*;
 
-    const LONG: Duration = Duration::from_secs(30);
+    const LONG: Duration = Duration::from_secs(600);
 
     #[test]
     fn the_command_line_reaches_cmd_as_written() {

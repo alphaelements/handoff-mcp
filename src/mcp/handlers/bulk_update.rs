@@ -106,6 +106,8 @@ struct BulkCall<'a> {
     affected: Vec<TaskLink>,
     /// Committed status changes the Review Board follows, per task.
     board_changes: Vec<(String, ReviewTransition)>,
+    /// Tasks this call moved to `in_progress`.
+    started: Vec<String>,
 }
 
 pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
@@ -142,6 +144,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         doc_set: None,
         affected: Vec::new(),
         board_changes: Vec::new(),
+        started: Vec::new(),
     };
 
     for update in updates {
@@ -182,6 +185,12 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
                 }
             }
             Err(e) => errors.push(json!({"task_id": task_id, "error": e.to_string()})),
+        }
+    }
+
+    for task_id in &call.started {
+        if let Some(notice) = super::changed_requirements::notice(handoff, task_id) {
+            warnings.push(json!({"task_id": task_id, "warning": notice}));
         }
     }
 
@@ -437,6 +446,9 @@ fn apply_single_update(
     if new_status != current_status {
         call.affected
             .extend(status_dependent_requirement_links(&data.task_links));
+        if new_status == "in_progress" {
+            call.started.push(task_id.to_string());
+        }
     }
 
     // A bulk update takes no labels, so only the status can move the board.

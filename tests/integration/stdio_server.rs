@@ -97,7 +97,7 @@ fn responds_to_initialize_over_real_stdio() {
     );
 
     let line = server
-        .read_line(Duration::from_secs(10))
+        .read_line(HANG)
         .expect("server should respond to initialize");
     let resp: serde_json::Value = serde_json::from_str(&line).expect("valid JSON response");
     assert_eq!(resp["id"], 1);
@@ -114,7 +114,7 @@ fn processes_sequential_requests_in_order() {
             r#"{{"jsonrpc":"2.0","id":{i},"method":"tools/list","params":{{}}}}"#
         ));
         let line = server
-            .read_line(Duration::from_secs(10))
+            .read_line(HANG)
             .unwrap_or_else(|| panic!("expected response #{i}"));
         let resp: serde_json::Value = serde_json::from_str(&line).expect("valid JSON response");
         assert_eq!(
@@ -125,8 +125,7 @@ fn processes_sequential_requests_in_order() {
     }
 }
 
-/// Longer than any response takes on a loaded machine.
-const HANG: Duration = Duration::from_secs(120);
+const HANG: Duration = crate::support::wait::ANSWER;
 
 #[test]
 fn burst_of_many_requests_all_complete_without_hanging() {
@@ -165,7 +164,7 @@ fn notification_produces_no_response_but_next_request_still_works() {
     // proving the notification didn't leave the server stuck.
     server.send_line(r#"{"jsonrpc":"2.0","id":42,"method":"tools/list","params":{}}"#);
     let line = server
-        .read_line(Duration::from_secs(10))
+        .read_line(HANG)
         .expect("request after a notification should still get a response");
     let resp: serde_json::Value = serde_json::from_str(&line).expect("valid JSON response");
     assert_eq!(resp["id"], 42);
@@ -178,7 +177,7 @@ fn malformed_json_returns_parse_error_promptly() {
 
     server.send_line("not valid json{{{");
     let line = server
-        .read_line(Duration::from_secs(10))
+        .read_line(HANG)
         .expect("server should return a parse error response");
     let resp: serde_json::Value = serde_json::from_str(&line).expect("valid JSON response");
     assert_eq!(resp["error"]["code"], -32700);
@@ -186,7 +185,7 @@ fn malformed_json_returns_parse_error_promptly() {
     // Server must still be alive and able to answer subsequent requests.
     server.send_line(r#"{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{}}"#);
     let line = server
-        .read_line(Duration::from_secs(10))
+        .read_line(HANG)
         .expect("server should still respond after a parse error");
     let resp: serde_json::Value = serde_json::from_str(&line).expect("valid JSON response");
     assert_eq!(resp["id"], 7);
@@ -202,7 +201,7 @@ fn slow_request_times_out_with_jsonrpc_error_and_server_stays_alive() {
 
     server.send_line(r#"{"jsonrpc":"2.0","id":99,"method":"tools/list","params":{}}"#);
     let line = server
-        .read_line(Duration::from_secs(10))
+        .read_line(HANG)
         .expect("server must respond (either real result or timeout error), never hang");
     let resp: serde_json::Value = serde_json::from_str(&line).expect("valid JSON response");
     assert_eq!(resp["id"], 99);
@@ -219,7 +218,7 @@ fn slow_request_times_out_with_jsonrpc_error_and_server_stays_alive() {
     // model, not a crashed process) even after a timeout was returned.
     server.send_line(r#"{"jsonrpc":"2.0","id":100,"method":"tools/list","params":{}}"#);
     let line2 = server
-        .read_line(Duration::from_secs(10))
+        .read_line(HANG)
         .expect("server should remain alive and responsive after a timeout");
     let resp2: serde_json::Value = serde_json::from_str(&line2).expect("valid JSON response");
     assert_eq!(resp2["id"], 100);
@@ -234,7 +233,7 @@ fn tools_list_advertises_estimate_hours_requirement() {
 
     server.send_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#);
     let line = server
-        .read_line(Duration::from_secs(10))
+        .read_line(HANG)
         .expect("server should respond to tools/list");
     let resp: serde_json::Value = serde_json::from_str(&line).expect("valid JSON response");
 

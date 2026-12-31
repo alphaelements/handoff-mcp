@@ -141,6 +141,8 @@ pub struct TraceGraph {
     unbacked: Vec<UnbackedReference>,
     /// See [`super::suspect::SuspectDerivation::outdated`].
     outdated_marks: HashSet<String>,
+    /// See [`TraceInput::notice_all_suspects`].
+    notice_all_suspects: bool,
     /// Every item's own run result, resolved independently of aggregation
     /// (wiki/260 §3.4, M2-07 rework): `tasks[].blockers` for an `implements`
     /// link needs the *own* run of an inline-verified left item (its result
@@ -458,6 +460,7 @@ impl TraceGraph {
             reverify: suspect_derivation.reverify,
             unbacked: suspect_derivation.unbacked,
             outdated_marks: suspect_derivation.outdated,
+            notice_all_suspects: input.notice_all_suspects,
             own_states,
             in_scope_items,
             effective_needs,
@@ -636,6 +639,21 @@ impl TraceGraph {
     /// `verifies` links is suspect). Does not affect `state` (§11 Q1).
     pub fn reverify_items(&self) -> &HashSet<String> {
         &self.reverify
+    }
+
+    /// Whether `suspect` is one to tell the user about unasked (SPEC-SUS-002).
+    pub fn is_noticed(&self, suspect: &Suspect) -> bool {
+        suspect.actionable || self.notice_all_suspects
+    }
+
+    /// Whether to ask for `id` to be verified again: it is one of
+    /// [`Self::reverify_items`], and no later pass has answered that.
+    pub fn needs_reverification(&self, id: &str) -> bool {
+        if self.notice_all_suspects {
+            self.reverify.contains(id)
+        } else {
+            self.outdated_marks.contains(id)
+        }
     }
 
     /// See [`super::suspect::SuspectDerivation::unbacked`].

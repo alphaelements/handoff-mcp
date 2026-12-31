@@ -21,8 +21,8 @@ use super::adapter::{collect_plan_item_ids, collect_trace_items};
 use super::engine::TraceGraph;
 use super::profile::resolve_project_profile;
 use super::types::{
-    ItemState, RunResultHashes, SuspectKind, TaskLinkRole, TaskRequirementLink, TraceInput,
-    TraceItemInput,
+    ItemState, RunResultHashes, Suspect, SuspectKind, TaskLinkRole, TaskRequirementLink,
+    TraceInput, TraceItemInput,
 };
 use crate::storage::config::TraceConfig;
 use crate::storage::docs::layer::LayerRegistry;
@@ -64,6 +64,21 @@ pub struct TaskTraceView {
     pub task_id: String,
     pub layers: Vec<TaskLayerCount>,
     pub blockers: TaskBlockerCounts,
+    /// What changed under the task: the marks on its own links and on what the
+    /// items it implements refine. Gathered for one task only
+    /// ([`compute_task_blockers_for_task`]).
+    #[serde(skip)]
+    pub suspects: Vec<Suspect>,
+}
+
+/// What the blockers are counted for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Counting {
+    /// The project-wide report, whose numbers keep their meaning.
+    Report,
+    /// One task that is being worked on: every change under it counts, and a
+    /// verification that was repeated since does not (SPEC-SUS-002).
+    Task,
 }
 
 fn role_str(role: TaskLinkRole) -> &'static str {
@@ -91,10 +106,22 @@ fn fold_state(state: Option<ItemState>, blockers: &mut TaskBlockerCounts) {
 /// failing / blocked のもの、および reverify のもの" — for an `executes`
 /// link this is the verification item itself; for an `implements` link this
 /// is called once per direct verifier of the implemented item).
-fn tally_item_state(graph: &TraceGraph, id: &str, blockers: &mut TaskBlockerCounts) {
+fn tally_item_state(
+    graph: &TraceGraph,
+    id: &str,
+    counting: Counting,
+    blockers: &mut TaskBlockerCounts,
+) {
     fold_state(graph.state(id), blockers);
-    if graph.reverify_items().contains(id) {
+    if must_reverify(graph, id, counting) {
         blockers.reverify += 1;
+    }
+}
+
+fn must_reverify(graph: &TraceGraph, id: &str, counting: Counting) -> bool {
+    match counting {
+        Counting::Report => graph.reverify_items().contains(id),
+        Counting::Task => graph.needs_reverification(id),
     }
 }
 
@@ -131,6 +158,10 @@ fn implements_blocker_targets(graph: &TraceGraph, item: &str) -> Vec<String> {
 /// traces back to filesystem `read_dir` order, same reasoning as
 /// `handlers/trace.rs`'s `tasks_by_item`).
 pub fn compute_task_views(input: &TraceInput, graph: &TraceGraph) -> Vec<TaskTraceView> {
+    task_views(input, graph, Counting::Report)
+}
+
+fn task_views(input: &TraceInput, graph: &TraceGraph, counting: Counting) -> Vec<TaskTraceView> {
     let item_layer: std::collections::HashMap<&str, &str> = input
         .items
         .iter()
@@ -156,7 +187,6 @@ pub fn compute_task_views(input: &TraceInput, graph: &TraceGraph) -> Vec<TaskTra
         .filter(|s| s.kind == SuspectKind::Task)
         .filter_map(|s| s.task.as_deref().map(|t| (t, s.item.as_str())))
         .collect();
-
     let mut by_task: BTreeMap<&str, Vec<(&str, TaskLinkRole)>> = BTreeMap::new();
     for link in &input.task_requirement_links {
         by_task
@@ -170,6 +200,7 @@ pub fn compute_task_views(input: &TraceInput, graph: &TraceGraph) -> Vec<TaskTra
         .map(|(task_id, links)| {
             let mut layer_counts: BTreeMap<(String, &'static str), usize> = BTreeMap::new();
             let mut blockers = TaskBlockerCounts::default();
+            let mut suspects = Vec::new();
 
             for (item, role) in &links {
                 let role = *role;
@@ -206,7 +237,7 @@ pub fn compute_task_views(input: &TraceInput, graph: &TraceGraph) -> Vec<TaskTra
                                 if !graph.in_scope(verifier) {
                                     continue;
                                 }
-                                tally_item_state(graph, verifier, &mut blockers);
+                                tally_item_state(graph, verifier, counting, &mut blockers);
                             }
                             // An inline-verified left item (`- method:` /
                             // test_refs) verifies itself via its own run, which
@@ -216,7 +247,7 @@ pub fn compute_task_views(input: &TraceInput, graph: &TraceGraph) -> Vec<TaskTra
                             // (rework round 1, MAJOR).
                             if graph.is_inline(item) {
                                 fold_state(graph.own_state(item), &mut blockers);
-                                if graph.reverify_items().contains(item) {
+                                if must_reverify(graph, item, counting) {
                                     blockers.reverify += 1;
                                 }
                             }
@@ -225,7 +256,7 @@ pub fn compute_task_views(input: &TraceInput, graph: &TraceGraph) -> Vec<TaskTra
                     TaskLinkRole::Executes => {
                         // §3.4: "executes リンクなら、その検証項目自身の結果が
                         // pass 以外か reverify のもの"
-                        tally_item_state(graph, item, &mut blockers);
+                        tally_item_state(graph, item, counting, &mut blockers);
                     }
                 }
                 // §3.3 (M3-04): a `draft`-approval linked item is an
@@ -239,6 +270,16 @@ pub fn compute_task_views(input: &TraceInput, graph: &TraceGraph) -> Vec<TaskTra
                 if task_suspect_pairs.contains(&(task_id, *item)) {
                     blockers.suspect += 1;
                 }
+                if counting == Counting::Task {
+                    let changed = changed_under(graph, task_id, item, role);
+                    if !input.notice_all_suspects {
+                        blockers.suspect += changed
+                            .iter()
+                            .filter(|s| s.kind == SuspectKind::Link)
+                            .count();
+                    }
+                    suspects.extend(changed);
+                }
             }
 
             let layers = layer_counts
@@ -250,8 +291,32 @@ pub fn compute_task_views(input: &TraceInput, graph: &TraceGraph) -> Vec<TaskTra
                 task_id: task_id.to_string(),
                 layers,
                 blockers,
+                suspects,
             }
         })
+        .collect()
+}
+
+/// The marks on the link of `task_id` to `item` and, when it implements the
+/// item, on what the item refines.
+fn changed_under(
+    graph: &TraceGraph,
+    task_id: &str,
+    item: &str,
+    role: TaskLinkRole,
+) -> Vec<Suspect> {
+    graph
+        .suspects()
+        .iter()
+        .filter(|s| s.item == item)
+        .filter(|s| match s.kind {
+            SuspectKind::Task => s.task.as_deref() == Some(task_id),
+            SuspectKind::Link => {
+                role == TaskLinkRole::Implements && s.link_type.as_deref() == Some("refines")
+            }
+            SuspectKind::Result | SuspectKind::Code => false,
+        })
+        .cloned()
         .collect()
 }
 
@@ -374,6 +439,16 @@ pub fn compute_task_blockers_for_task(
         }
     }
 
+    // What the linked items refine, for the marks of those links.
+    for id in &linked_ids {
+        for raw in by_id.get(id).into_iter().flat_map(|item| &item.refines) {
+            let base = raw.split_once('#').map_or(raw.as_str(), |(b, _)| b);
+            if let Some(upstream) = by_id.get(base) {
+                mini_ids.insert(upstream.stable_id.as_str());
+            }
+        }
+    }
+
     // Every definition of an id, in order, as the full graph sees them.
     let mini_items: Vec<TraceItemInput> = all_items
         .iter()
@@ -430,11 +505,14 @@ pub fn compute_task_blockers_for_task(
         layer_registry: layer_registry.all().to_vec(),
         configured_layers,
         plan_item_ids: collect_plan_item_ids(docs),
+        notice_all_suspects: trace_config.notices_all_suspects(),
         ..Default::default()
     };
 
     let graph = TraceGraph::build(&trace_input);
-    compute_task_views(&trace_input, &graph).into_iter().next()
+    task_views(&trace_input, &graph, Counting::Task)
+        .into_iter()
+        .next()
 }
 
 /// `ids` plus every decomposition descendant of any of them (by `parent`

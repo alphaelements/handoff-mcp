@@ -22,7 +22,7 @@ struct Project {
 
 impl Project {
     fn new(config: &str) -> Self {
-        let sandbox = Sandbox::initialized(config);
+        let sandbox = Sandbox::ungated(config);
         let server = sandbox.server();
         Self { sandbox, server }
     }

@@ -152,7 +152,8 @@ handoff_doc_update_section(doc_id: "<scaffold doc>", seq: <n>, new_content: "<se
 
 1. Re-read each scaffold document and count remaining `(TBD)` occurrences -> `remaining_tbd`
    (should be 0; each leftover is named in `warnings` with the reason).
-2. `handoff_trace_lint()` — report finding counts only if new findings mention your items.
+2. `handoff_trace_lint(limit: 200)`, with a larger `limit` while the answer has
+   `truncated: true` — report finding counts only if new findings mention your items.
    You do not fix lint findings outside the items you completed.
 
 ## Error handling

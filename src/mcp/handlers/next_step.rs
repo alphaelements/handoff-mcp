@@ -15,11 +15,13 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use serde_json::Value;
 
+use super::auto_place::doubt_unread_covers;
 use super::brainstorm::finalized_count;
+use super::roadmap_health::read_roadmap;
 use super::HandlerContext;
 use crate::context::next_step::{
-    next_step, FailedCheck, MilestoneFact, NextStep, Planning, Project, Readiness, SessionFact,
-    TaskFact, Work,
+    next_step, FailedCheck, MilestoneFact, NextStep, PlanItemFact, Planning, Project, Readiness,
+    SessionFact, TaskFact, Work,
 };
 use crate::roadmap::PLAN_DOC_TYPE;
 use crate::setup::doctor::{
@@ -170,6 +172,24 @@ impl Project for ProjectOnDisk<'_> {
             requirement_items,
             plan_items,
         })
+    }
+
+    fn open_plan_items(&self) -> Result<Vec<PlanItemFact>> {
+        let handoff = self.handoff()?;
+        let docs = DocSet::load(handoff)?;
+        let mut roadmap = read_roadmap(handoff, docs.docs())?;
+        doubt_unread_covers(&mut roadmap, docs.docs(), docs.unreadable());
+        Ok(roadmap
+            .active_plans()
+            .flat_map(|plan| &roadmap.items[roadmap.plans[plan].items.clone()])
+            .filter(|item| item.open && !item.frozen && !item.complete)
+            .map(|item| PlanItemFact {
+                id: item.id.clone(),
+                title: item.title.clone(),
+                plan: roadmap.plans[item.plan].slug.clone(),
+                needs_requirements: roadmap.lacks_requirements(item),
+            })
+            .collect())
     }
 
     fn milestones(&self) -> Result<Vec<MilestoneFact>> {

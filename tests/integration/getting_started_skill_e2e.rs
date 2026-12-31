@@ -418,8 +418,17 @@ fn walk() -> Walk {
         }),
     );
     assert_eq!(finalized["status"], json!("finalized"), "{finalized}");
+    server.ok(
+        "handoff_doc_save",
+        json!({
+            "slug": "greeting-roadmap", "title": "Roadmap", "doc_type": "plan",
+            "layer": "requirement",
+            "related": [{ "id": finalized["report_doc_id"], "rel": "implements" }],
+            "body": "# Roadmap\n\n## PL-GREET-001 Greeting\n- order: 1\n\nThe script greets.\n",
+        }),
+    );
 
-    // Step 6: `/requirement-loop` ends in requirements and one task for each.
+    // Step 6: `/requirement-loop` ends in requirements the plan item covers.
     recommended.push(command_of(&next_step(&mut server, &mut corpus)));
     server.ok(
         "handoff_doc_save",
@@ -429,22 +438,46 @@ fn walk() -> Walk {
                      **Acceptance criteria:**\n- AC1: `sh hello.sh` prints `Hello, world!`\n",
         }),
     );
-    let generated = server.call(
-        "handoff_trace_tasks",
-        json!({ "mode": "apply", "estimate_hours": 1 }),
+    let covered = server.call(
+        "handoff_trace_update",
+        json!({ "ops": [{ "op": "upsert_item", "doc": "greeting-roadmap", "id": "PL-GREET-001",
+                          "attrs": { "covers": "REQ-001" } }] }),
     );
-    let task_id = generated["created"]
-        .as_array()
-        .expect("created")
-        .iter()
-        .find(|t| t["role"] == json!("implements"))
-        .unwrap_or_else(|| panic!("no task implements the requirement: {generated}"))["task_id"]
-        .as_str()
-        .expect("task_id")
-        .to_string();
+    assert_eq!(
+        covered["applied"].as_array().map(Vec::len),
+        Some(1),
+        "{covered}"
+    );
 
-    // Step 7: `/session-loop` takes a ready task to `done`.
+    // Step 7: `/session-loop` makes the tasks of the item and takes them to
+    // `done`.
     recommended.push(command_of(&next_step(&mut server, &mut corpus)));
+    let next = server.call("handoff_roadmap", json!({ "action": "next" }));
+    corpus.push_str(&next.to_string());
+    assert_eq!(
+        next["unlinked_items"][0]["missing"],
+        json!(["REQ-001"]),
+        "{next}"
+    );
+    let proposed = server.call(
+        "handoff_trace_tasks",
+        json!({ "mode": "propose", "plan_item": "PL-GREET-001" }),
+    );
+    assert_eq!(
+        proposed["materials"][0]["item"],
+        json!("REQ-001"),
+        "{proposed}"
+    );
+    let task_id = "t1".to_string();
+    server.ok(
+        "handoff_update_task",
+        json!({ "task": {
+            "id": task_id, "title": "The script greets", "notes": "Print one line.",
+            "done_criteria": [{ "item": "sh hello.sh prints the greeting" }],
+            "schedule": { "estimate_hours": 1 },
+            "requirement_ids": ["REQ-001"], "plan_items": ["PL-GREET-001"],
+        } }),
+    );
     server.ok(
         "handoff_save_context",
         json!({
@@ -539,6 +572,12 @@ fn ac1_from_an_empty_directory_the_steps_of_the_skill_end_in_one_task_done() {
                     "step 4 explains the failed checks of an empty project"
                 );
             }
+            // With a plan item named; and the roadmap that `/session-loop` runs.
+            6 => assert_eq!(
+                recommended,
+                "/requirement-loop plan: greeting-roadmap item: PL-GREET-001"
+            ),
+            7 => assert_eq!(recommended, "handoff_roadmap(action: \"next\")"),
             _ => assert_eq!(
                 recommended, operation,
                 "before step {} the server recommends another operation",

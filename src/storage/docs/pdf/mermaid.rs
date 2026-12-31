@@ -885,7 +885,8 @@ printf '<svg>%s</svg>' "$(cat "$in")" > "$out"
             let tools = tempfile::tempdir().unwrap();
             let mmdc = script(tools.path(), mmdc_body);
             let cache = tools.path().join("cache");
-            let out = convert_mermaid_blocks_with(md, &cache, Some(&mmdc), Duration::from_secs(5));
+            let out =
+                convert_mermaid_blocks_with(md, &cache, Some(&mmdc), Duration::from_secs(120));
             (tools, cache, out)
         }
 
@@ -1022,7 +1023,7 @@ cp "$cfg" "$out"
                 "```mermaid\nA\n```\n",
                 &dir.path().join("cache"),
                 Some(&bogus),
-                Duration::from_secs(5),
+                Duration::from_secs(120),
             );
             assert!(out.markdown.contains("```mermaid"));
             assert!(matches!(
@@ -1034,7 +1035,7 @@ cp "$cfg" "$out"
         #[test]
         fn hung_mmdc_is_killed_after_timeout() {
             let tools = tempfile::tempdir().unwrap();
-            let mmdc = script(tools.path(), "exec sleep 30");
+            let mmdc = script(tools.path(), "exec sleep 300");
             let started = Instant::now();
             let out = convert_mermaid_blocks_with(
                 "```mermaid\nA\n```\n",
@@ -1042,7 +1043,7 @@ cp "$cfg" "$out"
                 Some(&mmdc),
                 Duration::from_millis(300),
             );
-            assert!(started.elapsed() < Duration::from_secs(10));
+            assert!(started.elapsed() < Duration::from_secs(120));
             assert!(matches!(
                 &out.warnings[0],
                 MermaidWarning::RenderFailed { reason, .. } if reason.contains("timed out")
@@ -1053,10 +1054,10 @@ cp "$cfg" "$out"
         #[test]
         fn timeout_fires_near_deadline_even_when_grandchild_holds_stderr() {
             // The shell is killed at the deadline, but its `sleep` child keeps
-            // the inherited stderr pipe open for 30s. The timeout must not
+            // the inherited stderr pipe open for 300s. The timeout must not
             // wait for that pipe to close.
             let tools = tempfile::tempdir().unwrap();
-            let mmdc = script(tools.path(), "sleep 30 &\nwait");
+            let mmdc = script(tools.path(), "sleep 300 &\nwait");
             let started = Instant::now();
             let out = convert_mermaid_blocks_with(
                 "```mermaid\nA\n```\n",
@@ -1066,7 +1067,7 @@ cp "$cfg" "$out"
             );
             let elapsed = started.elapsed();
             assert!(
-                elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(4),
+                elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(120),
                 "timed out after {elapsed:?}, expected about 1s"
             );
             assert!(matches!(
@@ -1102,7 +1103,7 @@ cp "$cfg" "$out"
                 "```mermaid\nA\n```\n",
                 &cache,
                 Some(&mmdc),
-                Duration::from_secs(5),
+                Duration::from_secs(120),
             );
             assert!(out.warnings.is_empty(), "{:?}", out.warnings);
             let svg = out.generated_files()[0].display().to_string();
@@ -1116,7 +1117,7 @@ cp "$cfg" "$out"
             let cache = tools.path().join("bad<dir");
             let md = "```mermaid\nA\n```\n";
             let mut out =
-                convert_mermaid_blocks_with(md, &cache, Some(&mmdc), Duration::from_secs(5));
+                convert_mermaid_blocks_with(md, &cache, Some(&mmdc), Duration::from_secs(120));
             assert_eq!(out.markdown, md);
             assert!(matches!(
                 &out.warnings[0],

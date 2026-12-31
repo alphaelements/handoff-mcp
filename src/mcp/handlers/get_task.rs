@@ -5,6 +5,7 @@ use super::HandlerContext;
 use crate::storage::tasks::{
     find_dependents, find_task_dir_by_id, read_task, suggest_task_id, TaskLink,
 };
+use crate::trace::TaskTraceView;
 
 /// wiki/260-vmodel-m2-design.md §4.11/§3.4 (M2-13): `get_task`/
 /// `task_checklist(view)`'s `trace: {layers, blockers}` field — `None` when
@@ -28,6 +29,16 @@ pub(crate) fn load_task_trace_view(
     task_id: &str,
     task_links: &[TaskLink],
 ) -> Result<Option<Value>> {
+    let view = task_view(handoff, task_id, task_links)?;
+    Ok(view.map(|v| serde_json::json!({ "layers": v.layers, "blockers": v.blockers })))
+}
+
+/// What stands in the way of finishing one task, or changed under it.
+pub(super) fn task_view(
+    handoff: &std::path::Path,
+    task_id: &str,
+    task_links: &[TaskLink],
+) -> Result<Option<TaskTraceView>> {
     // PR-2/PR-6 fast path (wiki/260 §3.4/§4.11: "requirement リンクのない
     // タスクには何もしない" / "層・ブロッカーは…リンクのあるタスクだけ"): the
     // overwhelming majority of `get_task`/`task_checklist(view)` calls are
@@ -42,15 +53,14 @@ pub(crate) fn load_task_trace_view(
         .unwrap_or_default();
     let registry = crate::storage::docs::layer::LayerRegistry::build(&trace_config.layer);
     let runs_cache = crate::storage::runs::load_latest_readonly(handoff)?;
-    let view = crate::trace::compute_task_blockers_for_task(
+    Ok(crate::trace::compute_task_blockers_for_task(
         doc_set.docs(),
         &registry,
         &trace_config,
         &runs_cache,
         task_id,
         task_links,
-    );
-    Ok(view.map(|v| serde_json::json!({ "layers": v.layers, "blockers": v.blockers })))
+    ))
 }
 
 pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {

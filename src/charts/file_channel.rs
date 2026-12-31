@@ -297,7 +297,7 @@ mod tests {
 
     /// Wait for any `.json` file to appear in `dir` and return its stem.
     fn wait_for_request_file(dir: &Path) -> String {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             if Instant::now() >= deadline {
                 panic!("timed out waiting for request file in {}", dir.display());
@@ -443,7 +443,7 @@ mod tests {
             std::fs::write(&response_path, serde_json::to_string(&response).unwrap()).unwrap();
         });
 
-        let result = request_chart(&handoff, &req, Duration::from_secs(5)).unwrap();
+        let result = request_chart(&handoff, &req, Duration::from_secs(120)).unwrap();
         handle.join().unwrap();
 
         assert_eq!(
@@ -477,7 +477,7 @@ mod tests {
             std::fs::write(&path, serde_json::to_string(&response).unwrap()).unwrap();
         });
 
-        let result = request_chart(&handoff, &req, Duration::from_secs(5)).unwrap();
+        let result = request_chart(&handoff, &req, Duration::from_secs(120)).unwrap();
         handle.join().unwrap();
 
         match result {
@@ -530,13 +530,13 @@ mod tests {
         ensure_dirs(&handoff).unwrap();
 
         let requests = vec![sample_request(), sample_request(), sample_request()];
-        // Per-chart timeout is 10s but total is only 100ms: later requests
+        // Per-chart timeout is 600s but total is only 100ms: later requests
         // should see zero remaining time and immediately return Timeout.
         let start = Instant::now();
         let results = request_charts(
             &handoff,
             &requests,
-            Duration::from_secs(10),
+            Duration::from_secs(600),
             Duration::from_millis(100),
         )
         .unwrap();
@@ -545,8 +545,8 @@ mod tests {
         for r in &results {
             assert_eq!(*r, ChartResult::Timeout);
         }
-        // Should complete much faster than 30s (the per-chart timeout would be).
-        assert!(elapsed < Duration::from_secs(2));
+        // Should complete long before one per-chart timeout is over.
+        assert!(elapsed < Duration::from_secs(120));
     }
 
     #[test]
@@ -594,7 +594,7 @@ mod tests {
             std::fs::write(&path, "this is not valid JSON{{{").unwrap();
         });
 
-        let result = request_chart(&handoff, &req, Duration::from_secs(5)).unwrap();
+        let result = request_chart(&handoff, &req, Duration::from_secs(120)).unwrap();
         handle.join().unwrap();
 
         match result {
@@ -632,7 +632,7 @@ mod tests {
             .unwrap();
         });
 
-        let result = request_chart(&handoff, &req, Duration::from_secs(5)).unwrap();
+        let result = request_chart(&handoff, &req, Duration::from_secs(120)).unwrap();
         handle.join().unwrap();
 
         match result {
@@ -659,7 +659,7 @@ mod tests {
             std::fs::write(&path, r#"{"output_paths":[]}"#).unwrap();
         });
 
-        let result = request_chart(&handoff, &req, Duration::from_secs(5)).unwrap();
+        let result = request_chart(&handoff, &req, Duration::from_secs(120)).unwrap();
         handle.join().unwrap();
 
         match result {

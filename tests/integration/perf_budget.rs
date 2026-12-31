@@ -1067,7 +1067,7 @@ fn run_ops(
     op!("trace_suspect_list", |c: &mut Client, _i: usize| {
         let (dt, io, _) = c.call(
             "handoff_trace_suspect",
-            json!({"project_dir": p, "action": "list"}),
+            json!({"project_dir": p, "action": "list", "include_informational": true}),
         );
         (dt, io)
     });
@@ -1255,7 +1255,7 @@ fn run_ops(
             json!({
                 "project_dir": p,
                 "select": {"layers": ["requirement"]},
-                "mode": "apply",
+                "mode": "apply", "allow_bulk": true,
                 "estimate_hours": 1.0,
                 "limit": 20,
             }),

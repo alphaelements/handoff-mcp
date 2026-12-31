@@ -8,7 +8,6 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::time::Duration;
 
 use handoff_mcp::storage::config::{read_config, write_config};
 use serde_json::{json, Value};
@@ -85,8 +84,8 @@ impl Server {
 
         let line = self
             .lines
-            .recv_timeout(Duration::from_secs(10))
-            .unwrap_or_else(|_| panic!("no response for {name} within 10s"));
+            .recv_timeout(crate::support::wait::ANSWER)
+            .unwrap_or_else(|_| panic!("no response for {name}"));
         let resp: Value = serde_json::from_str(&line).expect("valid JSON-RPC response");
         assert_eq!(resp["id"], id, "response id must match request id");
         let is_error = resp["result"]["isError"].as_bool().unwrap_or(false);
@@ -454,10 +453,16 @@ fn trace_report_persists_next_actions_matching_the_live_tool() {
     );
     server.call("handoff_trace_report", json!({ "project_dir": pd }));
 
-    let persisted: Value = serde_json::from_str(
+    let mut persisted: Value = serde_json::from_str(
         &std::fs::read_to_string(dir.join(".handoff/docs/_trace_report.json")).unwrap(),
     )
     .unwrap();
+    // The one difference: the values of the report are a fixed contract.
+    for action in persisted["next_actions"].as_array_mut().unwrap() {
+        if action["kind"] == "create_task" {
+            action["suggest"]["arguments"]["mode"] = json!("propose");
+        }
+    }
     assert_eq!(
         persisted["next_actions"], live["actions"],
         "_trace_report.json's next_actions must match handoff_trace_next's own actions[] for the \

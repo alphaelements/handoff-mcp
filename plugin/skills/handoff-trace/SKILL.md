@@ -166,7 +166,7 @@ second task beside the ordinary one, the **VRT task**:
   show in a milestone report.
 
 ```
-handoff_trace_tasks(items: ["FR-GUI-001"], default_milestone: "v1.0", mode: "apply", estimate_hours: 2)
+handoff_trace_tasks(items: ["FR-GUI-001"], default_milestone: "v1.0", mode: "apply", allow_bulk: true, estimate_hours: 2)
 ```
 
 **VRT evidence.** Attach the comparison result to a campaign check, not to
@@ -234,7 +234,7 @@ CLI names: [references/tools.md](references/tools.md).
 | list / clear suspects, baseline unbaselined links | `trace_suspect` | `clear`, `baseline` |
 | duplicate check + template for a new item / tree child | `trace_propose` | no |
 | generate verification items from acceptance criteria | `trace_scaffold` | `mode: "apply"` |
-| generate tasks for items missing one | `trace_tasks` | `mode: "apply"` |
+| write the tasks of requirements nobody implements yet | `trace_tasks` | `mode: "propose"`, `plan_item` or `items` |
 | bulk edit: items, links, runtime fields, results, suspect clears, layer status | `trace_update` | yes (or a pending delta with `propose: true`) |
 | record results (single call) | `trace_record` | yes |
 | ingest cargo JSON / JUnit XML test output | `trace_ingest` | yes |

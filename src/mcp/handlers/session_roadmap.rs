@@ -11,7 +11,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use super::auto_place::{may_be_plan, unreadable_plans_warning};
+use super::auto_place::{doubt_unread_covers, may_be_plan, unreadable_plans_warning};
 use super::task_reader::CREATED_BY_SESSION;
 use super::HandlerContext;
 use crate::roadmap::approval::{
@@ -25,6 +25,7 @@ use crate::roadmap::{PlanState, Roadmap, PLAN_DOC_TYPE};
 use crate::storage::config::{read_config_lenient, Config};
 use crate::storage::docs::{
     list_doc_slugs, read_all_docs_with_unreadable, read_doc_body, DocMetadata, DocSet,
+    UnreadableDoc,
 };
 use crate::storage::events::{append_event, EventRecord, EVENT_ROADMAP_APPROVED};
 use crate::storage::git::current_branch;
@@ -246,7 +247,10 @@ impl<'a> LazyProject<'a> {
                         Project::build(self.handoff_dir, docs, config.as_ref(), warning, None)?
                     }
                 };
-                project.unreadable_plans = unreadable_plans_warning(self.handoff_dir, &unreadable);
+                let plans = unreadable_plans_warning(self.handoff_dir, &unreadable);
+                let covers = project.doubt_unread_covers(&unreadable);
+                let said: Vec<String> = plans.into_iter().chain(covers).collect();
+                project.unreadable_plans = (!said.is_empty()).then(|| said.join(" "));
                 project
             }
         };
@@ -291,6 +295,11 @@ impl<'a> Project<'a> {
             roadmap,
             unreadable_plans: None,
         })
+    }
+
+    /// [`doubt_unread_covers`] for this project.
+    pub(super) fn doubt_unread_covers(&mut self, unreadable: &[UnreadableDoc]) -> Option<String> {
+        doubt_unread_covers(&mut self.roadmap, &self.docs, unreadable)
     }
 
     /// The entry of `plan_scope` as stored: document ids, checked items.

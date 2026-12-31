@@ -292,9 +292,10 @@ fn load_context_reports_docs_health_with_layer_unset_warning() {
 /// the same time. A genuine regression slows every attempt, so the fastest
 /// one still exceeds the budget.
 #[test]
-fn load_context_stays_within_200ms_with_both_derived_files_present() {
+#[ignore = "timed, so it needs a quiet machine — run with `cargo test --release --test integration -- --ignored --test-threads=1 response_budget`"]
+fn load_context_meets_the_response_budget_with_both_derived_files() {
     const ATTEMPTS: usize = 5;
-    const BUDGET: std::time::Duration = std::time::Duration::from_millis(2000);
+    const BUDGET: std::time::Duration = std::time::Duration::from_millis(600);
 
     let dir = setup_project();
     let pd = dir.path().to_string_lossy().to_string();

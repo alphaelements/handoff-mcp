@@ -17,7 +17,6 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -86,8 +85,8 @@ impl Server {
 
         let line = self
             .lines
-            .recv_timeout(Duration::from_secs(10))
-            .unwrap_or_else(|_| panic!("no response for {name} within 10s"));
+            .recv_timeout(crate::support::wait::ANSWER)
+            .unwrap_or_else(|_| panic!("no response for {name}"));
         let resp: Value = serde_json::from_str(&line).expect("valid JSON-RPC response");
         assert_eq!(resp["id"], id, "response id must match request id");
         let is_error = resp["result"]["isError"].as_bool().unwrap_or(false);
@@ -203,7 +202,7 @@ fn batch_resync_baselines_cross_doc_links_between_never_synced_docs() {
 
     let list = server.call(
         "handoff_trace_suspect",
-        json!({ "project_dir": dir.to_string_lossy(), "action": "list" }),
+        json!({ "project_dir": dir.to_string_lossy(), "action": "list", "include_informational": true }),
     );
     assert_eq!(
         list["unbaselined"]["links"], 0,
@@ -233,7 +232,7 @@ fn batch_resync_baselines_cross_doc_links_between_never_synced_docs() {
     );
     let list2 = server.call(
         "handoff_trace_suspect",
-        json!({ "project_dir": dir.to_string_lossy(), "action": "list" }),
+        json!({ "project_dir": dir.to_string_lossy(), "action": "list", "include_informational": true }),
     );
     assert_eq!(
         suspect_items(&list2, "link"),

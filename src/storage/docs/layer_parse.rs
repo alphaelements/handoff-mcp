@@ -86,6 +86,9 @@ pub struct ExtAttrs {
     /// config access — `docs.rs`'s layer-sync caller warns), mirroring
     /// `assignee`.
     pub milestone: Option<String>,
+    /// `- covers: <id>[,<id>...]` of a plan item, repeatable. Does not change
+    /// `def_hash`.
+    pub covers: Vec<String>,
     /// REQ-GUI-REQ-001: `- mock: <path>` — the HTML mock a GUI requirement is
     /// verified against. Stored verbatim, trimmed, last-line-wins; an empty
     /// value is "unset" (`None`).
@@ -623,6 +626,34 @@ fn unknown_parent_attr_keys(ext: &ExtAttrs) -> Vec<String> {
     keys
 }
 
+/// Sets `covers` of the items of a plan from its body (see
+/// [`SubItem::covers`](super::SubItem)). The items are known by now, so the
+/// prefixes of their ids are the ones to look for.
+pub(super) fn read_covers(doc: &mut super::DocMetadata, body: &str) {
+    if doc.doc_type != crate::storage::plan_links::PLAN_DOC_TYPE || !body.contains("covers") {
+        return;
+    }
+    let items = || doc.verification.iter().flat_map(|v| &v.items);
+    let prefixes: Vec<String> = items()
+        .flat_map(|item| &item.sub_items)
+        .filter_map(|sub| Some(id_prefix_of(sub.stable_id.as_deref()?).to_string()))
+        .collect();
+    let table = HashMap::from([(String::new(), prefixes)]);
+    let mut covers: HashMap<String, Vec<String>> = HashMap::new();
+    for item in parse_layer_body(body, doc.layer.as_deref(), &table).items {
+        covers.entry(item.id).or_insert(item.ext_attrs.covers);
+    }
+    let subs = doc
+        .verification
+        .iter_mut()
+        .flat_map(|v| &mut v.items)
+        .flat_map(|item| &mut item.sub_items);
+    for sub in subs {
+        let id = sub.stable_id.as_deref().unwrap_or_default();
+        sub.covers = covers.get(id).cloned().unwrap_or_default();
+    }
+}
+
 /// Convenience: the effective ID-prefix table for every layer in `registry`
 /// (built-ins + valid `[[trace.layer]]` declarations, wiki/260 §2.1,
 /// M2-01), merged with `config_id_prefixes` (`[trace.id_prefixes]`) via
@@ -1142,6 +1173,7 @@ const KNOWN_ATTR_KEYS: &[&str] = &[
     "from",
     "assignee",
     "milestone",
+    "covers",
     "mock",
     "golden",
     "viewport",
@@ -1230,6 +1262,14 @@ fn apply_extended_attr_line(line: &str, ext: &mut ExtAttrs) -> Option<ExtAttrOut
         "milestone" => {
             // An empty value clears (last-line-wins), it never stores `Some("")`.
             ext.milestone = (!value.is_empty()).then(|| value.to_string());
+            Some(ExtAttrOutcome::Stored)
+        }
+        "covers" => {
+            for id in split_csv(value) {
+                if !ext.covers.contains(&id) {
+                    ext.covers.push(id);
+                }
+            }
             Some(ExtAttrOutcome::Stored)
         }
         // REQ-GUI-REQ-001: like `milestone`, an empty value clears

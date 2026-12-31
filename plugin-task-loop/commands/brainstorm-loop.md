@@ -23,7 +23,7 @@ Phase 0  Start            handoff_brainstorm_start
 Phase 1  Dialogue         diverge and deepen with the user     -> gate: required_covered + user approval
 Phase 2  Research         Skill(brainstorm-execute) -> Workflow (Stream A tech || Stream B regulatory -> adversarial review)
 Phase 3  Convergence      present results, settle scope and priorities with the user
-Phase 4  Finalize         handoff_brainstorm_finalize -> report ready for /spec-loop (optional) or /requirement-loop
+Phase 4  Finalize         handoff_brainstorm_finalize -> report, and the plan(s) made from it -> /spec-loop (optional) or /requirement-loop
 ```
 
 | Phase | Executor | Why |
@@ -88,7 +88,9 @@ the id:
   `dialogue` -> Phase 1 (re-read the log document, then propose the next uncovered topic),
   `research` -> Phase 2 (if a Workflow run id was noted, resume it with the same `args`; otherwise
   re-launch), `convergence` -> Phase 3, `finalized` -> tell the user it is done and offer Phase 4's
-  hand-off.
+  hand-off. When `plans` in the status is empty, ask whether to make the plan now (Phase 3 step 6,
+  then Phase 4 step 3), unless a decision says that no plan is wanted, or `warnings` names a
+  document that cannot be read and may be the plan: have it repaired first.
 - Do not repeat what the log already settled.
 
 ## Detailed procedure
@@ -207,7 +209,7 @@ Triggered when the user says they want you to handle it ("任せる", "あとは
    `handoff_brainstorm_turn(..., phase="research")` and launch Phase 2 **without** a further approval
    prompt.
 4. In Phase 3 ask for **one final confirmation** of the whole result (scope, priorities, the AI
-   proposals, open business questions), not a turn-by-turn review.
+   proposals, open business questions, the roadmap proposal), not a turn-by-turn review.
 
 ### Phase 2: Research workflow
 
@@ -253,9 +255,19 @@ missing result.
    Phase 2 with a narrowed `tech_investigations` list. Otherwise continue.
 5. In delegate mode: present everything once and ask for one confirmation instead of the
    decision-by-decision pass; unresolved business questions are asked here.
+6. **Propose the roadmap** once scope and priorities are settled. No task is made from a brainstorm:
+   the work is planned as items, and the tasks of an item are made when it is started. Show:
+   - **How many plans, and why.** One, unless parts are released separately, can be stopped
+     separately, or live in different repositories. Having many items is no reason for a second one.
+   - **The items of each plan**, 3 to 7 as a rule, in order: a title, what it is for, and how one
+     tells that it is finished. Be specific about the first; purpose and end are enough for later ones.
+   - **What is put off**, with the reason.
 
-Gate: the user agrees scope, priorities and risk handling are settled (or explicitly leaves items
-undecided). Then Phase 4.
+   The user approves it, changes it, or wants no plan. Record the answer as a decision
+   (`topic_tag="priorities"`); for the last one, write "No plan is to be made from this brainstorm".
+
+Gate: the user agrees scope, priorities, risk handling and the roadmap proposal are settled (or
+explicitly leaves items undecided). Then Phase 4.
 
 ### Phase 4: Finalize
 
@@ -293,8 +305,28 @@ undecided). Then Phase 4.
 2. Read the result: `report_doc_id`, `layer`, `item_ids`, `warnings`. If `layer` is `null`, the
    `brainstorm` layer is not declared in `config.toml`; relay the warning. `/requirement-loop` Phase 0
    declares it when it picks the report up, so this is not a blocker.
-3. Tell the user, in plain language: the report is saved (give the document name), what it contains
-   (summary, scope, research findings, risks, priorities, hand-off notes), and the next step.
+3. **Save the approved plan(s)**, one `handoff_doc_save` each (skip this when the user wants none):
+
+   ```
+   handoff_doc_save(slug="<plan slug>", title="<title>", doc_type="plan", layer="requirement",
+                    related=[{id: "<report_doc_id>", rel: "implements"}], body="...")
+   ```
+
+   - Body as in the `handoff-docs` skill's `references/plan-authoring.md`: an overview, then one
+     `## PL-<SHORT>-001 <title>` per item with `- order: <n>`. `<SHORT>` is a short name of the plan
+     (`PL-AUTH-001`): an id used by two plans is read from neither, so check
+     `handoff_doc_req_list(category="PL")` first.
+   - In the text of each item, name the scope entries of the report it carries out
+     (`BS-SCOPE-001`). Do not write `- covers:` yet: it takes requirement ids, which do not exist.
+   - `- milestone:` only for milestones the user decided on.
+   - A heading "Put off" under the overview lists what was put off, with the reason.
+
+   Then check: every `BS-SCOPE-*` of the report is in an item or under "Put off", and
+   `handoff_roadmap(action="next", selector="<plan slug>")` names the first item in
+   `unlinked_items`.
+4. Tell the user, in plain language: the report is saved (give the document name), what it contains
+   (summary, scope, research findings, risks, priorities, hand-off notes), the plan(s) with their
+   items, and the next step.
    Recommend `/spec-loop` first: it turns the report into diagrams, mockups and a PDF the user can
    review before requirements are written. It is **optional**; the user can go straight to
    `/requirement-loop`, which reads the brainstorm report automatically and will not re-ask what it
@@ -305,8 +337,11 @@ undecided). Then Phase 4.
    Direct:       brainstorm -> requirement-loop   (spec-loop skipped)
    ```
 
+   Requirements are written item by item too: the call for the first one is
+   `/requirement-loop plan: <plan slug> item: <PL id>`.
+
    If `research_topics` is non-empty, mention `/research-loop` for those.
-4. Close the session:
+5. Close the session:
 
    ```
    handoff_save_context(
@@ -315,9 +350,10 @@ undecided). Then Phase 4.
      decisions=[{ decision: "<scope/priority headline>", confidence: "confirmed"|"estimated", reason: "<evidence>" }],
      handoff_notes=[
        { category: "suggestion",
-         note: "Brainstorm <brainstorm_id> finalized. Report doc <report_doc_id>. Next: /spec-loop (optional; recommended), then /requirement-loop. To skip spec-loop, run /requirement-loop directly (report is picked up automatically)." },
+         note: "Brainstorm <brainstorm_id> finalized. Report doc <report_doc_id>. Next: /spec-loop (optional; recommended), then /requirement-loop plan: <plan slug> item: <first PL id>. To skip spec-loop, run /requirement-loop directly (report is picked up automatically)." },
        { category: "context", note: "<key findings, open risks, undecided items>" }],
-     context_pointers=[{ path: "<report document>", reason: "Brainstorm report" }])
+     context_pointers=[{ path: "<report document>", reason: "Brainstorm report" },
+                       { path: "<plan document>", reason: "Roadmap" }])
    ```
 
 ## Rules
@@ -331,4 +367,6 @@ undecided). Then Phase 4.
 - Regulatory findings are **not legal advice**; keep "needs professional review" items visible.
 - Propose; do not interrogate. Technical choices: take a position. Business choices: the user decides.
 - `.handoff/` direct editing is forbidden. Use `handoff_*` MCP tools only.
-- **Do not push.** Stop at the finalized report.
+- **Make no tasks.** A brainstorm ends in a report and a plan; the tasks of a plan item are made when
+  it is started.
+- **Do not push.** Stop at the finalized report and its plan.

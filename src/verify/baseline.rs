@@ -124,7 +124,10 @@ pub fn take(project_dir: &Path, name: &str) -> Result<Taken> {
     } else {
         Some(tree::snapshot(project_dir)?.files)
     };
-    let _lock = record::lock(&handoff.join("verify").join(LOCK), LOCK_WAIT)?;
+    let _lock = record::lock(
+        &handoff.join("verify").join(LOCK),
+        crate::storage::wait_lock::patience(LOCK_WAIT),
+    )?;
     let existing = path.exists();
     let baseline = match files {
         Some(files) if !existing => {
