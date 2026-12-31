@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.54.1] - 2026-12-31
+
 ### Added
 
 - **A mark on something that changed can be removed in one step once you have checked it.** `handoff_trace_suspect(action="clear", targets=[{"upstream": "REQ-001"}])` now removes every mark the change of REQ-001 left: on links, on tasks and on its own result. `{"item": ...}` also accepts the present content of the files an item refers to. Lint findings, the check before a task is finished and the session start say which call removes a mark.
