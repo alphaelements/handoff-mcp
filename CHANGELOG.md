@@ -26,7 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **The release check (`release-check`, `handoff_release_check`, and the release guard) no longer passes a requirement on an outdated result.** A requirement that reads `passing` while its verification, or one below it, is older than what it checked is listed as `passing, needs re-verification`. Verify it again and record the result, or clear the mark with `handoff_trace_suspect` when the change has no effect; for a changed referenced file, set the reference again.
 - **A server that serves several projects no longer makes a write wait for another project's write.**
-- **A command that is stopped because its time is up takes everything it started with it**, also processes started while it is being stopped, and on Linux those whose parent has already ended. The same happens when handoff-mcp itself is told to end while a command runs (`setup --check --run`, `release-check --run`, `verify run`).
+- **A command that is stopped because its time is up takes everything it started with it**, on Linux also processes started while it is being stopped and those whose parent has already ended. The same happens when handoff-mcp itself is told to end while a command runs (`setup --check --run`, `release-check --run`, `verify run`).
 - **Parallel worktrees of the task loop are used only when their build outputs are apart** (`track_mode: worktree`). `/session-loop` runs `verify isolation` first: when the outputs are shared, the developers run one at a time in the current working tree, with no merge, and you are told why. `session-execute` takes the answer as `isolation_check` and reports `isolation` in its result.
 
 ### Fixed

@@ -1520,7 +1520,8 @@ handoff-mcp verify changes --since before-fixes                # what has change
 - **`[commands.env]`** holds variables for these commands. Records keep their names, not
   their values; what a command prints itself is kept as it is. `setup --check --run` and `release-check --run` do not use them.
 - `--timeout <seconds>` (default: `[onboarding] command_timeout_sec`, else 600) stops the
-  command with everything it started. Exit code: 0 passed, 1 failed, 2 could not run,
+  command with everything it started. Outside Linux this can miss a process whose parent has
+  ended, or one that starts at that very moment. Exit code: 0 passed, 1 failed, 2 could not run,
   3 timed out.
 - A record is **stale** when a tracked or an untracked file changed (ignored files and
   `.handoff/` do not count; a commit alone changes nothing), when the command or a variable

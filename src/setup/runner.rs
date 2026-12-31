@@ -333,7 +333,12 @@ fn end_by(signal: i32) -> ! {
 /// other foreground command. The price is that a timeout has to find the
 /// processes itself.
 fn stop_process_tree(child: &mut Child, marker: &str) {
-    kill_descendants(child.id(), marker);
+    // Once it has been reaped, its id may belong to another process.
+    let root = match child.try_wait() {
+        Ok(Some(_)) => None,
+        _ => Some(child.id()),
+    };
+    kill_descendants(root, marker);
     // Covers the command itself when the search above was not possible.
     let _ = child.kill();
     let _ = child.wait();
@@ -342,15 +347,15 @@ fn stop_process_tree(child: &mut Child, marker: &str) {
 /// How often the search for new processes is repeated at most. Every round
 /// stops what it finds, so more than a few rounds mean that something starts
 /// processes faster than they are found.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const SEARCH_ROUNDS: usize = 50;
 
 /// Kills `root`, everything below it, and what carries `marker`. A process is
 /// suspended as soon as it is found, so that it can start no other one while
 /// the search goes on.
-#[cfg(unix)]
-fn kill_descendants(root: u32, marker: &str) {
-    let mut found = vec![root];
+#[cfg(target_os = "linux")]
+fn kill_descendants(root: Option<u32>, marker: &str) {
+    let mut found = Vec::from_iter(root);
     signal("STOP", &found);
     for _ in 0..SEARCH_ROUNDS {
         let new = related_processes(&found, marker);
@@ -363,9 +368,25 @@ fn kill_descendants(root: u32, marker: &str) {
     signal("KILL", &found);
 }
 
+/// Kills `root` and everything below it. One started between the search and the
+/// kill is missed.
+///
+/// Nothing is suspended first, as on Linux: the processes share the process
+/// group of the caller, and on macOS a suspended member had the whole group, with
+/// the shell around handoff-mcp, ended by SIGHUP.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn kill_descendants(root: Option<u32>, marker: &str) {
+    let mut found = Vec::from_iter(root);
+    found.extend(related_processes(&found, marker));
+    signal("KILL", &found);
+}
+
 /// Sends a signal through the shell's own `kill`, which needs no program.
 #[cfg(unix)]
 fn signal(name: &str, pids: &[u32]) {
+    if pids.is_empty() {
+        return;
+    }
     let _ = Command::new("sh")
         .args(["-c", "name=$1; shift; kill -s \"$name\" \"$@\"", "sh", name])
         .args(pids.iter().map(u32::to_string))
@@ -468,7 +489,8 @@ fn marked_processes(_marker: &str) -> Vec<u32> {
 }
 
 #[cfg(windows)]
-fn kill_descendants(root: u32, _marker: &str) {
+fn kill_descendants(root: Option<u32>, _marker: &str) {
+    let Some(root) = root else { return };
     let _ = Command::new("taskkill")
         .args(["/T", "/F", "/PID", &root.to_string()])
         .stdin(Stdio::null())
@@ -478,7 +500,7 @@ fn kill_descendants(root: u32, _marker: &str) {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn kill_descendants(_root: u32, _marker: &str) {}
+fn kill_descendants(_root: Option<u32>, _marker: &str) {}
 
 /// A name no other run of this or another process uses.
 fn unique_name() -> String {
@@ -705,6 +727,10 @@ mod tests {
         );
         assert!(execution.timed_out, "{execution:?}");
         let size = || std::fs::metadata(dir.path().join("alive")).map_or(0, |m| m.len());
+        // Elsewhere the last one it started may be missed, and ends by itself.
+        if !cfg!(target_os = "linux") {
+            std::thread::sleep(Duration::from_millis(1500));
+        }
         let before = size();
         std::thread::sleep(Duration::from_millis(1500));
         assert_eq!(size(), before, "a process went on after the timeout");
