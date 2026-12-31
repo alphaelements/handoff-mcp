@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use crate::verify::plan::TEST_SCOPED;
+use crate::storage::config::TEST_SCOPED;
 
 pub mod doctor;
 mod infer;
@@ -1737,38 +1737,6 @@ mod tests {
             replace_claude_md_section(text).trim_start(),
             "## Build\n\nmake\n"
         );
-    }
-
-    /// The template tells agents which tools and arguments to use: each of
-    /// them has to exist.
-    #[test]
-    fn claude_md_template_names_only_existing_tools_and_arguments() {
-        let tools = crate::mcp::tools::all_tool_definitions();
-        let schema = |name: &str| {
-            let tool = tools.iter().find(|t| t.name == name);
-            tool.unwrap_or_else(|| panic!("no tool {name}"))
-                .input_schema
-                .to_string()
-        };
-        for word in CLAUDE_MD_TEMPLATE.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
-            if word.starts_with("handoff_") {
-                schema(word);
-            }
-        }
-        for (tool, args) in [
-            ("handoff_doc_save", &["doc_type", "layer"][..]),
-            ("handoff_update_task", &["requirement_ids", "milestone"][..]),
-            (
-                "handoff_review_add",
-                &["title", "category", "item_type", "task_id", "body"][..],
-            ),
-        ] {
-            let schema = schema(tool);
-            for arg in args {
-                assert!(CLAUDE_MD_TEMPLATE.contains(arg), "template: {arg}");
-                assert!(schema.contains(&format!("\"{arg}\"")), "{tool}: {arg}");
-            }
-        }
     }
 
     #[test]

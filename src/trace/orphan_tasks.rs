@@ -6,11 +6,11 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use super::docs::{read_all_docs_with_unreadable, DocMetadata, DocSet, UnreadableDoc};
-use super::tasks::{build_task_children_index, build_task_index, TaskLink};
-use crate::trace::orphan::{
+use super::orphan::{
     has_requirement_link, is_orphan, orphan_tasks, traceability_in_use, OrphanTask, TaskFacts,
 };
+use crate::storage::docs::{read_all_docs_with_unreadable, DocMetadata, DocSet, UnreadableDoc};
+use crate::storage::tasks::{build_task_children_index, build_task_index, TaskLink};
 
 /// Every task of the project as [`TaskFacts`] trees, top-level tasks first.
 pub fn load_task_facts(handoff_dir: &Path, docs: &[DocMetadata]) -> Result<Vec<TaskFacts>> {

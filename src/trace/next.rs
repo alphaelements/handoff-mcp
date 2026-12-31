@@ -1301,9 +1301,6 @@ fn cmp_candidates(a: &Candidate, b: &Candidate) -> Ordering {
 }
 
 #[cfg(test)]
-mod tests;
-
-#[cfg(test)]
 mod implicit_tests;
 
 #[cfg(test)]

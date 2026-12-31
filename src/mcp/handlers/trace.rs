@@ -35,12 +35,13 @@ use serde_json::{json, Map, Value};
 
 use super::docs::{
     collect_all_stable_ids, compute_derived_inputs, plain_requirement_messages,
-    rebuild_item_task_ids_full, record_derived_write_for_test, resolve_pending_cross_doc_baselines,
-    sync_layer_items_if_needed, sync_layer_items_local, write_requirements_summary,
-    write_requirements_summary_with_inputs, DerivedInputs,
+    rebuild_item_task_ids_full, resolve_pending_cross_doc_baselines, sync_layer_items_if_needed,
+    sync_layer_items_local, write_requirements_summary, write_requirements_summary_with_inputs,
+    DerivedInputs,
 };
 use super::{HandlerContext, StructuredWarning, Warning};
 use crate::storage::config::{push_config_warning, read_trace_config_lenient, TraceConfig};
+use crate::storage::derived_write::record_derived_write_for_test;
 use crate::storage::docs::code_hash;
 use crate::storage::docs::layer::LayerRegistry;
 use crate::storage::docs::layer_parse::{default_prefix_table, parse_layer_body};
@@ -51,13 +52,14 @@ use crate::storage::docs::{
     read_doc_body_known_parseable, write_doc, DocSet,
 };
 use crate::storage::layer_status::{read_layer_status_store, write_layer_status_store};
-use crate::storage::runs::{self, is_valid_result, record_run, LatestCache, RunResultInput};
+use crate::storage::runs::{self, is_valid_result, LatestCache, RunResultInput};
 use crate::storage::tasks::{collect_all_tasks, TaskData};
 use crate::trace::layer_status::{
     derive_layer_statuses, project_status, LayerStatus, LayerStatusReport,
 };
 use crate::trace::next::{derive_next_actions, ItemNextMeta};
 use crate::trace::profile::resolve_project_profile;
+use crate::trace::record::record_run;
 use crate::trace::task_view::compute_task_views;
 use crate::trace::tree::TreeGapKind;
 use crate::trace::tree_view::{

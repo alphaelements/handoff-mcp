@@ -1573,7 +1573,7 @@ pub fn settle_session_leases(
     let (tree, _) = build_task_index(&tasks_dir, u32::MAX)?;
     let mut ids = Vec::new();
     held(&tree, session_id, &mut ids);
-    ids.sort_by(|a, b| crate::trace::lint::natural_cmp(a, b));
+    ids.sort_by(|a, b| crate::storage::natural::natural_cmp(a, b));
 
     let mut released = Vec::new();
     let mut problems = Vec::new();

@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 
+use super::slots;
 use super::{checks, git, Worktree};
-use crate::verify::slots;
 
 /// Where the agent runtime makes its worktrees, below the primary one. Only
 /// worktrees there are removed.

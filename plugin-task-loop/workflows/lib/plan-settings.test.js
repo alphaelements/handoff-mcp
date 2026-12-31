@@ -21,7 +21,7 @@ const read = (...parts) => (existsSync(join(...parts)) ? readFileSync(join(...pa
 const flat = (text) => text.replace(/\s+/g, ' ');
 
 const REFERENCE = read(HANDOFF, 'references', 'plan-settings.md');
-const RUST = read(REPO, 'src', 'roadmap', 'settings.rs');
+const RUST = read(REPO, 'src', 'storage', 'roadmap_settings.rs');
 
 /** The part of `text` from `heading` to the next heading of the same or a higher level. */
 function section(text, heading) {

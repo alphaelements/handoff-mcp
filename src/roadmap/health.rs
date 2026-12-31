@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 
 use super::{OffRoadmap, Roadmap, RoadmapTask};
-use crate::context::next_step::natural_order;
+use crate::storage::natural::natural_order;
 
 /// The only status a task waits for triage in: once it is started, blocked or
 /// finished, something else says where it stands.

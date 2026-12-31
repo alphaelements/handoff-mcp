@@ -6,15 +6,12 @@
 //! the configuration and to free the slot of a worktree it removed.
 
 pub mod baseline;
-mod checkout;
-pub mod cli;
 pub mod isolation;
 pub mod plan;
 pub mod record;
 pub mod sessions;
 pub mod settings;
 mod setup;
-pub(crate) mod slots;
 mod tree;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,7 +23,8 @@ use serde::Serialize;
 
 use crate::setup::runner::{execute, Execution};
 use crate::storage::config::read_config;
-use checkout::Checkout;
+use crate::worktree::checkout::{self, Checkout};
+use crate::worktree::slots;
 use plan::{Plan, WORKTREE_SETUP};
 use record::{ChangedFile, Record, Status};
 

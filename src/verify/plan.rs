@@ -10,10 +10,9 @@ use sha2::{Digest, Sha256};
 use super::settings::{self, VERIFICATION};
 use super::slots;
 use crate::setup::runner::CommandLine;
+pub use crate::storage::config::TEST_SCOPED;
 use crate::storage::config::{CommandsConfig, COMMAND_KEYS};
 
-/// `[commands] test_scoped`: the test command for some targets only.
-pub const TEST_SCOPED: &str = "test_scoped";
 /// `[commands.env]`: variables every command gets.
 pub const ENV: &str = "env";
 /// `[commands.worktree_env]`: more variables, in a linked worktree only.

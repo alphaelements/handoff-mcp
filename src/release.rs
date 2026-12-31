@@ -6,7 +6,7 @@
 //!   and starts nothing.
 //! - [`record`] keeps what was checked in `.handoff/release/<milestone>.json`,
 //!   so a later step (releasing the milestone) can refer to it.
-//! - [`cli`] is `handoff-mcp release-check`, the only entry point that runs
+//! - `cli::release_check` is `handoff-mcp release-check`, the only entry point that runs
 //!   the project's commands itself (`--run`).
 //!
 //! The `handoff_release_check` MCP tool (`crate::mcp::handlers::release_check`)
@@ -14,6 +14,5 @@
 //! `commands_to_run` and judges the results the agent reports.
 
 pub mod check;
-pub mod cli;
 pub mod guard;
 pub mod record;

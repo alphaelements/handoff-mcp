@@ -32,13 +32,13 @@ use anyhow::Result;
 use chrono::NaiveDate;
 
 use super::docs::{DocMetadata, DocSet};
+use super::plan_links::is_plan_link;
 use super::review_board::{add_item, board_path, read_optional, NewReviewItem};
 use super::review_board_items::parse_items;
 use super::review_decisions::resolve_item;
 use super::review_images::{ImageCopy, ImageResolver};
 use super::tasks::{DoneCriterion, TaskData, TaskLink};
 use super::test_runs::{list_test_runs, VrtEvidence};
-use crate::roadmap::is_plan_link;
 
 /// Category of the items this module creates and resolves.
 pub const AUTO_CATEGORY: &str = "Task Review";

@@ -149,7 +149,7 @@ fn stored_task_is_orphan(
     data: &crate::storage::tasks::TaskData,
     status: &str,
 ) -> Result<bool> {
-    crate::storage::orphan_tasks::task_is_orphan(
+    crate::trace::orphan_tasks::task_is_orphan(
         handoff,
         crate::trace::orphan::TaskFacts {
             id: data.id.clone(),

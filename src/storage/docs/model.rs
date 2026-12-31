@@ -756,7 +756,7 @@ pub struct SubItem {
     /// - `None` (the attribute line is absent): the profile's
     ///   `default_needs` applies for this item's effective layer
     ///   (`TraceProfileConfig::default_needs`/its natural derivation,
-    ///   `src/trace/profile.rs`).
+    ///   `src/storage/trace_profile.rs`).
     /// - `Some(vec![])` (`- needs:` authored with an empty value): no
     ///   coverage is required at all — an explicit exemption, distinct from
     ///   "unset".

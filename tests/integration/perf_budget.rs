@@ -1481,7 +1481,7 @@ fn wchar_budget_bytes(proj: &std::path::Path, meta: &FixtureMeta) -> u64 {
 
 /// Reads the `HANDOFF_MCP_DERIVED_WRITE_LOG` file a `Client` spawned via
 /// [`Client::spawn_with_derived_log`] writes to
-/// (`src/mcp/handlers/docs.rs`'s `record_derived_write_for_test`): one
+/// (`src/storage/derived_write.rs`'s `record_derived_write_for_test`): one
 /// `"{path}\t{bytes}"` line per actual (non-skipped) derived-file write,
 /// across the process's whole lifetime. Bracketing a single request's slice
 /// of this log (by line count before/after that one call) gives an exact

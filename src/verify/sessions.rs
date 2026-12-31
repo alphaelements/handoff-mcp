@@ -444,7 +444,9 @@ pub(super) fn suggest(
 /// they are now.
 pub fn decline(project_dir: &Path) -> Result<serde_json::Value> {
     let handoff = crate::storage::find_handoff_dir(project_dir)?;
-    let plan = settings::resolve(project_dir, &settings::Given::default(), &[])?;
+    let plan = settings::resolve(project_dir, &settings::Given::default(), &[], &|_| {
+        anyhow::bail!("no task was named")
+    })?;
     let declined = Declined {
         mode: plan.mode.value,
         settings: settings_id(&definitions_id(project_dir)?, plan.red.value),

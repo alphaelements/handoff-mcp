@@ -10,8 +10,8 @@ use anyhow::{Context, Result};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 
-use super::checkout::Checkout;
-use super::record::LOCK_POLL;
+use crate::storage::wait_lock::POLL;
+use crate::worktree::checkout::Checkout;
 
 /// The last setup that ran to its end.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,7 +83,7 @@ impl Store {
             if start.elapsed() >= wait {
                 return Ok(None);
             }
-            std::thread::sleep(LOCK_POLL);
+            std::thread::sleep(POLL);
         }
         Ok(Some(file))
     }

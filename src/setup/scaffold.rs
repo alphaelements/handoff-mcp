@@ -17,8 +17,8 @@ use anyhow::{Context, Result};
 use toml_edit::{DocumentMut, Item};
 
 use super::infer::Inference;
+use crate::storage::config::TEST_SCOPED;
 use crate::storage::config::{ensure_table_like, read_config, Config, COMMAND_KEYS};
-use crate::verify::plan::TEST_SCOPED;
 
 /// Name of the config.toml section the commands live in.
 const COMMANDS_SECTION: &str = "commands";

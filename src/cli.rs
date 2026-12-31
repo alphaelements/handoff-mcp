@@ -13,6 +13,8 @@ use crate::mcp::handlers;
 mod claim;
 mod flags;
 mod lock_hold;
+mod release_check;
+mod verify;
 
 use flags::parse_flags;
 
@@ -43,11 +45,11 @@ pub fn run(args: &[String]) -> i32 {
     // exit-code contract (and, with `--run`, executes the project's commands),
     // so it does not go through the generic flag-to-tool mapping.
     if args.first().map(String::as_str) == Some(RELEASE_CHECK_COMMAND) {
-        return crate::release::cli::run(&args[1..]);
+        return release_check::run(&args[1..]);
     }
     // `verify` runs the project's commands, which no MCP tool does.
     if args.first().map(String::as_str) == Some(VERIFY_COMMAND) {
-        return crate::verify::cli::run(&args[1..]);
+        return verify::run(&args[1..]);
     }
     // `doc lock` and `review lock` run until their caller lets go and have no
     // MCP tool.
@@ -120,16 +122,16 @@ fn is_ambiguous(output: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// The `release-check` command (see [`crate::release::cli`]).
+/// The `release-check` command (see [`release_check`]).
 const RELEASE_CHECK_COMMAND: &str = "release-check";
-/// The `verify` command (see [`crate::verify::cli`]).
+/// The `verify` command (see [`verify`]).
 const VERIFY_COMMAND: &str = "verify";
 
 /// The usage text of a group that is not a list of actions with a tool each.
 pub fn group_usage(group: &str) -> Option<&'static str> {
     match group {
-        RELEASE_CHECK_COMMAND => Some(crate::release::cli::USAGE),
-        VERIFY_COMMAND => Some(crate::verify::cli::USAGE),
+        RELEASE_CHECK_COMMAND => Some(release_check::USAGE),
+        VERIFY_COMMAND => Some(verify::USAGE),
         _ => None,
     }
 }

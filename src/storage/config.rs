@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use serde::de::{self, SeqAccess};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::roadmap::settings::Setting;
+use super::roadmap_settings::Setting;
 
 /// Convert a weekday name to its number (0=Sun..6=Sat).
 pub fn weekday_to_num(s: &str) -> Option<u32> {
@@ -152,6 +152,9 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "RoadmapConfig::is_empty")]
     pub roadmap: RoadmapConfig,
 }
+
+/// `[commands] test_scoped`: the test command for some targets only.
+pub const TEST_SCOPED: &str = "test_scoped";
 
 /// Keys of the `[commands]` section, in the order they are listed to users.
 pub const COMMAND_KEYS: &[&str] = &[
@@ -1428,7 +1431,7 @@ pub struct TraceProfileConfig {
     /// layer id, ...]` — the coverage this profile requires for an item on
     /// that layer whose own `SubItem.needs` is `None` (unset). `None`
     /// (default, and TOML-omitted) means "derive naturally from `layers`"
-    /// (`src/trace/profile.rs`'s `natural_default_needs`): a left-side layer
+    /// (`src/storage/trace_profile.rs`'s `natural_default_needs`): a left-side layer
     /// requires verify-coverage from its `pair` layer when that pair is also
     /// in `layers`, and from the next-deeper left-side layer in `layers`
     /// (for vertical/refine coverage) when one exists. A layer with no

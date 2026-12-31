@@ -17,15 +17,13 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+pub use crate::storage::runs::REMOVED_CRITERION;
+
 use super::types::{
     ItemState, RunResultHashes, Suspect, SuspectKind, TaskRequirementLink, TraceInput,
     TraceItemInput, UnbackedReason, UnbackedReference, UnbaselinedCounts, UnbaselinedLink,
     UnbaselinedTask,
 };
-
-/// What a result recorded after a criterion was removed holds for it in place
-/// of a hash; `""` stands for one that never existed.
-pub const REMOVED_CRITERION: &str = "removed";
 
 /// Everything [`compute`] returns, gathered once per graph build.
 #[derive(Debug, Clone, Default)]

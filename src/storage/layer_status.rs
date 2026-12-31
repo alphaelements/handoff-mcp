@@ -11,9 +11,16 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::trace::layer_status::ReviewStatus;
-
 const SCHEMA_VERSION: u32 = 1;
+
+/// The two statuses that are set by an explicit operation rather than
+/// derived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewStatus {
+    UnderReview,
+    Approved,
+}
 
 /// Who performed the operation (same shape as `approvals::ApprovalExecutor`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

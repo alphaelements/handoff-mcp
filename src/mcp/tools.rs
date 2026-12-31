@@ -3225,4 +3225,37 @@ mod tests {
             offenders.join("\n")
         );
     }
+
+    /// The template tells agents which tools and arguments to use: each of
+    /// them has to exist.
+    #[test]
+    fn claude_md_template_names_only_existing_tools_and_arguments() {
+        const CLAUDE_MD_TEMPLATE: &str = include_str!("../../templates/claude-md-section.md");
+        let tools = all_tool_definitions();
+        let schema = |name: &str| {
+            let tool = tools.iter().find(|t| t.name == name);
+            tool.unwrap_or_else(|| panic!("no tool {name}"))
+                .input_schema
+                .to_string()
+        };
+        for word in CLAUDE_MD_TEMPLATE.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+            if word.starts_with("handoff_") {
+                schema(word);
+            }
+        }
+        for (tool, args) in [
+            ("handoff_doc_save", &["doc_type", "layer"][..]),
+            ("handoff_update_task", &["requirement_ids", "milestone"][..]),
+            (
+                "handoff_review_add",
+                &["title", "category", "item_type", "task_id", "body"][..],
+            ),
+        ] {
+            let schema = schema(tool);
+            for arg in args {
+                assert!(CLAUDE_MD_TEMPLATE.contains(arg), "template: {arg}");
+                assert!(schema.contains(&format!("\"{arg}\"")), "{tool}: {arg}");
+            }
+        }
+    }
 }

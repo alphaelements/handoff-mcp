@@ -11,13 +11,13 @@
 //! It is not `handoff_trace_next`: that one walks the verification items of
 //! the trace graph, this one looks at the project as a whole.
 
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use anyhow::Result;
 use serde::Serialize;
 
 use crate::storage::config::{MILESTONE_CANCELLED_STATUS, MILESTONE_RELEASED_STATUS};
+use crate::storage::natural::natural_order;
 use crate::storage::tasks::is_terminal_status;
 
 /// Task statuses the states are decided from.
@@ -531,48 +531,11 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Orders ids the way a person reads them: runs of digits compare as
-/// numbers, so `t2` comes before `t10` and `t1.2` before `t1.10`.
-pub(crate) fn natural_order(a: &str, b: &str) -> Ordering {
-    let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
-    loop {
-        match (a.peek().copied(), b.peek().copied()) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
-                let (x, y) = (take_number(&mut a), take_number(&mut b));
-                let (x, y) = (x.trim_start_matches('0'), y.trim_start_matches('0'));
-                let ordering = x.len().cmp(&y.len()).then_with(|| x.cmp(y));
-                if ordering != Ordering::Equal {
-                    return ordering;
-                }
-            }
-            (Some(x), Some(y)) => {
-                if x != y {
-                    return x.cmp(&y);
-                }
-                a.next();
-                b.next();
-            }
-        }
-    }
-}
-
-/// Takes the run of digits `chars` is at.
-fn take_number(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
-    let mut digits = String::new();
-    while let Some(digit) = chars.peek().copied().filter(char::is_ascii_digit) {
-        digits.push(digit);
-        chars.next();
-    }
-    digits
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use std::cmp::Ordering;
 
     /// A project described in memory. It records what was asked of it.
     #[derive(Default)]

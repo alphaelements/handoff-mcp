@@ -142,7 +142,7 @@ fn lock(handoff: &Path, wait: Duration) -> Result<std::fs::File> {
         handoff,
         crate::storage::gitignore::VERIFY_DIR,
     )?;
-    super::record::lock(&dir.join(LOCK), wait)
+    crate::storage::wait_lock::lock(&dir.join(LOCK), wait)
 }
 
 /// A table that cannot be read is an error: taken for an empty one, it would

@@ -12,7 +12,7 @@
 //! (rebuilt from `runs/*.json` on next access), and excluded from git via
 //! `.handoff/.gitignore` ([`ensure_latest_cache_gitignored`]).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,9 +20,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-
-use crate::trace::adapter::collect_trace_items;
-use crate::trace::suspect::{verified_hashes, REMOVED_CRITERION};
 
 /// One `results[]` entry, as recorded by `handoff_trace_record` or
 /// `req_test_sync` (wiki/220 §2.6).
@@ -557,7 +554,7 @@ pub fn sync(handoff: &Path) -> Result<LatestCache> {
             serde_json::to_string(&new_cache).context("Failed to serialize runs/_latest.json")?;
         crate::storage::atomic_write(&path, content.as_bytes())
             .with_context(|| format!("Failed to write {}", path.display()))?;
-        crate::mcp::handlers::docs::record_derived_write_for_test(&path, content.len());
+        crate::storage::derived_write::record_derived_write_for_test(&path, content.len());
         crate::storage::gitignore::ensure_gitignore_entry(
             handoff,
             crate::storage::gitignore::RUNS_LATEST,
@@ -629,11 +626,18 @@ fn find_item_hashes(
     None
 }
 
+/// What a result recorded after a criterion was removed holds for it in place
+/// of a hash; `""` stands for one that never existed.
+pub const REMOVED_CRITERION: &str = "removed";
+
 /// Records one execution batch (`handoff_trace_record`, or one
 /// `req_test_sync` ingestion of layer-item test results) as a single
 /// `runs/<run_id>.json` file, refreshes `runs/_latest.json`, and returns the
 /// allocated `run_id` plus any non-fatal warnings (unknown stable_ids,
 /// invalid `result` values already filtered out by the caller).
+///
+/// `verified` is what a `pass` of each item recorded now verifies. It is worked
+/// out from the trace links, so callers go through `trace::record::record_run`.
 ///
 /// `docs` is the already-loaded document corpus (no `read_all_docs` call of
 /// its own — P-M1/P-M3 discipline: callers that already loaded it for their
@@ -655,16 +659,11 @@ pub fn record_run(
     commit: Option<String>,
     task_id: Option<String>,
     test_run_id: Option<String>,
+    mut verified: HashMap<String, BTreeMap<String, String>>,
 ) -> Result<(String, Vec<String>)> {
     let now = Utc::now();
     let mut warnings = Vec::new();
 
-    let passed: HashSet<&str> = results
-        .iter()
-        .filter(|r| r.result == "pass")
-        .map(|r| r.item)
-        .collect();
-    let mut verified = verified_hashes(&collect_trace_items(docs), &passed);
     let latest = load_latest_readonly(handoff).unwrap_or_default().items;
     let last_verified = |item: &str| latest.get(item).map(|latest| &latest.verified_hashes);
     // The last trace of a criterion that was there: see `REMOVED_CRITERION`.
@@ -812,6 +811,31 @@ pub fn record_carried_result(
 mod tests {
     use super::*;
     use crate::storage::docs::{write_doc, DocMetadata, SubItem, Verification, VerificationItem};
+
+    /// Records without anything verified.
+    #[allow(clippy::too_many_arguments)]
+    fn record_run(
+        handoff: &Path,
+        docs: &[crate::storage::docs::DocMetadata],
+        results: &[RunResultInput],
+        executor_kind: &str,
+        executor_id: Option<&str>,
+        commit: Option<String>,
+        task_id: Option<String>,
+        test_run_id: Option<String>,
+    ) -> Result<(String, Vec<String>)> {
+        super::record_run(
+            handoff,
+            docs,
+            results,
+            executor_kind,
+            executor_id,
+            commit,
+            task_id,
+            test_run_id,
+            HashMap::new(),
+        )
+    }
 
     fn setup(tmp: &std::path::Path) -> PathBuf {
         let handoff = tmp.join(".handoff");

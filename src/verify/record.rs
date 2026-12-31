@@ -2,14 +2,14 @@
 //! per line, the newest last (SPEC-VFY-005).
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::storage::gitignore::{ensure_gitignore_entry, VERIFY_DIR};
+pub(super) use crate::storage::wait_lock::lock;
 
 pub(super) const DIR: &str = "verify";
 const FILE: &str = "runs.jsonl";
@@ -18,7 +18,6 @@ const LOCK: &str = "runs.lock";
 pub const KEPT: usize = 200;
 /// Writing takes milliseconds: whoever holds the lock longer is stuck.
 pub(super) const LOCK_WAIT: Duration = Duration::from_secs(10);
-pub(super) const LOCK_POLL: Duration = Duration::from_millis(20);
 
 /// How a run ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,23 +164,6 @@ fn read_text(handoff: &Path) -> Result<String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
         Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
     }
-}
-
-/// Holds the lock until the file is dropped.
-pub(super) fn lock(path: &Path, wait: Duration) -> Result<std::fs::File> {
-    let file = crate::storage::open_lock_file(path)
-        .with_context(|| format!("cannot open {}", path.display()))?;
-    let start = Instant::now();
-    while let Err(e) = file.try_lock_exclusive() {
-        if e.raw_os_error() != fs2::lock_contended_error().raw_os_error() {
-            return Err(e).with_context(|| format!("cannot lock {}", path.display()));
-        }
-        if start.elapsed() > wait {
-            anyhow::bail!("another process holds {}", path.display());
-        }
-        std::thread::sleep(LOCK_POLL);
-    }
-    Ok(file)
 }
 
 /// A record for the tests.

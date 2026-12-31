@@ -12,8 +12,8 @@
 use anyhow::Result;
 use serde_json::json;
 
-use super::check::ReleaseReport;
 use crate::mcp::handlers::release_check::{run as run_check, ReleaseCheckRequest};
+use crate::release::check::ReleaseReport;
 use crate::setup::doctor::ResultSource;
 use crate::setup::runner;
 

@@ -9,10 +9,12 @@
 //! checked before the first change. No hook is bypassed and nothing is stashed,
 //! reset, forced or pushed.
 
+pub(crate) mod checkout;
 mod checks;
 mod cleanup;
 mod default_branch;
 pub(crate) mod git;
+pub(crate) mod slots;
 
 use std::fs::File;
 use std::path::{Path, PathBuf};

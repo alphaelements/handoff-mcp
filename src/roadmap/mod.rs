@@ -12,7 +12,6 @@ pub mod next;
 pub mod no_plan;
 pub mod placement;
 pub mod selector;
-pub mod settings;
 pub mod status;
 
 use std::collections::{HashMap, HashSet};
@@ -20,12 +19,11 @@ use std::ops::Range;
 
 use crate::storage::config::{MilestoneConfig, MILESTONE_DEFAULT_STATUS, MILESTONE_FROZEN_STATUS};
 use crate::storage::docs::DocMetadata;
+pub(crate) use crate::storage::plan_links::PLAN_ID_PREFIX;
+pub use crate::storage::plan_links::{is_plan_link, PLAN_DOC_TYPE};
+pub use crate::storage::roadmap_settings as settings;
 use crate::storage::tasks::{TaskIndex, TaskLink};
 
-/// `doc_type` of an implementation-plan document.
-pub const PLAN_DOC_TYPE: &str = "plan";
-/// Prefix of a plan item's id, used only for a link whose document is gone.
-const PLAN_ID_PREFIX: &str = "PL-";
 /// Label that keeps a task and the tasks below it off the roadmap.
 pub const NO_ROADMAP_LABEL: &str = "no-roadmap";
 /// Label of work the user has not yet decided on. It holds back only a bug or
@@ -204,19 +202,6 @@ pub struct Roadmap {
     pub tasks: Vec<RoadmapTask>,
     /// Ids that more than one item carries. They name none of them.
     pub duplicate_ids: Vec<String>,
-}
-
-/// Whether a requirement-type link points at a plan item. The item itself may
-/// be gone from the document; when the document is gone too, only the id is
-/// left to tell.
-pub fn is_plan_link(docs: &[DocMetadata], link: &TaskLink) -> bool {
-    match docs.iter().find(|d| d.id == link.target) {
-        Some(doc) => doc.doc_type == PLAN_DOC_TYPE,
-        None => link
-            .label
-            .as_deref()
-            .is_some_and(|id| id.starts_with(PLAN_ID_PREFIX)),
-    }
 }
 
 impl Roadmap {

@@ -14,7 +14,7 @@ use super::health::stranded_issues;
 use super::selector::ScopePart;
 use super::settings::{Resolved, Setting};
 use super::{OffRoadmap, PlanState, Roadmap, RoadmapTask, TaskKind};
-use crate::context::next_step::natural_order;
+use crate::storage::natural::natural_order;
 use crate::storage::review_autosync::AWAITING_MERGE_LABEL;
 use crate::storage::tasks::{is_terminal_status, TaskIndex, TaskLock, UNKNOWN_IDENTITY};
 

@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 
 use super::sessions::{self, Suggestion};
 use super::{checkout, plan};
-use crate::mcp::handlers::affected_tests::TracedTests;
 use crate::storage::config::{read_config, CommandsConfig};
 use crate::storage::tasks::{find_task_dir, read_task, TaskData};
 
@@ -216,9 +215,26 @@ pub struct VerificationPlan {
     pub warnings: Vec<String>,
 }
 
+/// The tests the documents name for the files of a task.
+pub trait TracedTests {
+    /// The documents that could not be read, whose tests are missing.
+    fn warnings(&self) -> &[String];
+    /// The tests of what is implemented under `paths`.
+    fn under(&self, paths: &[String]) -> BTreeSet<String>;
+}
+
+/// Reads the documents of a `.handoff`. The caller brings it, because that is
+/// done as the MCP tools do it.
+pub type LoadTraced<'a> = &'a dyn Fn(&Path) -> Result<Box<dyn TracedTests>>;
+
 /// Resolves the settings for `project_dir` and collects what the workflow has
 /// to know about `task_ids`.
-pub fn resolve(project_dir: &Path, given: &Given, task_ids: &[String]) -> Result<VerificationPlan> {
+pub fn resolve(
+    project_dir: &Path,
+    given: &Given,
+    task_ids: &[String],
+    load_traced: LoadTraced,
+) -> Result<VerificationPlan> {
     let handoff = crate::storage::find_handoff_dir(project_dir)?;
     let commands = read_config(&handoff.join("config.toml"))?.commands;
     let configured = configured(&commands);
@@ -257,7 +273,7 @@ pub fn resolve(project_dir: &Path, given: &Given, task_ids: &[String]) -> Result
             false
         }
     };
-    let tasks = task_plans(&handoff, task_ids, &mut warnings)?;
+    let tasks = task_plans(&handoff, task_ids, load_traced, &mut warnings)?;
     // Whoever names a mode for this run has decided.
     let suggestion = if mode.source == Source::Argument {
         None
@@ -315,6 +331,7 @@ pub(super) fn definitions(project_dir: &Path) -> Result<BTreeMap<&'static str, S
 fn task_plans(
     handoff: &Path,
     task_ids: &[String],
+    load_traced: LoadTraced,
     warnings: &mut Vec<String>,
 ) -> Result<BTreeMap<String, TaskPlan>> {
     let tasks_dir = handoff.join("tasks");
@@ -328,7 +345,7 @@ fn task_plans(
         .collect::<Result<Vec<(&String, TaskData)>>>()?;
     // The documents are read only when there is a scope to look up.
     let traced = if tasks.iter().any(|(_, task)| !task.scope_paths.is_empty()) {
-        let traced = TracedTests::load(handoff)?;
+        let traced = load_traced(handoff)?;
         warnings.extend(traced.warnings().iter().cloned());
         Some(traced)
     } else {

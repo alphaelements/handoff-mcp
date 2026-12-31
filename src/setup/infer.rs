@@ -14,7 +14,7 @@ use std::path::Path;
 
 use serde_json::Value as JsonValue;
 
-use crate::verify::plan::TEST_SCOPED;
+use crate::storage::config::TEST_SCOPED;
 
 /// What [`infer_commands`] found.
 #[derive(Debug, Default, PartialEq, Eq)]

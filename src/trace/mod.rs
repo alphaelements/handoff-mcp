@@ -14,8 +14,9 @@ pub mod lint;
 pub mod matrix;
 pub mod next;
 pub mod orphan;
-pub mod profile;
+pub mod orphan_tasks;
 pub mod quality;
+pub mod record;
 pub mod suspect;
 pub mod task_view;
 pub mod tree;
@@ -23,6 +24,7 @@ pub mod tree_validate;
 pub mod tree_view;
 pub mod types;
 
+pub use crate::storage::trace_profile as profile;
 pub use engine::TraceGraph;
 pub use next::{
     derive_next_actions, ItemNextMeta, NextAction, NextActionKind, PlanUpdateRef, Suggest,

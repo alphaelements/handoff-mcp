@@ -9,10 +9,11 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use serde_json::json;
 
-use super::isolation::Verdict;
-use super::record::Status;
-use super::settings::{self, Given};
-use super::{baseline, sessions, Request};
+use crate::mcp::handlers::affected_tests::DocumentTests;
+use crate::verify::isolation::Verdict;
+use crate::verify::record::Status;
+use crate::verify::settings::{self, Given};
+use crate::verify::{self, baseline, sessions, Request};
 
 const EXIT_OK: i32 = 0;
 const EXIT_NOT_OK: i32 = 1;
@@ -314,7 +315,7 @@ fn answer(args: &[String]) -> Result<i32> {
             // Nor may the command follow it: the tests of a worktree would
             // read and write the data of the primary one.
             std::env::remove_var("CLAUDE_PROJECT_DIR");
-            let record = super::run(&dir, &request)?;
+            let record = verify::run(&dir, &request)?;
             crate::outln!("{}", serde_json::to_string_pretty(&record.shown()?)?);
             Ok(match record.status {
                 Status::Passed => EXIT_OK,
@@ -324,12 +325,14 @@ fn answer(args: &[String]) -> Result<i32> {
             })
         }
         Invocation::Status(names, dir) => {
-            let report = super::status(&project_dir(dir)?, &names)?;
+            let report = verify::status(&project_dir(dir)?, &names)?;
             crate::outln!("{}", serde_json::to_string_pretty(&report)?);
             Ok(if report.ok { EXIT_OK } else { EXIT_NOT_OK })
         }
         Invocation::Plan(given, tasks, dir) => {
-            let plan = settings::resolve(&project_dir(dir)?, &given, &tasks)?;
+            let plan = settings::resolve(&project_dir(dir)?, &given, &tasks, &|handoff| {
+                Ok(Box::new(DocumentTests::load(handoff)?))
+            })?;
             crate::outln!("{}", serde_json::to_string_pretty(&plan)?);
             Ok(EXIT_OK)
         }
@@ -354,7 +357,7 @@ fn answer(args: &[String]) -> Result<i32> {
             Ok(EXIT_OK)
         }
         Invocation::Isolation(dir) => {
-            let report = super::isolation(&project_dir(dir)?)?;
+            let report = verify::isolation(&project_dir(dir)?)?;
             crate::outln!("{}", serde_json::to_string_pretty(&report)?);
             Ok(match report.verdict {
                 Verdict::Shared => EXIT_NOT_OK,
@@ -372,7 +375,7 @@ fn project_dir(given: Option<String>) -> Result<PathBuf> {
         Some(dir) => PathBuf::from(dir),
         None => std::env::current_dir().context("cannot tell the current directory")?,
     };
-    crate::mcp::handlers::normalize_project_path(&dir)
+    crate::storage::paths::normalize_project_path(&dir)
 }
 
 #[cfg(test)]

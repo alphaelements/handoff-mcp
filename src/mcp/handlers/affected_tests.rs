@@ -14,16 +14,17 @@ use super::docs_query::{implemented_at, normalize_req_impact_path};
 use super::trace_readonly::{load_trace_input_over, HiddenTasks};
 use crate::storage::docs::{CodeRef, DocMetadata, DocSet, SubItem};
 use crate::storage::tasks::classify_path_overlap;
+use crate::verify::settings::TracedTests;
 
 /// The paths that stand for the whole project.
 const WHOLE_PROJECT: &[&str] = &[".", "./"];
 
-pub(crate) struct TracedTests {
+pub(crate) struct DocumentTests {
     docs: Vec<DocMetadata>,
     warnings: Vec<String>,
 }
 
-impl TracedTests {
+impl DocumentTests {
     pub(crate) fn load(handoff: &Path) -> Result<Self> {
         let read = load_trace_input_over(
             DocSet::load_without_migration(handoff)?,
@@ -37,15 +38,16 @@ impl TracedTests {
             docs: read.loaded.docs,
         })
     }
+}
 
-    /// The documents that could not be read, whose tests are missing.
-    pub(crate) fn warnings(&self) -> &[String] {
+impl TracedTests for DocumentTests {
+    fn warnings(&self) -> &[String] {
         &self.warnings
     }
 
     /// The tests of the items whose `impl_refs` are one of `paths`, lie in it
     /// or contain it, and of the items that verify them.
-    pub(crate) fn under(&self, paths: &[String]) -> BTreeSet<String> {
+    fn under(&self, paths: &[String]) -> BTreeSet<String> {
         let whole = paths
             .iter()
             .any(|path| WHOLE_PROJECT.contains(&path.trim()));
