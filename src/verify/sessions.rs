@@ -105,7 +105,10 @@ fn read(handoff: &Path) -> Result<Vec<Session>> {
 /// Changes the sessions while nobody else does.
 fn change<T>(handoff: &Path, edit: impl FnOnce(&mut Vec<Session>) -> Result<T>) -> Result<T> {
     record::prepare_dir(handoff)?;
-    let _lock = record::lock(&file(handoff, LOCK), record::LOCK_WAIT)?;
+    let _lock = record::lock(
+        &file(handoff, LOCK),
+        crate::storage::wait_lock::patience(record::LOCK_WAIT),
+    )?;
     let mut sessions = read(handoff)?;
     let done = edit(&mut sessions)?;
     let mut text = String::new();

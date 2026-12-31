@@ -2087,7 +2087,7 @@ second memo line
         let edited = file(&h).replace("Body two.", "Body two, edited by hand.");
         std::fs::write(board_path(&h), edited).unwrap();
         drop(guard);
-        assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap());
+        assert!(rx.recv_timeout(Duration::from_secs(120)).unwrap());
         t.join().unwrap();
         let text = file(&h);
         assert!(text.contains("Body two, edited by hand."));

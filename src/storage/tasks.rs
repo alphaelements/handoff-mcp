@@ -408,18 +408,19 @@ pub fn lock_task_creation(tasks_dir: &Path) -> Result<TaskCreationLock> {
     }
     let file = crate::storage::open_lock_file(&path)
         .with_context(|| format!("Failed to open lock file: {}", path.display()))?;
+    let max_wait = crate::storage::wait_lock::patience(TASK_CREATION_WAIT);
     let start = std::time::Instant::now();
     while let Err(e) = file.try_lock_exclusive() {
         if e.raw_os_error() != fs2::lock_contended_error().raw_os_error() {
             return Err(e)
                 .with_context(|| format!("Failed to acquire flock on {}", path.display()));
         }
-        if start.elapsed() >= TASK_CREATION_WAIT {
+        if start.elapsed() >= max_wait {
             anyhow::bail!(
                 "timed out after {}s waiting for {}: another handoff-mcp process is holding it. \
                  Stop that process if it is stuck (do not delete the lock file). No task was \
                  created or moved.",
-                TASK_CREATION_WAIT.as_secs(),
+                max_wait.as_secs(),
                 path.display()
             );
         }

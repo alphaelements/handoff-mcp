@@ -14,7 +14,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 /// Generous: a cold 3,000-item report on a loaded CI box is still seconds.
-const RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub struct Server {
     child: Child,

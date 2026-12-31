@@ -10,7 +10,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use serde_json::{json, Value};
 
@@ -173,8 +173,8 @@ impl Server {
         self.stdin.flush().expect("flush");
         let line = self
             .responses
-            .recv_timeout(Duration::from_secs(20))
-            .unwrap_or_else(|_| panic!("no response to {method} within 20s"));
+            .recv_timeout(crate::support::wait::ANSWER)
+            .unwrap_or_else(|_| panic!("no response to {method}"));
         let response: Value = serde_json::from_str(&line).expect("JSON-RPC response");
         assert_eq!(response["id"], self.next_id);
         response
@@ -854,14 +854,14 @@ fn ac7_check_run_json_equals_the_tool_given_the_same_results() {
 #[test]
 fn ac8_run_fails_a_missing_command_and_a_command_that_exceeds_the_timeout() {
     let sandbox = Sandbox::ready(
-        "[commands]\nbuild = \"handoff-no-such-command-xyz --all\"\ntest = \"sleep 30\"\n\n[onboarding]\ncommand_timeout_sec = 1\n",
+        "[commands]\nbuild = \"handoff-no-such-command-xyz --all\"\ntest = \"sleep 600\"\n\n[onboarding]\ncommand_timeout_sec = 1\n",
     );
     let started = Instant::now();
 
     let (report, code) = sandbox.check_json(&["--run"]);
 
     assert!(
-        started.elapsed() < Duration::from_secs(15),
+        started.elapsed() < crate::support::wait::ANSWER,
         "the timeout was not enforced: {:?}",
         started.elapsed()
     );

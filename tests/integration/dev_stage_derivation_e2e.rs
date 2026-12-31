@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+const RESPONSE_TIMEOUT: Duration = crate::support::wait::ANSWER;
 
 fn binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_handoff-mcp"))

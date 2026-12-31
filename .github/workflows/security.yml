@@ -12,6 +12,11 @@ on:
 permissions:
   contents: read
 
+env:
+  # A registry or a mirror that is slow for a moment must not fail the run.
+  CARGO_NET_RETRY: 10
+  RUSTUP_MAX_RETRIES: 10
+
 jobs:
   cargo-audit-deny:
     runs-on: ubuntu-22.04

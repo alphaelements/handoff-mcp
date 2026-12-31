@@ -10,7 +10,6 @@ use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -298,8 +297,8 @@ impl Server {
         self.stdin.flush().expect("flush");
         let line = self
             .responses
-            .recv_timeout(Duration::from_secs(20))
-            .unwrap_or_else(|_| panic!("no response to {method} within 20s"));
+            .recv_timeout(crate::support::wait::ANSWER)
+            .unwrap_or_else(|_| panic!("no response to {method}"));
         let response: Value = serde_json::from_str(&line).expect("JSON-RPC response");
         assert_eq!(response["id"], self.next_id);
         response

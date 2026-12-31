@@ -867,7 +867,7 @@ mod tests {
     #[test]
     fn compile_timeout_is_reported() {
         let f = fixture();
-        let slow = fake_typst(&f.bin, "Noto Sans CJK JP", "sleep 5");
+        let slow = fake_typst(&f.bin, "Noto Sans CJK JP", "sleep 300");
         let started = Instant::now();
         let err = export_pdf_inner(
             &request(&f, "d", "x\n"),
@@ -878,7 +878,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("timed out"), "{err}");
-        assert!(started.elapsed() < Duration::from_secs(4));
+        assert!(started.elapsed() < Duration::from_secs(120));
     }
 
     #[test]

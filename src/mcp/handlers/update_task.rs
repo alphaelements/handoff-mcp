@@ -3664,8 +3664,8 @@ mod flock_released_before_propagate_tests {
             )
         });
 
-        // Below the 20 s after which the propagation gives up on its lock.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        // Below the 120 s (in tests) after which the propagation gives up on its lock.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(100);
         loop {
             let probe = open_lock_file(&task_dir).unwrap();
             let free = probe.try_lock_exclusive().is_ok();
@@ -3881,7 +3881,7 @@ mod concurrent_requirement_ids_tests {
 
         // Bounded polling confirms *that* the worker holds the flock before
         // the waiter is spawned, guaranteeing worker-then-waiter ordering.
-        let confirm_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let confirm_deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         loop {
             let probe = open_lock_file(&task_dir).unwrap();
             if probe.try_lock_exclusive().is_err() {

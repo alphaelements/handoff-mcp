@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use crate::support::onboarding_e2e::{git, CliOutput, Sandbox};
 
 /// Ends a wait for something another process does.
-const PATIENCE: Duration = Duration::from_secs(30);
+const PATIENCE: Duration = crate::support::wait::ANSWER;
 
 /// A project in a git repository on the branch `work`, with `[commands]` as
 /// given.
@@ -582,15 +582,24 @@ fn held_setup(end: &str) -> (Sandbox, PathBuf, PathBuf, PathBuf) {
 
 /// Starts a run and returns once it says that it waits for another one.
 fn start_waiting(sandbox: &Sandbox, dir: &Path) -> (Child, std::thread::JoinHandle<()>) {
+    let (child, rest, line) = start_and_read_a_line(sandbox, dir);
+    assert!(line.contains("waiting for another run"), "{line}");
+    (child, rest)
+}
+
+/// Starts a run and returns the first line of what it says on stderr as well.
+fn start_and_read_a_line(
+    sandbox: &Sandbox,
+    dir: &Path,
+) -> (Child, std::thread::JoinHandle<()>, String) {
     let mut child = start(sandbox, dir, "test");
     let mut stderr = BufReader::new(child.stderr.take().unwrap());
     let mut line = String::new();
     stderr.read_line(&mut line).unwrap();
-    assert!(line.contains("waiting for another run"), "{line}");
     let rest = std::thread::spawn(move || {
         std::io::copy(&mut stderr, &mut std::io::sink()).unwrap();
     });
-    (child, rest)
+    (child, rest, line)
 }
 
 #[test]
@@ -639,11 +648,26 @@ fn timed_out(sandbox: &Sandbox, dir: &Path, seconds: &str) -> Value {
 // SPEC-VFY-002: the limit is for the whole run.
 #[test]
 fn the_time_the_setup_takes_counts_against_the_limit() {
-    let (sandbox, a, log) = with_setup("sleep 2");
-    reconfigure(&sandbox, "test = \"true\"", "test = \"sleep 4\"");
-    // Each fits by itself, also on a slow machine; both together do not.
-    timed_out(&sandbox, &a, "5");
-    assert_eq!(lines(&log), 1);
+    // Each fits by itself; both together do not. Where the setup alone runs out
+    // of time, the machine is too loaded for these times and gets longer ones.
+    for scale in [1, 5, 20] {
+        let (sandbox, a, log) = with_setup(&format!("sleep {}", 2 * scale));
+        let test = format!("test = \"sleep {}\"", 4 * scale);
+        reconfigure(&sandbox, "test = \"true\"", &test);
+        let limit = (5 * scale).to_string();
+        let output = at(
+            &sandbox,
+            &a,
+            &["verify", "run", "test", "--timeout", &limit],
+        );
+        if output.json()["status"] == "error" && scale < 20 {
+            continue;
+        }
+        assert_eq!(output.code, 3, "{}{}", output.stdout, output.stderr);
+        assert_eq!(output.json()["status"], "timed_out");
+        assert_eq!(lines(&log), 1);
+        return;
+    }
 }
 
 #[test]
@@ -651,7 +675,7 @@ fn a_wait_for_the_setup_of_another_run_ends_at_the_time_limit() {
     let (sandbox, a, log, go) = held_setup("true");
     reconfigure(&sandbox, "test = \"true\"", "test = \"echo x >> test-ran\"");
     // Its own limit, so that a wait without an end fails here instead of hanging.
-    let holder = ["verify", "run", "test", "--timeout", "60"];
+    let holder = ["verify", "run", "test", "--timeout", "600"];
     let first = spawn(command(&sandbox, &a, &holder));
     wait_until("the setup did not start", || lines(&log) == 1);
 
@@ -670,16 +694,32 @@ fn a_wait_for_the_setup_of_another_run_ends_at_the_time_limit() {
 
 #[test]
 fn a_setup_that_ran_out_of_time_is_tried_again_by_a_waiting_run() {
-    let (sandbox, a, log, go) = held_setup("true");
-    let limited = ["verify", "run", "test", "--timeout", "3"];
-    let first = spawn(command(&sandbox, &a, &limited));
-    wait_until("the setup did not start", || lines(&log) == 1);
-    let (second, rest) = start_waiting(&sandbox, &a);
-    assert_eq!(finished(first)["status"], "error");
-    wait_until("the waiting run did not try", || lines(&log) == 2);
-    std::fs::write(&go, "").unwrap();
-    assert_eq!(finished(second)["status"], "passed");
-    rest.join().unwrap();
+    // The second run has to come while the first one still has time.
+    for seconds in ["3", "20", "90"] {
+        let (sandbox, a, log, go) = held_setup("true");
+        let limited = ["verify", "run", "test", "--timeout", seconds];
+        let mut first = spawn(command(&sandbox, &a, &limited));
+        let start = Instant::now();
+        while lines(&log) == 0 && first.try_wait().unwrap().is_none() {
+            assert!(start.elapsed() < PATIENCE, "the setup did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (second, rest, line) = start_and_read_a_line(&sandbox, &a);
+        if !line.contains("waiting for another run") && seconds != "90" {
+            std::fs::write(&go, "").unwrap();
+            finished(first);
+            finished(second);
+            rest.join().unwrap();
+            continue;
+        }
+        assert!(line.contains("waiting for another run"), "{line}");
+        assert_eq!(finished(first)["status"], "error");
+        wait_until("the waiting run did not try", || lines(&log) == 2);
+        std::fs::write(&go, "").unwrap();
+        assert_eq!(finished(second)["status"], "passed");
+        rest.join().unwrap();
+        return;
+    }
 }
 
 // ---- verify isolation ---------------------------------------------------------

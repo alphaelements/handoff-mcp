@@ -32,7 +32,6 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -97,8 +96,8 @@ impl Server {
 
         let line = self
             .lines
-            .recv_timeout(Duration::from_secs(10))
-            .unwrap_or_else(|_| panic!("no response for {name} within 10s"));
+            .recv_timeout(crate::support::wait::ANSWER)
+            .unwrap_or_else(|_| panic!("no response for {name}"));
         let resp: Value = serde_json::from_str(&line).expect("valid JSON-RPC response");
         assert_eq!(resp["id"], id, "response id must match request id");
         let is_error = resp["result"]["isError"].as_bool().unwrap_or(false);
@@ -140,7 +139,7 @@ impl Server {
         self.stdin.flush().expect("flush server stdin");
         let line = self
             .lines
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(crate::support::wait::ANSWER)
             .expect("no response for handoff_update_task within 10s");
         let resp: Value = serde_json::from_str(&line).expect("valid JSON-RPC response");
         let is_error = resp["result"]["isError"].as_bool().unwrap_or(false);

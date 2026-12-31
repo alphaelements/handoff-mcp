@@ -103,7 +103,7 @@ fn wait_for(path: &Path) {
     let start = Instant::now();
     while !path.exists() {
         assert!(
-            start.elapsed() < Duration::from_secs(15),
+            start.elapsed() < crate::support::wait::ANSWER,
             "{} never appeared",
             path.display()
         );
@@ -468,8 +468,9 @@ fn trace_report_and_slice_answer_on_a_read_only_handoff_dir() {
 }
 
 /// Holds the documents lock while `call` runs on another server; returns
-/// whether the call finished before the lock was released.
-fn finishes_while_locked(p: &Project, tool: &str, arguments: Value) -> bool {
+/// whether the call finished before the lock was released, `patience` later,
+/// without having given up on the lock.
+fn finishes_while_locked(p: &Project, tool: &str, arguments: Value, patience: Duration) -> bool {
     let holder = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -481,13 +482,14 @@ fn finishes_while_locked(p: &Project, tool: &str, arguments: Value) -> bool {
     std::thread::scope(|s| {
         let call = s.spawn(|| other.ok(tool, arguments));
         let start = Instant::now();
-        while !call.is_finished() && start.elapsed() < Duration::from_secs(2) {
+        while !call.is_finished() && start.elapsed() < patience {
             std::thread::sleep(Duration::from_millis(10));
         }
         let finished = call.is_finished();
         drop(holder);
-        call.join().unwrap();
-        finished
+        let answer = call.join().unwrap().to_string();
+        // Some calls wait for a few seconds and go on with a warning.
+        finished && !answer.contains("documents lock") && !answer.contains("docs.lock")
     })
 }
 
@@ -499,8 +501,18 @@ fn trace_reads_with_nothing_to_write_do_not_wait_for_the_lock() {
     p.server.call("handoff_trace_report", json!({}));
 
     let slice = json!({ "item": "FR-1" });
-    assert!(finishes_while_locked(&p, "handoff_trace_slice", slice));
-    assert!(finishes_while_locked(&p, "handoff_trace_report", json!({})));
+    assert!(finishes_while_locked(
+        &p,
+        "handoff_trace_slice",
+        slice,
+        crate::support::wait::ANSWER
+    ));
+    assert!(finishes_while_locked(
+        &p,
+        "handoff_trace_report",
+        json!({}),
+        crate::support::wait::ANSWER
+    ));
 }
 
 #[test]
@@ -511,7 +523,8 @@ fn req_status_writes_its_summary_under_the_lock() {
     assert!(!finishes_while_locked(
         &p,
         "handoff_doc_req_status",
-        json!({})
+        json!({}),
+        Duration::from_secs(2)
     ));
 }
 

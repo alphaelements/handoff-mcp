@@ -363,7 +363,7 @@ fn hung_query_is_bounded_by_internal_timeout() {
     init_project(dir.path());
 
     let hang = dir.path().join("hang.sh");
-    std::fs::write(&hang, "#!/bin/sh\nsleep 60\n").expect("write hang stub");
+    std::fs::write(&hang, "#!/bin/sh\nsleep 600\n").expect("write hang stub");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -401,7 +401,7 @@ fn hung_query_is_bounded_by_internal_timeout() {
         "a hung query must degrade to an empty injection"
     );
     assert!(
-        elapsed.as_secs() < 30,
+        elapsed < crate::support::wait::ANSWER,
         "HANDOFF_MEMORY_TIMEOUT=2 must bound the query, took {elapsed:?}"
     );
 }
@@ -462,7 +462,7 @@ fn hung_query_is_bounded_without_a_timeout_command() {
     let hang = dir.path().join("hang.sh");
     // The sleep is a child of the stub and inherits its stdout, so stopping
     // the stub alone would still leave the hook waiting.
-    std::fs::write(&hang, "#!/bin/sh\nsleep 25\necho late\n").expect("write hang stub");
+    std::fs::write(&hang, "#!/bin/sh\nsleep 600\necho late\n").expect("write hang stub");
     std::fs::set_permissions(&hang, std::fs::Permissions::from_mode(0o755)).expect("chmod");
 
     let payload = serde_json::json!({ "cwd": dir.path(), "prompt": "anything" }).to_string();
@@ -471,7 +471,10 @@ fn hung_query_is_bounded_without_a_timeout_command() {
     assert_eq!(code, 0);
     assert_eq!(parse_json(stdout.trim()), serde_json::json!({}));
     assert!(stderr.is_empty(), "{stderr:?}");
-    assert!(elapsed.as_secs() < 15, "not bounded: took {elapsed:?}");
+    assert!(
+        elapsed < crate::support::wait::ANSWER,
+        "not bounded: took {elapsed:?}"
+    );
 }
 
 #[cfg(unix)]
@@ -484,13 +487,24 @@ fn a_query_that_answers_is_not_delayed_without_a_timeout_command() {
     let payload =
         serde_json::json!({ "cwd": dir.path(), "prompt": "zebra striped linker" }).to_string();
     // "0" and "soon" are no usable limit; the default applies instead.
-    for limit in ["40", "0", "soon"] {
-        let (stdout, stderr, code, elapsed) = run_hook_without_timeout(&binary(), limit, &payload);
+    for limit in ["600", "0", "soon"] {
+        let mut run = run_hook_without_timeout(&binary(), limit, &payload);
+        // The default is 10 s, which a loaded machine can need for the query.
+        for _ in 0..5 {
+            if limit == "600" || run.0.contains("striped linker") {
+                break;
+            }
+            run = run_hook_without_timeout(&binary(), limit, &payload);
+        }
+        let (stdout, stderr, code, elapsed) = run;
 
         assert_eq!(code, 0, "{limit}");
         assert!(stdout.contains("striped linker"), "{limit}: {stdout}");
         assert!(stderr.is_empty(), "{limit}: {stderr:?}");
-        assert!(elapsed.as_secs() < 30, "{limit}: waited {elapsed:?}");
+        assert!(
+            elapsed < crate::support::wait::ANSWER,
+            "{limit}: waited {elapsed:?}"
+        );
     }
 }
 

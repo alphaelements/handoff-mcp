@@ -640,7 +640,7 @@ mod write_lock_tests {
     use std::time::Duration;
 
     /// Only a guard against a hang; no test relies on how long anything takes.
-    const HANG: Duration = Duration::from_secs(20);
+    const HANG: Duration = Duration::from_secs(120);
     const BLOCKED: &str = "blocked";
     const DONE: &str = "done";
 

@@ -511,9 +511,10 @@ fn req_status_filtered_response_items_are_filtered() {
 /// the same time. A genuine regression slows every attempt, so the fastest
 /// one still exceeds the budget.
 #[test]
-fn req_status_responds_within_one_second_for_29_documents() {
+#[ignore = "timed, so it needs a quiet machine — run with `cargo test --release --test integration -- --ignored --test-threads=1 response_budget`"]
+fn req_status_meets_the_response_budget_for_29_documents() {
     const ATTEMPTS: usize = 3;
-    const BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+    const BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
 
     let (_tmp, dir) = setup_project();
     for i in 0..29 {

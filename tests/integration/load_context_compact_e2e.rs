@@ -19,7 +19,6 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::time::Duration;
 
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -87,8 +86,8 @@ impl Server {
         self.stdin.flush().expect("flush server stdin");
         let line = self
             .lines
-            .recv_timeout(Duration::from_secs(30))
-            .unwrap_or_else(|_| panic!("no response for {name} within 30s"));
+            .recv_timeout(crate::support::wait::ANSWER)
+            .unwrap_or_else(|_| panic!("no response for {name}"));
         let resp: Value = serde_json::from_str(&line).expect("valid JSON-RPC response");
         assert_eq!(resp["id"], id, "response id must match request id");
         let is_error = resp["result"]["isError"].as_bool().unwrap_or(false);

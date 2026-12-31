@@ -928,7 +928,7 @@ Option A or B.
             "nothing is written before the lock is free"
         );
         drop(guard);
-        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), "R-001");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(120)).unwrap(), "R-001");
         t.join().unwrap();
     }
 

@@ -705,10 +705,10 @@ fn run_executes_the_commands_through_the_shell_and_records_them_as_executed() {
 #[test]
 fn run_stops_a_command_that_exceeds_the_time_limit() {
     let sandbox =
-        project("[commands]\ntest = \"sleep 30\"\n\n[onboarding]\ncommand_timeout_sec = 1\n");
+        project("[commands]\ntest = \"sleep 600\"\n\n[onboarding]\ncommand_timeout_sec = 1\n");
     let started = std::time::Instant::now();
     let report = sandbox.cli(&["release-check", "v1", "--run"]).json();
-    assert!(started.elapsed() < std::time::Duration::from_secs(15));
+    assert!(started.elapsed() < crate::support::wait::ANSWER);
     let tests = entry(&report["items"], "tests_pass");
     assert_eq!(tests["status"], json!("fail"));
     assert!(

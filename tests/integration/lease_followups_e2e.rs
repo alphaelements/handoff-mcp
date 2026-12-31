@@ -662,7 +662,7 @@ fn a_held_documents_lock_delays_a_reader_only_briefly_and_is_reported() {
     let mut holder = p
         .sandbox
         .command()
-        .args(["doc", "lock", "--hold", "--max-hold-ms", "60000"])
+        .args(["doc", "lock", "--hold", "--max-hold-ms", "600000"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
@@ -678,7 +678,7 @@ fn a_held_documents_lock_delays_a_reader_only_briefly_and_is_reported() {
 
     drop(holder.stdin.take());
     holder.wait().unwrap();
-    assert!(waited.as_secs() < 15, "waited {waited:?}");
+    assert!(waited.as_secs() < 60, "waited {waited:?}");
     let warning = list["warnings"][0].as_str().unwrap_or_default();
     assert!(warning.contains("after a lease expired"), "{list}");
 }

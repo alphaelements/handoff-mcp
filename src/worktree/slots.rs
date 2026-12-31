@@ -403,7 +403,7 @@ fn release_in(
     if !table_path(handoff).exists() {
         return Ok(());
     }
-    let _lock = lock(handoff, RELEASE_WAIT)?;
+    let _lock = lock(handoff, crate::storage::wait_lock::patience(RELEASE_WAIT))?;
     let mut table = load(handoff)?;
     let gone = |entry: &Entry| Path::new(&entry.worktree) == worktree;
     let freed: Vec<Entry> = table.slots.iter().filter(|e| gone(e)).cloned().collect();

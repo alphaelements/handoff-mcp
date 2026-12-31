@@ -993,9 +993,7 @@ fn horizontal_covered_by_a_deeper_right_side_layer_when_the_pair_layer_is_unused
 
 #[test]
 fn shared_refining_child_is_resolved_once_regardless_of_how_many_parents_reference_it() {
-    // One basic_spec item refining into 50 different requirement parents —
-    // without memoization this would redo the child's own (non-trivial)
-    // computation 50 times.
+    // One basic_spec item refining into 50 different requirement parents.
     let mut items = vec![item("BS-1", "d1", "basic_spec", &[], &[])];
     items[0].refines = (0..50).map(|i| format!("REQ-{i}")).collect();
     for i in 0..50 {
@@ -1007,12 +1005,36 @@ fn shared_refining_child_is_resolved_once_regardless_of_how_many_parents_referen
         configured_layers: vec!["requirement".into(), "basic_spec".into()],
         ..Default::default()
     };
-    let start = std::time::Instant::now();
     let graph = TraceGraph::build(&input);
-    assert!(start.elapsed() < std::time::Duration::from_millis(200));
     for i in 0..50 {
         assert!(graph.state(&format!("REQ-{i}")).is_some());
     }
+}
+
+/// Every item has two parents that share all of theirs, so the number of paths
+/// doubles with each of the 40 levels. Only a computation that visits each
+/// item once ends at all; no clock is needed to see the difference.
+#[test]
+fn a_graph_with_many_paths_to_the_same_item_is_computed_item_by_item() {
+    const LEVELS: usize = 40;
+    let name = |level: usize, side: usize| format!("BS-{level}-{side}");
+    let mut items = vec![];
+    for level in 0..LEVELS {
+        for side in 0..2 {
+            let mut it = item(&name(level, side), "d1", "basic_spec", &[], &[]);
+            if level > 0 {
+                it.refines = vec![name(level - 1, 0), name(level - 1, 1)];
+            }
+            items.push(it);
+        }
+    }
+    let graph = TraceGraph::build(&TraceInput {
+        items,
+        task_requirement_links: vec![implements_link("t1", &name(LEVELS - 1, 0))],
+        configured_layers: vec!["requirement".into(), "basic_spec".into()],
+        ..Default::default()
+    });
+    assert!(graph.state(&name(0, 0)).is_some());
 }
 
 #[test]

@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use crate::support::onboarding_e2e::{Sandbox, Server};
 
 /// Longer than anything a loaded machine should need; only a hang reaches it.
-const PATIENCE: Duration = Duration::from_secs(60);
+const PATIENCE: Duration = crate::support::wait::ANSWER;
 /// A limit no test reaches unless it means to.
 const LONG_HOLD: &str = "120000";
 
@@ -314,8 +314,8 @@ fn the_default_limit_is_15_seconds() {
 fn the_limit_counts_from_taking_the_lock_not_from_the_start() {
     let sandbox = Sandbox::initialized("");
     let other = take_lock(&sandbox);
-    let mut holder = Holder::start(&sandbox, &["--max-hold-ms", "3000"]);
-    std::thread::sleep(Duration::from_millis(3500));
+    let mut holder = Holder::start(&sandbox, &["--max-hold-ms", "15000"]);
+    std::thread::sleep(Duration::from_millis(15500));
     drop(other);
 
     holder.locked_line();
