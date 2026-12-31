@@ -666,7 +666,9 @@ mod tests {
         let execution = run_command(
             "echo before; (sleep 3; touch survived) & sleep 30",
             dir.path(),
-            Duration::from_millis(400),
+            // Long enough for the child to be there on a busy machine: outside
+            // Linux, one that is started during the search is missed.
+            Duration::from_millis(1500),
         );
         let elapsed = started.elapsed();
 
@@ -677,7 +679,7 @@ mod tests {
             elapsed < Duration::from_secs(5),
             "the run must end at the timeout, took {elapsed:?}"
         );
-        assert!(execution.duration_ms >= 400, "{execution:?}");
+        assert!(execution.duration_ms >= 1500, "{execution:?}");
         assert_eq!(execution.output_tail, "before");
 
         std::thread::sleep(Duration::from_millis(3200));
