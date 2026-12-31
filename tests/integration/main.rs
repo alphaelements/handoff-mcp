@@ -70,6 +70,7 @@ mod memory_read_no_write_e2e;
 mod metrics_roadmap_e2e;
 mod metrics_snapshot;
 mod milestone_lifecycle_e2e;
+mod module_dependencies;
 mod next_step_e2e;
 mod nfr_check_e2e;
 mod onboarding_preset_e2e;
