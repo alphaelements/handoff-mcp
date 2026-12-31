@@ -109,7 +109,10 @@ jobs:
 
       # --no-fail-fast: a failing unit test must not hide the integration
       # results, which matters most on the OSes nobody develops on.
+      # The time limit keeps the log of a test that hangs: a runner that is lost
+      # leaves none.
       - name: cargo test
+        timeout-minutes: 35
         run: cargo test --no-fail-fast
 
       # Bundled Typst compiler (wiki/390, REQ-PDF-040/041): the release binaries

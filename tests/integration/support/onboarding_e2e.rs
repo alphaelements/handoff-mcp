@@ -105,11 +105,19 @@ impl Sandbox {
             // The cache of the sandbox, never the developer's.
             .env("XDG_CACHE_HOME", self.base().join("cache"))
             .env("LOCALAPPDATA", self.base().join("cache"))
+            // Git without the developer's configuration, as `git` below.
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
             // Set inside Claude Code; would redirect calls to another project.
             .env_remove("CLAUDE_PROJECT_DIR")
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
+            // A machine without a git identity, such as a CI runner, cannot merge.
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
             .env("HANDOFF_CHART_TIMEOUT_MS", "0");
         command
     }
@@ -207,6 +215,8 @@ pub fn closed_pipe() -> Stdio {
 
 pub fn git(dir: &Path, args: &[&str]) {
     let output = Command::new("git")
+        // Or a commit leaves maintenance running, which writes to `.git` later.
+        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
         .args(args)
         .current_dir(dir)
         .env_remove("GIT_DIR")
