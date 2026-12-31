@@ -1558,3 +1558,135 @@ fn cross_e2e_full_lifecycle_continuity() {
         "MCP delegation should not add hours: actual_final={actual_final}, after_phase1={actual_after_phase1}"
     );
 }
+
+// ============================================================
+// A record an old VSCode extension left behind
+// ============================================================
+
+/// Writes the state of an extension that was tracking `task` for two hours.
+fn vscode_state(dir: &TempDir, task: &str, heartbeat_age_secs: i64) {
+    let timer = dir.path().join(".handoff/timer");
+    fs::create_dir_all(timer.join("requests")).unwrap();
+    let ago = |secs| (chrono::Utc::now() - chrono::Duration::seconds(secs)).to_rfc3339();
+    let entry = json!({ "state": "tracking", "elapsed_ms": 1_800_000, "started_at": ago(7200) });
+    let state = json!({ "version": 1, "owner": "vscode", "timers": { task: entry },
+                        "updated_at": ago(7200) });
+    let auth = json!({ "version": 1, "owner": "vscode", "owner_instance": "x",
+                       "heartbeat_at": ago(heartbeat_age_secs), "ttl_secs": 30,
+                       "updated_at": ago(heartbeat_age_secs) });
+    fs::write(timer.join("state.json"), state.to_string()).unwrap();
+    fs::write(timer.join("authority.json"), auth.to_string()).unwrap();
+}
+
+fn actual_hours(dir: &TempDir, task: &str) -> f64 {
+    let resp = call(dir, "handoff_get_task", json!({ "task_id": task }));
+    let data: Value = serde_json::from_str(&text(&resp)).unwrap();
+    data["schedule"]["actual_hours"].as_f64().unwrap_or(0.0)
+}
+
+#[test]
+fn an_abandoned_vscode_record_adds_no_hours() {
+    let dir = setup_project();
+    create_task(&dir, "t1");
+    vscode_state(&dir, "t1", 7200);
+
+    let shown = text(&call(
+        &dir,
+        "handoff_timer_get_time",
+        json!({ "task_id": "t1" }),
+    ));
+    assert!(shown.contains("stopped"), "{shown}");
+    let stopped = text(&call(
+        &dir,
+        "handoff_timer_stop",
+        json!({ "task_id": "t1" }),
+    ));
+    assert!(stopped.contains("no time was added"), "{stopped}");
+    assert!(stopped.contains("0.50h measured"), "{stopped}");
+    assert_eq!(actual_hours(&dir, "t1"), 0.0);
+
+    // Starting over it counts from now.
+    vscode_state(&dir, "t1", 7200);
+    let started = text(&call(
+        &dir,
+        "handoff_timer_start",
+        json!({ "task_id": "t1" }),
+    ));
+    assert!(
+        started.contains("started") && started.contains("dropped"),
+        "{started}"
+    );
+    call(&dir, "handoff_timer_stop", json!({ "task_id": "t1" }));
+    assert!(actual_hours(&dir, "t1") < 0.1);
+}
+
+#[test]
+fn a_running_vscode_extension_is_still_asked() {
+    let dir = setup_project();
+    create_task(&dir, "t1");
+    vscode_state(&dir, "t1", 0);
+    let stopped = text(&call(
+        &dir,
+        "handoff_timer_stop",
+        json!({ "task_id": "t1" }),
+    ));
+    assert!(stopped.contains("delegated"), "{stopped}");
+    let shown = text(&call(
+        &dir,
+        "handoff_timer_get_time",
+        json!({ "task_id": "t1" }),
+    ));
+    assert!(shown.contains("tracking"), "{shown}");
+}
+
+/// With `timer_provider = "mcp"` the records of an extension that is running are
+/// taken over: the first call must not make the next one take them for old.
+#[test]
+fn records_of_a_running_extension_are_taken_over_by_the_mcp_provider() {
+    let dir = setup_project();
+    create_task(&dir, "t1");
+    call(
+        &dir,
+        "handoff_update_config",
+        json!({ "updates": { "settings.timer_provider": "mcp" } }),
+    );
+    vscode_state(&dir, "t1", 0);
+    // A call that fails takes nothing over.
+    create_task(&dir, "t2");
+    assert!(is_error(&call(
+        &dir,
+        "handoff_timer_stop",
+        json!({ "task_id": "t2" })
+    )));
+    let started = text(&call(
+        &dir,
+        "handoff_timer_start",
+        json!({ "task_id": "t1" }),
+    ));
+    assert!(started.contains("already running"), "{started}");
+    let stopped = text(&call(
+        &dir,
+        "handoff_timer_stop",
+        json!({ "task_id": "t1" }),
+    ));
+    assert!(stopped.contains("logged"), "{stopped}");
+    assert!(actual_hours(&dir, "t1") > 2.0);
+}
+
+#[test]
+fn every_dropped_record_is_named() {
+    let dir = setup_project();
+    create_task(&dir, "t1");
+    create_task(&dir, "t2");
+    vscode_state(&dir, "t2", 7200);
+    let started = text(&call(
+        &dir,
+        "handoff_timer_start",
+        json!({ "task_id": "t1" }),
+    ));
+    assert!(
+        started.contains("dropped") && started.contains("t2 (tracking"),
+        "{started}"
+    );
+    call(&dir, "handoff_timer_stop", json!({ "task_id": "t1" }));
+}

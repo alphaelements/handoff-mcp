@@ -50,6 +50,67 @@ pub struct TimerRequest {
     pub issued_at: String,
 }
 
+const NO_EXTENSION_WARNING: &str =
+    " WARNING: no VSCode extension answers, so the request may never \
+     be processed. Extensions from v0.19.0 on have no timer: set `[settings] timer_provider` to \
+     \"auto\".";
+
+const OWNER_VSCODE: &str = "vscode";
+
+/// Timers a VSCode extension left behind.
+#[derive(Default)]
+struct Abandoned {
+    /// That of the task the call is about.
+    own: Option<TimerEntry>,
+    /// The tasks of the others.
+    others: Vec<(String, TimerEntry)>,
+}
+
+/// Takes them out of `state`. The extension that knew when its user stopped
+/// working is gone, so the time since `started_at` was not worked.
+fn drop_abandoned(state: &mut TimerState, task_id: &str) -> Abandoned {
+    let own = state.timers.remove(task_id);
+    let mut others: Vec<_> = state.timers.drain().collect();
+    others.sort_by(|a, b| a.0.cmp(&b.0));
+    state.owner = "mcp".to_string();
+    Abandoned { own, others }
+}
+
+/// Whether `state` was written by an extension that no longer runs.
+fn is_abandoned(state: &TimerState, extension_alive: bool) -> bool {
+    state.owner == OWNER_VSCODE && !extension_alive
+}
+
+impl Abandoned {
+    /// What was dropped, with the time the extension itself had measured.
+    fn note(&self, task_id: &str) -> Option<String> {
+        let own = self.own.iter().map(|entry| (task_id, entry));
+        let others = self.others.iter().map(|(id, entry)| (id.as_str(), entry));
+        let dropped: Vec<String> = own
+            .chain(others)
+            .map(|(id, entry)| {
+                format!(
+                    "{id} ({}, started {}, {:.2}h measured when it was last written)",
+                    entry.state,
+                    entry.started_at.as_deref().unwrap_or("at an unknown time"),
+                    entry.elapsed_ms as f64 / 3_600_000.0
+                )
+            })
+            .collect();
+        (!dropped.is_empty()).then(|| {
+            format!(
+                "Timer records left by the VSCode extension were dropped, and no time was added: \
+                 {}. Log what was worked with handoff_log_time.",
+                dropped.join(", ")
+            )
+        })
+    }
+}
+
+fn extension_alive(auth: Option<&Authority>) -> bool {
+    auth.is_some_and(|a| a.owner == OWNER_VSCODE && is_authority_alive(a))
+}
+
 fn timer_dir(handoff: &Path) -> PathBuf {
     handoff.join("timer")
 }
@@ -267,7 +328,7 @@ pub fn handle_start(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let timer = ensure_timer_dir(handoff)?;
     let ttl = config.settings.timer_authority_ttl_secs;
 
-    let (provider, _auth) = determine_provider(&timer, &config.settings.timer_provider, ttl)?;
+    let (provider, auth) = determine_provider(&timer, &config.settings.timer_provider, ttl)?;
 
     match provider {
         TimerProvider::Vscode { authority_alive } => {
@@ -281,7 +342,7 @@ pub fn handle_start(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             };
             write_request(&timer, &req)?;
             let warning = if !authority_alive {
-                " WARNING: VSCode extension authority is stale or absent — the request may not be processed."
+                NO_EXTENSION_WARNING
             } else {
                 ""
             };
@@ -291,12 +352,20 @@ pub fn handle_start(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             ))
         }
         TimerProvider::McpFallback => {
-            update_mcp_heartbeat(&timer, ttl)?;
+            let extension_alive = extension_alive(auth.as_ref());
 
             let base = get_base_hours(&tasks_dir, task_id)?;
             let task_id_owned = task_id.to_string();
             let already_running = std::cell::Cell::new(None::<f64>);
+            let mut dropped = Abandoned::default();
             read_modify_write_state(&timer, |state| {
+                // Runs again when another process wrote in between.
+                dropped = Abandoned::default();
+                already_running.set(None);
+                if is_abandoned(state, extension_alive) {
+                    dropped = drop_abandoned(state, &task_id_owned);
+                }
+                state.owner = "mcp".to_string();
                 if let Some(existing) = state.timers.get(&task_id_owned) {
                     if existing.state == "tracking" {
                         already_running
@@ -315,9 +384,11 @@ pub fn handle_start(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
                         base_hours: base,
                     },
                 );
-                state.owner = "mcp".to_string();
                 Ok(())
             })?;
+
+            // Only now: a call that failed has taken nothing over.
+            update_mcp_heartbeat(&timer, ttl)?;
 
             if let Some(elapsed_secs) = already_running.get() {
                 return Ok(format!(
@@ -325,8 +396,10 @@ pub fn handle_start(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
                 ));
             }
 
+            let note = dropped.note(task_id);
+            let note = note.map_or(String::new(), |note| format!("\n{note}"));
             Ok(format!(
-                "MCP fallback timer started for task {task_id} (base_hours: {base:.2}h)"
+                "MCP fallback timer started for task {task_id} (base_hours: {base:.2}h){note}"
             ))
         }
     }
@@ -366,7 +439,7 @@ pub fn handle_stop(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let timer = ensure_timer_dir(handoff)?;
     let ttl = config.settings.timer_authority_ttl_secs;
 
-    let (provider, _auth) = determine_provider(&timer, &config.settings.timer_provider, ttl)?;
+    let (provider, auth) = determine_provider(&timer, &config.settings.timer_provider, ttl)?;
 
     match provider {
         TimerProvider::Vscode { authority_alive } => {
@@ -380,7 +453,7 @@ pub fn handle_stop(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             };
             write_request(&timer, &req)?;
             let warning = if !authority_alive {
-                " WARNING: VSCode extension authority is stale or absent — the request may not be processed."
+                NO_EXTENSION_WARNING
             } else {
                 ""
             };
@@ -390,7 +463,7 @@ pub fn handle_stop(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             ))
         }
         TimerProvider::McpFallback => {
-            update_mcp_heartbeat(&timer, ttl)?;
+            let extension_alive = extension_alive(auth.as_ref());
 
             // Crash-safe ordering: remove timer entry FIRST (via optimistic lock),
             // then add actual_hours. If crash occurs between, the timer is already
@@ -402,7 +475,17 @@ pub fn handle_stop(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             // double-count.
             let task_id_owned = task_id.to_string();
             let hours_cell = std::cell::Cell::new(0.0_f64);
+            let mut dropped = Abandoned::default();
             read_modify_write_state(&timer, |s| {
+                // Runs again when another process wrote in between.
+                dropped = Abandoned::default();
+                if is_abandoned(s, extension_alive) {
+                    dropped = drop_abandoned(s, &task_id_owned);
+                    if dropped.own.is_some() {
+                        return Ok(());
+                    }
+                }
+                s.owner = "mcp".to_string();
                 let entry = s.timers.get(&task_id_owned).ok_or_else(|| {
                     anyhow::anyhow!(
                         "No active timer for task {task_id_owned}. Start one first with handoff_timer_start."
@@ -421,6 +504,12 @@ pub fn handle_stop(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
                 Ok(())
             })?;
 
+            // Only now: a call that failed has taken nothing over.
+            update_mcp_heartbeat(&timer, ttl)?;
+
+            if let Some(note) = dropped.note(task_id) {
+                return Ok(note);
+            }
             let hours_to_add = hours_cell.get();
 
             let new_actual = std::cell::Cell::new(0.0_f64);
@@ -492,7 +581,14 @@ pub fn handle_get_time(ctx: &HandlerContext, arguments: &Value) -> Result<String
     let authority_alive = auth.as_ref().map(is_authority_alive).unwrap_or(false);
 
     let state = read_state(&timer)?;
-    let entry = state.as_ref().and_then(|s| s.timers.get(task_id));
+    let extension_alive = extension_alive(auth.as_ref());
+    let abandoned = state
+        .as_ref()
+        .is_some_and(|s| is_abandoned(s, extension_alive) && s.timers.contains_key(task_id));
+    let entry = state
+        .as_ref()
+        .filter(|_| !abandoned)
+        .and_then(|s| s.timers.get(task_id));
 
     match entry {
         Some(e) => {
@@ -524,7 +620,11 @@ pub fn handle_get_time(ctx: &HandlerContext, arguments: &Value) -> Result<String
                 "owner": authority_owner,
                 "alive": authority_alive
             },
-            "message": "No active timer for this task"
+            "message": if abandoned {
+                "No active timer for this task: a record left by the VSCode extension is not counted"
+            } else {
+                "No active timer for this task"
+            }
         }))?),
     }
 }
