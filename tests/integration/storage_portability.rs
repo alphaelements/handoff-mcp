@@ -240,6 +240,31 @@ fn atomic_write_succeeds_while_file_is_open_for_reading() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "after");
 }
 
+/// What a reader may be told while the file is replaced; not a torn read. Some
+/// platforms find the path absent for a moment, and Windows denies access to a
+/// replaced file that is going away.
+fn is_mid_replace(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::NotFound
+        || (cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+/// Writes `content`, which must not fail. Only on Windows the others may keep
+/// the file busy, on a loaded machine for longer than `replace_file` tries.
+fn write_through_contention(path: &std::path::Path, content: &[u8]) {
+    let start = std::time::Instant::now();
+    while let Err(e) = atomic_write(path, content) {
+        let busy = cfg!(windows)
+            && e.root_cause()
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+        assert!(
+            busy && start.elapsed() < crate::support::wait::ANSWER,
+            "a writer's temp file was taken by another writer — \
+             temp names are no longer unique per call: {e:#}"
+        );
+    }
+}
+
 /// Concurrent writers to the *same* destination must not corrupt each other.
 /// Before temp names carried a per-call sequence number they were unique only
 /// per process, so simultaneous writers picked the identical temp path: one
@@ -252,8 +277,8 @@ fn atomic_write_succeeds_while_file_is_open_for_reading() {
 ///
 /// 1. **A failed write is the bug, not a flake** — caught in 10/10 runs at every
 ///    payload size tried. With unique temp names a writer has nothing to collide
-///    with, so an error here *is* the regression: `PermissionDenied` is retried
-///    internally by `replace_file`, and any other error means a rival writer
+///    with, so an error here *is* the regression: `PermissionDenied` on Windows
+///    is contention and tried again, and any other error means a rival writer
 ///    renamed this writer's temp file away. The message says exactly that, so a
 ///    future maintainer is not told a real corruption bug was "spurious".
 /// 2. **The destination is sampled while the writers run** — a direct check on
@@ -324,8 +349,7 @@ fn concurrent_writes_to_one_file_do_not_corrupt_each_other() {
                             torn.fetch_add(1, Ordering::Relaxed);
                         }
                     }
-                    // Briefly absent mid-replace on some platforms; not a tear.
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) if is_mid_replace(&e) => {}
                     Err(e) => panic!("unexpected read error: {e}"),
                 }
             }
@@ -338,10 +362,7 @@ fn concurrent_writes_to_one_file_do_not_corrupt_each_other() {
                     // b'a' + THREADS stays well inside u8 for any sane THREADS.
                     let body = vec![b'a' + t as u8; LEN];
                     for _ in 0..ROUNDS {
-                        atomic_write(path, &body).expect(
-                            "a writer's temp file was taken by another writer — \
-                             temp names are no longer unique per call",
-                        );
+                        write_through_contention(path, &body);
                     }
                 })
             })
@@ -414,20 +435,21 @@ fn atomic_write_never_exposes_partial_content() {
             // Keep rewriting until the reader confirms it saw the new payload,
             // so the race window stays open as long as the reader needs it.
             for _ in 0..10_000 {
-                atomic_write(&path, new.as_bytes()).unwrap();
+                write_through_contention(&path, new.as_bytes());
                 if done.load(Ordering::Relaxed) {
                     break;
                 }
                 // Flip back so the reader can observe transitions repeatedly.
-                atomic_write(&path, old.as_bytes()).unwrap();
+                write_through_contention(&path, old.as_bytes());
             }
         })
     };
 
     let mut saw_new = false;
     let mut observations = 0usize;
-    // Bounded so a pathologically slow machine cannot hang the suite.
-    for _ in 0..200_000 {
+    // Bounded by time: a loaded machine may start the writer late.
+    let start = std::time::Instant::now();
+    while start.elapsed() < crate::support::wait::ANSWER {
         match std::fs::read(&path) {
             Ok(content) => {
                 observations += 1;
@@ -445,9 +467,7 @@ fn atomic_write_never_exposes_partial_content() {
                     break;
                 }
             }
-            // A reader may briefly find the path absent mid-replace on some
-            // platforms; that is not a torn read.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if is_mid_replace(&e) => {}
             Err(e) => panic!("unexpected read error: {e}"),
         }
     }
