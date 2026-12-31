@@ -461,10 +461,16 @@ value untouched:
 | Manifest | Detected |
 |----------|----------|
 | `package.json` | `build` / `test` / `lint` / `format` / `typecheck`, one per script of that name, as `npm run <name>` (`pnpm` / `yarn` / `bun` when `packageManager` or a lockfile says so). The placeholder `test` script written by `npm init` is not counted. |
-| `Cargo.toml` | `build` = `cargo build`, `test` = `cargo test`, `lint` = `cargo clippy`, `format` = `cargo fmt` |
-| `pyproject.toml` | `test` = `pytest` when pytest is configured or listed as a dependency; `lint` = `ruff check .` and `format` = `ruff format .` likewise for ruff (prefixed with `uv run` / `poetry run` when the project has that lockfile) |
+| `Cargo.toml` | `build` = `cargo build`, `test` = `cargo test`, `lint` = `cargo clippy`, `format` = `cargo fmt`; `typecheck` = `cargo check` and `test_scoped` = `["cargo", "test", "{target}"]` when it is no workspace |
+| `pyproject.toml` | `test` = `pytest` when pytest is configured or listed as a dependency; `lint` = `ruff check .` and `format` = `ruff format .` likewise for ruff, `typecheck` = `pyright` when pyright is a dependency, and `test_scoped` = `pytest {targets}` with pytest (prefixed with `uv run` / `poetry run` when the project has that lockfile) |
 
-When several manifests offer the same key, the first in this order wins.
+For `package.json`, `test_scoped` is set when the `test` script is `vitest run`, or `jest` with nothing
+but flags such as `--ci`: only then what is added to it is sure to name test files.
+Setup shows what each value rests on, and which commands of `verify run` are still not set.
+
+When several manifests offer the same key, the first in this order wins. `test_scoped`, and a `typecheck`
+that is not a script, are not guessed when the directory may hold several projects (two kinds of
+manifest, workspaces, `nx.json`, `turbo.json`, ...) or a JVM build, nor `test_scoped` when `test` is your own.
 `install`, `smoke` and `audit` are never guessed. Any other project layout
 (a `Makefile`, Gradle, ...) is not an error: nothing is detected, every field is
 marked, and you write the commands yourself:

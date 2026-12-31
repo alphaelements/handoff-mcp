@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde_json::Value;
 
+use crate::verify::plan::TEST_SCOPED;
+
 pub mod doctor;
 mod infer;
 pub(crate) mod runner;
@@ -573,12 +575,9 @@ fn run_project_scaffold(project_dir: &Path, assume_yes: bool) -> Result<()> {
     }
 
     let config_path = crate::storage::handoff_dir(project_dir).join("config.toml");
-    let listing = |commands: &[(&'static str, String)]| {
-        commands
-            .iter()
-            .map(|(key, command)| format!("{key} = \"{command}\""))
-            .collect::<Vec<_>>()
-            .join(", ")
+    let shown = |(key, command): &(&'static str, String)| {
+        let basis = inference.basis.get(key).copied().unwrap_or("the manifest");
+        format!("{key} = \"{command}\" (from {basis})")
     };
     if inference.commands.is_empty() {
         crate::outln!(
@@ -591,40 +590,43 @@ fn run_project_scaffold(project_dir: &Path, assume_yes: bool) -> Result<()> {
                 let detected: Vec<_> = inference
                     .commands
                     .iter()
-                    .map(|(key, command)| (*key, command.clone()))
+                    .map(|(key, command)| shown(&(*key, command.clone())))
                     .collect();
                 crate::outln!(
                     "  [commands]: .handoff/config.toml not found, so the detected commands \
                      ({}) were not recorded. Initialize the project (`handoff_init`), then run \
                      `handoff-mcp setup` again.",
-                    listing(&detected)
+                    detected.join(", ")
                 );
             }
-            Ok(Some(pending)) if pending.is_empty() => {
-                crate::outln!("  [commands]: nothing to add to .handoff/config.toml");
-            }
             Ok(Some(pending)) => {
-                let agreed = assume_yes || {
-                    crate::outln!();
-                    prompt_yn(&format!(
-                        "Record detected commands in .handoff/config.toml [commands] ({})?",
-                        listing(&pending)
-                    ))
-                };
-                if agreed {
-                    match scaffold::record_inferred_commands(&config_path, &inference.commands)? {
-                        scaffold::CommandsOutcome::Added(added) => crate::outln!(
-                            "  [commands]: added {} to .handoff/config.toml",
-                            listing(&added)
-                        ),
-                        // The file changed between the question and the write.
-                        scaffold::CommandsOutcome::Unchanged
-                        | scaffold::CommandsOutcome::NoConfig => {
-                            crate::outln!(
-                                "  [commands]: nothing was added to .handoff/config.toml"
-                            );
-                        }
+                let test_scoped = scaffold::pending_test_scoped(&config_path, &inference)?;
+                let mut additions: Vec<String> = pending.iter().map(shown).collect();
+                if let Some(args) = &test_scoped {
+                    additions.push(format!(
+                        "{TEST_SCOPED} = {} (from {})",
+                        serde_json::to_string(args)?,
+                        inference.basis[TEST_SCOPED]
+                    ));
+                }
+                let additions = additions.join(", ");
+                let agreed = !additions.is_empty()
+                    && (assume_yes
+                        || {
+                            crate::outln!();
+                            prompt_yn(&format!(
+                            "Record detected commands in .handoff/config.toml [commands] ({additions})?"
+                        ))
+                        });
+                if additions.is_empty() {
+                    crate::outln!("  [commands]: nothing to add to .handoff/config.toml");
+                } else if agreed {
+                    scaffold::record_inferred_commands(&config_path, &inference.commands)?;
+                    // Asked again: the file may have changed since the question.
+                    if let Some(args) = scaffold::pending_test_scoped(&config_path, &inference)? {
+                        scaffold::record_test_scoped(&config_path, &args)?;
                     }
+                    crate::outln!("  [commands]: added {additions} to .handoff/config.toml");
                 } else {
                     crate::outln!("  [commands]: skipped");
                 }
@@ -636,6 +638,15 @@ fn run_project_scaffold(project_dir: &Path, assume_yes: bool) -> Result<()> {
                 eprintln!("  [commands]: skipped, .handoff/config.toml is not usable ({e:#})");
             }
         }
+    }
+
+    let unset = scaffold::unset_checks(&config_path);
+    if !unset.is_empty() {
+        crate::outln!(
+            "  [commands]: not set: {}. \"Running checks\" in the README of handoff-mcp says how \
+             to write them.",
+            unset.join(", ")
+        );
     }
 
     let claude_md = project_dir.join("CLAUDE.md");

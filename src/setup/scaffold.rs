@@ -16,7 +16,9 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use toml_edit::{DocumentMut, Item};
 
+use super::infer::Inference;
 use crate::storage::config::{ensure_table_like, read_config, Config, COMMAND_KEYS};
+use crate::verify::plan::TEST_SCOPED;
 
 /// Name of the config.toml section the commands live in.
 const COMMANDS_SECTION: &str = "commands";
@@ -373,13 +375,67 @@ pub(crate) fn record_inferred_commands(
     for (key, command) in &additions {
         commands.insert(key, toml_edit::value(command.as_str()));
     }
+    write_config(config_path, &doc)?;
+    Ok(CommandsOutcome::Added(additions))
+}
+
+fn write_config(config_path: &Path, doc: &DocumentMut) -> Result<()> {
     let rendered = doc.to_string();
     // Never leave behind a config.toml the rest of handoff-mcp cannot read.
     toml::from_str::<Config>(&rendered)
         .context("adding [commands] would make config.toml invalid; nothing was written")?;
     crate::storage::atomic_write(config_path, rendered.as_bytes())
-        .with_context(|| format!("failed to write {}", config_path.display()))?;
-    Ok(CommandsOutcome::Added(additions))
+        .with_context(|| format!("failed to write {}", config_path.display()))
+}
+
+/// `[commands] test_scoped` for the inferred `test`, when the project has no
+/// value of its own and that `test` is, or becomes, the one it uses: it would
+/// not fit another one.
+pub(crate) fn pending_test_scoped(
+    config_path: &Path,
+    inference: &Inference,
+) -> Result<Option<Vec<String>>> {
+    let Some(args) = &inference.test_scoped else {
+        return Ok(None);
+    };
+    let Some(doc) = open_config(config_path)? else {
+        return Ok(None);
+    };
+    let commands = doc.get(COMMANDS_SECTION);
+    let value = |key: &str| {
+        commands
+            .and_then(|commands| commands.get(key))
+            .filter(|value| value.as_str().is_none_or(|text| !text.trim().is_empty()))
+    };
+    let same_test = value("test")
+        .is_none_or(|test| test.as_str() == inference.commands.get("test").map(|t| &**t));
+    Ok((value(TEST_SCOPED).is_none() && same_test).then(|| args.clone()))
+}
+
+/// Writes `[commands] test_scoped`; the rest of the file stays as it is.
+pub(crate) fn record_test_scoped(config_path: &Path, args: &[String]) -> Result<()> {
+    let Some(mut doc) = open_config(config_path)? else {
+        return Ok(());
+    };
+    let commands = ensure_table_like(doc.as_table_mut(), COMMANDS_SECTION)?;
+    let args: toml_edit::Array = args.iter().map(String::as_str).collect();
+    commands.insert(TEST_SCOPED, toml_edit::value(args));
+    write_config(config_path, &doc)
+}
+
+/// The commands `verify run` is asked for that have no value.
+pub(crate) fn unset_checks(config_path: &Path) -> Vec<&'static str> {
+    let Ok(Some(doc)) = open_config(config_path) else {
+        return Vec::new();
+    };
+    ["format", "typecheck", "lint", TEST_SCOPED, "test"]
+        .into_iter()
+        .filter(|key| {
+            doc.get(COMMANDS_SECTION)
+                .and_then(|commands| commands.get(key))
+                .is_none_or(|value| value.as_str().is_some_and(|text| text.trim().is_empty()))
+        })
+        .collect()
 }
 
 /// The values the `Build & Test` section shows: what `[commands]` holds, and
