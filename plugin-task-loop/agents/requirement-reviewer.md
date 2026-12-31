@@ -123,8 +123,8 @@ its parent need are also yours. Quote both phrases with their `stable_id`s.
   another scope owns (data, events, API, files, error contracts), check that both sides are
   specified and agree. A one-sided interface is an omission.
 - **Coverage of parent needs**: every upstream stakeholder need or higher-layer requirement
-  has at least one refining item somewhere (`handoff_trace_lint(action="lint")` reports
-  `unrefined` / `orphan` gaps; use it as a lead).
+  has at least one refining item somewhere (`handoff_trace_lint(rules=["unrefined", "orphan"])` reports
+  the gaps, all of them only without `truncated: true`; use it as a lead).
 
 ### 4. Abstraction-level (granularity) consistency
 

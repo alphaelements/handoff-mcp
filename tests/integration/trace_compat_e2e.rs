@@ -240,7 +240,7 @@ fn migration_from_never_synced_m1_data_resyncs_then_baseline_dry_run_then_apply(
 
     let list = server.call(
         "handoff_trace_suspect",
-        json!({ "project_dir": dir.to_string_lossy(), "action": "list" }),
+        json!({ "project_dir": dir.to_string_lossy(), "action": "list", "include_informational": true }),
     );
     assert_eq!(list["unbaselined"]["links"], 0, "{list}");
 }
@@ -292,7 +292,7 @@ fn migration_baseline_dry_run_then_apply_actually_baselines_a_real_unbaselined_l
     // but no M2 binary has ever recorded a baseline for it).
     let list_live = server.call(
         "handoff_trace_suspect",
-        json!({ "project_dir": dir.to_string_lossy(), "action": "list" }),
+        json!({ "project_dir": dir.to_string_lossy(), "action": "list", "include_informational": true }),
     );
     assert_eq!(
         list_live["unbaselined"]["links"], 0,
@@ -313,7 +313,7 @@ fn migration_baseline_dry_run_then_apply_actually_baselines_a_real_unbaselined_l
 
     let list0 = server.call(
         "handoff_trace_suspect",
-        json!({ "project_dir": dir.to_string_lossy(), "action": "list" }),
+        json!({ "project_dir": dir.to_string_lossy(), "action": "list", "include_informational": true }),
     );
     let unbaselined0 = list0["unbaselined"]["links"].as_u64().unwrap_or(0);
     assert_eq!(
@@ -334,7 +334,7 @@ fn migration_baseline_dry_run_then_apply_actually_baselines_a_real_unbaselined_l
     // unbaselined afterwards.
     let list_after_dry_run = server.call(
         "handoff_trace_suspect",
-        json!({ "project_dir": dir.to_string_lossy(), "action": "list" }),
+        json!({ "project_dir": dir.to_string_lossy(), "action": "list", "include_informational": true }),
     );
     assert_eq!(
         list_after_dry_run["unbaselined"]["links"], unbaselined0,
@@ -349,7 +349,7 @@ fn migration_baseline_dry_run_then_apply_actually_baselines_a_real_unbaselined_l
 
     let list1 = server.call(
         "handoff_trace_suspect",
-        json!({ "project_dir": dir.to_string_lossy(), "action": "list" }),
+        json!({ "project_dir": dir.to_string_lossy(), "action": "list", "include_informational": true }),
     );
     assert_eq!(
         list1["unbaselined"]["links"], 0,
@@ -501,7 +501,7 @@ fn old_binary_mixing_m2_binary_resyncs_def_hash_but_never_silently_restores_the_
     let mut server = Server::spawn();
     let list_before = server.call(
         "handoff_trace_suspect",
-        json!({ "project_dir": dir.to_string_lossy(), "action": "list" }),
+        json!({ "project_dir": dir.to_string_lossy(), "action": "list", "include_informational": true }),
     );
     assert_eq!(list_before["unbaselined"]["links"], 0, "{list_before}");
     drop(server);
@@ -562,7 +562,7 @@ fn old_binary_mixing_m2_binary_resyncs_def_hash_but_never_silently_restores_the_
 
     let list_after = server.call(
         "handoff_trace_suspect",
-        json!({ "project_dir": dir.to_string_lossy(), "action": "list" }),
+        json!({ "project_dir": dir.to_string_lossy(), "action": "list", "include_informational": true }),
     );
     assert_eq!(
         list_after["unbaselined"]["links"], 1,
@@ -599,7 +599,7 @@ fn old_binary_mixing_m2_binary_resyncs_def_hash_but_never_silently_restores_the_
     assert_eq!(apply["baselined"]["links"], 1, "{apply}");
     let list_final = server.call(
         "handoff_trace_suspect",
-        json!({ "project_dir": dir.to_string_lossy(), "action": "list" }),
+        json!({ "project_dir": dir.to_string_lossy(), "action": "list", "include_informational": true }),
     );
     assert_eq!(list_final["unbaselined"]["links"], 0, "{list_final}");
 }

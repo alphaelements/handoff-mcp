@@ -945,7 +945,7 @@ Check the items and links for problems, such as requirements without a test. Cal
 | `fail_on` | `error`, `warning` | action='lint' only. Severity that makes exit_code 1 (CLI). Default 'error'; 'warning' when changed_only=true. |
 | `format` | `json`, `text` | action='lint' only. 'json' (default) \| 'text' (adds a rendered text field, for CLI display). |
 | `items` | array | action='quality_prompt' or 'nfr_check'. Explicit stable_ids to generate prompts for. Omitted = every requirement-layer item. |
-| `limit` | integer | action='lint' only. Maximum findings[] entries returned (counts/exit_code still reflect every match). |
+| `limit` | integer | action='lint' only. Maximum findings[] entries returned (counts, counts_by_rule and exit_code still reflect every match; the command line lists all). |
 | `review` | object | action='nfr_check' only. Record review decisions per category, e.g. {"portability": "not_applicable"}. Persisted; not_reviewed clears a recorded decision. |
 | `rules` | array | action='lint' only. Restrict evaluation to these rule/require ids. Omitted = every rule. |
 
@@ -1055,6 +1055,7 @@ List what has to be looked at again because something it depends on changed, and
 | `evidence` | object | action=clear: optional {run_id?,commit?,note?} recorded in the audit file. |
 | `executor_id` | string | Identifier of the executor (e.g. an agent id). |
 | `executor_kind` | `ai`, `human` | Who/what is clearing this. |
+| `include_informational` | boolean | action=list: also list suspects that affect neither a task in progress nor a recorded pass. |
 | `item` | string | action=list: restrict to suspects about this stable_id. |
 | `kinds` | array | action=list: restrict to these suspect kinds. |
 | `layers` | array | action=list: restrict to suspects whose item is in one of these layers. |

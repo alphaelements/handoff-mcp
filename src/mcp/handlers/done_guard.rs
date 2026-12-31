@@ -15,6 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::changed_requirements::clear_targets;
 use crate::roadmap::is_plan_link;
 use crate::storage::config::{DoneGuardConfig, TraceConfig};
 use crate::storage::docs::code_hash;
@@ -25,7 +26,7 @@ use crate::storage::tasks::TaskLink;
 use crate::trace::adapter::{build_trace_input, collect_trace_items};
 use crate::trace::lint::{evaluate, LintContext};
 use crate::trace::task_view::with_tree_descendants;
-use crate::trace::{compute_task_blockers_for_task, TaskBlockerCounts, TraceGraph};
+use crate::trace::{compute_task_blockers_for_task, Suspect, TaskBlockerCounts, TraceGraph};
 
 const MISSING_PROFILE_LAYER_RULE: &str = "missing_profile_layer";
 
@@ -38,6 +39,8 @@ pub(crate) struct DoneGuardFindings {
     pub missing_profile_layer: Vec<String>,
     /// Linked items (sorted) whose referenced code changed.
     pub code_drift: Vec<String>,
+    /// The marks `blockers.suspect` counts.
+    pub suspects: Vec<Suspect>,
 }
 
 impl DoneGuardFindings {
@@ -77,6 +80,7 @@ pub(crate) fn compute_findings(
     let settings = &trace_config.done_guard;
     let mut findings = DoneGuardFindings {
         blockers: view.blockers,
+        suspects: view.suspects,
         ..Default::default()
     };
     if !settings.check_suspects {
@@ -190,6 +194,15 @@ pub(crate) fn blocker_message(task_id: &str, findings: &DoneGuardFindings) -> Op
         findings.missing_profile_layer.len(),
         findings.code_drift.len()
     );
+    if b.suspect > 0 {
+        msg.push_str(" What it was written for changed: check the task against the present text.");
+        if let Some(targets) = clear_targets(&findings.suspects) {
+            msg.push_str(&format!(
+                " Then remove the marks: handoff_trace_suspect(action=\"clear\", {targets}, \
+                 reason=\"...\")."
+            ));
+        }
+    }
     if !findings.missing_profile_layer.is_empty() {
         msg.push_str(&format!(
             " Items missing a profile-required layer: {}.",

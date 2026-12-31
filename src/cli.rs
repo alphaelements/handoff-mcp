@@ -293,6 +293,11 @@ fn dispatch(args: &[String], ambiguous: &mut bool) -> anyhow::Result<String> {
             arguments["body"] = json!(body);
         }
     }
+    // A terminal or a CI log takes the whole list; the tool's own default keeps
+    // an agent's context small.
+    if tool_name == "handoff_trace_lint" && arguments.get("limit").is_none() {
+        arguments["limit"] = json!(u32::MAX);
+    }
     // A path typed in a shell is relative to where the shell is, not to the
     // project the tool resolves it against.
     if tool_name == "handoff_doc_reassemble" {

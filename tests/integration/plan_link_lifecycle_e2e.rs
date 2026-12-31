@@ -188,7 +188,7 @@ fn clear_task_suspect_with_schedule(project: &str, schedule: Value) -> (Fixture,
 
     let list = f.server.call(
         "handoff_trace_suspect",
-        json!({ "project_dir": f.pd(), "action": "list", "kinds": ["task"] }),
+        json!({ "project_dir": f.pd(), "action": "list", "include_informational": true, "kinds": ["task"] }),
     );
     assert_eq!(list["suspects"].as_array().unwrap().len(), 1, "{list}");
 

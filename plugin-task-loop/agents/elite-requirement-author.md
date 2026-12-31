@@ -191,7 +191,8 @@ against every type in `check_types`. Judge only what is written.
 - **`iso29148`** — ISO/IEC/IEEE 29148 item quality, nine attributes per item:
   `necessary`, `implementation_free`, `consistent`, `singular`, `verifiable`,
   `unambiguous`, `complete`, `feasible`, `traceable`. Run the deterministic lint first
-  (`handoff_trace_lint(action: "lint")`, keeping the findings that name this document's
+  (`handoff_trace_lint(rules: ["ambiguous_word", "missing_acceptance", "passive_voice_hint", "unverified", "orphan", "dangling"])`,
+  again with a larger `limit` while the answer has `truncated: true`, keeping the findings that name this document's
   items), then fetch the judgment prompts with
   `handoff_trace_lint(action: "quality_prompt", items: [...])` and answer each one from
   the item text.
@@ -261,8 +262,9 @@ loop"). Run in this order; every write is a `preview` first, then an `apply`.
    `scaffold_docs`: all seven attributes present, no `(TBD)` left (`BLOCKER`), no `(要確認)`
    left (`MAJOR`), `verifies` / `from` resolve, `method` is `auto` or `manual`, steps are
    executable and the expected result observable. One check per scaffolded document.
-6. **Final lint** — `handoff_trace_lint()`; `task_unlinked` must be 0 for the items of
-   your documents and the items you scaffolded. Report the counts in `lint_result`.
+6. **Final lint** — `handoff_trace_lint(rules: ["task_unlinked"])`, with a larger `limit` if the answer has
+   `truncated: true`; `task_unlinked` must be 0 for the items of
+   your documents and the items you scaffolded. Report the counts of a full `handoff_trace_lint()` in `lint_result`.
 
 A call failing for one document is a line in `warnings`; continue with the next. Do not
 retry a failing call more than once.

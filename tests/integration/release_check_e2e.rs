@@ -1100,7 +1100,10 @@ fn spec_vfy_017_ac6_recording_a_separate_verifier_again_restores_the_pass() {
     let item = requirements(&mut server);
     assert_eq!(item["status"], json!("pass"), "{item}");
     // The link itself is still there to be reviewed.
-    let suspects = server.call("handoff_trace_suspect", json!({ "action": "list" }));
+    let suspects = server.call(
+        "handoff_trace_suspect",
+        json!({ "action": "list", "include_informational": true }),
+    );
     assert_eq!(suspects["counts"]["link"], json!(1), "{suspects}");
 
     // A later change outdates that pass again.
@@ -1161,7 +1164,10 @@ fn spec_vfy_017_ac8_a_removed_criterion_fails_until_the_reference_is_corrected()
 
         resave_doc(&mut server, "reqs", after);
         assert_outdated(&requirements(&mut server));
-        let suspects = server.call("handoff_trace_suspect", json!({ "action": "list" }));
+        let suspects = server.call(
+            "handoff_trace_suspect",
+            json!({ "action": "list", "include_informational": true }),
+        );
         assert_eq!(suspects["counts"]["link"], json!(1), "{suspects}");
         assert_eq!(suspects["suspects"][0]["upstream"], json!("REQ-001#AC1"));
         assert_eq!(
@@ -1218,7 +1224,10 @@ fn spec_vfy_017_ac8_a_criterion_removed_or_written_later_is_noticed_without_a_ba
         let item = requirements(&mut server);
         assert_outdated(&item);
         assert!(item["detail"].as_str().unwrap().contains(reason), "{item}");
-        let list = server.call("handoff_trace_suspect", json!({ "action": "list" }));
+        let list = server.call(
+            "handoff_trace_suspect",
+            json!({ "action": "list", "include_informational": true }),
+        );
         assert_eq!(
             list["unbacked"],
             json!([{ "item": "AT-001", "upstream": "REQ-001#AC1", "reason": reason }]),
@@ -1264,11 +1273,17 @@ fn a_plan_with_the_id_of_a_requirement_removes_no_criterion() {
 
         let body = "# Plan\n\n## REQ-001 Account lock\n\n- milestone: v1\n- order: 1\n\nFirst.\n";
         save_doc(&mut server, plan, "plan", "requirement", body);
-        let list = server.call("handoff_trace_suspect", json!({ "action": "list" }));
+        let list = server.call(
+            "handoff_trace_suspect",
+            json!({ "action": "list", "include_informational": true }),
+        );
         assert_eq!(list["counts"]["link"], json!(0), "{plan}: {list}");
         assert_eq!(list["unbacked"], json!(null), "{plan}: {list}");
         record_pass(&mut server, &["AT-001"]);
-        let list = server.call("handoff_trace_suspect", json!({ "action": "list" }));
+        let list = server.call(
+            "handoff_trace_suspect",
+            json!({ "action": "list", "include_informational": true }),
+        );
         assert_eq!(list["unbacked"], json!(null), "{plan}: {list}");
         // The same where a task is judged on its own.
         let task = server.call("handoff_get_task", json!({ "task_id": "t1" }));
@@ -1477,7 +1492,10 @@ fn spec_vfy_017_an_outdated_verifier_out_of_scope_is_not_counted() {
     );
     record_pass(&mut server, &["ST-001"]);
     resave_doc(&mut server, "st", &system_test("Try it twice."));
-    let suspects = server.call("handoff_trace_suspect", json!({ "action": "list" }));
+    let suspects = server.call(
+        "handoff_trace_suspect",
+        json!({ "action": "list", "include_informational": true }),
+    );
     assert_eq!(suspects["reverify"], json!(["ST-001"]), "{suspects}");
 
     let item = requirements(&mut server);

@@ -21,21 +21,21 @@
 //! baseline, or written into a clear's audit `to_hash`/a carried-forward
 //! run's `def_hash`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
 use super::trace::{load_trace_input, load_trace_input_read_only, resync_direct_edited_layer_docs};
-use super::HandlerContext;
+use super::{suspect_summary, HandlerContext};
 use crate::storage::clears::{
-    write_clear_record, ClearEvidence, ClearExecutor, ClearRecord, ClearedLink, ClearedResult,
-    ClearedTask,
+    write_clear_record, ClearEvidence, ClearExecutor, ClearRecord, ClearedCode, ClearedLink,
+    ClearedResult, ClearedTask,
 };
 use crate::storage::config::push_config_warning;
 use crate::storage::docs::model::DocMetadata;
-use crate::storage::docs::{write_doc, SubItem};
+use crate::storage::docs::{code_hash, write_doc, SubItem};
 use crate::storage::runs;
 use crate::storage::tasks::{
     find_task_dir_by_id, read_modify_write_task_locked, read_task, Schedule,
@@ -52,7 +52,19 @@ pub fn handle_trace_suspect(ctx: &HandlerContext, arguments: &Value) -> Result<S
         .unwrap_or("list");
     match action {
         "list" => handle_list(&ctx.handoff_dir, arguments),
-        "clear" => handle_clear(ctx, arguments),
+        "clear" => {
+            let mut out = clear_suspects(ctx, arguments)?;
+            if !out["clear_id"].is_null() {
+                if let Err(e) = suspect_summary::refresh(&ctx.handoff_dir) {
+                    if let Some(warnings) = out["warnings"].as_array_mut() {
+                        warnings.push(json!(format!(
+                            "the suspects shown at session start were not updated: {e:#}"
+                        )));
+                    }
+                }
+            }
+            Ok(serde_json::to_string_pretty(&out)?)
+        }
         "baseline" => handle_baseline(&ctx.handoff_dir, arguments),
         other => anyhow::bail!("Unknown action {other:?} (expected 'list' | 'clear' | 'baseline')"),
     }
@@ -86,6 +98,7 @@ fn suspect_to_json(s: &Suspect) -> Value {
         "link_type": s.link_type,
         "baseline_hash": s.baseline_hash,
         "current_hash": s.current_hash,
+        "actionable": s.actionable,
     })
 }
 
@@ -180,11 +193,29 @@ fn handle_list(handoff: &Path, arguments: &Value) -> Result<String> {
         })
         .collect();
 
+    // Asked about something in particular, or about everything: all of it.
+    // Otherwise what is only for information is counted, not listed.
+    let list_all = arguments
+        .get("include_informational")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || item_filter.is_some()
+        || task_filter.is_some()
+        || kinds_filter.is_some()
+        || layers_filter.is_some();
+    let actionable = filtered.iter().filter(|s| s.actionable).count();
+    let informational = filtered.len() - actionable;
+    if !list_all {
+        filtered.retain(|s| graph.is_noticed(s));
+    }
+
     let mut counts = json!({"link": 0, "task": 0, "result": 0});
     for s in &filtered {
         let key = suspect_kind_str(s.kind);
         counts[key] = json!(counts[key].as_u64().unwrap_or(0) + 1);
     }
+    counts["actionable"] = json!(actionable);
+    counts["informational"] = json!(informational);
 
     let truncated = filtered.len() > limit;
     filtered.truncate(limit);
@@ -363,6 +394,70 @@ fn parse_clear_target(v: &Value) -> Result<ClearTarget> {
     )
 }
 
+/// The item a `X#ACn` reference is to.
+fn base_of(reference: &str) -> &str {
+    reference
+        .split_once('#')
+        .map_or(reference, |(base, _)| base)
+}
+
+/// Whether `reference` is to `upstream` or to one of its criteria.
+fn refers_to(reference: &str, upstream: &str) -> bool {
+    reference == upstream || base_of(reference) == upstream
+}
+
+/// Records the present content of the files `item` names as the one that was
+/// checked, in every definition of it, and returns those files and the ids of
+/// the changed documents. `Err` says why not: nothing is changed then.
+fn accept_code_of(
+    handoff: &Path,
+    docs_by_id: &mut HashMap<String, DocMetadata>,
+    item: &str,
+) -> std::result::Result<(BTreeSet<String>, HashSet<String>), String> {
+    let root = code_hash::project_root(handoff);
+    let mut accepted = Vec::new();
+    let mut missing = BTreeSet::new();
+    for (doc_id, doc) in docs_by_id.iter_mut() {
+        let refs = doc
+            .verification
+            .iter_mut()
+            .flat_map(|v| &mut v.items)
+            .flat_map(|i| &mut i.sub_items)
+            .filter(|sub| sub.stable_id.as_deref() == Some(item))
+            .flat_map(|sub| sub.impl_refs.iter_mut().chain(&mut sub.test_refs));
+        // A reference without a hash was never watched.
+        for r in refs.filter(|r| r.content_hash.is_some()) {
+            match code_hash::hash_code_file(root, &r.path) {
+                Some(now) if r.content_hash.as_ref() != Some(&now) => {
+                    accepted.push((doc_id.clone(), r, now));
+                }
+                Some(_) => {}
+                None => {
+                    missing.insert(r.path.clone());
+                }
+            }
+        }
+    }
+    if !missing.is_empty() {
+        let missing: Vec<String> = missing.into_iter().collect();
+        return Err(format!(
+            "{} cannot be read; correct its impl_refs/test_refs with handoff_trace_update (op set)",
+            missing.join(", ")
+        ));
+    }
+    if accepted.is_empty() {
+        return Err("its files are as recorded by now".to_string());
+    }
+    let mut files = BTreeSet::new();
+    let mut touched = HashSet::new();
+    for (doc_id, r, now) in accepted {
+        r.content_hash = Some(now);
+        files.insert(r.path.clone());
+        touched.insert(doc_id);
+    }
+    Ok((files, touched))
+}
+
 fn select_suspects<'a>(
     target: &ClearTarget,
     suspects: &'a [Suspect],
@@ -379,12 +474,21 @@ fn select_suspects<'a>(
             .collect(),
         ClearTarget::ItemLinks { item } => suspects
             .iter()
-            .filter(|s| s.kind == SuspectKind::Link && &s.item == item)
+            .filter(|s| matches!(s.kind, SuspectKind::Link | SuspectKind::Code) && &s.item == item)
             .collect(),
         ClearTarget::Upstream { upstream } => suspects
             .iter()
             .filter(|s| {
-                s.kind == SuspectKind::Link && s.upstream.as_deref() == Some(upstream.as_str())
+                match s.kind {
+                    // Every link the change marked: to the item, or to one of
+                    // its criteria.
+                    SuspectKind::Link => s
+                        .upstream
+                        .as_deref()
+                        .is_some_and(|u| refers_to(u, upstream)),
+                    SuspectKind::Task | SuspectKind::Result => refers_to(&s.item, upstream),
+                    SuspectKind::Code => false,
+                }
             })
             .collect(),
         ClearTarget::Task { task_id, item } => suspects
@@ -411,7 +515,9 @@ fn select_suspects<'a>(
     }
 }
 
-fn handle_clear(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
+/// `action="clear"` without working out the summary of the session start
+/// again, for a caller that makes several of these calls.
+pub(super) fn clear_suspects(ctx: &HandlerContext, arguments: &Value) -> Result<Value> {
     // `clear` has no preview mode: silently ignoring `dry_run=true` would
     // write the audit file and the clears the caller asked to only preview.
     if arguments
@@ -506,6 +612,11 @@ fn handle_clear(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let mut cleared_links = Vec::new();
     let mut cleared_tasks = Vec::new();
     let mut cleared_results = Vec::new();
+    let mut cleared_code = Vec::new();
+    // One mark that cannot be removed must not keep the others, which may be
+    // written already, out of the record.
+    let mut failures: Vec<String> = Vec::new();
+    let mut code_docs: HashMap<String, HashSet<String>> = HashMap::new();
 
     for s in &selected {
         match s.kind {
@@ -539,8 +650,13 @@ fn handle_clear(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             }
             SuspectKind::Task => {
                 let task_id = s.task.clone().unwrap_or_default();
-                let from = set_task_baseline(handoff, &task_id, &s.item, &s.current_hash)?
-                    .unwrap_or_else(|| s.baseline_hash.clone());
+                let from = match set_task_baseline(handoff, &task_id, &s.item, &s.current_hash) {
+                    Ok(from) => from.unwrap_or_else(|| s.baseline_hash.clone()),
+                    Err(e) => {
+                        failures.push(format!("task {task_id} -> {}: {e:#}", s.item));
+                        continue;
+                    }
+                };
                 cleared_tasks.push(ClearedTask {
                     task: task_id,
                     item: s.item.clone(),
@@ -548,16 +664,20 @@ fn handle_clear(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
                     to_hash: s.current_hash.clone(),
                 });
             }
-            SuspectKind::Code => {
-                // A code suspect has no baseline to re-record: the hash lives
-                // on the item's CodeRefs, so it clears only when they are
-                // re-set (which re-stamps `content_hash`).
-                warnings.push(format!(
-                    "{}: code suspect not cleared — re-set its impl_refs/test_refs \
-                     (handoff_trace_update set) to record the files' current hashes",
-                    s.item
-                ));
-            }
+            SuspectKind::Code => match accept_code_of(handoff, &mut docs_by_id, &s.item) {
+                Ok((files, docs)) => {
+                    touched_docs.extend(docs.iter().cloned());
+                    code_docs.insert(s.item.clone(), docs);
+                    cleared_code.push(ClearedCode {
+                        item: s.item.clone(),
+                        files: files.into_iter().collect(),
+                    });
+                }
+                Err(why) => {
+                    warnings.push(format!("{}: code suspect not cleared — {why}", s.item));
+                    continue;
+                }
+            },
             SuspectKind::Result => {
                 let latest = loaded.latest_cache.items.get(&s.item);
                 let Some(latest) = latest else {
@@ -568,14 +688,21 @@ fn handle_clear(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
                     continue;
                 };
                 let docs_snapshot: Vec<DocMetadata> = docs_by_id.values().cloned().collect();
-                let (run_id, mut run_warnings) = runs::record_carried_result(
+                let carried = runs::record_carried_result(
                     handoff,
                     &docs_snapshot,
                     &s.item,
                     latest,
                     executor_kind,
                     executor_id.as_deref(),
-                )?;
+                );
+                let (run_id, mut run_warnings) = match carried {
+                    Ok(carried) => carried,
+                    Err(e) => {
+                        failures.push(format!("result of {}: {e:#}", s.item));
+                        continue;
+                    }
+                };
                 warnings.append(&mut run_warnings);
                 cleared_results.push(ClearedResult {
                     item: s.item.clone(),
@@ -586,13 +713,32 @@ fn handle_clear(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     }
 
     for doc_id in &touched_docs {
-        if let Some(doc) = docs_by_id.get(doc_id) {
-            write_doc(handoff, doc).with_context(|| format!("Failed to write doc '{doc_id}'"))?;
+        let Some(doc) = docs_by_id.get(doc_id) else {
+            continue;
+        };
+        if let Err(e) = write_doc(handoff, doc) {
+            failures.push(format!("document '{doc_id}': {e:#}"));
+            cleared_links.retain(|l| doc_ids.get(l.child.as_str()) != Some(&doc_id.as_str()));
+            cleared_code.retain(|c| !code_docs[&c.item].contains(doc_id));
         }
     }
 
-    let has_writes =
-        !cleared_links.is_empty() || !cleared_tasks.is_empty() || !cleared_results.is_empty();
+    let mut by_upstream: BTreeMap<String, usize> = BTreeMap::new();
+    let changed = cleared_links
+        .iter()
+        .map(|l| &l.upstream)
+        .chain(cleared_tasks.iter().map(|t| &t.item))
+        .chain(cleared_results.iter().map(|r| &r.item))
+        .chain(cleared_code.iter().map(|c| &c.item));
+    for id in changed {
+        *by_upstream.entry(base_of(id).to_string()).or_default() += 1;
+    }
+    if by_upstream.is_empty() && !failures.is_empty() {
+        anyhow::bail!("nothing was cleared: {}", failures.join("; "));
+    }
+    warnings.extend(failures.iter().map(|f| format!("not cleared: {f}")));
+
+    let has_writes = !by_upstream.is_empty();
     let clear_id = if has_writes {
         let mut record = ClearRecord {
             clear_id: String::new(),
@@ -606,6 +752,7 @@ fn handle_clear(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             links: cleared_links.clone(),
             tasks: cleared_tasks.clone(),
             results: cleared_results.clone(),
+            code: cleared_code.clone(),
         };
         write_clear_record(handoff, &mut record)?;
         Some(record.clear_id)
@@ -616,17 +763,22 @@ fn handle_clear(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let baseline_suggestions =
         baseline_suggestions_for_cleared_tasks(handoff, &cleared_tasks, &mut warnings);
 
+    let mut cleared = json!({
+        "links": cleared_links.len(),
+        "tasks": cleared_tasks.len(),
+        "results": cleared_results.len(),
+    });
+    if !cleared_code.is_empty() {
+        cleared["code"] = json!(cleared_code.len());
+    }
     let output = json!({
-        "cleared": {
-            "links": cleared_links.len(),
-            "tasks": cleared_tasks.len(),
-            "results": cleared_results.len(),
-        },
+        "cleared": cleared,
+        "by_upstream": by_upstream,
         "clear_id": clear_id,
         "baseline_suggestions": baseline_suggestions,
         "warnings": warnings,
     });
-    Ok(serde_json::to_string_pretty(&output)?)
+    Ok(output)
 }
 
 /// `baseline_suggestions[].warning` for a task whose baseline was pinned by hand.

@@ -253,7 +253,7 @@ Runs rule-based lint over the whole trace graph. It can also return LLM prompt t
 ```
 handoff_trace_lint(action?: "lint"|"quality_prompt"|"nfr_check"="lint",
                    rules?: [id], fail_on?: "error"|"warning"="error",
-                   format?: "json"|"text"="json", limit?,      # action=lint
+                   format?: "json"|"text"="json", limit?=50,   # action=lint
                    changed_only?: bool=false,                   # action=lint
                    items?: [id], aspects?: [aspect])           # action=quality_prompt
                    items?: [id], review?: {category: status}   # action=nfr_check
@@ -265,14 +265,15 @@ handoff_trace_lint(action?: "lint"|"quality_prompt"|"nfr_check"="lint",
 -> {findings:[{rule, severity, item?, task?, doc?, message,
                task_id?, title?, suggested_action?,        # task_orphan, task_off_roadmap
                reason?}],                                  # task_off_roadmap only
-    counts:{error, warning, info}, exit_code, warnings, text?}
+    counts:{error, warning, info}, counts_by_rule:{<rule>: n}, exit_code, warnings,
+    truncated?, text?}
 ```
 
 - Evaluates the built-in rules together with the project's `[[trace.lint.require]]` policy rules. The full rule list, default severities and policy syntax are in `lint-rules.md`. Per-rule severity overrides (`[trace.lint.rules]`) are in `config.md`.
 - `rules`: limits evaluation to these rule or policy ids. An unknown id is an error.
 - `fail_on`: the severity that sets `exit_code` to 1 (default `error`; `warning` when `changed_only` is true).
 - `changed_only`: CLI `--changed-only`. Lints only items whose `impl_refs`/`test_refs` name a file in `git diff HEAD --name-only`; defaults `rules` to `code_drift` + `missing_profile_layer`. Adds `changed_only` and `changed_files` to the output. See `lint-rules.md` section 5 for the lefthook example.
-- `limit`: truncates `findings`. `counts` and `exit_code` still reflect every match.
+- `limit`: truncates `findings` (default 50; the CLI lists all unless `--limit` is given). `counts`, `counts_by_rule` and `exit_code` still reflect every match, and `truncated: true` says that some are left out: pass `rules` to see one rule.
 - `format="text"`: adds a rendered `text` field. The CLI prints this field.
 - Findings are sorted by severity (highest first), then rule id, then item in natural order.
 
@@ -317,12 +318,13 @@ handoff_trace_suspect(action?: "list"|"clear"|"baseline"="list", ...)
 **`list`:**
 
 ```
-(item?, task_id?, kinds?: ["link"|"task"|"result"], layers?, limit?=50)
--> {suspects:[{kind, item, upstream?, task?, link_type?, baseline_hash, current_hash}],
-    counts:{link, task, result}, unbaselined:{links, tasks}, reverify:[id], truncated,
+(item?, task_id?, kinds?: ["link"|"task"|"result"|"code"], layers?, include_informational?=false, limit?=50)
+-> {suspects:[{kind, item, upstream?, task?, link_type?, baseline_hash, current_hash, actionable}],
+    counts:{link, task, result, code?, actionable, informational}, unbaselined:{links, tasks}, reverify:[id], truncated,
     unbacked?:[{item, upstream, reason}]}
 ```
 
+- Without a filter only actionable suspects are listed: those that affect a task in progress or a recorded pass (see `change-management.md`, section 4). `include_informational: true` or any filter lists all that match. `counts.actionable` and `counts.informational` always count both.
 - `link`: a child's `refines`/`verifies` reference whose baseline no longer matches the upstream definition hash. For an `X#ACn` reference, the hash of that acceptance criterion is compared. When the criterion was removed, `current_hash` is `""`: correct the reference; a clear is refused with a warning.
 - `task`: a task's link whose baseline no longer matches the item.
 - `result`: a verifier's latest `pass` was recorded against an older definition.
@@ -334,19 +336,19 @@ handoff_trace_suspect(action?: "list"|"clear"|"baseline"="list", ...)
 
 ```
 (targets: [target], reason, evidence?: {run_id?, commit?, note?}, executor_kind?="ai", executor_id?)
--> {cleared:{links, tasks, results}, clear_id, baseline_suggestions, warnings}
+-> {cleared:{links, tasks, results, code?}, by_upstream:{<changed id>: n}, clear_id, baseline_suggestions, warnings}
 ```
 
 | Target shape | Clears |
 |---|---|
 | `{item, upstream}` | That one link |
-| `{item}` | All of that item's suspect links |
-| `{upstream}` | Every link pointing at that upstream |
+| `{item}` | All of that item's suspect links, and its code suspect |
+| `{upstream}` | Every mark one change left: links to that item or its criteria, task links to it, its own result |
 | `{task_id, item?}` | That task's link(s) |
 | `{layer}` | Every suspect in that layer |
 | `{result: item}` | That item's result suspect |
 
-- Link and task clears move the baseline to the current hash.
+- Link and task clears move the baseline to the current hash. A code clear records the present content of the item's files.
 - A result clear records one new run that carries the last result forward against the current hashes.
 - `baseline_suggestions` is advisory; nothing is written. It has one entry per cleared task that has schedule dates: `{task_id, current_start, current_due, baseline_start?, baseline_due?, action}`. `action` is one of:
   - `set_recommended`: the task has no schedule baseline yet.

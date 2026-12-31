@@ -1463,6 +1463,7 @@ fn handle_update(
             let followups = StatusFollowups {
                 schedule_stale,
                 entered_done: status_changed && requested_status == Some("done"),
+                started: status_changed && requested_status == Some("in_progress"),
                 scan: propagated.scan.as_ref(),
                 review_transition,
                 docs: propagated.docs.as_ref(),
@@ -1510,6 +1511,7 @@ fn handle_update(
     let followups = StatusFollowups {
         schedule_stale,
         entered_done: status_changed && requested_status == Some("done"),
+        started: status_changed && requested_status == Some("in_progress"),
         scan: propagated.scan.as_ref(),
         review_transition,
         docs: propagated.docs.as_ref(),
@@ -1526,6 +1528,8 @@ pub(super) struct StatusFollowups<'a> {
     pub schedule_stale: bool,
     /// This call moved the task to `done`.
     pub entered_done: bool,
+    /// This call moved the task to `in_progress`.
+    pub started: bool,
     /// The task scan of the dev_stage propagation, when there was one.
     pub scan: Option<&'a TaskScan>,
     /// The change the Review Board follows, if any.
@@ -1543,6 +1547,11 @@ impl StatusFollowups<'_> {
         task_id: &str,
         msg: &mut String,
     ) {
+        if self.started {
+            if let Some(notice) = super::changed_requirements::notice(handoff_dir, task_id) {
+                msg.push_str(&format!("\n{notice}"));
+            }
+        }
         append_schedule_stale(handoff_dir, self.schedule_stale, msg);
         append_plan_update_needed(
             handoff_dir,

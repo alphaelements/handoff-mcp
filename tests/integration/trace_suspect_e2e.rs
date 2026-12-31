@@ -201,7 +201,7 @@ fn suspects_spread_one_hop_then_deeper_after_the_middle_item_changes() {
 
     let list0 = server.call(
         "handoff_trace_suspect",
-        json!({ "project_dir": dir.to_string_lossy(), "action": "list" }),
+        json!({ "project_dir": dir.to_string_lossy(), "action": "list", "include_informational": true }),
     );
     assert!(
         list0["suspects"].as_array().unwrap().is_empty(),
@@ -223,7 +223,7 @@ fn suspects_spread_one_hop_then_deeper_after_the_middle_item_changes() {
 
     let list1 = server.call(
         "handoff_trace_suspect",
-        json!({ "project_dir": dir.to_string_lossy(), "action": "list" }),
+        json!({ "project_dir": dir.to_string_lossy(), "action": "list", "include_informational": true }),
     );
     let link_items1 = suspect_items(&list1, "link");
     assert_eq!(
@@ -249,7 +249,7 @@ fn suspects_spread_one_hop_then_deeper_after_the_middle_item_changes() {
 
     let list2 = server.call(
         "handoff_trace_suspect",
-        json!({ "project_dir": dir.to_string_lossy(), "action": "list" }),
+        json!({ "project_dir": dir.to_string_lossy(), "action": "list", "include_informational": true }),
     );
     let link_items2 = suspect_items(&list2, "link");
     assert_eq!(
@@ -366,7 +366,7 @@ fn task_suspect_and_bulk_clear_by_upstream_and_task_id() {
 
     let list1 = server.call(
         "handoff_trace_suspect",
-        json!({ "project_dir": dir.to_string_lossy(), "action": "list" }),
+        json!({ "project_dir": dir.to_string_lossy(), "action": "list", "include_informational": true }),
     );
     assert_eq!(suspect_items(&list1, "link").len(), 2, "{list1}");
     let task_suspects = suspects_of_kind(&list1, "task");
@@ -408,7 +408,7 @@ fn task_suspect_and_bulk_clear_by_upstream_and_task_id() {
 
     let list2 = server.call(
         "handoff_trace_suspect",
-        json!({ "project_dir": dir.to_string_lossy(), "action": "list" }),
+        json!({ "project_dir": dir.to_string_lossy(), "action": "list", "include_informational": true }),
     );
     assert!(
         list2["suspects"].as_array().unwrap().is_empty(),
@@ -461,7 +461,7 @@ fn unbaselined_link_and_the_baseline_action() {
 
     let list0 = server.call(
         "handoff_trace_suspect",
-        json!({ "project_dir": dir.to_string_lossy(), "action": "list" }),
+        json!({ "project_dir": dir.to_string_lossy(), "action": "list", "include_informational": true }),
     );
     assert!(
         list0["suspects"].as_array().unwrap().is_empty(),
@@ -479,7 +479,7 @@ fn unbaselined_link_and_the_baseline_action() {
 
     let list_after_dry_run = server.call(
         "handoff_trace_suspect",
-        json!({ "project_dir": dir.to_string_lossy(), "action": "list" }),
+        json!({ "project_dir": dir.to_string_lossy(), "action": "list", "include_informational": true }),
     );
     assert_eq!(
         list_after_dry_run["unbaselined"]["links"], 1,
@@ -495,7 +495,7 @@ fn unbaselined_link_and_the_baseline_action() {
 
     let list1 = server.call(
         "handoff_trace_suspect",
-        json!({ "project_dir": dir.to_string_lossy(), "action": "list" }),
+        json!({ "project_dir": dir.to_string_lossy(), "action": "list", "include_informational": true }),
     );
     assert_eq!(list1["unbaselined"]["links"], 0, "{list1}");
     assert!(list1["suspects"].as_array().unwrap().is_empty(), "{list1}");
@@ -514,7 +514,7 @@ fn unbaselined_link_and_the_baseline_action() {
     );
     let list2 = server.call(
         "handoff_trace_suspect",
-        json!({ "project_dir": dir.to_string_lossy(), "action": "list" }),
+        json!({ "project_dir": dir.to_string_lossy(), "action": "list", "include_informational": true }),
     );
     assert_eq!(
         suspect_items(&list2, "link"),
@@ -596,7 +596,7 @@ fn result_suspect_reverify_and_carried_forward_clear() {
 
     let list1 = server.call(
         "handoff_trace_suspect",
-        json!({ "project_dir": dir.to_string_lossy(), "action": "list" }),
+        json!({ "project_dir": dir.to_string_lossy(), "action": "list", "include_informational": true }),
     );
     assert_eq!(
         suspect_items(&list1, "result"),
@@ -653,7 +653,7 @@ fn result_suspect_reverify_and_carried_forward_clear() {
 
     let list2 = server.call(
         "handoff_trace_suspect",
-        json!({ "project_dir": dir.to_string_lossy(), "action": "list" }),
+        json!({ "project_dir": dir.to_string_lossy(), "action": "list", "include_informational": true }),
     );
     assert!(
         suspects_of_kind(&list2, "result").is_empty(),
@@ -714,7 +714,7 @@ fn list_and_baseline_dry_run_never_write_to_handoff() {
     let before = snapshot(&handoff);
     server.call(
         "handoff_trace_suspect",
-        json!({ "project_dir": dir.to_string_lossy(), "action": "list" }),
+        json!({ "project_dir": dir.to_string_lossy(), "action": "list", "include_informational": true }),
     );
     server.call(
         "handoff_trace_suspect",
@@ -784,7 +784,7 @@ fn list_detects_a_direct_edit_suspect_in_memory_without_writing_anything() {
     let before = snapshot(&handoff);
     let list = server.call(
         "handoff_trace_suspect",
-        json!({ "project_dir": dir.to_string_lossy(), "action": "list" }),
+        json!({ "project_dir": dir.to_string_lossy(), "action": "list", "include_informational": true }),
     );
     let after = snapshot(&handoff);
 
@@ -829,7 +829,7 @@ fn layer_bulk_clear_kinds_validation_and_baseline_scope_by_slug() {
 
     let (is_error, text) = server.call_raw(
         "handoff_trace_suspect",
-        json!({ "project_dir": dir.to_string_lossy(), "action": "list", "kinds": ["links"] }),
+        json!({ "project_dir": dir.to_string_lossy(), "action": "list", "include_informational": true, "kinds": ["links"] }),
     );
     assert!(is_error, "an unknown kind must be rejected, got: {text}");
     assert!(
@@ -851,7 +851,7 @@ fn layer_bulk_clear_kinds_validation_and_baseline_scope_by_slug() {
 
     let list = server.call(
         "handoff_trace_suspect",
-        json!({ "project_dir": dir.to_string_lossy(), "action": "list" }),
+        json!({ "project_dir": dir.to_string_lossy(), "action": "list", "include_informational": true }),
     );
     assert_eq!(
         suspect_items(&list, "link"),
@@ -1050,7 +1050,7 @@ fn clear_resyncs_again_when_a_synced_suspect_is_then_hand_edited_a_second_time()
     );
     let list_after_sync = server.call(
         "handoff_trace_suspect",
-        json!({ "project_dir": dir.to_string_lossy(), "action": "list" }),
+        json!({ "project_dir": dir.to_string_lossy(), "action": "list", "include_informational": true }),
     );
     assert_eq!(
         suspect_items(&list_after_sync, "link").len(),
@@ -1149,7 +1149,7 @@ fn baseline_apply_resyncs_a_directly_edited_upstream_before_recording_it() {
 
     let list0 = server.call(
         "handoff_trace_suspect",
-        json!({ "project_dir": dir.to_string_lossy(), "action": "list" }),
+        json!({ "project_dir": dir.to_string_lossy(), "action": "list", "include_informational": true }),
     );
     assert_eq!(list0["unbaselined"]["links"], 1, "{list0}");
 
@@ -1234,7 +1234,7 @@ fn cli_trace_suspect_list_matches_the_mcp_tool() {
 
     let mcp_resp = server.call(
         "handoff_trace_suspect",
-        json!({ "project_dir": pd, "action": "list" }),
+        json!({ "project_dir": pd, "action": "list", "include_informational": true }),
     );
     drop(server);
 
@@ -1252,5 +1252,378 @@ fn cli_trace_suspect_list_matches_the_mcp_tool() {
         cli_resp, mcp_resp,
         "CLI `trace suspect --action list` and `handoff_trace_suspect(action='list')` \
          must return identical output"
+    );
+}
+
+/// SPEC-SUS-001..005 on one change: what is listed, counted and shown follows
+/// the state of the work, and one clear ends every mark the change left.
+#[test]
+fn a_change_is_reported_when_it_matters_and_cleared_at_once() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let dir = tmp.path().join("proj");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut server = Server::spawn();
+    let (req_doc_id, _) = build_v_project(&mut server, &dir);
+    let project = dir.to_string_lossy().to_string();
+    let call = |server: &mut Server, tool: &str, mut arguments: Value| {
+        arguments["project_dir"] = json!(project);
+        server.call(tool, arguments)
+    };
+
+    for (id, item) in [("t-req", "REQ-100"), ("t-spec", "SPEC-100")] {
+        call(
+            &mut server,
+            "handoff_update_task",
+            json!({ "task": { "id": id, "title": id, "status": "todo",
+                "schedule": { "estimate_hours": 1.0 }, "requirement_ids": [item] } }),
+        );
+    }
+    let saved = call(
+        &mut server,
+        "handoff_doc_save",
+        json!({ "doc_id": req_doc_id,
+            "body": "# Requirements\n\n### REQ-100 Account lockout\n\nChanged.\n" }),
+    );
+    assert_eq!(saved["suspect_introduced"]["actionable"], 0, "{saved}");
+
+    // Nobody works on it: counted, not listed.
+    let list = |server: &mut Server| call(server, "handoff_trace_suspect", json!({}));
+    let idle = list(&mut server);
+    assert_eq!(idle["suspects"], json!([]), "{idle}");
+    assert_eq!(idle["counts"]["actionable"], 0, "{idle}");
+    assert_eq!(idle["counts"]["informational"], 3, "{idle}");
+    let all = call(
+        &mut server,
+        "handoff_trace_suspect",
+        json!({ "include_informational": true }),
+    );
+    assert_eq!(all["suspects"].as_array().unwrap().len(), 3, "{all}");
+    let lint = call(
+        &mut server,
+        "handoff_trace_lint",
+        json!({ "rules": ["suspect_link", "suspect_task"] }),
+    );
+    assert_eq!(lint["counts"]["warning"], 0, "{lint}");
+    assert_eq!(lint["counts_by_rule"]["suspect_task"], 1, "{lint}");
+
+    // Starting the work says what changed, and leaves the mark.
+    let (_, started) = server.call_raw(
+        "handoff_update_task",
+        json!({ "project_dir": project, "task": { "id": "t-req", "status": "in_progress" } }),
+    );
+    assert!(started.contains("REQUIREMENT_CHANGED"), "{started}");
+    assert!(started.contains("REQ-100"), "{started}");
+    let claimed = call(
+        &mut server,
+        "handoff_claim_task",
+        json!({ "task_id": "t-spec" }),
+    );
+    assert!(
+        claimed.to_string().contains("REQ-100 changed"),
+        "SPEC-100 refines what changed: {claimed}"
+    );
+    let working = list(&mut server);
+    assert_eq!(suspect_items(&working, "task"), ["REQ-100"], "{working}");
+    assert_eq!(suspect_items(&working, "link"), ["SPEC-100"], "{working}");
+    assert_eq!(working["counts"]["informational"], 1, "{working}");
+
+    // The session end keeps it for the next start.
+    let load = |server: &mut Server| {
+        call(server, "handoff_load_context", json!({}))["suspect_summary"].clone()
+    };
+    assert_eq!(load(&mut server), Value::Null);
+    for status in ["active", "closed"] {
+        server.call_raw(
+            "handoff_save_context",
+            json!({ "project_dir": project, "summary": "s", "session_status": status }),
+        );
+    }
+    let shown = load(&mut server);
+    assert_eq!(shown["total"], 2, "{shown}");
+    assert_eq!(shown["informational"], 1, "{shown}");
+    assert_eq!(shown["stale"], false, "{shown}");
+
+    let cleared = call(
+        &mut server,
+        "handoff_trace_suspect",
+        json!({ "action": "clear", "targets": [{ "upstream": "REQ-100" }], "reason": "checked" }),
+    );
+    assert_eq!(cleared["by_upstream"], json!({ "REQ-100": 3 }), "{cleared}");
+    assert_eq!(cleared["cleared"]["tasks"], 1, "{cleared}");
+    let after = call(
+        &mut server,
+        "handoff_trace_suspect",
+        json!({ "include_informational": true }),
+    );
+    assert_eq!(after["suspects"], json!([]), "{after}");
+    assert_eq!(
+        load(&mut server),
+        Value::Null,
+        "the clear updated the summary"
+    );
+}
+
+/// A code suspect ends by a clear of its item, unless the file is gone.
+#[test]
+fn a_clear_accepts_a_changed_file_but_not_a_missing_one() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let dir = tmp.path().join("proj");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut server = Server::spawn();
+    build_v_project(&mut server, &dir);
+    let project = dir.to_string_lossy().to_string();
+    std::fs::write(dir.join("a.txt"), "one").unwrap();
+    server.call(
+        "handoff_trace_update",
+        json!({ "project_dir": project, "ops": [
+            { "op": "set", "item": "SPEC-100", "impl_refs": [{ "path": "a.txt" }] }] }),
+    );
+    let mut clear = |reason: &str| {
+        server.call(
+            "handoff_trace_suspect",
+            json!({ "project_dir": project, "action": "clear",
+                "targets": [{ "item": "SPEC-100" }], "reason": reason }),
+        )
+    };
+
+    std::fs::write(dir.join("a.txt"), "two").unwrap();
+    let accepted = clear("read the change");
+    assert_eq!(accepted["cleared"]["code"], 1, "{accepted}");
+    let audit = dir.join(format!(
+        ".handoff/trace/clears/{}.json",
+        accepted["clear_id"].as_str().expect("clear_id")
+    ));
+    let audit: Value = serde_json::from_str(&std::fs::read_to_string(audit).unwrap()).unwrap();
+    assert_eq!(
+        audit["code"],
+        json!([{ "item": "SPEC-100", "files": ["a.txt"] }])
+    );
+
+    std::fs::remove_file(dir.join("a.txt")).unwrap();
+    let refused = clear("gone");
+    assert_eq!(refused["clear_id"], Value::Null, "{refused}");
+    assert!(
+        refused["warnings"]
+            .to_string()
+            .contains("a.txt cannot be read"),
+        "{refused}"
+    );
+}
+
+/// A project of documents and tasks, for one test.
+struct Project {
+    server: Server,
+    dir: PathBuf,
+    /// Document id per slug.
+    docs: std::collections::HashMap<String, Value>,
+    _tmp: tempfile::TempDir,
+}
+
+impl Project {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let dir = tmp.path().join("proj");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut project = Project {
+            server: Server::spawn(),
+            dir,
+            docs: Default::default(),
+            _tmp: tmp,
+        };
+        project.text("handoff_init", json!({ "project_name": "p" }));
+        project
+    }
+
+    fn text(&mut self, tool: &str, mut arguments: Value) -> String {
+        arguments["project_dir"] = json!(self.dir.to_string_lossy());
+        self.server.call_raw(tool, arguments).1
+    }
+
+    fn json(&mut self, tool: &str, arguments: Value) -> Value {
+        let text = self.text(tool, arguments);
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("{tool}: {e}: {text}"))
+    }
+
+    fn save(&mut self, slug: &str, layer: &str, body: &str) -> Value {
+        let arguments = match self.docs.get(slug) {
+            Some(id) => json!({ "doc_id": id, "body": body }),
+            None => json!({ "slug": slug, "title": slug, "layer": layer, "body": body }),
+        };
+        let saved = self.json("handoff_doc_save", arguments);
+        self.docs.insert(slug.to_string(), saved["doc_id"].clone());
+        saved
+    }
+
+    fn task(&mut self, id: &str, status: &str, item: &str) {
+        self.text(
+            "handoff_update_task",
+            json!({ "task": { "id": id, "title": id, "status": status,
+                "schedule": { "estimate_hours": 1.0 }, "requirement_ids": [item] } }),
+        );
+    }
+
+    fn status(&mut self, id: &str, status: &str) -> String {
+        self.text(
+            "handoff_update_task",
+            json!({ "task": { "id": id, "status": status } }),
+        )
+    }
+
+    fn clear(&mut self, target: Value) -> Value {
+        self.json(
+            "handoff_trace_suspect",
+            json!({ "action": "clear", "targets": [target], "reason": "checked" }),
+        )
+    }
+
+    fn marks(&mut self) -> Vec<String> {
+        let list = self.json(
+            "handoff_trace_suspect",
+            json!({ "include_informational": true }),
+        );
+        let mut marks: Vec<String> = list["suspects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                let of = s["task"].as_str().unwrap_or(s["item"].as_str().unwrap());
+                format!("{} {of}", s["kind"].as_str().unwrap())
+            })
+            .collect();
+        marks.sort();
+        marks
+    }
+}
+
+const TWO_SPECS: &str = "# S\n\n### SPEC-001 A\n\n- refines: REQ-001\n\nx\n\n\
+                         ### SPEC-002 B\n\n- refines: REQ-001\n\ny\n";
+
+/// The advice given for one task must not wave the work of others through.
+#[test]
+fn the_advice_for_a_task_removes_the_marks_of_that_task_only() {
+    let mut p = Project::new();
+    p.save("req", "requirement", "# R\n\n### REQ-001 T\n\nold\n");
+    p.save("spec", "basic_spec", TWO_SPECS);
+    p.task("t1", "in_progress", "SPEC-001");
+    p.task("t2", "in_progress", "SPEC-002");
+    p.task("t3", "todo", "SPEC-002");
+    p.task("t4", "done", "SPEC-001");
+    let saved = p.save("req", "requirement", "# R\n\n### REQ-001 T\n\nnew\n");
+    let introduced = &saved["suspect_introduced"];
+    assert_eq!(introduced["actionable"], 2, "{introduced}");
+    assert_eq!(introduced["informational"], 0, "{introduced}");
+    assert_eq!(
+        introduced["done_tasks"],
+        json!([{ "task": "t4", "item": "SPEC-001" }]),
+        "{introduced}"
+    );
+
+    let target = r#"targets=[{"item":"SPEC-001","upstream":"REQ-001"}]"#;
+    let finished = p.status("t1", "done");
+    assert!(finished.contains(target), "{finished}");
+    assert!(!finished.contains(r#"targets=[{"upstream""#), "{finished}");
+    let started = p.status("t3", "in_progress");
+    assert!(started.contains("REQ-001 changed"), "{started}");
+
+    p.clear(json!({ "item": "SPEC-001", "upstream": "REQ-001" }));
+    assert_eq!(p.marks(), ["link SPEC-002"]);
+}
+
+/// The report says the same about a finished task as it did before.
+#[test]
+fn the_report_does_not_count_an_upstream_change_against_a_finished_task() {
+    let mut p = Project::new();
+    p.save("req", "requirement", "# R\n\n### REQ-001 T\n\nold\n");
+    p.save("spec", "basic_spec", TWO_SPECS);
+    p.task("t1", "done", "SPEC-001");
+    p.save("req", "requirement", "# R\n\n### REQ-001 T\n\nnew\n");
+    p.text("handoff_trace_report", json!({}));
+    let report = std::fs::read_to_string(p.dir.join(".handoff/docs/_trace_report.json")).unwrap();
+    let report: Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(report["tasks"][0]["blockers"]["suspect"], 0, "{report}");
+}
+
+#[test]
+fn clearing_a_change_reaches_the_passes_of_its_criteria() {
+    let mut p = Project::new();
+    p.text(
+        "handoff_update_config",
+        json!({ "updates": { "trace.profile": "minimal" } }),
+    );
+    let body = |text: &str| format!("# R\n\n### REQ-001 T\n\nx\n\n受入基準:\n- AC1: {text}\n");
+    p.save("req", "requirement", &body("old"));
+    p.json(
+        "handoff_trace_record",
+        json!({ "results": [{ "item": "REQ-001#AC1", "result": "pass" }] }),
+    );
+    p.save("req", "requirement", &body("new"));
+    assert_eq!(p.marks(), ["result REQ-001#AC1"]);
+    let cleared = p.clear(json!({ "upstream": "REQ-001" }));
+    assert_eq!(cleared["by_upstream"], json!({ "REQ-001": 1 }), "{cleared}");
+    assert_eq!(p.marks(), Vec::<String>::new());
+}
+
+/// What was removed before a failure is on record, and the rest goes on.
+#[cfg(unix)]
+#[test]
+fn a_mark_that_cannot_be_removed_does_not_hide_the_others() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut p = Project::new();
+    p.save("req", "requirement", "# R\n\n### REQ-001 T\n\nold\n");
+    p.save("spec", "basic_spec", TWO_SPECS);
+    p.task("t1", "in_progress", "REQ-001");
+    p.task("t2", "in_progress", "REQ-001");
+    p.save("req", "requirement", "# R\n\n### REQ-001 T\n\nnew\n");
+    let task_dir = std::fs::read_dir(p.dir.join(".handoff/tasks"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("t2")
+        })
+        .unwrap();
+    let writable = std::fs::metadata(&task_dir).unwrap().permissions();
+    std::fs::set_permissions(&task_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let privileged = std::fs::write(task_dir.join("probe"), "").is_ok();
+    let cleared = p.clear(json!({ "upstream": "REQ-001" }));
+    std::fs::set_permissions(&task_dir, writable).unwrap();
+    if privileged {
+        return;
+    }
+    assert_eq!(cleared["by_upstream"], json!({ "REQ-001": 3 }), "{cleared}");
+    assert!(cleared["clear_id"].is_string(), "{cleared}");
+    assert!(cleared["warnings"].to_string().contains("t2"), "{cleared}");
+    assert_eq!(p.marks(), ["task t2"]);
+}
+
+/// A mark that no clear ends is not offered for clearing.
+#[test]
+fn a_removed_criterion_is_shown_as_such_at_session_start() {
+    let mut p = Project::new();
+    let body = |rest: &str| format!("# R\n\n### REQ-001 T\n\nx\n\n受入基準:\n- AC1: a\n{rest}");
+    p.save("req", "requirement", &body("- AC2: b\n"));
+    p.save(
+        "at",
+        "acceptance",
+        "# A\n\n### AT-001 C\n\n- verifies: REQ-001#AC2\n- method: manual\n\nx\n",
+    );
+    p.json(
+        "handoff_trace_record",
+        json!({ "results": [{ "item": "AT-001", "result": "pass" }] }),
+    );
+    p.save("req", "requirement", &body(""));
+    for status in ["active", "closed"] {
+        p.text(
+            "handoff_save_context",
+            json!({ "summary": "s", "session_status": status }),
+        );
+    }
+    let summary = p.json("handoff_load_context", json!({}))["suspect_summary"].clone();
+    assert_eq!(
+        summary["items"],
+        json!([{ "kind": "link", "item": "AT-001", "removed_upstream": "REQ-001#AC2" }]),
+        "{summary}"
     );
 }

@@ -145,12 +145,13 @@ Skip 2b under `minimal` / `bugfix` (nothing was scaffolded).
 ### 3. Final lint
 
 ```
+handoff_trace_lint(rules: ["task_unlinked"])   # again with a larger limit if truncated
 handoff_trace_lint()
 ```
 
 Check that **`task_unlinked` = 0** for the items of your `docs` (requirement items and the
 verification items you scaffolded). Report the finding counts
-by rule in `lint_result`. If `task_unlinked` is not 0 for your items, re-run step 2 (the pass
+by rule (`counts_by_rule` of the second call) in `lint_result`. If `task_unlinked` is not 0 for your items, re-run step 2 (the pass
 that owns those items) once; if it is still not 0, report it — do not retry further.
 
 ## Error handling

@@ -290,7 +290,10 @@ fn implicit_acceptance_items_in_a_minimal_project() {
         "{si}"
     );
 
-    let suspects = c.json("handoff_trace_suspect", json!({"action": "list"}));
+    let suspects = c.json(
+        "handoff_trace_suspect",
+        json!({"action": "list", "include_informational": true}),
+    );
     for s in suspects["suspects"].as_array().unwrap() {
         assert!(
             s["upstream"].as_str() != s["item"].as_str(),
@@ -384,7 +387,10 @@ fn ac_level_link_goes_suspect_without_implicit_items() {
 
     c.save_doc("auth", "requirement", LOCK_V1);
     c.save_doc("auth-st", "system_test", SYSTEM_TEST_AC1);
-    let suspects = c.json("handoff_trace_suspect", json!({"action": "list"}));
+    let suspects = c.json(
+        "handoff_trace_suspect",
+        json!({"action": "list", "include_informational": true}),
+    );
     assert_eq!(suspects["counts"]["link"], json!(0), "{suspects}");
     assert_eq!(suspects["unbaselined"]["links"], json!(0), "{suspects}");
 
@@ -394,7 +400,10 @@ fn ac_level_link_goes_suspect_without_implicit_items() {
         "requirement",
         &LOCK_V1.replace("login works again", "login works"),
     );
-    let suspects = c.json("handoff_trace_suspect", json!({"action": "list"}));
+    let suspects = c.json(
+        "handoff_trace_suspect",
+        json!({"action": "list", "include_informational": true}),
+    );
     assert_eq!(suspects["counts"]["link"], json!(0), "{suspects}");
 
     // AC1 reworded: the link to AC1 is suspect, and lint says which way.
@@ -411,7 +420,10 @@ fn ac_level_link_goes_suspect_without_implicit_items() {
             .any(|l| l["child"] == "ST-001" && l["upstream"] == "FR-001#AC1"),
         "{saved}"
     );
-    let suspects = c.json("handoff_trace_suspect", json!({"action": "list"}));
+    let suspects = c.json(
+        "handoff_trace_suspect",
+        json!({"action": "list", "include_informational": true}),
+    );
     let link = suspects["suspects"]
         .as_array()
         .unwrap()
@@ -454,7 +466,10 @@ fn sts_hand_edited() -> String {
 }
 
 fn result_suspects(c: &mut Client) -> Vec<String> {
-    let suspects = c.json("handoff_trace_suspect", json!({"action": "list"}));
+    let suspects = c.json(
+        "handoff_trace_suspect",
+        json!({"action": "list", "include_informational": true}),
+    );
     suspects["suspects"]
         .as_array()
         .unwrap()

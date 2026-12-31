@@ -551,8 +551,8 @@ link:
 | blocker | counted when |
 |---|---|
 | `not_run`, `failing`, `blocked` | `implements` link: each in-scope verifier of the item (and the item's own run, if inline-verified) in that state. `executes` link: the linked item's own state |
-| `reverify` | an item counted in the row above is `passing`, but its own result or one of its `verifies` links is suspect |
-| `suspect` | this task's own link to the item is a `task` suspect |
+| `reverify` | an item counted in the row above is `passing`, but its own result or one of its `verifies` links is suspect and no later pass has answered it |
+| `suspect` | this task's own link to the item is a `task` suspect, or it implements an item one of whose `refines` links is suspect. Links to plan items do not count |
 | `approval_draft` | the linked item itself is `draft`, for either role. `review` and `approved` are not blockers |
 
 - An `implements` link to an unintegrated composite is judged by the
@@ -655,7 +655,7 @@ handoff_report {"action": "reject",  "report_id": "<id>", "reviewer": "qa-lead",
 1. `handoff_trace_report {}`: resync and refresh. Read `warnings`.
 2. `handoff_trace_lint {"fail_on": "warning"}`: aim for `exit_code: 0`, or
    document the accepted findings.
-3. `handoff_trace_suspect {"action": "list"}`: no suspects and empty
+3. `handoff_trace_suspect {"action": "list"}`: no actionable suspects and empty
    `reverify`. Re-run tests or clear suspects with a reason.
 4. `handoff_trace_next {"limit": 50}`: empty, or only kinds you have
    consciously deferred.

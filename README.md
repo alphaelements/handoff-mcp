@@ -630,6 +630,7 @@ A program that cannot lock files itself can hold this lock through
 /runs/_latest.json
 # Derived index of the trace baselines (the baseline records themselves are tracked).
 /trace/baselines/_index.json
+/trace/suspect_summary.json
 # Generated PDFs and their Typst sources.
 /exports/
 # Transient mermaid render cache used by PDF export.
@@ -1433,6 +1434,7 @@ mode = "compare"           # plan, actual, compare
 
 [trace]
 profile = "standard"
+suspect_notice = "actionable" # actionable, all: which changed links are reported unasked
 orphan_guard = "warn"      # off, warn, block: a task with no requirement link entering review/done
 # See `handoff-trace` skill for layers/done_guard/id_prefixes/custom profiles.
 

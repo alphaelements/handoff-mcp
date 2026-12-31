@@ -815,7 +815,7 @@ Phase 3 applies unchanged: independently verify the trees and lint counts yourse
    - Run the test-spec-worker pattern: for each scaffolded document, complete `(TBD)`
      placeholders in the generated items (preconditions, steps, environment) — or file a
      follow-up task if time-constrained.
-   - Run `trace_lint` to confirm no `task_unlinked` findings.
+   - Run `handoff_trace_lint(rules=["task_unlinked"])` to confirm there is no finding.
 3. **Tasks**:
    - `handoff_trace_tasks(select={layers:["requirement"]}, parent_id=<parent_task_id>, mode="preview")`.
    - **If the run returned `registered: true` for a scope, call `trace_tasks` for that scope in

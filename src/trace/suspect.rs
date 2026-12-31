@@ -20,9 +20,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 pub use crate::storage::runs::REMOVED_CRITERION;
 
 use super::types::{
-    ItemState, RunResultHashes, Suspect, SuspectKind, TaskRequirementLink, TraceInput,
-    TraceItemInput, UnbackedReason, UnbackedReference, UnbaselinedCounts, UnbaselinedLink,
-    UnbaselinedTask,
+    ItemState, RunResultHashes, Suspect, SuspectKind, TaskLinkRole, TaskRequirementLink,
+    TraceInput, TraceItemInput, UnbackedReason, UnbackedReference, UnbaselinedCounts,
+    UnbaselinedLink, UnbaselinedTask,
 };
 
 /// Everything [`compute`] returns, gathered once per graph build.
@@ -259,6 +259,7 @@ fn link_suspects_and_unbaselined(
                                 link_type: Some(link_type.to_string()),
                                 baseline_hash: baseline.clone(),
                                 current_hash: current,
+                                actionable: false,
                             });
                         }
                     }
@@ -300,6 +301,7 @@ fn task_suspects_and_unbaselined(
                             link_type: None,
                             baseline_hash: baseline.clone(),
                             current_hash: current.clone(),
+                            actionable: false,
                         });
                     }
                 }
@@ -344,6 +346,7 @@ fn result_suspects(
                     link_type: None,
                     baseline_hash: baseline,
                     current_hash: current,
+                    actionable: false,
                 });
             }
         }
@@ -371,8 +374,57 @@ fn code_suspects(
             link_type: None,
             baseline_hash: String::new(),
             current_hash: String::new(),
+            actionable: false,
         });
     }
+}
+
+/// Statuses under which a change of what a task is linked to matters to nobody
+/// now: the work has not begun, or is over. A task whose status is not known
+/// counts as being worked on.
+const SETTLED_STATUSES: [&str; 3] = ["todo", "done", "skipped"];
+
+/// [`Suspect::actionable`] of each of `suspects` (SPEC-SUS-001). Judged one
+/// suspect at a time: by item, a changed file would keep the link of a repeated
+/// verification among those to act on.
+fn actionable_flags(
+    input: &TraceInput,
+    suspects: &[Suspect],
+    unbacked: &[UnbackedReference],
+) -> Vec<bool> {
+    let in_progress = |task: &str| {
+        input
+            .task_status
+            .get(task)
+            .is_none_or(|status| !SETTLED_STATUSES.contains(&status.as_str()))
+    };
+    let being_implemented: HashSet<&str> = input
+        .task_requirement_links
+        .iter()
+        .filter(|link| link.role == TaskLinkRole::Implements && in_progress(&link.task_id))
+        .map(|link| link.stable_id.as_str())
+        .collect();
+    let unbacked: HashSet<(&str, &str)> = unbacked
+        .iter()
+        .map(|u| (u.item.as_str(), u.upstream.as_str()))
+        .collect();
+    suspects
+        .iter()
+        .map(|s| match s.kind {
+            SuspectKind::Link if s.link_type.as_deref() == Some("verifies") => s
+                .upstream
+                .as_deref()
+                .is_some_and(|upstream| unbacked.contains(&(s.item.as_str(), upstream))),
+            SuspectKind::Link => being_implemented.contains(s.item.as_str()),
+            // A plan item says when the work is done, not what it has to satisfy.
+            SuspectKind::Task => {
+                !input.plan_item_ids.contains(&s.item) && s.task.as_deref().is_some_and(in_progress)
+            }
+            // Only a pass becomes one.
+            SuspectKind::Result => true,
+            SuspectKind::Code => input.runs_latest.get(&s.item).map(String::as_str) == Some("pass"),
+        })
+        .collect()
 }
 
 fn suspect_sort_key(s: &Suspect) -> (u8, &str, &str, &str) {
@@ -441,6 +493,7 @@ pub fn compute(input: &TraceInput, states: &HashMap<String, ItemState>) -> Suspe
     unbacked.sort_by(|a, b| (&a.item, &a.upstream).cmp(&(&b.item, &b.upstream)));
     unbacked.dedup();
     let unbacked_items: HashSet<&str> = unbacked.iter().map(|u| u.item.as_str()).collect();
+    let actionable = actionable_flags(input, &suspects, &unbacked);
 
     let reverify: HashSet<String> = states
         .iter()
@@ -462,6 +515,10 @@ pub fn compute(input: &TraceInput, states: &HashMap<String, ItemState>) -> Suspe
         })
         .cloned()
         .collect();
+
+    for (suspect, actionable) in suspects.iter_mut().zip(actionable) {
+        suspect.actionable = actionable;
+    }
 
     let unbaselined = UnbaselinedCounts {
         links: unbaselined_links.len(),

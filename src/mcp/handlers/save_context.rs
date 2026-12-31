@@ -5,7 +5,7 @@ use chrono::Utc;
 use serde_json::Value;
 
 use super::session_roadmap::{self, LazyProject, SaveArgs};
-use super::{lineage, roadmap_health, HandlerContext};
+use super::{lineage, roadmap_health, suspect_summary, HandlerContext};
 use crate::roadmap::approval::SessionRoadmap;
 use crate::storage::config::read_config;
 use crate::storage::git::capture_git_state;
@@ -472,6 +472,14 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         Err(e) => notes.push(format!(
             "Warning: could not check for tasks missing from the roadmap: {e:#}"
         )),
+    }
+
+    if !keep_active {
+        if let Err(e) = suspect_summary::refresh(handoff) {
+            notes.push(format!(
+                "Warning: the suspects shown at session start were not updated: {e:#}"
+            ));
+        }
     }
 
     let prune_lines = prune_sessions_per_config(handoff, ctx.agent_id.as_deref())?;

@@ -192,6 +192,7 @@ const SETTINGS: &[(&str, &str, &str)] = &[
     ("trace.done_guard.check_suspects", "`true`", "Count links that need another look"),
     ("trace.done_guard.check_profile_layers", "`true`", "Count layers that the profile asks for and nobody wrote"),
     ("trace.done_guard.check_code_drift", "`true`", "Count code that changed after its test ran"),
+    ("trace.suspect_notice.**", "`\"actionable\"`", "Which suspects are reported unasked: `actionable` (those that affect work in progress or a recorded pass) or `all`"),
     ("trace.orphan_guard.**", "`\"warn\"`", "What happens when a task without a requirement reaches `review` or `done`: `off`, `warn`, `block`"),
     ("trace.auto_layer", "`false`", "Choose the layer of a document from its type"),
     ("trace.plan_default_layer", "`\"detailed_spec\"`", "The layer `auto_layer` gives to a plan"),

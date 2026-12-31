@@ -123,6 +123,7 @@ coverage and state (lint `layer_outside_profile`, info).
 | `[trace] profile` | string | unset (auto) | project default profile: a built-in name or a `[trace.profiles.<name>]` key | `profile = "standard"` |
 | `[trace] done_guard` | `"warn"` \| `"block"` \| `"off"`, or a `[trace.done_guard]` table (`mode`, `check_suspects`, `check_profile_layers`, `check_code_drift`) | `"warn"` | what happens when a task with outstanding verification moves to review/done (§5) | `done_guard = "block"` |
 | `[trace] orphan_guard` | `"warn"` \| `"block"` \| `"off"` | `"warn"` | what happens when a task with no requirement link moves to review/done (§5) | `orphan_guard = "block"` |
+| `[trace] suspect_notice` | `"actionable"` \| `"all"` | `"actionable"` | which suspects are reported unasked: those that affect work in progress or a recorded pass, or all of them | `suspect_notice = "all"` |
 | `[trace.profiles.<name>]` | table | none | custom profile (§4.4) | `[trace.profiles.web]` |
 | `[trace.lint.rules]` `<rule> = "<sev>"` | table of strings | `{}` | per-rule severity override (§7) | `unverified = "error"` |
 | `[[trace.lint.require]]` | array of tables | none | project policy rules (§7) | see §7 |

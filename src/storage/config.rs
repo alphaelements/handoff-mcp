@@ -1179,6 +1179,11 @@ pub struct TraceConfig {
     /// `done_guard`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orphan_guard: Option<String>,
+    /// `[trace] suspect_notice` (SPEC-SUS-002): which suspects are reported
+    /// unasked. One of [`SUSPECT_NOTICE_MODES`], stored as written; read it
+    /// through [`TraceConfig::notices_all_suspects`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspect_notice: Option<String>,
     /// `[trace.profiles.<name>]` project-defined profiles (wiki/260 §2.1).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub profiles: HashMap<String, TraceProfileConfig>,
@@ -1289,6 +1294,9 @@ pub const DONE_GUARD_MODES: &[&str] = &["off", "warn", "block"];
 
 /// Accepted `[trace] orphan_guard` values.
 pub const ORPHAN_GUARD_MODES: &[&str] = &["off", "warn", "block"];
+
+/// Accepted `[trace] suspect_notice` values, the default first.
+pub const SUSPECT_NOTICE_MODES: &[&str] = &["actionable", "all"];
 
 /// `[trace] orphan_guard` when the key is not set.
 pub const DEFAULT_ORPHAN_GUARD_MODE: &str = "warn";
@@ -1555,6 +1563,24 @@ impl TraceConfig {
         }
     }
 
+    /// Whether suspects that are only for information are reported like those
+    /// that call for something. Any `[trace] suspect_notice` but `all` reads
+    /// as the default.
+    pub fn notices_all_suspects(&self) -> bool {
+        self.suspect_notice.as_deref() == Some("all")
+    }
+
+    /// What to say about a `[trace] suspect_notice` that is not a known mode.
+    pub fn suspect_notice_warning(&self) -> Option<String> {
+        let mode = self.suspect_notice.as_deref()?;
+        (!SUSPECT_NOTICE_MODES.contains(&mode)).then(|| {
+            format!(
+                "unknown [trace] suspect_notice {mode:?} is read as \"actionable\" (expected {})",
+                SUSPECT_NOTICE_MODES.join("/")
+            )
+        })
+    }
+
     pub fn is_empty(&self) -> bool {
         self.layers.is_empty()
             && self.id_prefixes.is_empty()
@@ -1562,6 +1588,7 @@ impl TraceConfig {
             && self.profile.is_none()
             && self.done_guard.is_default()
             && self.orphan_guard.is_none()
+            && self.suspect_notice.is_none()
             && self.profiles.is_empty()
             && self.lint.is_empty()
             && !self.auto_layer

@@ -638,6 +638,7 @@ pub(super) fn load_trace_input_from_docs(
     let mut config_warnings = layer_registry.warnings.clone();
     config_warnings.extend(profile_warnings);
     push_config_warning(&mut config_warnings, config_load_warning);
+    push_config_warning(&mut config_warnings, trace_config.suspect_notice_warning());
 
     let mut trace_input = adapter::build_trace_input(
         &docs,
@@ -898,6 +899,7 @@ fn item_suspect_json(by_item: &HashMap<&str, Vec<&Suspect>>, id: &str) -> Value 
                             "link_type": s.link_type,
                             "baseline_hash": s.baseline_hash,
                             "current_hash": s.current_hash,
+                            "actionable": s.actionable,
                         })
                     })
                     .collect()

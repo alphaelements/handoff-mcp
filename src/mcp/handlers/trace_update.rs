@@ -6,7 +6,7 @@
 //! `priority`/`test_refs` on a non-layer item only), `record` (one merged
 //! `runs/<id>.json`, via `trace::handle_trace_record`), `clear_suspect` (one
 //! `trace_suspect(action="clear")` call per op, via
-//! `trace_suspect::handle_trace_suspect`).
+//! `trace_suspect::clear_suspects`).
 //!
 //! **E15 (atomicity)**: every op is validated — input shape, enum values
 //! (`role` ∈ implements/executes, `priority` ∈ P0-P3, `result`, `dev_stage`,
@@ -69,8 +69,9 @@ use super::docs::{
     resolve_pending_cross_doc_baselines_with_bodies, suspect_introduced_summary,
     sync_layer_items_local, write_requirements_summary, SyncChanges,
 };
+use super::suspect_summary;
 use super::trace::{current_base_layer_statuses, handle_trace_record, refresh_trace_report};
-use super::trace_suspect::handle_trace_suspect;
+use super::trace_suspect::clear_suspects;
 use super::tree_guard::{
     node_from_parsed, nodes_from_corpus, nodes_from_stored_doc, orphaned_children,
     previous_from_parsed, TreeValidationFailed,
@@ -2992,8 +2993,7 @@ fn apply_clear_ops(
             "executor_kind": executor_kind,
             "executor_id": executor_id,
         });
-        let out = handle_trace_suspect(ctx, &args)?;
-        let parsed: Value = serde_json::from_str(&out).unwrap_or(Value::Null);
+        let parsed = clear_suspects(ctx, &args)?;
         if let Some(ws) = parsed.get("warnings").and_then(|v| v.as_array()) {
             for w in ws {
                 if let Some(s) = w.as_str() {
@@ -3009,6 +3009,13 @@ fn apply_clear_ops(
                 "clear_id": parsed.get("clear_id").cloned().unwrap_or(Value::Null),
             },
         }));
+    }
+    if !plans.is_empty() {
+        if let Err(e) = suspect_summary::refresh(&ctx.handoff_dir) {
+            warnings.push(format!(
+                "the suspects shown at session start were not updated: {e:#}"
+            ));
+        }
     }
     Ok(())
 }

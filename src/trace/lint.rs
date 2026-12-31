@@ -16,7 +16,9 @@ pub(crate) use crate::storage::natural::natural_cmp;
 use super::engine::TraceGraph;
 use super::orphan::OrphanTask;
 use super::tree::TreeKind;
-use super::types::{GapKind, ItemState, SuspectKind, TaskLinkRole, TraceInput, WaiverAxis};
+use super::types::{
+    GapKind, ItemState, Suspect, SuspectKind, TaskLinkRole, TraceInput, WaiverAxis,
+};
 use crate::storage::docs::layer::LayerSide;
 
 /// Either a stable_id whose stored `SubItem.task_ids` disagrees with what
@@ -526,6 +528,20 @@ fn evaluate_done_not_run(
     }
 }
 
+/// How the mark of a change that was checked is removed.
+fn how_to_clear(s: &Suspect) -> String {
+    let Some(target) = s.clear_target() else {
+        let upstream = s.upstream.as_deref().unwrap_or_default();
+        return format!("Correct the reference: {upstream} no longer exists");
+    };
+    let otherwise = if s.kind == SuspectKind::Code {
+        " (if a file is gone, correct impl_refs/test_refs instead)"
+    } else {
+        ""
+    };
+    format!("Once checked, clear it: handoff_trace_suspect clear {target}{otherwise}")
+}
+
 fn suspect_kind_rule_id(kind: SuspectKind) -> &'static str {
     match kind {
         SuspectKind::Link => "suspect_link",
@@ -654,6 +670,12 @@ pub fn evaluate(
             .find(|(r, _)| *r == id)
             .map(|(_, sev)| *sev)
             .unwrap_or(Severity::Warning);
+        // A changed file is reported as such, whatever rests on it.
+        let default = if s.kind == SuspectKind::Code || graph.is_noticed(s) {
+            default
+        } else {
+            Severity::Info
+        };
         let Some(severity) = resolve_severity(default, id, &config.rules) else {
             continue;
         };
@@ -689,7 +711,7 @@ pub fn evaluate(
             item: Some(s.item.clone()),
             task: s.task.clone(),
             doc: ctx.item_meta.get(&s.item).map(|m| m.doc_slug.clone()),
-            message,
+            message: format!("{message}. {}", how_to_clear(s)),
         });
     }
 

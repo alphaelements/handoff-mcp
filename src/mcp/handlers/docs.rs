@@ -59,6 +59,7 @@ use crate::storage::tasks::{
     check_task_writable, find_task_dir_by_id, lock_task, read_modify_write_task, read_task,
     scan_task_links, sync_doc_task_links, TaskData, TaskFlock, TaskLink,
 };
+use crate::trace::adapter::collect_plan_item_ids;
 use crate::trace::dev_stage::{
     dev_stage_change, follows_tasks, link_counts, recorded_dev_stage, LinkedTask, RequirementOwners,
 };
@@ -1693,6 +1694,7 @@ pub(crate) fn suspect_introduced_summary(
         .and_then(|s| serde_json::from_str::<crate::storage::runs::LatestCache>(&s).ok())
         .unwrap_or_default();
     let mut reverify: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut stale_results = 0;
     for id in changed_ids {
         if let Some(latest_item) = latest.items.get(id) {
             if latest_item.result == "pass" {
@@ -1701,6 +1703,7 @@ pub(crate) fn suspect_introduced_summary(
                     None => false,
                 };
                 if stale {
+                    stale_results += 1;
                     reverify.insert(id.clone());
                 }
             }
@@ -1730,7 +1733,11 @@ pub(crate) fn suspect_introduced_summary(
     let approval_reset: std::collections::BTreeSet<&String> =
         changes.approval_reset.iter().collect();
 
-    Ok(Some(json!({
+    let affected = !(links.is_empty() && tasks.is_empty() && reverify.is_empty());
+    let marks =
+        affected.then(|| change_marks(handoff, docs, &links, &tasks, stale_results, &reverify));
+
+    let mut summary = json!({
         "changed": changed,
         "created": created,
         "approval_reset": approval_reset,
@@ -1747,7 +1754,121 @@ pub(crate) fn suspect_introduced_summary(
             .map(|(task, item)| json!({"task": task, "item": item}))
             .collect::<Vec<_>>(),
         "reverify": reverify.into_iter().collect::<Vec<_>>(),
-    })))
+    });
+    if let Some(marks) = marks {
+        summary["actionable"] = json!(marks.actionable);
+        summary["informational"] = json!(marks.informational);
+        if !marks.done_tasks.is_empty() {
+            summary["done_tasks"] = marks
+                .done_tasks
+                .iter()
+                .map(|(task, item)| json!({"task": task, "item": item}))
+                .collect();
+            summary["note"] = json!(DONE_TASKS_NOTE);
+        }
+    }
+    Ok(Some(summary))
+}
+
+const DONE_TASKS_NOTE: &str =
+    "done_tasks: finished work whose requirement changed. Decide whether \
+     it needs a new task; it is not reported again.";
+
+/// What the marks a change left mean now.
+#[derive(Default)]
+struct ChangeMarks {
+    /// How many of them affect work in progress or a recorded pass.
+    actionable: usize,
+    /// How many do not.
+    informational: usize,
+    /// Finished tasks that implement something the change is about.
+    done_tasks: std::collections::BTreeSet<(String, String)>,
+}
+
+impl ChangeMarks {
+    fn add(&mut self, actionable: bool) {
+        if actionable {
+            self.actionable += 1;
+        } else {
+            self.informational += 1;
+        }
+    }
+}
+
+/// Sorts the marks a change left as `handoff_trace_suspect` does
+/// (SPEC-SUS-001). `stale_results` counts the passes of the changed items
+/// themselves, `passed` holds the verifications with a pass.
+fn change_marks(
+    handoff: &Path,
+    docs: &[DocMetadata],
+    links: &[(String, String, &'static str)],
+    tasks: &[(String, String)],
+    stale_results: usize,
+    passed: &std::collections::BTreeSet<String>,
+) -> ChangeMarks {
+    let tasks_dir = handoff.join("tasks");
+    let mut read: HashMap<String, Option<(TaskData, String)>> = HashMap::new();
+    // The status of a task and its link to `item`; `None` when either is gone.
+    let mut linked = |task: &str, item: &str| -> Option<(String, TaskLink)> {
+        let (data, status) = read
+            .entry(task.to_string())
+            .or_insert_with(|| {
+                let dir = find_task_dir_by_id(&tasks_dir, task).ok()??;
+                read_task(&dir).ok()?
+            })
+            .as_ref()?;
+        let link = data
+            .links()
+            .into_iter()
+            .find(|l| l.link_type == "requirement" && l.label.as_deref() == Some(item))?;
+        Some((status.clone(), link))
+    };
+    let in_progress = |status: &str| !matches!(status, "todo" | "done" | "skipped");
+    let implements = |link: &TaskLink| link.role.as_deref() != Some("executes");
+    let plan_items = collect_plan_item_ids(docs);
+    let tasks_of: HashMap<&str, &Vec<String>> = docs
+        .iter()
+        .flat_map(|d| d.verification.iter())
+        .flat_map(|v| &v.items)
+        .flat_map(|i| &i.sub_items)
+        .filter_map(|s| Some((s.stable_id.as_deref()?, &s.task_ids)))
+        .collect();
+
+    let mut marks = ChangeMarks {
+        actionable: stale_results,
+        ..Default::default()
+    };
+    for (task, item) in tasks {
+        let Some((status, link)) = linked(task, item) else {
+            continue;
+        };
+        if link.baseline_hash.is_some() {
+            marks.add(in_progress(&status) && !plan_items.contains(item));
+        }
+        if status == "done" && implements(&link) && !plan_items.contains(item) {
+            marks.done_tasks.insert((task.clone(), item.clone()));
+        }
+    }
+    for (child, _, link_type) in links {
+        if *link_type == "verifies" {
+            marks.add(passed.contains(child));
+            continue;
+        }
+        let mut worked_on = false;
+        for task in tasks_of.get(child.as_str()).into_iter().copied().flatten() {
+            let Some((status, link)) = linked(task, child) else {
+                continue;
+            };
+            if implements(&link) {
+                worked_on |= in_progress(&status);
+                if status == "done" {
+                    marks.done_tasks.insert((task.clone(), child.clone()));
+                }
+            }
+        }
+        marks.add(worked_on);
+    }
+    marks
 }
 
 /// The exact refusal message every write-guarded `doc_verify` action on a

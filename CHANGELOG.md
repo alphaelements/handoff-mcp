@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A mark on something that changed can be removed in one step once you have checked it.** `handoff_trace_suspect(action="clear", targets=[{"upstream": "REQ-001"}])` now removes every mark the change of REQ-001 left: on links, on tasks and on its own result. `{"item": ...}` also accepts the present content of the files an item refers to. Lint findings, the check before a task is finished and the session start say which call removes a mark.
+- **A task that is started says which of its requirements changed since it was written** (`REQUIREMENT_CHANGED`).
+- **Saving a changed requirement says which finished tasks it affects** (`suspect_introduced.done_tasks`) and how many marks need a look (`actionable`).
+- **`handoff_trace_lint` counts its findings per rule** (`counts_by_rule`).
+
+### Changed
+
+- **Only marks that need a look are reported.** A change used to mark every link to it, and all marks were shown alike. Now those count that affect a task in progress or a recorded pass; the others are kept, counted as `informational`, and `info` in the lint. `handoff_trace_suspect` lists them with `include_informational: true` or any filter. `[trace] suspect_notice = "all"` brings back the old behaviour.
+- **`suspect_summary` at session start is worked out when a session is closed or a mark is removed**, no longer taken from the last trace report, and says when documents or results changed since.
+- **`handoff_trace_lint` lists 50 findings unless you pass `limit`.** The counts and the exit code cover all of them. `handoff-mcp trace lint` still lists everything.
+
+### Fixed
+
+- **A release no longer stops when npm takes long to show a published package.** The wait is 45 minutes instead of 15.
+
 ## [0.54.0] - 2026-12-31
 
 ### Added

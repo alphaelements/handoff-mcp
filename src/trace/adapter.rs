@@ -346,6 +346,7 @@ pub fn build_trace_input(
         // (`load_trace_input_from_docs`) fills it in.
         code_drift_items: Default::default(),
         plan_item_ids: collect_plan_item_ids(docs),
+        notice_all_suspects: trace_config.notices_all_suspects(),
         docs: docs
             .iter()
             .map(|d| DocRefInput {

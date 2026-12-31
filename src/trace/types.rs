@@ -316,6 +316,9 @@ pub struct TraceInput {
     /// and lint rules that ask what a requirement still lacks, and of the
     /// done-guard blockers.
     pub plan_item_ids: std::collections::HashSet<String>,
+    /// `[trace] suspect_notice = "all"`: suspects that are only for
+    /// information are reported like the others.
+    pub notice_all_suspects: bool,
 }
 
 /// One document's identity as [`TraceInput::docs`] carries it.
@@ -361,6 +364,7 @@ impl Default for TraceInput {
             docs: Vec::new(),
             code_drift_items: std::collections::HashSet::new(),
             plan_item_ids: Default::default(),
+            notice_all_suspects: false,
         }
     }
 }
@@ -541,6 +545,28 @@ pub struct Suspect {
     pub link_type: Option<String>,
     pub baseline_hash: String,
     pub current_hash: String,
+    /// Something that is being worked on, or a pass that is relied on, rests
+    /// on what changed (SPEC-SUS-001). The rest is for information: nothing is
+    /// out of date because of it.
+    pub actionable: bool,
+}
+
+impl Suspect {
+    /// The `targets` entry of `handoff_trace_suspect(action="clear")` that
+    /// removes this mark and no other. `None` when the acceptance criterion it
+    /// is about was removed: only correcting the reference ends that one.
+    pub fn clear_target(&self) -> Option<serde_json::Value> {
+        let item = &self.item;
+        match self.kind {
+            SuspectKind::Link if self.current_hash.is_empty() => None,
+            SuspectKind::Link => {
+                Some(serde_json::json!({ "item": item, "upstream": self.upstream }))
+            }
+            SuspectKind::Task => Some(serde_json::json!({ "task_id": self.task, "item": item })),
+            SuspectKind::Result => Some(serde_json::json!({ "result": item })),
+            SuspectKind::Code => Some(serde_json::json!({ "item": item })),
+        }
+    }
 }
 
 /// Why a pass does not back a `verifies` reference (SPEC-VFY-017).

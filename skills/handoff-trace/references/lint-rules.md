@@ -34,6 +34,10 @@ Every rule can be re-leveled or switched off in `[trace.lint.rules]`.
 
 ### Change (suspects)
 
+`suspect_link`, `suspect_task` and `stale_result` are `info` when the suspect
+affects neither a task in progress nor a recorded pass (`actionable`, see
+`change-management.md` section 4), unless `[trace.lint.rules]` sets a severity.
+
 | rule | default | fires when | how to fix |
 |---|---|---|---|
 | `suspect_link` | warning | an upstream item changed after a `refines:`/`verifies:` link to it was baselined | review the downstream item, update it if needed, then `trace_suspect(action="clear")` |

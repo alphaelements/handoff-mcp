@@ -72,7 +72,7 @@ description: "Session handoff — load context at start, save at end, track task
      `suspect_summary`, `requirements_health` and `docs_health` carry
      structured warnings (e.g. `DIAG-R001`). `has_data: false` (and
      `suspect_summary: null`) means the V-model is not in use yet — see the `handoff-trace` skill's
-     "First-time setup" if the user wants it.
+     "First-time setup". `suspect_summary` lists what needs a look; `how_to_clear` ends a mark.
 7. Briefly summarize the current state to the user and start working
    immediately from the suggestion — do not repeat completed verification.
 8. **Asked to continue a plan or the roadmap?** Follow

@@ -203,7 +203,7 @@ fn batch_resync_baselines_cross_doc_links_between_never_synced_docs() {
 
     let list = server.call(
         "handoff_trace_suspect",
-        json!({ "project_dir": dir.to_string_lossy(), "action": "list" }),
+        json!({ "project_dir": dir.to_string_lossy(), "action": "list", "include_informational": true }),
     );
     assert_eq!(
         list["unbaselined"]["links"], 0,
@@ -233,7 +233,7 @@ fn batch_resync_baselines_cross_doc_links_between_never_synced_docs() {
     );
     let list2 = server.call(
         "handoff_trace_suspect",
-        json!({ "project_dir": dir.to_string_lossy(), "action": "list" }),
+        json!({ "project_dir": dir.to_string_lossy(), "action": "list", "include_informational": true }),
     );
     assert_eq!(
         suspect_items(&list2, "link"),

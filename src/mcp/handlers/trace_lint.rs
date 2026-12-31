@@ -24,7 +24,7 @@
 //! lint` special case for why every handler error is treated as a
 //! usage/config error for this one tool.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -54,6 +54,10 @@ use crate::trace::quality::{
     classify_nfr_item, NfrCategory, QualityAspect, ALL_ASPECTS, ALL_NFR_CATEGORIES,
 };
 use crate::trace::TraceGraph;
+
+/// How many findings are listed unless `limit` says otherwise. The CLI lists
+/// all: it is read by scripts, not by an agent whose context it would fill.
+const DEFAULT_FINDINGS: usize = 50;
 
 /// `stable_id -> {doc_slug, priority, approval}` from `docs` — everything
 /// `src/trace/lint.rs`'s `require` rules (`when.doc`/`when.priority`/
@@ -307,7 +311,9 @@ fn handle_lint(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let limit = arguments
         .get("limit")
         .and_then(|v| v.as_u64())
-        .map(|n| n as usize);
+        .map_or(DEFAULT_FINDINGS, |n| {
+            usize::try_from(n).unwrap_or(usize::MAX)
+        });
 
     // E6: fully read-only load (in-memory-only resync, runs::load_latest_readonly,
     // task_ids resolved from the task side without self-repair).
@@ -481,21 +487,31 @@ fn handle_lint(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
              is missing or unreadable: exit_code {INCOMPLETE_EXIT_CODE}"
         ));
     }
-    if let Some(limit) = limit {
-        if findings.len() > limit {
-            findings.truncate(limit);
-            warnings.push(format!(
-                "findings truncated to limit={limit} of {matching_total} matching entries"
-            ));
-        }
+    let mut counts_by_rule: BTreeMap<&str, usize> = BTreeMap::new();
+    for finding in &findings {
+        *counts_by_rule.entry(finding.rule.as_str()).or_default() += 1;
+    }
+    let counts_by_rule = json!(counts_by_rule);
+    let truncated = matching_total > limit;
+    if truncated {
+        findings.truncate(limit);
+        warnings.push(format!(
+            "findings truncated to limit={limit} of {matching_total} matching entries; \
+             counts_by_rule counts them all. Pass rules=[\"<rule>\"] to see one rule, or a \
+             larger limit."
+        ));
     }
 
     let mut out = json!({
         "findings": findings.iter().map(finding_json).collect::<Vec<_>>(),
         "counts": counts,
+        "counts_by_rule": counts_by_rule,
         "exit_code": exit_code,
         "warnings": warnings,
     });
+    if truncated {
+        out["truncated"] = json!(true);
+    }
     if changed_only {
         out["changed_only"] = json!(true);
         out["changed_files"] = json!(changed_files);
