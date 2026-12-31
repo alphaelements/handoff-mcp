@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.54.0] - 2026-12-31
+
 ### Added
 
 - **`handoff-mcp verify run <name>` runs a command of `[commands]` and records the result**: exit code, times, the end of the output, and what the working tree held. `handoff-mcp verify status` says whether the last result still holds, or whether files, the command or its variables changed since. Both work on the current directory, so a worktree is checked itself. See "Running checks" in the README.
