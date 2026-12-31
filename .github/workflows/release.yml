@@ -535,12 +535,13 @@ jobs:
 
       # Propagation lag is real: v0.41.0 needed ~6 min for linux-x64 to become
       # visible, which a 3.5 min window missed (the wrapper and the GitHub
-      # Release were then skipped). 15 min covers the observed worst case with
-      # margin; the script polls the registry API directly, uncached.
+      # Release were then skipped), and v0.54.0 needed ~19 min for darwin-x64.
+      # 45 min leaves room beyond that; a package that is live ends the wait at
+      # once. The script polls the registry API directly, uncached.
       - name: All six platform packages must be live at this version
         shell: bash
         env:
-          NPM_WAIT_TIMEOUT_SECONDS: "900"
+          NPM_WAIT_TIMEOUT_SECONDS: "2700"
           NPM_WAIT_INTERVAL_SECONDS: "15"
         run: |
           set -euo pipefail
@@ -615,7 +616,7 @@ jobs:
       - name: Wrapper must be live at this version
         shell: bash
         env:
-          NPM_WAIT_TIMEOUT_SECONDS: "900"
+          NPM_WAIT_TIMEOUT_SECONDS: "2700"
           NPM_WAIT_INTERVAL_SECONDS: "15"
         run: |
           set -euo pipefail
