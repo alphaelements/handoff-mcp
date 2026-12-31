@@ -13,15 +13,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A task that is started says which of its requirements changed since it was written** (`REQUIREMENT_CHANGED`).
 - **Saving a changed requirement says which finished tasks it affects** (`suspect_introduced.done_tasks`) and how many marks need a look (`actionable`).
 - **`handoff_trace_lint` counts its findings per rule** (`counts_by_rule`).
+- **A plan item can name the requirements it carries out** (`- covers: FR-001, FR-002`). `handoff_roadmap` shows which of them have no task yet (`missing`) and which tasks for them are not on the item (`outside_tasks`); the item is not complete until both are empty. See "Tasks are made when an item is started" in the README.
+- **`handoff_trace_tasks(mode="propose")` gathers what you need to write good tasks** for a plan item or some requirements: their text, acceptance criteria, specs, tests, code and similar tasks. It creates nothing.
+- **`handoff_next_step` goes on with an unfinished plan** (new state `plan_unfinished`), and the release check has an item `plan_items_ready`.
+- **`handoff_brainstorm_status` lists the `plans` made from a brainstorm**, and `handoff_roadmap` marks tasks that have nothing but a title (`needs_detail`).
 
 ### Changed
 
+- **While a plan is active, `handoff_update_task` no longer creates a task that is on none of its items.** Name the item in `plan_items`, label the task `triage`, or label it `no-roadmap` and give the reason in `notes`. `[roadmap] task_gate = "warn"` brings back the old behaviour. The command line, the import and the review board are not affected.
+- **`/brainstorm-loop` ends in a roadmap.** It proposes one plan (several only for parts that are released or stopped separately, or live in different repositories) with 3 to 7 items, and saves it once you approve. No tasks are made.
+- **`/requirement-loop` no longer makes a task per requirement.** It writes the requirements of one plan item (`plan: <slug> item: <PL id>`) and assigns them to it with `covers`. `/session-loop` makes the verification items and tasks of an item when it is started, one task per deliverable, after checking that the item still holds. Pass `tasks: all` for the old way. `requirement-execute` takes the same choice as `task_creation` (`on_start` by default; `parent_task_id` is needed only with `all`).
+- **`handoff_trace_tasks(mode="apply")` needs `allow_bulk: true`**, and `plan_item` while a plan is active. It makes one task per requirement from its title, which is rarely what you want.
+- **Requirements that wait for their plan item are not reported one by one.** `handoff_trace_next` and `handoff_trace_lint` give their number as `awaiting_start`.
+- **New requirements are announced once per save**, not once each, and not for plan items or specs.
 - **Only marks that need a look are reported.** A change used to mark every link to it, and all marks were shown alike. Now those count that affect a task in progress or a recorded pass; the others are kept, counted as `informational`, and `info` in the lint. `handoff_trace_suspect` lists them with `include_informational: true` or any filter. `[trace] suspect_notice = "all"` brings back the old behaviour.
 - **`suspect_summary` at session start is worked out when a session is closed or a mark is removed**, no longer taken from the last trace report, and says when documents or results changed since.
 - **`handoff_trace_lint` lists 50 findings unless you pass `limit`.** The counts and the exit code cover all of them. `handoff-mcp trace lint` still lists everything.
 
 ### Fixed
 
+- **A timer record an old VSCode extension left behind no longer adds hours that nobody worked.** `handoff_timer_stop` used to add the time since the record was written. It is dropped now, and the answer says so. Extensions from v0.19.0 on have no timer; `timer_provider = "vscode"` warns about that.
+- **`handoff_roadmap(action="next")` says what to do when it answers `ready` without a task to start** (`next_step`): the tasks of the first item have to be made.
+- **Opening a session no longer warns about notes that are only needed when it is closed.**
+- **A plan in a project without milestones is no longer warned about missing milestones** (`DIAG-D004`).
+- **`handoff_trace_suspect(action="clear")` rejects a target with an unknown key** (`task` for `task_id`) instead of ignoring the key.
 - **A release no longer stops when npm takes long to show a published package.** The wait is 45 minutes instead of 15.
 
 ## [0.54.0] - 2026-12-31

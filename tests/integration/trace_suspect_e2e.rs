@@ -1627,3 +1627,68 @@ fn a_removed_criterion_is_shown_as_such_at_session_start() {
         "{summary}"
     );
 }
+
+/// SPEC-SUS-002, every row: with `suspect_notice = "all"` each place tells of a
+/// mark on work that nobody has begun; by default none of them does.
+#[test]
+fn every_notice_follows_the_setting() {
+    for (config, told) in [("", false), ("\n[trace]\nsuspect_notice = \"all\"\n", true)] {
+        let mut p = Project::new();
+        let path = p.dir.join(".handoff/config.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{text}{config}")).unwrap();
+        p.save("req", "requirement", "# R\n\n### REQ-001 T\n\nold\n");
+        p.save("spec", "basic_spec", TWO_SPECS);
+        p.task("t1", "todo", "SPEC-001");
+        p.save("req", "requirement", "# R\n\n### REQ-001 T\n\nnew\n");
+
+        let list = p.json("handoff_trace_suspect", json!({}));
+        assert_eq!(
+            !list["suspects"].as_array().unwrap().is_empty(),
+            told,
+            "{list}"
+        );
+        let lint = p.json("handoff_trace_lint", json!({ "rules": ["suspect_link"] }));
+        assert_eq!(
+            lint["counts"]["warning"].as_u64().unwrap() > 0,
+            told,
+            "{lint}"
+        );
+        let next = p.json("handoff_trace_next", json!({ "kinds": ["review_suspect"] }));
+        assert_eq!(
+            !next["actions"].as_array().unwrap().is_empty(),
+            told,
+            "{next}"
+        );
+        for status in ["active", "closed"] {
+            p.text(
+                "handoff_save_context",
+                json!({ "summary": "s", "session_status": status }),
+            );
+        }
+        let load = p.json("handoff_load_context", json!({}));
+        // What nobody works on is a number there, not something to look at.
+        let summary = &load["suspect_summary"];
+        assert_eq!(summary["total"].as_u64().unwrap() > 0, told, "{summary}");
+    }
+}
+
+/// A clear settles one change, not the ones to come.
+#[test]
+fn a_later_change_marks_again_after_a_clear() {
+    let mut p = Project::new();
+    p.save("req", "requirement", "# R\n\n### REQ-001 T\n\none\n");
+    p.save("spec", "basic_spec", TWO_SPECS);
+    p.task("t1", "in_progress", "REQ-001");
+    let all = ["link SPEC-001", "link SPEC-002", "task t1"];
+    for text in ["two", "three"] {
+        p.save(
+            "req",
+            "requirement",
+            &format!("# R\n\n### REQ-001 T\n\n{text}\n"),
+        );
+        assert_eq!(p.marks(), all, "{text}");
+        p.clear(json!({ "upstream": "REQ-001" }));
+        assert!(p.marks().is_empty(), "{text}");
+    }
+}

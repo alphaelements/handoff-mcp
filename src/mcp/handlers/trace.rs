@@ -1465,9 +1465,9 @@ fn collect_item_next_meta(docs: &[DocMetadata]) -> HashMap<String, ItemNextMeta>
 /// wiki/240 §5-5).
 const PERSISTED_NEXT_ACTIONS_LIMIT: usize = 20;
 
-fn next_actions_json(loaded: &LoadedTrace, graph: &TraceGraph) -> Value {
+fn next_actions_json(handoff: &Path, loaded: &LoadedTrace, graph: &TraceGraph) -> Value {
     let meta = collect_item_next_meta(&loaded.docs);
-    let (actions, _truncated) = derive_next_actions(
+    let (mut actions, _truncated) = derive_next_actions(
         graph,
         &loaded.trace_input,
         &meta,
@@ -1475,12 +1475,15 @@ fn next_actions_json(loaded: &LoadedTrace, graph: &TraceGraph) -> Value {
         &[],
         None,
         None,
-        PERSISTED_NEXT_ACTIONS_LIMIT,
+        usize::MAX,
     );
+    super::trace_next::leave_out_awaiting(handoff, &loaded.docs, &mut actions);
+    actions.truncate(PERSISTED_NEXT_ACTIONS_LIMIT);
     serde_json::to_value(actions).expect(INFALLIBLE_SERIALIZE)
 }
 
 fn build_persisted_trace_report_body(
+    handoff: &Path,
     loaded: &LoadedTrace,
     graph: &TraceGraph,
     trace_config: &TraceConfig,
@@ -1505,7 +1508,7 @@ fn build_persisted_trace_report_body(
         "tasks": tasks_block_json(loaded, graph),
         // M2-10 (wiki/260 §5.1): top 20 next actions, same shape
         // `handoff_trace_next` returns.
-        "next_actions": next_actions_json(loaded, graph),
+        "next_actions": next_actions_json(handoff, loaded, graph),
         // t378.5 (M5): the same `empty_result_diagnostics` (DIAG-T001/002/
         // 003) `handle_trace_report`'s own response carries in its
         // `warnings[]` — persisted here too so a lightweight reader of this
@@ -1634,7 +1637,7 @@ fn write_trace_report(
 ) -> Result<()> {
     let path = trace_report_path(handoff);
 
-    let mut persisted = build_persisted_trace_report_body(loaded, graph, trace_config);
+    let mut persisted = build_persisted_trace_report_body(handoff, loaded, graph, trace_config);
     let (layer_statuses, project) = settle_layer_statuses(handoff, graph)?;
     persisted["layer_statuses"] = layer_statuses;
     persisted["project_status"] = project;

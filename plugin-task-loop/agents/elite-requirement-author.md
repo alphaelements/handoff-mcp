@@ -56,7 +56,9 @@ The workflow's prompt carries one JSON object:
 | `scopes[].depth_target` | how deep to decompose (`leaf`, or a number of levels below the parent) |
 | `scopes[].layer` | layer to write, normally `requirement` |
 | `scopes[].instructions` | extra constraints: id prefix, NFR focus, source material, GUI attributes, things to avoid |
-| `parent_task_id` | task under which every task you register becomes a child |
+| `task_creation` | `on_start` (default when absent): the Register stage creates nothing. `all`: it creates verification items and one task per item |
+| `parent_task_id` | `all` only: task under which every task you register becomes a child |
+| `plan_item` | `all` only: plan item the implementing tasks go on; `null` when no plan is active |
 | `check_types` | the checks the Check stage runs (`iso29148`, `nfr`, `completeness`, or a subset) |
 | `fail_on` | gate threshold: a finding at or above this severity keeps the gate open |
 | `max_rounds` | limit of the quality loop |
@@ -129,7 +131,7 @@ Run from the project root. Every command prints JSON to stdout; an error prints
 | `handoff_trace_lint` | `handoff-mcp trace lint --rules missing_acceptance,ambiguous_word --project-dir .` | read-only; `--action quality_prompt --items <ids>` / `--action nfr_check` for the judged checks |
 | `handoff_doc_save` | `handoff-mcp doc save --slug <slug> --title "<scope>" --layer requirement --doc-type spec --body-file /tmp/req-<slug>.md --project-dir .` | write the body to the temp file first |
 | `handoff_trace_scaffold` | `handoff-mcp trace scaffold --doc <doc> --target-doc <target> --mode preview --project-dir .` | `--mode apply` to write; Register stage only |
-| `handoff_trace_tasks` | `handoff-mcp trace tasks --layers requirement --parent-id <parent_task_id> --mode preview --project-dir .` | `--mode apply` to write; `--items a,b` for the verification pass; Register stage only |
+| `handoff_trace_tasks` | `handoff-mcp trace tasks --layers requirement --parent-id <parent_task_id> --mode preview --project-dir .` | `--mode apply --allow-bulk --items a,b --plan-item <id>` to write; Register stage under `all` only |
 | `handoff_doc_update_section` | `handoff-mcp doc update-section --doc-id <doc> --seq <n> --new-content "$(cat /tmp/section.md)" --project-dir .` | scaffolded test specifications only |
 
 ### What you may write
@@ -234,7 +236,15 @@ change. "Review" or "clarify" without saying what is not a rework note.
 ### 4. Register
 
 Only when the prompt lists this stage, and only once the gate has passed (see "Quality
-loop"). Run in this order; every write is a `preview` first, then an `apply`.
+loop").
+
+**Under `task_creation: on_start`** create nothing: no verification items, no tasks, no previews.
+They are made when the plan item is started. Run `handoff_trace_lint(limit: 500)`. A link or an
+error in your own documents that you fix here is new text: check that document once more (stage 2)
+before you go on. What you cannot fix goes into `warnings`. Report `registration` with `tasks_created: 0`, `links_created: 0`,
+an empty `scaffold_docs` and the counts in `lint_result`; omit `test_spec`.
+
+**Under `all`** run in this order; every write is a `preview` first, then an `apply`.
 
 1. **Preflight** — `handoff_get_task(task_id=<parent_task_id>)` must exist. Read `[trace] profile`:
    under `minimal` and `bugfix`, acceptance criteria already become verification items,
@@ -250,6 +260,8 @@ loop"). Run in this order; every write is a `preview` first, then an `apply`.
      Check the preview lists items of your documents only; narrow with `items` otherwise.
    - `executes` tasks: `handoff_trace_tasks(items: [<scaffolded ids>], parent_id: parent_task_id, mode)`.
      Never the project-wide `select` over the verification layers.
+   - Every apply passes `allow_bulk: true`, names `items` (from the preview), and passes `plan_item`
+     unless it is `null`.
    Size `estimate_hours` per task when the project requires it; never one uniform value.
 4. **Complete the scaffolded test specifications** — each scaffolded item carries `(TBD)`
    placeholders. Fill `preconditions`, `steps` (only where the scaffold left `1. (TBD)`)

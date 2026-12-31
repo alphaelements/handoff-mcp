@@ -26,8 +26,10 @@ use super::HandlerContext;
 use crate::roadmap::approval::SessionRoadmap;
 use crate::roadmap::placement::{AutoPlace, NewTask, Notice, Placement, Placer, Report};
 use crate::roadmap::{Roadmap, PLAN_DOC_TYPE};
-use crate::storage::config::{read_config_lenient, Config};
-use crate::storage::docs::{doc_body_path, lock_documents, DocSet, DocsLock, UnreadableDoc};
+use crate::storage::config::{read_config_lenient, Config, TaskGate};
+use crate::storage::docs::{
+    doc_body_path, lock_documents, DocMetadata, DocSet, DocsLock, UnreadableDoc,
+};
 use crate::storage::session_target::{caller_session, Caller, CallerSession};
 use crate::storage::sessions::read_session_entries;
 use crate::storage::tasks::{
@@ -268,6 +270,11 @@ pub(super) fn lines_for_created_task(
         Ok(json) => format!("roadmap_placement: {json}"),
         Err(e) => format!("Warning [{FAILED_CODE}]: {e}"),
     };
+    let (config, _) = read_config_lenient(&ctx.handoff_dir);
+    if !report.placed && config.is_some_and(|c| c.roadmap.task_gate() == TaskGate::Off) {
+        lines.pop();
+        return lines;
+    }
     // Before the notice that the task was left unplaced.
     let at = lines.len() - usize::from(!report.placed);
     lines.insert(at, line);
@@ -308,11 +315,30 @@ pub(super) fn unreadable_plans_warning(
     })
 }
 
-fn auto_place_of(config: Option<&Config>) -> AutoPlace {
+/// Judges what plans refer to and no readable document holds as unfinished
+/// ([`Roadmap::doubt_unread`]), and says so.
+pub(super) fn doubt_unread_covers(
+    roadmap: &mut Roadmap,
+    docs: &[DocMetadata],
+    unreadable: &[UnreadableDoc],
+) -> Option<String> {
+    if unreadable.is_empty() || !roadmap.doubt_unread(docs) {
+        return None;
+    }
+    let slugs: Vec<&str> = unreadable.iter().map(|doc| doc.slug.as_str()).collect();
+    Some(format!(
+        "Warning: plans refer to requirements or a report that were not found, and document(s) \
+         could not be read: {}. What is not found counts as missing. Repair the document(s) with \
+         handoff_doc_repair_frontmatter first.",
+        slugs.join(", ")
+    ))
+}
+
+pub(super) fn auto_place_of(config: Option<&Config>) -> AutoPlace {
     AutoPlace::from_config(config.and_then(|c| c.roadmap.auto_place()))
 }
 
-fn loaded<'a>(handoff_dir: &Path, docs: &'a mut Option<DocSet>) -> Result<&'a DocSet> {
+pub(super) fn loaded<'a>(handoff_dir: &Path, docs: &'a mut Option<DocSet>) -> Result<&'a DocSet> {
     Ok(match docs {
         Some(doc_set) => doc_set,
         empty => empty.insert(DocSet::load(handoff_dir).context("Failed to read documents")?),
@@ -392,6 +418,10 @@ fn place_into(
         out.warnings
             .push(format!("Warning: {problem}; \"auto\" was used."));
     }
+    if let Some(problem) = config.as_ref().and_then(|c| c.roadmap.task_gate_problem()) {
+        out.warnings
+            .push(format!("Warning: {problem}; \"block\" was used."));
+    }
 
     let mode = auto_place_of(config.as_ref());
     let session = session_scope(ctx, &roadmap, &mut out.warnings)?;
@@ -443,16 +473,16 @@ fn failed_line(task_id: &str, error: &anyhow::Error) -> String {
 
 /// What the caller's session says about where its new tasks go.
 #[derive(Default)]
-struct SessionScope {
+pub(super) struct SessionScope {
     /// The items of its plan scope, as indexes into the roadmap.
-    items: BTreeSet<usize>,
+    pub(super) items: BTreeSet<usize>,
     /// The ids of the sessions when there are several and none can be used.
     ambiguous: Vec<String>,
 }
 
 /// The scope of the caller's own session in its worktree (SPEC-RMAP-003).
 /// Empty without an agent id: a session of another agent is never used.
-fn session_scope(
+pub(super) fn session_scope(
     ctx: &HandlerContext,
     roadmap: &Roadmap,
     warnings: &mut Vec<String>,
@@ -1308,7 +1338,8 @@ mod tests {
         let count = loads(&ctx, || {
             trace_tasks::handle_trace_tasks(
                 &ctx,
-                &json!({ "mode": "apply", "estimate_hours": 1.0, "parent_id": "t1" }),
+                &json!({ "mode": "apply", "allow_bulk": true, "estimate_hours": 1.0, "parent_id": "t1",
+                         "plan_item": "PL-1", "items": ["REQ-001", "REQ-002", "REQ-003"] }),
             )
             .expect("trace tasks");
         });

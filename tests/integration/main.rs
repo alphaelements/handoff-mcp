@@ -124,6 +124,7 @@ mod review_recommended_e2e;
 mod review_resolve_e2e;
 mod review_vrt_assignee_e2e;
 mod roadmap_configure_e2e;
+mod roadmap_covers_e2e;
 mod roadmap_gaps_e2e;
 mod roadmap_health_e2e;
 mod roadmap_next_e2e;

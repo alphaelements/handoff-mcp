@@ -34,6 +34,8 @@ pub const TRIAGE_LABEL: &str = "triage";
 const CLOSED_MILESTONE_STATUSES: [&str; 3] = ["completed", "released", "cancelled"];
 /// `dev_stage` values of an item that is finished without any task.
 const FINISHED_STAGES: [&str; 3] = ["implemented", "tested", "verified"];
+/// The one of these that finishing the tasks of an item sets as well.
+const DERIVED_STAGE: &str = "implemented";
 /// Category of a sub-item that is a checkbox line, not an item of its own.
 const CHECK_CATEGORY: &str = "check";
 
@@ -64,6 +66,9 @@ pub struct Plan {
     /// Its items, as indexes into [`Roadmap::items`], in document order.
     pub items: Range<usize>,
     pub state: PlanState,
+    /// Made from a brainstorm report: requirements and tasks are written item
+    /// by item, so an item starts with neither.
+    pub staged: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -81,15 +86,44 @@ pub struct PlanItem {
     pub frozen: bool,
     /// Counted tasks that belong to it, as indexes into [`Roadmap::tasks`].
     pub tasks: Vec<usize>,
-    /// Whether any leaf task belongs to it, counted or not.
+    /// Whether any leaf task belongs to it, counted or not. Of an item of a
+    /// [`Plan::staged`] plan that covers nothing yet, one for its own work: a
+    /// bug that was put there does not show that anybody has begun with it.
     pub has_leaf: bool,
+    /// Its only tasks are issues found elsewhere, and it is still to be
+    /// detailed ([`Plan::staged`]).
+    pub only_issues: bool,
+    /// Of an open item: every requirement it covers is finished, on whatever
+    /// item its tasks were.
+    pub carried_out: bool,
     pub complete: bool,
+    /// The requirements it is there to carry out, as written.
+    pub covers: Vec<String>,
+    /// Of an open item: the requirements it covers that nobody has made a task
+    /// for yet, a group standing for its leaves.
+    pub missing: Vec<String>,
+    /// Of an open item: unfinished tasks for what it covers that are not on it.
+    pub outside_tasks: Vec<OutsideTask>,
+}
+
+/// An unfinished task that carries out a requirement of a plan item without
+/// belonging to that item.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct OutsideTask {
+    pub task_id: String,
+    /// The plan items it is on; empty for a task off the roadmap.
+    pub items: Vec<String>,
 }
 
 impl PlanItem {
-    /// Unfinished, and nobody has made tasks for it yet.
+    /// Unfinished, with work that no task of the item stands for.
     pub fn is_unlinked(&self) -> bool {
-        !self.complete && !self.has_leaf
+        self.lacks_tasks() || !self.outside_tasks.is_empty()
+    }
+
+    /// Unfinished, and tasks have still to be made for it.
+    pub fn lacks_tasks(&self) -> bool {
+        !self.complete && (!self.has_leaf || !self.missing.is_empty())
     }
 }
 
@@ -135,6 +169,8 @@ pub struct RoadmapTask {
     pub excluded: bool,
     /// It, or a task above it, carries [`NO_ROADMAP_LABEL`].
     kept_off: bool,
+    /// Ids of what it, or a task above it, carries out.
+    implements: Vec<String>,
     pub leaf: bool,
     /// It carries [`TRIAGE_LABEL`], whatever its kind: an approval does not
     /// record it (SPEC-RMAP-012).
@@ -202,6 +238,9 @@ pub struct Roadmap {
     pub tasks: Vec<RoadmapTask>,
     /// Ids that more than one item carries. They name none of them.
     pub duplicate_ids: Vec<String>,
+    /// Something was judged without a document that could not be read
+    /// ([`Self::doubt_unread`]).
+    pub doubted: bool,
 }
 
 impl Roadmap {
@@ -221,12 +260,20 @@ impl Roadmap {
         }
         let stages = roadmap.stages(docs);
         roadmap.read_tasks(docs, tasks()?);
+        roadmap.read_begun();
+        roadmap.read_covered(docs);
         roadmap.judge(&stages);
         Ok(roadmap)
     }
 
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
+    }
+
+    /// Whether `item` is still to be detailed: its requirements come before its
+    /// tasks.
+    pub fn lacks_requirements(&self, item: &PlanItem) -> bool {
+        self.plans[item.plan].staged && item.covers.is_empty() && item.lacks_tasks()
     }
 
     fn read_plans(&mut self, docs: &[DocMetadata], milestones: &HashMap<String, MilestoneConfig>) {
@@ -263,7 +310,12 @@ impl Roadmap {
                     frozen: status == MILESTONE_FROZEN_STATUS,
                     tasks: Vec::new(),
                     has_leaf: false,
+                    only_issues: false,
+                    carried_out: false,
                     complete: false,
+                    covers: sub.covers.clone(),
+                    missing: Vec::new(),
+                    outside_tasks: Vec::new(),
                 });
             }
             if self.items.len() > first {
@@ -273,27 +325,33 @@ impl Roadmap {
                     title: doc.title.clone(),
                     items: first..self.items.len(),
                     state: PlanState::Complete,
+                    staged: implements_a_brainstorm(docs, doc),
                 });
             }
         }
     }
 
-    /// Whether each item is finished by its `dev_stage` alone.
-    fn stages(&self, docs: &[DocMetadata]) -> Vec<bool> {
-        let mut finished: HashSet<&str> = HashSet::new();
+    /// What the `dev_stage` of each item says by itself.
+    fn stages(&self, docs: &[DocMetadata]) -> Vec<Stage> {
+        let mut finished: HashMap<&str, Stage> = HashMap::new();
         for sub in docs
             .iter()
             .filter(|d| d.doc_type == PLAN_DOC_TYPE)
             .flat_map(sub_items)
         {
             let stage = sub.dev_stage.as_deref().unwrap_or_default();
-            if FINISHED_STAGES.contains(&stage) {
-                finished.extend(sub.stable_id.as_deref());
+            if let (true, Some(id)) = (FINISHED_STAGES.contains(&stage), sub.stable_id.as_deref()) {
+                let said = if stage == DERIVED_STAGE {
+                    Stage::Finished
+                } else {
+                    Stage::Confirmed
+                };
+                finished.insert(id, said);
             }
         }
         self.items
             .iter()
-            .map(|item| finished.contains(item.id.as_str()))
+            .map(|item| finished.get(item.id.as_str()).copied().unwrap_or_default())
             .collect()
     }
 
@@ -341,14 +399,25 @@ impl Roadmap {
                 items: above.items.clone(),
                 off,
                 dangling: above.items.is_empty() && (above.dangling || gone),
+                implements: Vec::new(),
             }
         } else {
             Inherited {
                 items: own,
                 off,
                 dangling: false,
+                implements: Vec::new(),
             }
         };
+
+        let mut implements = above.implements.clone();
+        implements.extend(
+            links
+                .iter()
+                .filter(|l| l.role.as_deref() != Some("executes"))
+                .filter_map(|l| l.label.clone()),
+        );
+        let here = Inherited { implements, ..here };
 
         let index = self.tasks.len();
         let kind = TaskKind::of(&task.labels);
@@ -363,6 +432,7 @@ impl Roadmap {
             items: here.items.clone(),
             excluded: off || (only_runs_tests && !has_triage_label),
             kept_off: off,
+            implements: here.implements.clone(),
             leaf: task.children.is_empty(),
             has_triage_label,
             awaits_triage,
@@ -382,14 +452,144 @@ impl Roadmap {
         }
     }
 
-    fn judge(&mut self, finished_by_stage: &[bool]) {
-        for (item, by_stage) in self.items.iter_mut().zip(finished_by_stage) {
-            item.complete = if item.has_leaf {
-                item.tasks.iter().all(|&t| self.tasks[t].is_done())
-            } else {
-                *by_stage
-            };
+    /// Items of staged plans that hold nothing but found issues.
+    fn read_begun(&mut self) {
+        let planned: HashSet<usize> = self
+            .tasks
+            .iter()
+            .filter(|t| t.leaf && matches!(t.kind, TaskKind::Mainline | TaskKind::Rework))
+            .flat_map(|t| t.items.iter().copied())
+            .collect();
+        for (i, item) in self.items.iter_mut().enumerate() {
+            if self.plans[item.plan].staged && item.covers.is_empty() {
+                let begun = planned.contains(&i);
+                item.only_issues = item.has_leaf && !begun;
+                item.has_leaf = begun;
+            }
         }
+    }
+
+    /// For a project with documents that could not be read. What a plan refers
+    /// to and none of `docs` is may be one of those: a requirement an open item
+    /// covers counts as missing, and a plan made from a document counts as
+    /// [`Plan::staged`]. Whether anything was judged by this.
+    pub fn doubt_unread(&mut self, docs: &[DocMetadata]) -> bool {
+        let known = requirement_ids(docs);
+        let mut any = false;
+        for plan in &mut self.plans {
+            let doc = docs.iter().find(|d| d.id == plan.doc_id);
+            let mut related = doc.iter().flat_map(|d| &d.related);
+            let gone = |id: &str| !docs.iter().any(|d| d.id == id);
+            if !plan.staged && related.any(|r| r.rel == "implements" && gone(&r.id)) {
+                plan.staged = true;
+                any = true;
+            }
+        }
+        if any {
+            self.read_begun();
+            let stages = self.stages(docs);
+            self.judge(&stages);
+        }
+        for item in self.items.iter_mut().filter(|item| item.open) {
+            let unknown = item.covers.iter().filter(|id| !known.contains(id.as_str()));
+            let unknown: Vec<String> = unknown.cloned().collect();
+            if !unknown.is_empty() {
+                item.missing.extend(unknown);
+                item.complete = false;
+                any = true;
+            }
+        }
+        self.judge_plans();
+        self.doubted = any;
+        any
+    }
+
+    /// Compares what the open items cover with the tasks there are.
+    fn read_covered(&mut self, docs: &[DocMetadata]) {
+        if self.items.iter().all(|i| !i.open || i.covers.is_empty()) {
+            return;
+        }
+        let requirements = Requirements::read(docs);
+        let mut tasks_for: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (index, task) in self.tasks.iter().enumerate() {
+            if task.leaf && task.status != "skipped" {
+                for id in &task.implements {
+                    tasks_for.entry(id).or_default().push(index);
+                }
+            }
+        }
+        let judged: Vec<(Vec<String>, Vec<OutsideTask>, bool)> = self
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let mut missing = Vec::new();
+                let mut outside: Vec<usize> = Vec::new();
+                let mut carried_out = false;
+                if item.open {
+                    for id in requirements.leaves(&item.covers) {
+                        match tasks_for.get(id) {
+                            Some(tasks) => outside.extend(tasks.iter().filter(|&&t| {
+                                let task = &self.tasks[t];
+                                !task.is_done() && !task.items.contains(&i)
+                            })),
+                            None if requirements.is_finished(id) => {}
+                            None => missing.push(id.to_string()),
+                        }
+                        carried_out = true;
+                    }
+                }
+                carried_out &= missing.is_empty() && outside.is_empty();
+                outside.sort_unstable();
+                outside.dedup();
+                let outside = outside
+                    .into_iter()
+                    .map(|t| OutsideTask {
+                        task_id: self.tasks[t].id.clone(),
+                        items: self.tasks[t]
+                            .items
+                            .iter()
+                            .map(|&i| self.items[i].id.clone())
+                            .collect(),
+                    })
+                    .collect();
+                (missing, outside, carried_out)
+            })
+            .collect();
+        for (item, (missing, outside, carried_out)) in self.items.iter_mut().zip(judged) {
+            item.carried_out = carried_out;
+            item.missing = missing;
+            item.outside_tasks = outside;
+        }
+    }
+
+    /// The requirements that wait for their plan item to be started: nobody has
+    /// made a task for them, on purpose.
+    pub fn awaiting_start(&self) -> HashSet<&str> {
+        self.items
+            .iter()
+            .flat_map(|item| &item.missing)
+            .map(String::as_str)
+            .collect()
+    }
+
+    fn judge(&mut self, stages: &[Stage]) {
+        for (item, stage) in self.items.iter_mut().zip(stages) {
+            // The stage of an item with only issues may come from finishing them,
+            // and then says nothing about its own work.
+            let by_stage = match stage {
+                Stage::Open => false,
+                Stage::Finished => !item.only_issues,
+                Stage::Confirmed => true,
+            };
+            let begun = item.has_leaf || by_stage || item.carried_out;
+            let tasks_done = begun && item.tasks.iter().all(|&t| self.tasks[t].is_done());
+            item.complete = tasks_done && item.missing.is_empty() && item.outside_tasks.is_empty();
+        }
+        self.judge_plans();
+    }
+
+    fn judge_plans(&mut self) {
         for p in 0..self.plans.len() {
             self.plans[p].state = self.state_of(self.plans[p].items.clone());
         }
@@ -446,12 +646,104 @@ impl Roadmap {
     }
 }
 
+/// Whether an item is finished by its `dev_stage`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Stage {
+    #[default]
+    Open,
+    /// By a stage that its tasks may have set.
+    Finished,
+    /// By a stage that only somebody who looked at it sets.
+    Confirmed,
+}
+
 /// What a task passes on to the tasks below it.
 #[derive(Default)]
 struct Inherited {
     items: Vec<usize>,
     off: bool,
     dangling: bool,
+    implements: Vec<String>,
+}
+
+/// The ids a plan item can cover.
+pub fn requirement_ids(docs: &[DocMetadata]) -> HashSet<&str> {
+    Requirements::read(docs).finished.into_keys().collect()
+}
+
+/// The requirements of the project, for what plan items cover.
+#[derive(Default)]
+struct Requirements<'a> {
+    finished: HashMap<&'a str, bool>,
+    children: HashMap<&'a str, Vec<&'a str>>,
+}
+
+impl<'a> Requirements<'a> {
+    fn read(docs: &'a [DocMetadata]) -> Self {
+        let mut out = Self::default();
+        let subs = docs
+            .iter()
+            .filter(|d| d.doc_type != PLAN_DOC_TYPE)
+            .flat_map(sub_items)
+            .filter(|s| s.category != CHECK_CATEGORY && s.implicit_of.is_none());
+        for sub in subs {
+            let Some(id) = sub.stable_id.as_deref() else {
+                continue;
+            };
+            let stage = sub.dev_stage.as_deref().unwrap_or_default();
+            out.finished.insert(id, FINISHED_STAGES.contains(&stage));
+            for parent in &sub.tree_parents {
+                out.children.entry(parent).or_default().push(id);
+            }
+        }
+        out
+    }
+
+    fn is_finished(&self, id: &str) -> bool {
+        self.finished.get(id).copied().unwrap_or(false)
+    }
+
+    /// The known requirements among `ids`, a group as its leaves, each once.
+    /// An id that names no requirement was warned about when it was saved.
+    fn leaves(&self, ids: &'a [String]) -> Vec<&'a str> {
+        let mut out: Vec<&str> = Vec::new();
+        let mut given = HashSet::new();
+        for root in ids.iter().map(String::as_str) {
+            if !self.finished.contains_key(root) {
+                continue;
+            }
+            let mut leaves = Vec::new();
+            let mut seen = HashSet::new();
+            let mut stack = vec![root];
+            while let Some(id) = stack.pop() {
+                if !self.finished.contains_key(id) || !seen.insert(id) {
+                    continue;
+                }
+                match self.children.get(id) {
+                    Some(children) => stack.extend(children.iter().rev()),
+                    None => leaves.push(id),
+                }
+            }
+            // Parents in a circle have no leaf: then the id itself is meant.
+            if leaves.is_empty() {
+                leaves.push(root);
+            }
+            out.extend(leaves.into_iter().filter(|id| given.insert(*id)));
+        }
+        out
+    }
+}
+
+/// Tag of the report a brainstorm ends in.
+pub const BRAINSTORM_REPORT_TAG: &str = "brainstorm-report";
+
+fn implements_a_brainstorm(docs: &[DocMetadata], plan: &DocMetadata) -> bool {
+    let is_report = |id: &str| {
+        let doc = docs.iter().find(|d| d.id == id);
+        doc.is_some_and(|d| d.tags.iter().any(|t| t == BRAINSTORM_REPORT_TAG))
+    };
+    let mut related = plan.related.iter();
+    related.any(|r| r.rel == "implements" && is_report(&r.id))
 }
 
 fn sub_items(doc: &DocMetadata) -> impl Iterator<Item = &crate::storage::docs::SubItem> {
@@ -482,6 +774,7 @@ pub(crate) mod fixture {
             doc_type.to_string(),
             "2026-01-01T00:00:00Z".to_string(),
         );
+        let mut covers: HashMap<usize, Vec<String>> = HashMap::new();
         let sub_items: Vec<SubItem> = items
             .iter()
             .enumerate()
@@ -492,6 +785,7 @@ pub(crate) mod fixture {
                     index,
                     stable_id: Some(id.to_string()),
                     description: description.to_string(),
+                    category: "feature".to_string(),
                     ..Default::default()
                 };
                 for part in parts {
@@ -503,6 +797,10 @@ pub(crate) mod fixture {
                         "milestone" => sub.milestone = Some(value),
                         "stage" => sub.dev_stage = Some(value),
                         "category" => sub.category = value,
+                        "covers" => {
+                            covers.insert(index, value.split(',').map(str::to_string).collect());
+                        }
+                        "parent" => sub.tree_parents = vec![value],
                         _ => panic!("{line}"),
                     }
                 }
@@ -518,6 +816,11 @@ pub(crate) mod fixture {
             updated_at: String::new(),
             items: vec![serde_json::from_value(section).unwrap()],
         });
+        // Not stored, so it did not survive the round trip.
+        let stored = doc.verification.iter_mut().flat_map(|v| &mut v.items);
+        for sub in stored.flat_map(|item| &mut item.sub_items) {
+            sub.covers = covers.remove(&sub.index).unwrap_or_default();
+        }
         doc
     }
 
@@ -906,5 +1209,180 @@ t7 skipped",
             };
             assert_eq!(is_plan_link(&docs, &link), expected, "{target} {label}");
         }
+    }
+
+    /// A plan item that covers requirements, some of them with tasks.
+    fn covering(tree: &str) -> Roadmap {
+        let docs = [
+            fixture::plan("a", "A", &["PL-1 One | covers=FR-1,FR-9", "PL-2 Two"]),
+            fixture::doc(
+                "spec",
+                "reqs",
+                "R",
+                &[
+                    "FR-1 Group",
+                    "FR-2 Leaf | parent=FR-1",
+                    "FR-3 Leaf | parent=FR-1",
+                    "FR-4 Built | parent=FR-1 | stage=implemented",
+                    "FR-5 Other",
+                    "AT-1 Check | category=check",
+                ],
+            ),
+        ];
+        fixture::roadmap(&docs, &[], tree)
+    }
+
+    #[test]
+    fn an_item_lacks_the_leaves_it_covers_that_nobody_does() {
+        for (tree, missing) in [
+            ("", &["FR-2", "FR-3"][..]),
+            ("t1 todo PL-1 FR-2", &["FR-3"]),
+            // Running a test, and work that was dropped, are not doing it.
+            (
+                "t1 todo PL-1 FR-2:executes\nt2 skipped PL-1 FR-3",
+                &["FR-2", "FR-3"],
+            ),
+            ("t1 done PL-1 FR-2 FR-3", &[]),
+        ] {
+            let got = covering(tree);
+            assert_eq!(got.items[0].missing, missing, "{tree}");
+            assert_eq!(got.items[0].complete, missing.is_empty(), "{tree}");
+            assert!(got.items[1].missing.is_empty());
+            let mut awaiting: Vec<&str> = got.awaiting_start().into_iter().collect();
+            awaiting.sort_unstable();
+            assert_eq!(awaiting, missing, "{tree}");
+        }
+    }
+
+    #[test]
+    fn work_for_an_item_that_is_elsewhere_keeps_it_open() {
+        for (tree, outside) in [
+            ("t1 done PL-1 FR-2\nt2 todo FR-3", &[("t2", &[][..])][..]),
+            ("t1 done PL-1 FR-2\nt2 todo PL-2 FR-3", &[("t2", &["PL-2"])]),
+            // Kept off the roadmap, it is still not done.
+            (
+                "t1 done PL-1 FR-2\nt2 todo FR-3 #no-roadmap",
+                &[("t2", &[])],
+            ),
+            ("t1 done PL-1 FR-2\nt2 done PL-2 FR-3", &[]),
+            ("t1 done PL-1 FR-2\nt2 todo PL-1 FR-3", &[]),
+        ] {
+            let got = covering(tree);
+            let item = &got.items[0];
+            let found: Vec<(&str, Vec<&str>)> = item
+                .outside_tasks
+                .iter()
+                .map(|o| {
+                    (
+                        o.task_id.as_str(),
+                        o.items.iter().map(String::as_str).collect(),
+                    )
+                })
+                .collect();
+            let expected: Vec<(&str, Vec<&str>)> = outside
+                .iter()
+                .map(|(t, items)| (*t, items.to_vec()))
+                .collect();
+            assert_eq!(found, expected, "{tree}");
+            assert_eq!(item.is_unlinked(), !outside.is_empty(), "{tree}");
+        }
+    }
+
+    #[test]
+    fn requirements_whose_parents_form_a_circle_are_still_missing() {
+        let docs = [
+            fixture::plan("a", "A", &["PL-1 One | covers=FR-1"]),
+            fixture::doc(
+                "spec",
+                "r",
+                "R",
+                &["FR-1 F | parent=FR-2", "FR-2 G | parent=FR-1"],
+            ),
+        ];
+        assert_eq!(fixture::roadmap(&docs, &[], "").items[0].missing, ["FR-1"]);
+
+        // Beside one that has a leaf.
+        let docs = [
+            fixture::plan("a", "A", &["PL-1 One | covers=FR-1,FR-3"]),
+            fixture::doc(
+                "spec",
+                "r",
+                "R",
+                &["FR-1 F | parent=FR-2", "FR-2 G | parent=FR-1", "FR-3 H"],
+            ),
+        ];
+        assert_eq!(
+            fixture::roadmap(&docs, &[], "").items[0].missing,
+            ["FR-1", "FR-3"]
+        );
+    }
+
+    /// An item of a brainstorm's plan has neither requirements nor tasks when a
+    /// bug is put there; that bug is not its work.
+    #[test]
+    fn a_found_issue_does_not_finish_an_item_nobody_began() {
+        let mut report = fixture::doc("note", "bs", "Report", &[]);
+        report.tags = vec![BRAINSTORM_REPORT_TAG.to_string()];
+        let mut plan = fixture::plan("a", "A", &["PL-1 One", "PL-2 Two | stage=tested"]);
+        let one = |docs: &[DocMetadata], tasks: &str| {
+            let item = &fixture::roadmap(docs, &[], tasks).items[0];
+            (item.complete, item.lacks_tasks())
+        };
+        let bug = "t1 done PL-1 #bug #found-during-loop";
+        // Any other plan is judged by the tasks it has.
+        assert_eq!(one(&[plan.clone(), report.clone()], bug), (true, false));
+
+        plan.related = vec![crate::storage::docs::DocRelation {
+            id: report.id.clone(),
+            rel: "implements".to_string(),
+        }];
+        let docs = [plan, report];
+        assert_eq!(one(&docs, bug), (false, true));
+        let both = format!("{bug}\nt2 done PL-1");
+        assert_eq!(one(&docs, &both), (true, false));
+        // Somebody confirmed the second one: only the bug is left to do.
+        let two = |tasks: &str| fixture::roadmap(&docs, &[], tasks).items[1].complete;
+        assert!(!two("t1 todo PL-2 #bug"));
+        assert!(two("t1 done PL-2 #bug"));
+
+        // The report cannot be read.
+        let mut r = fixture::roadmap(&docs[..1], &[], bug);
+        assert!(r.items[0].complete);
+        assert!(r.doubt_unread(&docs[..1]));
+        assert!(!r.items[0].complete);
+    }
+
+    #[test]
+    fn an_item_is_finished_when_others_carried_out_what_it_covers() {
+        let docs = [
+            fixture::plan("a", "A", &["PL-1 One | covers=FR-1", "PL-2 Two"]),
+            fixture::doc("spec", "r", "R", &["FR-1 F"]),
+        ];
+        let one = |tasks: &str| fixture::roadmap(&docs, &[], tasks).items[0].complete;
+        assert!(!one("t1 todo PL-2 FR-1"));
+        assert!(one("t1 done PL-2 FR-1"));
+        assert!(!one("t1 done PL-2 FR-1\nt2 todo PL-1"));
+    }
+
+    #[test]
+    fn a_covered_requirement_in_an_unreadable_document_is_missing() {
+        let docs = [
+            fixture::plan("a", "A", &["PL-1 One | covers=FR-1,FR-2"]),
+            fixture::doc("spec", "r", "R", &["FR-1 F"]),
+        ];
+        let mut r = fixture::roadmap(&docs, &[], "t1 done PL-1 FR-1");
+        assert_eq!(r.plans[0].state, PlanState::Complete);
+        assert!(r.doubt_unread(&docs));
+        assert_eq!(r.plans[0].state, PlanState::Active);
+        assert_eq!(r.items[0].missing, ["FR-2"]);
+    }
+
+    #[test]
+    fn requirement_ids_leaves_out_plans_and_checks() {
+        let docs = [
+            fixture::plan("a", "A", &["PL-1 One"]),
+            fixture::doc("spec", "r", "R", &["FR-1 F", "AT-1 T | category=check"]),
+        ];
+        assert_eq!(requirement_ids(&docs), HashSet::from(["FR-1"]));
     }
 }

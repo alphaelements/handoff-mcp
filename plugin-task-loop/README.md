@@ -26,7 +26,7 @@ implementation, adversarial testing, and architectural review.
   elite-developer (Fable — the single agent of the `elite` profile: implements with TDD, tests its own work adversarially, runs the full suite, reviews and fixes in one context, and reports seven stages per task; reads handoff state and never writes it. `session-execute` launches exactly one per round under `profile: 'elite'`, in place of the developers, the tester, and the reviewer),
   requirement-worker (Sonnet — decomposes one scope into a requirement-layer document with acceptance criteria),
   requirement-checker (Sonnet) and requirement-reviewer (Opus) — read-only requirement quality gates (per-document 29148/NFR/completeness check, plus the opt-in ISO 29119 `test_spec` check of scaffolded test specifications; cross-document duplicate/contradiction/omission review),
-  requirement-registrar (Sonnet — registers finished requirement docs: trace_scaffold, trace_tasks, lint verification)
+  requirement-registrar (Sonnet — checks links and lint of finished requirement docs; creates verification items and tasks only when all are wanted at once)
 - **Workflow** — `session-execute` (parallel implement -> test -> review -> close, with owner-limited rework)
 - **Command** — `/session-loop` (session manager orchestrator)
 - **Plan runs** — `/session-loop plan: <selector>` (a plan's slug or id, a plan item, a milestone, or a word of a title or priority), and `/session-loop` without arguments in a project with an active plan, take their tasks from `handoff_roadmap(action="next")`: the plan scope is recorded, approval follows the plan's `approval` setting, tasks are claimed, and the loop goes on only while `next` says `ready`. The procedure is the `session-loop-plan` skill
@@ -47,13 +47,13 @@ implementation, adversarial testing, and architectural review.
 - Technical research reuses research-investigator and research-verifier
 - **Workflow** — `brainstorm-execute` (Stream A: parallel technical investigation; Stream B: regulatory director -> parallel investigators -> integration; then adversarial review of both; under `profile: 'elite'` one elite-investigator covers both streams and its report is mapped onto the same result shape). Launched through the `brainstorm-execute` skill, never as an inline script
 - **Skill** — `brainstorm-execute` (how the coordinator builds the workflow args, reads the result and files findings into report sections 6.1-6.4)
-- **Command** — `/brainstorm-loop` (brainstorm coordinator; Phases 0-1 and 3-4 dialogue with proposal-style facilitation and a hidden coverage tracker, Phase 2 research, delegate mode; recommends `/spec-loop` next (optional) and hands the finalized report to `/requirement-loop` either way)
+- **Command** — `/brainstorm-loop` (brainstorm coordinator; Phases 0-1 and 3-4 dialogue with proposal-style facilitation and a hidden coverage tracker, Phase 2 research, delegate mode; recommends `/spec-loop` next (optional) and hands the finalized report to `/requirement-loop` either way). It ends in a report and, once the user approves the proposal, a roadmap (`doc_type: plan`) made from it; it makes no tasks
 
 ### Requirement loop
 - **Agents** — requirement-worker (Sonnet), requirement-checker (Sonnet), requirement-reviewer (Opus), requirement-registrar (Sonnet), test-spec-worker (Sonnet — completes the `(TBD)` preconditions / steps / environment of scaffold-generated ISO 29119 test items; marks guesses `(要確認)`; never changes `method` or `priority`),
   elite-requirement-author (Fable — the single agent of the `elite` profile: decomposes every scope, checks each document against ISO/IEC/IEEE 29148, reviews them across documents, fixes what it finds within `max_rounds`, and registers them in one context. `requirement-execute` launches exactly one under `profile: 'elite'`, in place of the workers, checkers, reviewer, registrar and test-spec-worker)
 - **Workflow** — `requirement-execute` (draft per scope -> check per document -> cross-document review -> register tasks and verification links; under `profile: 'elite'` one elite-requirement-author runs all four stages and its report is mapped onto the same result shape)
-- **Command** — `/requirement-loop` (requirements coordinator; Phase 0 imports the approved `/spec-loop` specification when one exists, else the brainstorm report or manual input; Phases 0-2 elicitation dialog, Phases 3-4 Workflow, Phases 5-6 close-out)
+- **Command** — `/requirement-loop` (requirements coordinator; Phase 0 imports the approved `/spec-loop` specification when one exists, else the brainstorm report or manual input; Phases 0-2 elicitation dialog, Phases 3-4 Workflow, Phases 5-6 close-out). Requirements are written for one plan item at a time (`plan: <slug> item: <PL id>`) and assigned to it with `covers`; `/session-loop` makes its tasks when the item is started. `tasks: all` makes one task per requirement at once
 - **Security minimum (opt-in)** — with `[onboarding] security_min_nfr = true` in `config.toml`, Phase 2 does not pass its gate until the user has decided three security items (handling of secrets, validation of external input, dependency updates): each becomes an `NFR-` requirement or is ruled out of scope with a reason, recorded in a `## Security minimum` section of the NFR document. Off by default; Phase 2 is unchanged without the key
 - **Suspend / resume** — the flow can be stopped at any gate; its state (`reqflow_state`) is saved in the session `environment` and a later `/requirement-loop` resumes from the saved phase, re-running only scopes that are not yet registered
 
@@ -308,6 +308,7 @@ After installation:
 
 # Requirements authoring workflow (resumes automatically if a suspended flow exists)
 /requirement-loop
+/requirement-loop plan: auth-roadmap item: PL-AUTH-002
 
 # Fix one bug: failing test first, approval, fix, same test, full suite
 /bugfix-loop add returns 3 for -1 and -2

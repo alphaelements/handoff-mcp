@@ -1255,7 +1255,7 @@ fn run_ops(
             json!({
                 "project_dir": p,
                 "select": {"layers": ["requirement"]},
-                "mode": "apply",
+                "mode": "apply", "allow_bulk": true,
                 "estimate_hours": 1.0,
                 "limit": 20,
             }),

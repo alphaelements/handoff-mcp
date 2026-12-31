@@ -16,7 +16,7 @@ struct Project {
 
 impl Project {
     fn new() -> Self {
-        let sandbox = Sandbox::initialized("");
+        let sandbox = Sandbox::ungated("");
         let mut server = sandbox.server();
         server.ok(
             "handoff_update_config",

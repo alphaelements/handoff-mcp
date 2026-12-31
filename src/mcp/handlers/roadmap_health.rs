@@ -55,6 +55,27 @@ pub(super) fn read_roadmap(handoff: &Path, docs: &[DocMetadata]) -> Result<Roadm
     })
 }
 
+/// The requirements among `docs` that wait for their plan item to be started
+/// ([`Roadmap::awaiting_start`]). Empty when the roadmap cannot be read, so that
+/// nothing is left out unseen.
+pub(super) fn awaiting_start(handoff: &Path, docs: &[DocMetadata]) -> HashSet<String> {
+    let covers_something = docs
+        .iter()
+        .flat_map(|d| d.verification.iter())
+        .flat_map(|v| &v.items)
+        .flat_map(|item| &item.sub_items)
+        .any(|sub| !sub.covers.is_empty());
+    if !covers_something {
+        return HashSet::new();
+    }
+    read_roadmap(handoff, docs)
+        .map(|roadmap| {
+            let ids = roadmap.awaiting_start().into_iter();
+            ids.map(str::to_string).collect()
+        })
+        .unwrap_or_default()
+}
+
 /// `roadmap_health` of `load_context`: `None` when nothing is missing and
 /// nothing waits to be sorted out.
 pub(super) fn health(project: &Project<'_>) -> Option<Value> {

@@ -544,7 +544,14 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         let text = std::fs::read_to_string(p).ok()?;
         serde_json::from_str::<SessionData>(&text).ok()
     });
-    for w in collect_save_warnings(stored.as_ref().unwrap_or(&handoff_updates), project_dir) {
+    // What the next session needs is asked for when this one ends.
+    let notes = stored.as_ref().unwrap_or(&handoff_updates);
+    let gaps = if keep_active {
+        Vec::new()
+    } else {
+        collect_save_warnings(notes, project_dir)
+    };
+    for w in gaps {
         msg.push_str(&format!("\n{w}"));
     }
 

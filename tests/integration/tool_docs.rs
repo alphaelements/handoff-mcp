@@ -3676,6 +3676,8 @@ fn doc_save_plan_item_without_order_warns_diag_d004() {
 #[test]
 fn doc_save_plan_item_without_milestone_warns_diag_d004() {
     let (_tmp, dir) = setup_project();
+    // Only a project that has milestones is asked for one.
+    call(&dir, "handoff_add_milestone", json!({ "name": "m1" }));
     let body = "# P\n\n### PL-002 B\n\n- order: 2\n\nB.\n";
     let p = save_with_body(&dir, "d004-ms", plan_args(body, json!({})));
     let ws = d004_warnings(&p);
@@ -3689,6 +3691,7 @@ fn doc_save_plan_item_without_milestone_warns_diag_d004() {
 #[test]
 fn doc_save_plan_doc_level_milestone_silences_d004_and_save_is_not_blocked() {
     let (_tmp, dir) = setup_project();
+    call(&dir, "handoff_add_milestone", json!({ "name": "m1" }));
     let ok_body = "# P\n\n### PL-003 C\n\n- order: 1\n\nC.\n";
     let p = save_with_body(
         &dir,

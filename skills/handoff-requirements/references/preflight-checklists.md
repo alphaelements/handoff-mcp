@@ -68,6 +68,12 @@ conversation or in a task note; nothing here is recorded by a tool.
 **Deliverables:** specification-layer documents and verification items for every requirement.
 **Quality bar:** coverage is complete on the horizontal axis and non-zero on the vertical axis.
 
+**When tasks are made at the start of each plan item** (`/requirement-loop` with `tasks: on_start`, the default), only this counts here; the assignment to plan items is checked at Gate 5 and the rest when the item is started:
+
+- [ ] `on_start`: a reviewer (a person or a review agent) has read the documents and passed them.
+
+Otherwise:
+
 - [ ] A basic-specification document exists. `handoff_doc_list` and look for a document whose `layer` is `basic_spec`.
 - [ ] Verification items exist for the acceptance and system-test layers. Generate them with `handoff_trace_scaffold(items=[...], target_doc="<slug>", mode="preview")`, review, then `mode="apply"`.
 - [ ] Horizontal coverage (requirement to its verification) is 100%. `handoff_trace_report` shows `coverage` per layer; list the rest with `handoff_trace_next(kinds=["write_verification"])`.
@@ -76,11 +82,11 @@ conversation or in a task note; nothing here is recorded by a tool.
 
 ## Gate 5: roadmap complete
 
-**Deliverables:** plan document, tasks linked to requirements, schedule, baseline, approval.
-**Quality bar:** every requirement that needs implementation has a task, and the baseline is taken.
+**Deliverables:** plan document whose items cover the requirements, baseline, approval; tasks and a schedule only when all tasks are made at once.
+**Quality bar:** every requirement that needs implementation is covered by a plan item (or has a task), and the baseline is taken.
 
 - [ ] A plan document exists. `handoff_doc_list(doc_type="plan")`.
-- [ ] Tasks exist for every requirement that needs implementation. `handoff_trace_tasks` proposes missing ones (preview first) and `handoff_list_tasks` shows what is filed.
-- [ ] The schedule was computed. `handoff_auto_schedule` was run (use `dry_run=true` first to check) after the last task change.
+- [ ] Every requirement that needs implementation is named in `- covers:` of a plan item (`handoff_doc_req_list` shows `covers`), or is put off with a reason in the overview of the plan, or, without a plan, has a task. The tasks of a plan item are made when it is started.
+- [ ] Only when all tasks were made at once: the schedule was computed. `handoff_auto_schedule` was run (use `dry_run=true` first to check) after the last task change.
 - [ ] A baseline snapshot was taken. `handoff_trace_baseline(action="create", tag="<release or plan name>")`, then `handoff_trace_baseline(action="list", limit=1)` to confirm.
 - [ ] The user has approved the plan (record the approval in the plan document or the session decisions).

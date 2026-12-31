@@ -158,10 +158,9 @@ fn new_requirement_ids(saved: &Value) -> Vec<String> {
         .into_iter()
         .flatten()
         .filter(|w| w["code"] == "NEW_REQUIREMENT_DETECTED")
-        .filter_map(|w| w["message"].as_str())
-        .filter_map(|m| m.strip_prefix("New requirement "))
-        .filter_map(|m| m.split_whitespace().next())
-        .map(String::from)
+        .filter_map(|w| w["affected_items"].as_array())
+        .flatten()
+        .filter_map(|id| id.as_str().map(String::from))
         .collect();
     out.sort();
     out

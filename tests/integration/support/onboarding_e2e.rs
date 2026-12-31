@@ -70,6 +70,17 @@ impl Sandbox {
         sandbox
     }
 
+    /// Like [`Self::initialized`], with `[roadmap] task_gate = "warn"`: for tests
+    /// that make tasks an active plan does not hold.
+    pub fn ungated(config_tail: &str) -> Self {
+        let gate = "[roadmap]\ntask_gate = \"warn\"\n";
+        if config_tail.contains("[roadmap]\n") {
+            Self::initialized(&config_tail.replacen("[roadmap]\n", gate, 1))
+        } else {
+            Self::initialized(&format!("{gate}\n{config_tail}"))
+        }
+    }
+
     /// The sandbox as a real path: the temporary directory may be reached
     /// through a link (macOS).
     pub fn base(&self) -> &Path {

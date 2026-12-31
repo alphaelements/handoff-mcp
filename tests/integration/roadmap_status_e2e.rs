@@ -134,7 +134,7 @@ impl Project {
     }
 
     fn empty() -> Self {
-        let sandbox = Sandbox::initialized("[roadmap]\nauto_place = \"off\"\n");
+        let sandbox = Sandbox::ungated("[roadmap]\nauto_place = \"off\"\n");
         let server = sandbox.server();
         Self { sandbox, server }
     }

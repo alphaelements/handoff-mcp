@@ -466,7 +466,7 @@ fn trace_tasks_generated_task_recomputes() {
 
     let out = p.call(
         "handoff_trace_tasks",
-        json!({ "items": ["FR-001"], "mode": "apply", "estimate_hours": 1.0 }),
+        json!({ "items": ["FR-001"], "mode": "apply", "allow_bulk": true, "estimate_hours": 1.0 }),
     );
 
     assert_eq!(

@@ -71,7 +71,7 @@ Done when: `ready` is `true` and `cmd_test` is `pass`.
 
 ## Step 5: `/brainstorm-loop`
 
-**What happens:** Claude talks with you about what to build and for whom, has the open points researched, and writes the outcome down as a brainstorm report. You only answer yes, no or "more like this".
+**What happens:** Claude talks with you about what to build and for whom, has the open points researched, and writes the outcome down as a brainstorm report and a roadmap: a plan document whose items say what is built in which order. You only answer yes, no or "more like this".
 
 The user types `/brainstorm-loop <the idea in one sentence>`. The loop asks before it starts its research. A user who answers "I'll leave the rest to you" lets Claude settle the remaining questions and confirms the result once at the end.
 
@@ -79,21 +79,19 @@ Done when: `handoff_next_step` answers `no_requirements`.
 
 ## Step 6: `/requirement-loop`
 
-**What happens:** The brainstorm report becomes requirements, each with acceptance criteria that say how to tell it is met. The loop asks for your approval between its phases and ends by creating the tasks to work on.
+**What happens:** The brainstorm report becomes requirements, each with acceptance criteria that say how to tell it is met. The loop asks for your approval between its phases and assigns the requirements to the first item of the roadmap, whose tasks are made in step 7.
 
 The user types `/requirement-loop`. The loop finds the brainstorm report by itself, so nothing has to be repeated.
 
-Done when: `handoff_next_step` answers `ready_tasks`.
+Done when: `handoff_next_step` answers `no_tasks` and names `handoff_roadmap(action: "next")`, which lists the requirements of the first item in `missing`. When the loop filed something to be done later, it names that task instead; that is fine too.
 
-### Optional after step 6: a plan document
+### Optional: without a plan document
 
-The requirements and their tasks can also be laid out as a roadmap: a plan document whose items (headed PL-001, PL-002, ...) carry an order and a milestone, so the Roadmap and the task order follow it. This is optional, and `/session-loop` in step 7 runs without a plan document, so skip it for a first round of one requirement and one task.
-
-`/requirement-loop` already writes a plan document at the end of its roadmap phase. A project that has milestones but no plan creates one by hand: follow the [plan document procedure](../handoff/references/milestones.md#plan-document-procedure) of the `handoff` skill, and the heading structure and attribute lines in the [plan authoring guide](../handoff-docs/references/plan-authoring.md) of the `handoff-docs` skill.
+The roadmap is optional: `/session-loop` in step 7 also runs without a plan document. When none was wanted in step 5, `/requirement-loop` offers to write one. A project that has milestones but no plan creates one by hand: follow the [plan document procedure](../handoff/references/milestones.md#plan-document-procedure) of the `handoff` skill, and the heading structure and attribute lines in the [plan authoring guide](../handoff-docs/references/plan-authoring.md) of the `handoff-docs` skill.
 
 ## Step 7: `/session-loop`
 
-**What happens:** Claude picks the tasks that are ready, shows a plan and, once you approve it, has agents implement and test each task, writing the test first. A task whose done criteria are all met becomes `done`.
+**What happens:** Claude takes up the first item of the roadmap, makes its tasks (one per result that can be reviewed on its own), shows a plan and, once you approve it, has agents implement and test each task, writing the test first. A task whose done criteria are all met becomes `done`.
 
 The user types `/session-loop`. Before it plans, the loop repeats the readiness check of step 4, so the test command has to pass. It also looks for a smoke command under `[commands]`; a project without one gets a note that the smoke check was skipped, which is not a failure.
 

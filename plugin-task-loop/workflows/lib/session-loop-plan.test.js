@@ -150,11 +150,17 @@ test('a session left open is offered, and the empty one is closed after taking i
 });
 
 test('plan items without tasks are split before the batch', () => {
-  const s = section(SKILL, '## 4. Make tasks for items that have none');
+  const s = section(SKILL, '## 4. Make the tasks of the item that is up');
   assert.match(s, /`unlinked_items`/);
   assert.match(s, /`before_batch: true`/);
-  assert.match(s, /`plan_items: \["<item id>"\]`/);
-  assert.match(s, /call `next` again/);
+  assert.match(s, /handoff_trace_tasks\(mode="propose", plan_item="<item id>"\)/);
+  assert.match(s, /handoff_trace_scaffold\(items=/);
+  for (const field of ['notes', 'done_criteria', 'scope_paths', 'requirement_ids', 'plan_items']) {
+    assert.ok(s.includes(`\`${field}\``), field);
+  }
+  assert.match(s, /`outside_tasks`/);
+  assert.match(s, /`needs_detail: true`/);
+  assert.match(s, /call `next` again/i);
 });
 
 test('one session works one track of the answer', () => {
@@ -325,7 +331,7 @@ const SECTION_RULES = [
     /before each session and each task[^.]*stop and ask the user/i,
   ],
   [
-    '## 4. Make tasks for items that have none',
+    '## 4. Make the tasks of the item that is up',
     'other empty items wait',
     /Leave items without `before_batch` alone/,
   ],

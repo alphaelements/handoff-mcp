@@ -128,6 +128,14 @@ fn drift_project() -> (tempfile::TempDir, PathBuf, Server, String) {
         "handoff_init",
         json!({ "project_dir": pd(&dir), "project_name": "drift-next" }),
     );
+    // The tasks of these tests are linked to the plan after they are made.
+    let config = dir.join(".handoff/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        format!("{text}\n[roadmap]\ntask_gate = \"warn\"\n"),
+    )
+    .unwrap();
     server.call(
         "handoff_doc_save",
         json!({

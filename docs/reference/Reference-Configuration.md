@@ -101,7 +101,7 @@ A key is written with dots: `settings.done_task_limit` is the key `done_task_lim
 
 | Key | Default | Meaning |
 |---|---|---|
-| `roadmap.*` | not set | `auto_place` and `[roadmap.defaults]`, see [Roadmap](Roadmap) |
+| `roadmap.*` | not set | `auto_place`, `task_gate` and `[roadmap.defaults]`, see [Roadmap](Roadmap) |
 
 ## `[trace]`
 

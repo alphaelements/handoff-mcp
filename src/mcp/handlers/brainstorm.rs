@@ -1310,7 +1310,7 @@ pub fn handle_start(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             "title": format!("ブレストレポート: {title_topic}"),
             "body": render_report(&state, None),
             "doc_type": "note",
-            "tags": ["brainstorm", "brainstorm-report"],
+            "tags": ["brainstorm", crate::roadmap::BRAINSTORM_REPORT_TAG],
         }),
     )
     .and_then(|saved| doc_id_of(&saved));
@@ -1467,6 +1467,25 @@ pub fn handle_turn(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     })
 }
 
+/// The plans made from the report `report_doc_id`: the plan documents that
+/// `implements` it. Read from the documents each time, so a plan made by hand or
+/// later counts too. Also says which documents could not be looked at.
+fn plans_of(handoff: &Path, report_doc_id: &str) -> Result<(Vec<Value>, Vec<String>)> {
+    let docs = crate::storage::docs::DocSet::load(handoff)?;
+    let plans = docs
+        .docs()
+        .iter()
+        .filter(|doc| doc.doc_type == crate::roadmap::PLAN_DOC_TYPE)
+        .filter(|doc| {
+            let mut related = doc.related.iter();
+            related.any(|r| r.rel == "implements" && r.id == report_doc_id)
+        })
+        .map(|doc| json!({ "doc_id": doc.id, "slug": doc.slug, "title": doc.title }))
+        .collect();
+    let warnings = super::auto_place::unreadable_plans_warning(handoff, docs.unreadable());
+    Ok((plans, warnings.into_iter().collect()))
+}
+
 pub fn handle_status(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let id = required_str(arguments, "brainstorm_id")?;
     let state = load_state(&ctx.handoff_dir, &id)?;
@@ -1484,10 +1503,12 @@ pub fn handle_status(ctx: &HandlerContext, arguments: &Value) -> Result<String> 
         })
         .collect();
     let decisions: Vec<&str> = state.decisions.iter().map(|d| d.text.as_str()).collect();
+    let (plans, warnings) = plans_of(&ctx.handoff_dir, &state.report_doc_id)?;
 
     let mut response = json!({
         "brainstorm_id": state.brainstorm_id,
         "topic": state.topic,
+        "plans": plans,
         "phase": state.status,
         "turn_count": state.turn_count,
         "attachments_count": state.attachments.len(),
@@ -1507,6 +1528,9 @@ pub fn handle_status(ctx: &HandlerContext, arguments: &Value) -> Result<String> 
         .as_object_mut()
         .expect("json! object literal")
         .extend(state.extension_json());
+    if !warnings.is_empty() {
+        response["warnings"] = json!(warnings);
+    }
     to_json(&response)
 }
 

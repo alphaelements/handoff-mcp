@@ -354,7 +354,7 @@ fn trace_scaffold_is_silent_when_config_is_valid() {
 fn trace_tasks_apply(pd: &str) -> Value {
     call_tool(
         "handoff_trace_tasks",
-        json!({ "project_dir": pd, "mode": "apply", "estimate_hours": 1.0 }),
+        json!({ "project_dir": pd, "mode": "apply", "allow_bulk": true, "estimate_hours": 1.0 }),
     )
 }
 

@@ -273,7 +273,7 @@ function runExamples(pages, bin) {
             "handoff-mcp task update --title One --requirement-ids REQ-001 --estimate-hours 1",
             "handoff-mcp task update --title Two --requirement-ids REQ-002 --estimate-hours 1",
           );
-        if (name.startsWith("Roadmap"))
+        if (name.startsWith("Roadmap") || name === "Split-the-Work")
           setup.push('handoff-mcp doc save --slug roadmap --title "Address Book Roadmap" --doc-type plan --layer requirement --body-file roadmap.md');
         if (name === "Traceability")
           setup.push(

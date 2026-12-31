@@ -517,9 +517,9 @@ you before each one what is about to happen:
 | 2 | `handoff_init(project_name: "<name>", preset: "beginner")` | A `.handoff/` directory, with the [beginner preset](#beginner-preset-and-onboarding) applied |
 | 3 | `handoff-mcp setup` | `CLAUDE.md` with the project sections, and the server entry in `.mcp.json` |
 | 4 | `handoff_doctor` | The [readiness check](#readiness-check): what is still missing, and what to do about it |
-| 5 | `/brainstorm-loop` | A brainstorm report: what to build and for whom |
-| 6 | `/requirement-loop` | Requirements with acceptance criteria, and the tasks to work on |
-| 7 | `/session-loop` | Tasks implemented and tested by agents, ending in `done` |
+| 5 | `/brainstorm-loop` | A brainstorm report: what to build and for whom, and a roadmap for it |
+| 6 | `/requirement-loop` | Requirements with acceptance criteria for the first item of the roadmap |
+| 7 | `/session-loop` | The tasks of that item, implemented and tested by agents, ending in `done` |
 
 Lost on the way? `handoff_next_step` (or `handoff-mcp next-step` in a terminal)
 names the one operation to do next; see [Next step](#next-step).
@@ -771,8 +771,8 @@ rename) so a concurrent reader never sees a partially-written file.
 
 | Tool | Purpose |
 |------|---------|
-| `handoff_timer_start` | Start tracking time for a task — delegates to VSCode extension if alive, otherwise starts MCP fallback timer |
-| `handoff_timer_stop` | Stop the timer and log elapsed hours to `actual_hours` — delegates to VSCode if alive |
+| `handoff_timer_start` | Start tracking time for a task. Handed to a running VSCode extension up to v0.18.5, which has a timer of its own; later ones have none |
+| `handoff_timer_stop` | Stop the timer and log elapsed hours to `actual_hours` (also handed to such an extension) |
 | `handoff_timer_get_time` | Get current timer state (elapsed, authority, projected total) without stopping |
 
 ### Brainstorming
@@ -900,7 +900,7 @@ Every change of an approval is logged as a `roadmap.approved` event. A task reme
 | `waiting` | `review`, `merge` (in review with the label `awaiting-merge`), `user_action` (label `user-action`), `leased` or `other_session` |
 | `blocked` | A `blocked` status (with the ids of its open review board items), unfinished or missing dependencies, or a task file that cannot be read |
 | `discovered` | Bugs and improvements labelled `triage`, whatever the plan's setting for their kind, with the plan work they `blocks`. Those that no open plan item holds are listed too, with the reason in `off_roadmap`, so a plan is not `complete` while a put-off issue is left |
-| `unlinked_items` | Unfinished plan items without a task; with `before_batch: true`, make their tasks first |
+| `unlinked_items` | Unfinished plan items that lack tasks: they have none, `missing` names requirements they cover that nobody has a task for, or `outside_tasks` names unfinished tasks for these that are not on the item. With `before_batch: true`, make the tasks first (see [Tasks are made when an item is started](#tasks-are-made-when-an-item-is-started)) |
 | `item_heads` | With two or more open plan items in the scope: per item, in order, `{doc_id, item, title, task_id, task_title, state, remaining}`, where the task is what `next` offers first for that item alone (of `main`, else of `bugs`; left out when there is none, and `state` says why). A batch holds one item, so this is how the other lanes of a plan show. 10 entries (`item_heads_total` beyond) |
 | `state` | `ready`, `merge_needed`, `approval_needed`, `waiting`, `blocked`, `discovered`, `complete`, `closed` or `no_plan` (then `next_step` says what to do about it) |
 
@@ -957,12 +957,30 @@ When nothing decides, `placed` is `false`, `Info [ROADMAP_UNPLACED]` follows, an
 The other creation paths apply the rules too, parents and origins first:
 
 - `handoff_import_context` (CLI `task import`) takes `plan_items` and `origin_task_id` per task, and judges `session` by your session as it was before the import.
-- `handoff_trace_tasks` with `mode="apply"` places the implementing tasks it creates, not the test runs or VRT tasks. It makes no task for a plan item unless `items` names it.
+- `handoff_trace_tasks` with `mode="apply"` puts the implementing tasks it creates on the item named in `plan_item`, which it asks for while a plan is active; not the test runs or VRT tasks. It makes no task for a plan item unless `items` names it.
 - `handoff_review_resolve` with `escalate` places the `user-action` task, with the item's `task_id` as its origin, and answers with `roadmap_placement`.
 
 The first two sum up all their tasks in `roadmap: {"placed":[{"task_id","items","reason"}],"unplaced":[...]}` (a line of the import's text, a key of the generator's JSON) and name the unplaced ones in a single `Info [ROADMAP_UNPLACED]`.
 
 `[roadmap] auto_place` in `config.toml` is `auto` (default), `suggest` (`origin` and `session` only name their item first among the candidates) or `off` (only `explicit` and `inherited`, without the notice).
+
+**New tasks have to be on the plan.** While a plan is active, `handoff_update_task` refuses to create a task that none of the rules above puts on an item (`ROADMAP_TASK_GATE`, with the candidates), so that no work is filed where nobody looks for it. Name the item in `plan_items`; or label the task `triage` when the user should sort it out, or `no-roadmap` with the reason in `notes` when it belongs to no plan. `[roadmap] task_gate` is `block` (default), `warn` (create it and say `ROADMAP_UNPLACED`) or `off` (create it and say nothing). The command line, the import and the review board are not held back. A task that is put on an item without `notes` or `done_criteria` is answered with `Info [TASK_THIN]`.
+
+### Tasks are made when an item is started
+
+A plan item can say which requirements it is there to carry out:
+
+```markdown
+## PL-002 Sign-in
+- order: 2
+- covers: FR-010, FR-011, NFR-003
+```
+
+- `next` and `status` show them as `covers`. A requirement with children stands for its leaves. An item is not complete while one of them has no task (`missing`), unless the requirement is built already, or while an unfinished task for one of them is not on the item (`outside_tasks`).
+- Until the item is started, its requirements are not reported one by one: `handoff_trace_next` leaves them out of `create_task`, `write_verification` and `refine`, `handoff_trace_lint` leaves out `unverified`, `unrefined` and `missing_profile_layer`, and both give their number as `awaiting_start`.
+- When the item is up, `handoff_trace_tasks(mode="propose", plan_item="PL-002")` gathers the text, acceptance criteria, specs, tests, code and similar tasks of what is missing, for the AI to write one task per deliverable. `mode="apply"`, which makes one task per requirement, needs `allow_bulk: true`.
+- An id in `covers` that is no requirement is warned about on save (`PLAN_COVERS_UNKNOWN`). To drop a requirement, take it out of `covers` and say why in the text of the item.
+- A task of `resume` or `batch` with `needs_detail: true` has nothing but its title: no notes, no paths, and no criterion written for it.
 
 ### User Review Board
 
@@ -1025,7 +1043,7 @@ Images are given relative to the project directory, or as absolute paths (`image
 | `handoff_trace_next` | Read-only prioritized worklist of V-model items/tasks still needing attention |
 | `handoff_trace_test_run` | Test run definitions and dynamically-computed progress (create/record/progress/list) |
 | `handoff_trace_propose` | Read-only suggestion of existing V-model items covering a task, plus a ready-to-review template for a new one |
-| `handoff_trace_tasks` | Generate one task per V-model item still missing the task role it needs |
+| `handoff_trace_tasks` | Gather what is needed to write the tasks of requirements nobody implements yet (`propose`), or make one task per item (`apply`) |
 | `handoff_trace_update` | Bulk-mutation entry point over several op kinds (upsert_item, link, unlink, suspect clear, approval, …) in one call |
 
 Documents live in `.handoff/docs/` as single `_doc.<slug>.md` files (YAML
@@ -1392,7 +1410,7 @@ ai_estimate_multiplier = 0.2  # Multiplier turning human estimates into AI-effor
 # default_estimate_hours = 2.0  # auto_schedule's assumed hours for tasks without an estimate (default 8.0)
 # schedule_stale_notice = false # Stop adding `schedule_stale: true` to update_task / doc_save responses (default true)
 # layer_missing_notice = false  # Stop the DIAG-D001 warning for layer-less spec/design documents (default true)
-timer_provider = "auto"       # "auto" | "vscode" | "mcp" | "off"
+timer_provider = "auto"       # "auto" | "mcp" | "off"; "vscode" needs an extension up to v0.18.5
 timer_authority_ttl_secs = 30 # Heartbeat freshness TTL for authority.json
 timer_idle_timeout_minutes = 10 # Idle pause threshold for editors; the server does not read it
 
@@ -1473,6 +1491,7 @@ manual_checks = ["docs_updated", "store_listing"]   # Items a person confirms: m
 
 [roadmap]
 # auto_place = "auto"      # auto, suggest, off
+# task_gate = "block"      # block, warn, off
 
 [roadmap.defaults]         # Plan settings, unless a plan says otherwise
 # found_bugs = "parallel"
@@ -1676,11 +1695,12 @@ The states are checked in this order, and the first that applies is returned:
 | 3 | `review_pending` | a task is in `review` | confirm that task (`handoff_get_task`) |
 | 4 | `in_progress` | a task is `in_progress`, or a session is active | resume it |
 | 5 | `no_brainstorm` | no finalized brainstorm report and no requirement item | `/brainstorm-loop` |
-| 6 | `no_requirements` | the requirement layer has no item | `/requirement-loop` |
-| 7 | `no_tasks` | requirement items exist, but the project has no task | `handoff_trace_tasks(select: {layers: ["requirement"]})` previews the tasks to make; add `mode: "apply"` and `estimate_hours` to create them |
+| 6 | `no_requirements` | the requirement layer has no item, or only those of a plan made from a brainstorm and no task exists | `/requirement-loop` (with the first plan item) |
+| 7 | `no_tasks` | requirement items exist, but the project has no task | with an active plan `handoff_roadmap(action: "next")`, else `handoff_trace_tasks(mode: "propose", select: {layers: ["requirement"]})`, which gathers what you need to write the tasks |
 | 8 | `ready_tasks` | a `todo` task whose dependencies are all done or skipped | `/session-loop` |
-| 9 | `release_ready` | no unfinished task, and a milestone that is neither released nor cancelled | `handoff_release_check` (see [Release check](#release-check)) |
-| 10 | `all_done` | none of the above | plan what comes next (`/brainstorm-loop`); when unfinished tasks remain that cannot start, clear what blocks them |
+| 9 | `plan_unfinished` | no task can be started, and an active plan has unfinished items | `handoff_roadmap(action: "next")` |
+| 10 | `release_ready` | no unfinished task, and a milestone that is neither released nor cancelled | `handoff_release_check` (see [Release check](#release-check)) |
+| 11 | `all_done` | none of the above | plan what comes next (`/brainstorm-loop`); when unfinished tasks remain that cannot start, clear what blocks them |
 
 - `action.command` is a slash command, a tool call or a sentence to act on.
 - `facts` holds the counts the decision looked at (`doctor`, `tasks`,
@@ -1776,6 +1796,7 @@ milestone ships: is everything it promised done, verified and safe to release?
 | `tasks_done` | every leaf task of the milestone is `done` or `skipped` (`refs` lists the others). A subtask without a milestone of its own belongs to its parent's |
 | `no_open_bugs` | no task of the milestone labelled `bug` is still open |
 | `requirements_verified` | every requirement-layer item planned for the milestone is `passing`, and none of those passes rests on an outdated result (`refs` lists the others; `skip` when the milestone has no requirement). Items only a plan document defines are not requirements. An outdated result is one `handoff_trace_suspect` lists in `reverify` that no later pass has answered: verify again and record it, or clear the mark when the change has no effect. For a changed referenced file, set `impl_refs`/`test_refs` again |
+| `plan_items_ready` | no open plan item of the milestone lacks tasks (`refs` lists those that do, see `unlinked_items` in [Roadmap](#roadmap)) |
 | `tests_pass` / `smoke_pass` | `[commands] test` / `smoke` ran with exit code 0 |
 | `secrets_untracked` / `dependencies_audited` | see [Secrets files and the dependency audit](#secrets-files-and-the-dependency-audit) |
 | `manual:<name>` | a person confirmed it; one item per entry of `[release] manual_checks` (`manual` until then) |
@@ -1830,7 +1851,7 @@ milestone becomes `released`
 | `block` | The call is rejected with the same list and nothing changes. `force: true` releases anyway, with the items as warnings |
 
 Releasing a milestone never runs a command. The items that follow from the
-project's data (`tasks_done`, `no_open_bugs`, `requirements_verified`,
+project's data (`tasks_done`, `no_open_bugs`, `requirements_verified`, `plan_items_ready`,
 `secrets_untracked`, `manual:<name>`) are judged on the spot. The command items
 (`tests_pass`, `smoke_pass`, `dependencies_audited`) are read from the last
 result recorded in `.handoff/release/<milestone>.json`; without a record, or

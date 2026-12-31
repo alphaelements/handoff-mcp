@@ -454,10 +454,16 @@ fn trace_report_persists_next_actions_matching_the_live_tool() {
     );
     server.call("handoff_trace_report", json!({ "project_dir": pd }));
 
-    let persisted: Value = serde_json::from_str(
+    let mut persisted: Value = serde_json::from_str(
         &std::fs::read_to_string(dir.join(".handoff/docs/_trace_report.json")).unwrap(),
     )
     .unwrap();
+    // The one difference: the values of the report are a fixed contract.
+    for action in persisted["next_actions"].as_array_mut().unwrap() {
+        if action["kind"] == "create_task" {
+            action["suggest"]["arguments"]["mode"] = json!("propose");
+        }
+    }
     assert_eq!(
         persisted["next_actions"], live["actions"],
         "_trace_report.json's next_actions must match handoff_trace_next's own actions[] for the \

@@ -203,7 +203,7 @@ fn apply_mode_creates_tasks_with_links_labels_scope_and_is_idempotent() {
 
     let resp = server.call(
         "handoff_trace_tasks",
-        json!({ "project_dir": pd, "mode": "apply", "estimate_hours": 2.0 }),
+        json!({ "project_dir": pd, "mode": "apply", "allow_bulk": true, "estimate_hours": 2.0 }),
     );
     assert_eq!(resp["mode"], "apply", "{resp}");
     let created = resp["created"].as_array().unwrap();
@@ -222,7 +222,7 @@ fn apply_mode_creates_tasks_with_links_labels_scope_and_is_idempotent() {
     // skipped, nothing new created (idempotent).
     let second = server.call(
         "handoff_trace_tasks",
-        json!({ "project_dir": pd, "mode": "apply", "estimate_hours": 2.0 }),
+        json!({ "project_dir": pd, "mode": "apply", "allow_bulk": true, "estimate_hours": 2.0 }),
     );
     assert!(second["created"].as_array().unwrap().is_empty(), "{second}");
     assert_eq!(second["skipped"].as_array().unwrap().len(), 2, "{second}");
@@ -273,7 +273,7 @@ fn apply_warns_when_created_count_exceeds_profile_max_generated_per_call() {
 
     let resp = server.call(
         "handoff_trace_tasks",
-        json!({ "project_dir": pd, "mode": "apply", "estimate_hours": 1.0 }),
+        json!({ "project_dir": pd, "mode": "apply", "allow_bulk": true, "estimate_hours": 1.0 }),
     );
     let created = resp["created"].as_array().unwrap();
     assert_eq!(created.len(), 3, "{resp}");
@@ -329,7 +329,7 @@ fn apply_does_not_warn_when_limit_keeps_created_count_within_profile_max() {
 
     let resp = server.call(
         "handoff_trace_tasks",
-        json!({ "project_dir": pd, "mode": "apply", "estimate_hours": 1.0, "limit": 1 }),
+        json!({ "project_dir": pd, "mode": "apply", "allow_bulk": true, "estimate_hours": 1.0, "limit": 1 }),
     );
     let created = resp["created"].as_array().unwrap();
     assert_eq!(created.len(), 1, "{resp}");
@@ -354,7 +354,7 @@ fn apply_requires_estimate_hours_when_the_project_requires_it() {
 
     let (is_error, text) = server.call_raw(
         "handoff_trace_tasks",
-        json!({ "project_dir": pd, "mode": "apply" }),
+        json!({ "project_dir": pd, "mode": "apply", "allow_bulk": true }),
     );
     assert!(is_error, "{text}");
     assert!(text.contains("estimate_hours"), "{text}");
@@ -382,7 +382,7 @@ fn parent_id_makes_generated_tasks_children() {
         json!({
             "project_dir": pd,
             "items": ["REQ-001"],
-            "mode": "apply",
+            "mode": "apply", "allow_bulk": true,
             "parent_id": "t1",
             "estimate_hours": 1.0,
         }),
@@ -470,7 +470,7 @@ fn apply_with_scalar_items_errors_instead_of_mass_creating() {
         json!({
             "project_dir": pd,
             "items": "REQ-001",
-            "mode": "apply",
+            "mode": "apply", "allow_bulk": true,
             "estimate_hours": 1.0,
         }),
     );
@@ -536,6 +536,7 @@ fn cli_trace_tasks_preview_then_apply_round_trip() {
         "REQ-001",
         "--mode",
         "apply",
+        "--allow-bulk",
         "--estimate-hours",
         "1.5",
     ]);

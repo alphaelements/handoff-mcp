@@ -23,7 +23,7 @@ links.
    `golden`, `viewport` (`WxH`), `capture_method`. Skill: `handoff-requirements`
    §4 "GUI requirement attributes (VRT)"; documents: `handoff-docs`.
 3. **Generate tasks.** `handoff_trace_tasks(items, default_milestone, mode:
-   "apply")` creates the normal task plus a `[VRT] <id> <title>` task
+   "apply", allow_bulk: true)` (with `plan_item` while a plan is active) creates the normal task plus a `[VRT] <id> <title>` task
    (labels `vrt`, `gui-verification`; 3 done_criteria: golden captured, VRT
    PASS, AI visual PASS). `default_milestone` puts both on a milestone.
    Skill: `handoff-trace` "GUI verification (VRT tasks)".
@@ -60,7 +60,7 @@ Command sequence:
 
 ```
 handoff_trace_tasks(items: ["FR-GUI-001"], default_milestone: "v1.0",
-                    mode: "apply", estimate_hours: 2)      # task + [VRT] task
+                    mode: "apply", allow_bulk: true, estimate_hours: 2)      # task + [VRT] task
 gui-vrt skill, mode capture-golden (docs/mocks/login.html)  # golden, user approves
 gui-vrt skill, mode verify (feature: login)                # pixelmatch vs golden
 handoff_trace_record(results: [{item: "FR-GUI-001", result: "pass"}])

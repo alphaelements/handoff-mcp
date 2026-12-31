@@ -306,7 +306,7 @@ use case, and no coverage or suspect tracking for it.
    | `orphaned_children` | you deleted an item other items used as `parent` | re-parent or delete them |
    | `scaffold_suggestions` | items that could get generated verification items | consider `trace_scaffold` |
    | `waiver_added` (trace_update) | a new `derived`/`waive-*` | confirm with the user |
-   | `NEW_REQUIREMENT_DETECTED` (info) | a new leaf item with no task yet (never raised for a composite or an implicit `X#ACn` verification item) | create a task for it |
+   | `NEW_REQUIREMENT_DETECTED` (info) | the new leaf requirements with no task yet, once per save in `affected_items` (not for composites, `X#ACn` items, plan items or lower layers) | name them in `- covers:` of a plan item; without a plan, make one task per deliverable |
    | `suspect_introduced.created` | items this save created (a first save puts every item here, none under `changed`) | nothing to review yet — only `links`/`tasks`/`reverify` need action |
    | `suspect_introduced.approval_reset` | items whose `review`/`approved` approval went back to `draft` because their definition changed | ask for approval again |
 
@@ -322,7 +322,7 @@ use case, and no coverage or suspect tracking for it.
    verification items (`verifies:` / `trace_scaffold`), and link the
    implementing task:
    `handoff_update_task(task: {id: "t12", requirement_ids: ["REQ-004"]})`
-   (or bulk: `handoff_trace_tasks(mode: "preview")` → `"apply"`).
+   (`handoff_trace_tasks(mode: "propose", items: [...])` gathers what the tasks need).
 
 ## 7. Editing existing items
 

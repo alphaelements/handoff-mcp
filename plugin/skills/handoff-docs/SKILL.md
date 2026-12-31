@@ -166,12 +166,13 @@ gives an ordered root-to-leaf chain.
 ## Plan authoring
 
 A plan document is the roadmap: H1 title, one H2 overview, then one H2 per
-`PL-<NUMBER>` Phase/Item with `order` / `milestone` / `priority` attribute
-lines. `dev_stage` and `depends_on` are **not** body attribute lines (`dev_stage`
+`PL-<NUMBER>` Phase/Item with `order` / `covers` (the requirements it carries
+out) / `milestone` / `priority` attribute lines. `dev_stage` and `depends_on` are **not** body attribute lines (`dev_stage`
 is set by task completion propagation and `doc_verify`; `depends_on` is reserved
-for a future feature). It is written at the end of `/requirement-loop`, after
-`/brainstorm-loop` and the optional `/spec-loop`, and `/session-loop` works
-without one. Full guide with example, `doc_save` call and role comparison with
+for a future feature). `/brainstorm-loop` writes it at its end,
+`/requirement-loop` adds `covers` (and writes the plan when there is none), and
+`/session-loop` makes the tasks of one item after the other; it works without
+a plan too. Full guide with example, `doc_save` call and role comparison with
 requirement and spec documents:
 [references/plan-authoring.md](references/plan-authoring.md).
 

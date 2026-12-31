@@ -102,6 +102,7 @@ How to read a CLI result:
    - `handoff_trace_lint(rules: ["code_drift"])` lists items whose `impl_refs` /
      `test_refs` files changed since their `content_hash` was recorded. These are the
      authoritative drift targets (the server computes them with `collect_code_drift_items`).
+     With `truncated: true` the list was cut: repeat with a larger `limit`.
    - `handoff_trace_suspect(include_informational: true)` lists items carrying a `code` / `upstream` suspect.
    - `handoff_doc_query(task_id, file_paths)` finds the `basic_spec` / `system_test`
      (and, under full, `detailed_spec` / `unit_test`) items linked to the changed files.

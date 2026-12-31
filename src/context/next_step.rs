@@ -1,4 +1,4 @@
-//! The recommended next step for a project (SPEC-ONB-011): which of ten
+//! The recommended next step for a project (SPEC-ONB-011): which of eleven
 //! states the project is in, and the one operation that moves it on.
 //!
 //! This module decides; it reads nothing itself. What it needs to know comes
@@ -46,6 +46,8 @@ pub enum State {
     NoTasks,
     /// A `todo` task has no unfinished dependency.
     ReadyTasks,
+    /// No task can be started, but an active plan has unfinished items.
+    PlanUnfinished,
     /// No task is unfinished and a milestone is not released yet.
     ReleaseReady,
     /// None of the above.
@@ -165,6 +167,17 @@ pub struct Planning {
     pub plan_items: usize,
 }
 
+/// An unfinished item of an active plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanItemFact {
+    pub id: String,
+    pub title: String,
+    /// Slug of its plan.
+    pub plan: String,
+    /// Its plan comes from a brainstorm, and its requirements are not written.
+    pub needs_requirements: bool,
+}
+
 /// A milestone and its lifecycle status.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MilestoneFact {
@@ -182,8 +195,39 @@ pub trait Project {
     fn readiness(&self) -> Result<Readiness>;
     fn work(&self) -> Result<Work>;
     fn planning(&self) -> Result<Planning>;
+    /// The unfinished items of the active plans, in the order of the plans.
+    fn open_plan_items(&self) -> Result<Vec<PlanItemFact>>;
     /// Every milestone, in display order.
     fn milestones(&self) -> Result<Vec<MilestoneFact>>;
+}
+
+fn write_requirements(first: &PlanItemFact) -> Action {
+    Action {
+        title: format!("Write the requirements of {}", first.id),
+        command: format!("/requirement-loop plan: {} item: {}", first.plan, first.id),
+        reason: format!(
+            "The brainstorm was made into a plan that is detailed item by item. The first \
+             unfinished item, {} ({}), has no requirement yet.",
+            first.id, first.title
+        ),
+    }
+}
+
+/// Goes on with the plan, whose tasks are made item by item.
+fn start_plan_item(first: &PlanItemFact, open: usize) -> Action {
+    if first.needs_requirements {
+        return write_requirements(first);
+    }
+    Action {
+        title: format!("Continue the plan with {}", first.id),
+        command: "handoff_roadmap(action: \"next\")".to_string(),
+        reason: format!(
+            "{open} item(s) of the active plans are unfinished; the first is {} ({}). No task is \
+             ready, so make the tasks of the item the answer marks before_batch, or clear what it \
+             lists as blocked.",
+            first.id, first.title
+        ),
+    }
 }
 
 /// Decides the state of `project` and the one operation to recommend. Fails
@@ -345,7 +389,28 @@ pub fn next_step(project: &dyn Project) -> Result<NextStep> {
     }
 
     // 7. no_tasks
-    if work.tasks.is_empty() && planning.plan_items >= planning.requirement_items {
+    let plan_items = if ready.is_empty() {
+        project.open_plan_items()?
+    } else {
+        Vec::new()
+    };
+    let only_plans = planning.plan_items >= planning.requirement_items;
+    if let (true, Some(first)) = (work.tasks.is_empty(), plan_items.first()) {
+        // The plan of a brainstorm: its requirements come before its tasks.
+        if first.needs_requirements || (only_plans && planning.brainstorm_reports > 0) {
+            return Ok(NextStep {
+                state: State::NoRequirements,
+                action: write_requirements(first),
+                facts,
+            });
+        }
+        return Ok(NextStep {
+            state: State::NoTasks,
+            action: start_plan_item(first, plan_items.len()),
+            facts,
+        });
+    }
+    if work.tasks.is_empty() && only_plans {
         return Ok(NextStep {
             state: State::NoTasks,
             action: Action {
@@ -368,10 +433,12 @@ pub fn next_step(project: &dyn Project) -> Result<NextStep> {
             state: State::NoTasks,
             action: Action {
                 title: "Make tasks from the requirements".to_string(),
-                command: "handoff_trace_tasks(select: {layers: [\"requirement\"]})".to_string(),
+                command: "handoff_trace_tasks(mode: \"propose\", select: {layers: \
+                          [\"requirement\"]})"
+                    .to_string(),
                 reason: format!(
-                    "{} requirement item(s) exist, but there is no task yet. The call shows the \
-                     tasks it would make; mode: \"apply\" with estimate_hours creates them.",
+                    "{} requirement item(s) exist, but there is no task yet. The call gathers \
+                     what the tasks need; write one task per deliverable from it.",
                     planning.requirement_items - planning.plan_items
                 ),
             },
@@ -397,7 +464,16 @@ pub fn next_step(project: &dyn Project) -> Result<NextStep> {
         });
     }
 
-    // 9. release_ready
+    // 9. plan_unfinished
+    if let Some(first) = plan_items.first() {
+        return Ok(NextStep {
+            state: State::PlanUnfinished,
+            action: start_plan_item(first, plan_items.len()),
+            facts,
+        });
+    }
+
+    // 10. release_ready
     let milestones = project.milestones()?;
     let unreleased: Vec<&MilestoneFact> = milestones
         .iter()
@@ -439,7 +515,7 @@ pub fn next_step(project: &dyn Project) -> Result<NextStep> {
         }
     }
 
-    // 10. all_done: none of the above.
+    // 11. all_done: none of the above.
     let action = if unfinished > 0 {
         // Unfinished work exists, but none of it can start.
         let blocked = by_status.get(STATUS_BLOCKED).copied().unwrap_or(0);
@@ -544,6 +620,7 @@ mod tests {
         failed: Vec<FailedCheck>,
         work: Work,
         planning: Planning,
+        open_plan_items: Vec<PlanItemFact>,
         milestones: Vec<MilestoneFact>,
         /// Refuse to answer for these groups, as an unreadable file would.
         unreadable: Vec<&'static str>,
@@ -618,6 +695,11 @@ mod tests {
         fn planning(&self) -> Result<Planning> {
             self.ask("planning")?;
             Ok(self.planning)
+        }
+
+        fn open_plan_items(&self) -> Result<Vec<PlanItemFact>> {
+            self.ask("open_plan_items")?;
+            Ok(self.open_plan_items.clone())
         }
 
         fn milestones(&self) -> Result<Vec<MilestoneFact>> {
@@ -700,6 +782,19 @@ mod tests {
                 Fake::planned().with_tasks(&[("t1", "done"), ("t2", "todo")]),
             ),
             (
+                State::PlanUnfinished,
+                Fake {
+                    milestones: vec![milestone("v1", "active")],
+                    open_plan_items: vec![PlanItemFact {
+                        id: "PL-002".to_string(),
+                        title: "Second".to_string(),
+                        plan: "roadmap".to_string(),
+                        needs_requirements: false,
+                    }],
+                    ..Fake::planned().with_tasks(&[("t1", "done"), ("t2", "blocked")])
+                },
+            ),
+            (
                 State::ReleaseReady,
                 Fake {
                     milestones: vec![milestone("v1", "active")],
@@ -731,9 +826,9 @@ mod tests {
 
     // SPEC-ONB-011 AC1, AC2
     #[test]
-    fn each_of_the_ten_states_is_recognized_and_has_one_action() {
+    fn each_state_is_recognized_and_has_one_action() {
         let projects = one_project_per_state();
-        assert_eq!(projects.len(), 10);
+        assert_eq!(projects.len(), 11);
         let mut names = Vec::new();
         for (state, project) in &projects {
             let step = project.step();
@@ -769,6 +864,7 @@ mod tests {
                 "no_requirements",
                 "no_tasks",
                 "ready_tasks",
+                "plan_unfinished",
                 "release_ready",
                 "all_done"
             ]
@@ -790,8 +886,9 @@ mod tests {
                 "handoff_get_task(task_id: \"t2\")",
                 "/brainstorm-loop",
                 "/requirement-loop",
-                "handoff_trace_tasks(select: {layers: [\"requirement\"]})",
+                "handoff_trace_tasks(mode: \"propose\", select: {layers: [\"requirement\"]})",
                 "/session-loop",
+                "handoff_roadmap(action: \"next\")",
                 "handoff_release_check(milestone: \"v1\")",
                 "/brainstorm-loop",
             ]
@@ -849,7 +946,7 @@ mod tests {
     /// beyond the state that applied.
     #[test]
     fn only_what_the_decision_needs_is_read_and_reported() {
-        let expected: [(State, &[&str], &[&str]); 10] = [
+        let expected: [(State, &[&str], &[&str]); 11] = [
             (State::NotInitialized, &[], &["initialized"]),
             (State::NotReady, &["readiness"], &["initialized", "doctor"]),
             (
@@ -888,7 +985,7 @@ mod tests {
             ),
             (
                 State::NoTasks,
-                &["readiness", "work", "planning"],
+                &["readiness", "work", "planning", "open_plan_items"],
                 &[
                     "initialized",
                     "doctor",
@@ -911,8 +1008,26 @@ mod tests {
                 ],
             ),
             (
+                State::PlanUnfinished,
+                &["readiness", "work", "planning", "open_plan_items"],
+                &[
+                    "initialized",
+                    "doctor",
+                    "tasks",
+                    "active_sessions",
+                    "brainstorm_reports",
+                    "requirement_items",
+                ],
+            ),
+            (
                 State::ReleaseReady,
-                &["readiness", "work", "planning", "milestones"],
+                &[
+                    "readiness",
+                    "work",
+                    "planning",
+                    "open_plan_items",
+                    "milestones",
+                ],
                 &[
                     "initialized",
                     "doctor",
@@ -925,7 +1040,13 @@ mod tests {
             ),
             (
                 State::AllDone,
-                &["readiness", "work", "planning", "milestones"],
+                &[
+                    "readiness",
+                    "work",
+                    "planning",
+                    "open_plan_items",
+                    "milestones",
+                ],
                 &[
                     "initialized",
                     "doctor",
@@ -964,6 +1085,38 @@ mod tests {
         project.unreadable = vec!["planning"];
         let err = next_step(&project).unwrap_err().to_string();
         assert!(err.contains("cannot read the planning"), "{err}");
+    }
+
+    #[test]
+    fn without_tasks_an_active_plan_is_continued() {
+        let mut project = Fake::planned();
+        project.open_plan_items = vec![PlanItemFact {
+            id: "PL-001".to_string(),
+            title: "First".to_string(),
+            plan: "roadmap".to_string(),
+            needs_requirements: false,
+        }];
+        let step = project.step();
+        assert_eq!(step.state, State::NoTasks);
+        assert_eq!(step.action.command, "handoff_roadmap(action: \"next\")");
+
+        // Right after a brainstorm the plan has no requirements to make tasks of.
+        let command = "/requirement-loop plan: roadmap item: PL-001";
+        let mut bare = Fake::planned();
+        bare.open_plan_items = project.open_plan_items.clone();
+        bare.planning.plan_items = bare.planning.requirement_items;
+        let step = bare.step();
+        assert_eq!(step.state, State::NoRequirements);
+        assert_eq!(step.action.command, command);
+
+        // Nor has the item that is up, when others have theirs already.
+        project.open_plan_items[0].needs_requirements = true;
+        let step = project.step();
+        assert_eq!(step.state, State::NoRequirements);
+        assert_eq!(step.action.command, command);
+        let step = project.with_tasks(&[("t1", "done")]).step();
+        assert_eq!(step.state, State::PlanUnfinished);
+        assert_eq!(step.action.command, command);
     }
 
     // --- the order of the states ---

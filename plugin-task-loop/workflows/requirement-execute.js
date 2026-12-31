@@ -48,7 +48,15 @@ export const meta = {
 //                               // skip_register=true wins over stop_after='register'.
 //                               // Under elite the same value selects which stages the one agent runs.
 //   checker_types?: string[],   // default ['iso29148', 'nfr', 'completeness']
-//   parent_task_id: string,     // parent of the tasks the registrar creates
+//   task_creation?: 'on_start' | 'all',
+//                               // on_start (default) - the Register stage creates nothing: it checks links and
+//                               //            lint. The tasks and verification items of a plan item are made when
+//                               //            it is started.
+//                               // all      - verification items and one task per requirement are created now;
+//                               //            only for a user who asked for exactly that.
+//   parent_task_id?: string,    // 'all' only, and required there: parent of the tasks the registrar creates
+//   plan_item?: string,         // 'all' only: the plan item the implementing tasks go on; needed while a plan
+//                               // is active
 //   response_language?: string, // default 'English'
 //   context?: {
 //     branch?: string,
@@ -74,7 +82,9 @@ const {
   skip_register,
   stop_after,
   checker_types,
+  task_creation,
   parent_task_id,
+  plan_item,
   response_language,
   context: sessionContext,
 } = _args;
@@ -83,6 +93,7 @@ const DEFAULT_MAX_ROUNDS = 2;
 const DEFAULT_CHECKER_TYPES = ['iso29148', 'nfr', 'completeness'];
 const TEST_SPEC_CHECK_TYPE = 'test_spec';
 const STOP_AFTER_STAGES = ['elicit', 'check', 'review', 'register'];
+const TASK_CREATION_MODES = ['on_start', 'all'];
 const SEVERITIES = ['BLOCKER', 'MAJOR', 'MINOR', 'NIT'];
 const SEVERITY_RANK = { BLOCKER: 0, MAJOR: 1, MINOR: 2, NIT: 3 };
 // `[trace.requirement_gate] fail_on` in config.toml (src/storage/config.rs,
@@ -147,8 +158,8 @@ function fail(message) {
   throw new Error(
     `requirement-execute: ${message}. ` +
     `Follow the requirement-loop command (Skill handoff-task-loop:requirement-loop) to build args. ` +
-    `Required: { scopes ([{ id, title }] — requirement areas to decompose), ` +
-    `parent_task_id (handoff task that owns the generated sub-tasks) }. ` +
+    `Required: { scopes ([{ id, title }] — requirement areas to decompose) }, and with ` +
+    `task_creation 'all' also { parent_task_id (handoff task that owns the generated sub-tasks) }. ` +
     `If this is a Workflow resume (resumeFromRunId), args are NOT auto-inherited ` +
     `from the previous run — you must pass the same 'args' object again explicitly.`,
   );
@@ -173,8 +184,14 @@ function validateArgs() {
     if (seen.has(s.id)) fail(`duplicate scope id '${s.id}'`);
     seen.add(s.id);
   }
-  if (!isNonEmptyString(parent_task_id)) {
-    fail(`'parent_task_id' must be a non-empty string`);
+  if (task_creation !== undefined && !TASK_CREATION_MODES.includes(task_creation)) {
+    fail(`'task_creation' must be one of ${TASK_CREATION_MODES.join('|')}, got ${JSON.stringify(task_creation)}`);
+  }
+  if (task_creation === 'all' && !isNonEmptyString(parent_task_id)) {
+    fail(`'parent_task_id' must be a non-empty string when task_creation is 'all'`);
+  }
+  if (plan_item !== undefined && plan_item !== null && !isNonEmptyString(plan_item)) {
+    fail(`'plan_item' must be a non-empty string, got ${JSON.stringify(plan_item)}`);
   }
   if (max_rounds !== undefined && (!Number.isInteger(max_rounds) || max_rounds < 1)) {
     fail(`'max_rounds' must be a positive integer, got ${JSON.stringify(max_rounds)}`);
@@ -230,6 +247,15 @@ const STOP_AFTER = stop_after || 'register';
 // 'review' and 'register' both run the whole gate loop; they differ only in
 // whether the registrar follows. 'elicit' and 'check' stop after one pass.
 const RUN_REGISTER = STOP_AFTER === 'register' && skip_register !== true;
+const TASK_CREATION = task_creation || 'on_start';
+// What the Register stage is told about tasks. Without 'all' there is no parent
+// to hang them under, so none is named.
+const REGISTER_INPUT = TASK_CREATION === 'all'
+  ? { task_creation: TASK_CREATION, parent_task_id, plan_item: plan_item || null }
+  : { task_creation: TASK_CREATION };
+if (TASK_CREATION !== 'all' && plan_item) {
+  log(`plan_item ${plan_item} is not used: under task_creation 'on_start' no task is made.`);
+}
 const CTX = sessionContext || {};
 const GATE = CTX.requirement_gate || {};
 const FAIL_ON = CONFIG_FAIL_ON_TO_SEVERITY[GATE.fail_on] || GATE.fail_on || 'BLOCKER';
@@ -349,6 +375,11 @@ const REGISTRAR_SCHEMA = {
     tasks_created: { type: 'number' },
     links_created: { type: 'number' },
     lint_result: { type: 'string' },
+    warnings: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Broken links and lint errors found in the documents, and calls that failed.',
+    },
     scaffold_docs: {
       type: 'array',
       items: { type: 'string' },
@@ -465,6 +496,11 @@ function validRegistrar(r) {
 
 function validTestSpecWorker(r) {
   return isObject(r) && typeof r.remaining_tbd === 'number';
+}
+
+/** Whether a registration report names anything it wrote. */
+function createdSomething(r) {
+  return r.tasks_created > 0 || r.links_created > 0 || (Array.isArray(r.scaffold_docs) && r.scaffold_docs.length > 0);
 }
 
 /** The keys of `source` that `schema` declares; nothing else is carried over. */
@@ -625,7 +661,7 @@ function buildRegistrarPrompt(docIds) {
     ``,
     `## Input`,
     '```json',
-    JSON.stringify({ docs: docIds, parent_task_id }, null, 2),
+    JSON.stringify({ docs: docIds, ...REGISTER_INPUT }, null, 2),
     '```',
     ``,
     HANDOFF_CONTEXT_INSTRUCTIONS,
@@ -706,9 +742,13 @@ function buildEliteAuthorPrompt() {
   }
   if (RUN_REGISTER) {
     stages.push(
-      `**Register** — scaffold the verification items (\`handoff_trace_scaffold\`), create the implementation and ` +
-        `execution tasks under \`parent_task_id\` (\`handoff_trace_tasks\`), complete the scaffolded test ` +
-        `specifications, and check them against ISO/IEC/IEEE 29119 (\`test_spec\`).`,
+      TASK_CREATION === 'all'
+        ? `**Register** — scaffold the verification items (\`handoff_trace_scaffold\`), create the implementation and ` +
+          `execution tasks under \`parent_task_id\` (\`handoff_trace_tasks\`), complete the scaffolded test ` +
+          `specifications, and check them against ISO/IEC/IEEE 29119 (\`test_spec\`).`
+        : `**Register** — create nothing (\`task_creation: "on_start"\`): no verification items, no tasks. Check that the ` +
+          `links of your documents resolve and that the lint has no error, and report that as \`registration\` with ` +
+          `\`tasks_created: 0\` and an empty \`scaffold_docs\`; omit \`test_spec\`.`,
     );
   }
 
@@ -722,7 +762,7 @@ function buildEliteAuthorPrompt() {
     '```json',
     JSON.stringify({
       scopes: scopes.map((scope) => ({ scope_id: scope.id, ...scopeBrief(scope) })),
-      parent_task_id,
+      ...REGISTER_INPUT,
       check_types: EFFECTIVE_CHECK_TYPES,
       fail_on: FAIL_ON,
       max_rounds: MAX_ROUNDS,
@@ -940,7 +980,8 @@ if (SINGLE_AGENT_MODE) {
 
   // ---------- registration ----------
   const registration = usable && validRegistrar(result.registration) ? result.registration : null;
-  registered = registration !== null;
+  // Without a stage that was to register, an empty report means just that.
+  registered = registration !== null && ((RUN_REGISTER && passed) || createdSomething(registration));
   if (registered) registrarReport = pickSchemaProperties(registration, REGISTRAR_SCHEMA);
 
   // `registered` reports what happened, not what was asked for: tasks that
@@ -1254,7 +1295,27 @@ if (SINGLE_AGENT_MODE) {
 // ============================================================
 // Follow-ups: every unresolved BLOCKER/MAJOR finding that remains
 // ============================================================
-const pendingFollowups = eliteFollowups.map((message) => ({ source: 'workflow', severity: 'BLOCKER', message }));
+const registeredBy = SINGLE_AGENT_MODE ? ELITE_AGENT_LABEL : 'registrar';
+const registrationFollowups = [];
+if (registered && TASK_CREATION === 'on_start') {
+  if (createdSomething(registrarReport)) {
+    registrationFollowups.push({
+      source: 'workflow',
+      severity: 'BLOCKER',
+      message:
+        `${registeredBy} reports ${registrarReport.tasks_created} task(s), ${registrarReport.links_created} link(s) and ` +
+        `${(registrarReport.scaffold_docs || []).length} document(s) with verification items, although task_creation is ` +
+        `'on_start': review and cancel them, the tasks of a plan item are made when it is started`,
+    });
+  }
+  // Nothing else is done with the links and errors this stage looked for.
+  for (const message of Array.isArray(registrarReport.warnings) ? registrarReport.warnings : []) {
+    registrationFollowups.push({ source: 'registrar', severity: 'MAJOR', message: String(message) });
+  }
+}
+const pendingFollowups = eliteFollowups
+  .map((message) => ({ source: 'workflow', severity: 'BLOCKER', message }))
+  .concat(registrationFollowups);
 function isFollowupSeverity(sev) {
   return sev === 'BLOCKER' || sev === 'MAJOR';
 }

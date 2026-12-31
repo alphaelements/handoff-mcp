@@ -506,6 +506,7 @@ pub fn sync_layer_items_with_options(
         // (`sync_layer_items_local`, `src/mcp/handlers/docs.rs`) — same
         // split as `assignee` above.
         sub.milestone = parsed_item.ext_attrs.milestone.clone();
+        sub.covers = parsed_item.ext_attrs.covers.clone();
         // REQ-GUI-REQ-001: GUI verification attributes are body-owned and
         // re-derived every sync; the `[gui]` capture_method default is
         // resolved at read time, not stored.

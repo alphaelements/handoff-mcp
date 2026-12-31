@@ -65,7 +65,7 @@ fn init_project(base: &std::path::Path, name: &str) {
             "name": "handoff_update_config",
             "arguments": {
                 "project_dir": project_dir.to_string_lossy(),
-                "updates": { "settings.require_estimate_hours": false }
+                "updates": { "settings.require_estimate_hours": false, "roadmap.task_gate": "warn" }
             }
         }
     });

@@ -360,7 +360,25 @@ enum ClearTarget {
     },
 }
 
+const CLEAR_TARGET_KEYS: [&str; 5] = ["item", "upstream", "task_id", "layer", "result"];
+
 fn parse_clear_target(v: &Value) -> Result<ClearTarget> {
+    // An ignored key would clear more, or something else, than was meant.
+    let unknown: Vec<&str> = v
+        .as_object()
+        .into_iter()
+        .flat_map(|target| target.keys())
+        .map(String::as_str)
+        .filter(|key| !CLEAR_TARGET_KEYS.contains(key))
+        .collect();
+    if !unknown.is_empty() {
+        anyhow::bail!(
+            "invalid clear target {v}: unknown key(s) {}. Accepted: {}. A task is named with \
+             task_id. Nothing was cleared.",
+            unknown.join(", "),
+            CLEAR_TARGET_KEYS.join(", ")
+        );
+    }
     let item = v.get("item").and_then(|x| x.as_str()).map(String::from);
     let upstream = v.get("upstream").and_then(|x| x.as_str()).map(String::from);
     let task_id = v.get("task_id").and_then(|x| x.as_str()).map(String::from);
@@ -1078,6 +1096,13 @@ mod parse_clear_target_tests {
     fn layer_alone_selects_every_suspect_in_that_layer() {
         let t = parse_clear_target(&json!({"layer": "requirement"})).unwrap();
         assert!(matches!(t, ClearTarget::Layer { layer } if layer == "requirement"));
+    }
+
+    #[test]
+    fn an_unknown_key_is_named_and_nothing_is_guessed() {
+        let target = json!({"task": "t1", "item": "REQ-001"});
+        let err = parse_clear_target(&target).unwrap_err().to_string();
+        assert!(err.contains("task") && err.contains("task_id"), "{err}");
     }
 
     #[test]

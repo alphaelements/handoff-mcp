@@ -184,7 +184,7 @@ const SETTINGS: &[(&str, &str, &str)] = &[
     ("release.manual_checks", "`[]`", "Points a person confirms before a release"),
     ("session_loop.profile", "", "How thorough a run is: `express`, `standard`, `full`, `elite`. Unset lets the loop choose, never `elite`"),
     ("session_loop.decision_mode", "`\"board\"`", "Open design questions: `board` goes on and files them, `ask` asks first"),
-    ("roadmap.**", "", "`auto_place` and `[roadmap.defaults]`, see [Roadmap](Roadmap)"),
+    ("roadmap.**", "", "`auto_place`, `task_gate` and `[roadmap.defaults]`, see [Roadmap](Roadmap)"),
     ("trace.profile", "", "Which layers are kept: `minimal`, `standard`, `full`, `bugfix`, or your own"),
     ("trace.layers", "`[]`", "The layers by name. Wins over the profile"),
     ("trace.done_guard", "`\"warn\"`", "What happens when a task is finished whose requirements are not verified: `off`, `warn`, `block`"),

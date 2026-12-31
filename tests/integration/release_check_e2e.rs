@@ -81,6 +81,7 @@ fn ac1_ac3_without_results_the_commands_are_skipped_and_handed_back() {
             "tasks_done",
             "no_open_bugs",
             "requirements_verified",
+            "plan_items_ready",
             "tests_pass",
             "smoke_pass",
             "secrets_untracked",

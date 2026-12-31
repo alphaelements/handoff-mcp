@@ -178,7 +178,8 @@ the body, never add items out-of-band. Record the returned `doc_id`.
 MCP: `handoff_trace_lint(rules: ["missing_acceptance", "ambiguous_word"])`
 CLI: `handoff-mcp trace lint --rules missing_acceptance,ambiguous_word --project-dir .`
 
-Look only at findings that name items of **your** document. Fix them in the body and
+With `truncated: true` in the MCP answer the list was cut, possibly before your items: repeat with a
+larger `limit`. Look only at findings that name items of **your** document. Fix them in the body and
 re-save. Repeat until no finding remains for your items, at most 3 rounds. Anything still
 open after that goes into `warnings` verbatim (rule, item id, message) — never hide it.
 Also run `handoff_trace_tree(layer: "requirement", filter: {gaps_only: true})` once to

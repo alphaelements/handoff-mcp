@@ -314,7 +314,7 @@ fn trace_tasks_creates_linked_tasks_and_reports_no_guidance() {
     let (_sandbox, mut server) = project();
     let result = server.call(
         "handoff_trace_tasks",
-        json!({ "mode": "apply", "estimate_hours": 1.0 }),
+        json!({ "mode": "apply", "allow_bulk": true, "estimate_hours": 1.0 }),
     );
     let created = result["created"].as_array().expect("created");
     assert_eq!(created.len(), 1, "{result}");

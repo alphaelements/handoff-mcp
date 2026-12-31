@@ -112,13 +112,16 @@ fn spec_pla_012_lifecycle_is_documented_in_guide_and_loop_commands() {
     }
     // AC2: the plan document is an output of the roadmap phase of requirement-loop.
     let req = read("plugin-task-loop/commands/requirement-loop.md");
-    assert!(req.contains("**Roadmap document**") && req.contains("an output of this loop"));
+    assert!(
+        req.contains("**Assign the requirements to the plan**")
+            && req.contains("an output of this loop")
+    );
     assert!(req.contains("handoff_doc_save(doc_type=\"plan\", layer=\"requirement\""));
     // AC3 + AC4: Step 2e states who creates the plan and that it is optional.
     let session = read("plugin-task-loop/commands/session-loop.md");
     let step = &session[session.find("### 2e.").expect("Step 2e")..];
     let step = &step[..step.find("### 2f.").expect("Step 2f")];
-    assert!(step.contains("created by `/requirement-loop`"));
+    assert!(step.contains("by `/requirement-loop`"));
     assert!(step.contains("without one the loop proceeds"));
 }
 
@@ -156,7 +159,7 @@ fn spec_pla_014_getting_started_has_an_optional_plan_step_between_6_and_7() {
     let gs = read("skills/handoff-getting-started/SKILL.md");
     let req = gs.find("## Step 6: `/requirement-loop`").expect("step 6");
     let plan = gs
-        .find("### Optional after step 6: a plan document")
+        .find("### Optional: without a plan document")
         .expect("plan step");
     let session = gs.find("## Step 7: `/session-loop`").expect("step 7");
     assert!(req < plan && plan < session);
@@ -237,7 +240,7 @@ fn spec_rmap_016_after_saving_a_plan_its_settings_are_asked() {
 fn spec_rmap_002_procedures_that_make_a_plan_label_a_planned_bug_fix_mainline() {
     let requirement_loop = read("plugin-task-loop/commands/requirement-loop.md");
     let roadmap = &requirement_loop[requirement_loop
-        .find("**Roadmap document**")
+        .find("**Assign the requirements to the plan**")
         .expect("roadmap step")..];
     let roadmap = &roadmap[..roadmap.find("**Gate #5").expect("gate 5")];
     let milestones = read("skills/handoff/references/milestones.md");

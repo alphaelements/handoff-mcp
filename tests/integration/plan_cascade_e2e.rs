@@ -111,6 +111,14 @@ fn project() -> (tempfile::TempDir, PathBuf, Server) {
         "handoff_init",
         json!({ "project_dir": dir.to_string_lossy(), "project_name": "plan-baseline" }),
     );
+    // The tasks of these tests are linked to the plan after they are made.
+    let config = dir.join(".handoff/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        format!("{text}\n[roadmap]\ntask_gate = \"warn\"\n"),
+    )
+    .unwrap();
     (tmp, dir, server)
 }
 

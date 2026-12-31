@@ -145,7 +145,7 @@ impl Fixture {
         });
         match doc_id {
             Some(id) => args["doc_id"] = json!(id),
-            None => args["layer"] = json!("basic_spec"),
+            None => args["layer"] = json!("requirement"),
         }
         self.server.call("handoff_doc_save", args)
     }
@@ -205,10 +205,7 @@ fn adding_a_sub_item_warns_new_requirement_detected() {
     );
     let hits = warnings_with_code(&added, "NEW_REQUIREMENT_DETECTED");
     assert_eq!(hits.len(), 1, "{added}");
-    assert!(hits[0]["message"]
-        .as_str()
-        .unwrap()
-        .contains("New requirement REQ-303 detected"));
+    assert_eq!(hits[0]["affected_items"], json!(["REQ-303"]));
 }
 
 #[test]

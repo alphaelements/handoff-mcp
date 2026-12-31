@@ -139,6 +139,12 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         if find_task_dir_by_id(&tasks_dir, existing_id)?.is_some() {
             return update(&mut reads);
         }
+        super::task_gate::check(
+            ctx,
+            task_val,
+            arguments.get("parent_id").and_then(Value::as_str),
+            &mut reads.docs,
+        )?;
         let creation = lock_task_creation(&tasks_dir)?;
         // Another process may have created it before the lock was taken.
         if find_task_dir_by_id(&tasks_dir, existing_id)?.is_some() {
@@ -160,7 +166,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
             caller_session_id(ctx).as_deref(),
         )
         .map(|msg| with_creation_guidance(handoff, existing_id, task_val, &mut reads.docs, msg))
-        .map(|msg| with_roadmap_placement(ctx, existing_id, &mut reads.docs, msg));
+        .map(|msg| with_roadmap_placement(ctx, existing_id, task_val, &mut reads.docs, msg));
     }
 
     let title = task_val
@@ -168,6 +174,12 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("'task.title' is required for new tasks"))?;
 
+    super::task_gate::check(
+        ctx,
+        task_val,
+        arguments.get("parent_id").and_then(Value::as_str),
+        &mut reads.docs,
+    )?;
     handle_create(
         &tasks_dir,
         title,
@@ -183,7 +195,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     )
     .map(|(new_id, msg)| {
         let msg = with_creation_guidance(handoff, &new_id, task_val, &mut reads.docs, msg);
-        with_roadmap_placement(ctx, &new_id, &mut reads.docs, msg)
+        with_roadmap_placement(ctx, &new_id, task_val, &mut reads.docs, msg)
     })
 }
 
@@ -348,6 +360,9 @@ fn with_creation_guidance(
     msg
 }
 
+/// Start of the response line of a task that is on a plan item.
+const PLACED_LINE: &str = "roadmap_placement: {\"placed\":true";
+
 /// Puts the task `handoff_update_task` has created on the roadmap and appends
 /// what came of it (SPEC-RMAP-005). Like [`with_creation_guidance`], applied at
 /// the tool's own entry point: the other creating tools place their tasks in
@@ -355,10 +370,17 @@ fn with_creation_guidance(
 fn with_roadmap_placement(
     ctx: &HandlerContext,
     task_id: &str,
+    task_val: &Value,
     docs: &mut Option<DocSet>,
     mut msg: String,
 ) -> String {
-    for line in auto_place::lines_for_created_task(ctx, task_id, docs) {
+    let mut lines = auto_place::lines_for_created_task(ctx, task_id, docs);
+    if let Some(at) = lines.iter().position(|l| l.starts_with(PLACED_LINE)) {
+        if let Some(thin) = super::task_gate::thin_line(task_val) {
+            lines.insert(at, thin);
+        }
+    }
+    for line in lines {
         msg.push('\n');
         msg.push_str(&line);
     }

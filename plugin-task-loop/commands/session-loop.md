@@ -562,8 +562,8 @@ applies in that case:
 
 A plan run skips this step: `handoff_roadmap(action="next")` has already ordered the work.
 
-The plan document (`doc_type: "plan"`) is created by `/requirement-loop` (Phase 5, roadmap) or by
-hand following the `handoff` skill's `references/milestones.md`; its `PL-` SubItem `order` is the
+The plan document (`doc_type: "plan"`) is created by `/brainstorm-loop`, by `/requirement-loop`
+(Phase 5, roadmap) or by hand following the `handoff` skill's `references/milestones.md`; its `PL-` SubItem `order` is the
 intended implementation sequence. Use it as a tie-breaker for task priority. The plan is optional:
 without one the loop proceeds with the milestone/task ordering alone.
 

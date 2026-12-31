@@ -31,7 +31,7 @@ Conventions used below:
 | [`handoff_trace_suspect`](#handoff_trace_suspect) | List, clear and baseline suspects | `list` and `baseline` dry-run only |
 | [`handoff_trace_propose`](#handoff_trace_propose) | Find covering items and draft a new one | Yes |
 | [`handoff_trace_scaffold`](#handoff_trace_scaffold) | Generate verification items from acceptance criteria | `preview` only |
-| [`handoff_trace_tasks`](#handoff_trace_tasks) | Generate missing implements/executes tasks | `preview` only |
+| [`handoff_trace_tasks`](#handoff_trace_tasks) | Gather what the missing tasks need, or generate one per item | `propose` and `preview` |
 | [`handoff_trace_update`](#handoff_trace_update) | Bulk mutation: items, links, runtime fields, results, suspects, layer status | No (`dry_run` is read-only) |
 | [`handoff_trace_record`](#handoff_trace_record) | Record one batch of results | No |
 | [`handoff_trace_ingest`](#handoff_trace_ingest) | Parse cargo/JUnit output and record results | No (`dry_run` is read-only) |
@@ -169,8 +169,10 @@ Ranks "what to do next" across the trace graph and suggests a follow-up call for
 ```
 handoff_trace_next(task_id?, layers?: [layer], assignee?, kinds?: [kind], limit?=10)
 -> {actions:[{rank, kind, item?, task?, priority?, reason, suggest:{tool, arguments}}],
-    truncated, warnings}
+    truncated, awaiting_start?, warnings}
 ```
+
+`awaiting_start` counts requirements that an unfinished plan item covers and nobody has a task for. `write_verification`, `refine` and `create_task` leave them out: they are worked out when the item is started.
 
 | Rank | Kind | Fires when | `suggest.tool` |
 |---|---|---|---|
@@ -181,7 +183,7 @@ handoff_trace_next(task_id?, layers?: [layer], assignee?, kinds?: [kind], limit?
 | 3 | `manual_pending` | An item with an assignee whose `method` is `manual`, `visual` or `review` is still `not_run` | `handoff_trace_record` (`results:[{item, result:"not_run"}]`; replace `not_run` with the real outcome) |
 | 4 | `write_verification` | A left-side item **with acceptance criteria** has uncovered or partial horizontal coverage (an item without criteria has nothing to scaffold and gets no action; `trace_lint` still reports it as `unverified`) | `handoff_trace_scaffold` into the pair layer's document (`{items:[id], target_doc}`), or `handoff_doc_save` to create that layer's first document |
 | 5 | `refine` | A left-side item's vertical coverage is uncovered or partial, and a deeper left-side layer exists to refine into | `handoff_trace_update` (dry-run `upsert_item` adding a child that `refines` the item in the next deeper layer's document), or `handoff_doc_save` to create that layer's first document |
-| 6 | `create_task` | A `not_started` left-side item has no implementing task and is not already vertically covered through its refining children | `handoff_trace_tasks` (`mode:"preview"`) |
+| 6 | `create_task` | A `not_started` left-side item has no implementing task and is not already vertically covered through its refining children | `handoff_trace_tasks` (`mode:"propose"`) |
 | 7 | `fix_link` | A structural gap: `dangling`, `invalid_link`, `cycle`, `duplicate_id` or `orphan` | `handoff_trace_slice` (then fix the body) |
 | 8 | `baseline` | A refines/verifies reference has no baseline yet | `handoff_trace_suspect` (`{action:"baseline", dry_run:false, scope:{doc}}`, scoped to the item's document) |
 | 9 | `relink_candidate` | A verifier (or an implementing task) links straight to an item that a newer, one-level-deeper left-side item now refines | `handoff_trace_update` (dry-run `upsert_item` with `verifies` rewritten; only to a deeper item the verifier's layer level may legally verify), or `handoff_update_task` for a task (keeps the task's other links) |
@@ -431,16 +433,24 @@ handoff_trace_scaffold(items: [id] | doc, target_doc, mode?: "preview"|"apply"="
 
 ### handoff_trace_tasks
 
-Creates one task for each item that is still missing the task role it needs.
+`mode="propose"` gathers what somebody needs to write good tasks for requirements nobody implements yet. The other modes make one task for each item that is still missing the task role it needs, from its title.
 
 **Writes:** `mode="apply"` creates tasks. Scanning never writes; documents are re-parsed in memory only.
 
 ```
-handoff_trace_tasks(items: [id] | select: {layers?, gap_kinds?, dev_stage?}, parent_id?,
-                    estimate_hours?, default_milestone?, mode?: "preview"|"apply"="preview", limit?=20)
+handoff_trace_tasks(mode: "propose", plan_item: id | items: [id] | select: {...}, limit?=20)
+-> {mode, materials:[{item, role, title, statement, acceptance:[{label, text}], specs, verifiers, impl_refs,
+    scope_paths, similar_tasks:[{id, title, status}], mock?}], remaining_items?, guide, skipped, warnings}
+
+handoff_trace_tasks(items: [id] | select: {layers?, gap_kinds?, dev_stage?}, plan_item?, parent_id?,
+                    estimate_hours?, default_milestone?, mode?: "preview"|"apply"="preview", allow_bulk?, limit?=20)
 -> {mode, created|planned:[{task_id?, item, role, kind?, title}], skipped:[{item, role, existing}], warnings,
     roadmap?:{placed:[{task_id, items, reason}], unplaced:[task_id]}}
 ```
+
+**`propose`:** follow `guide`: one task per deliverable, created with `handoff_update_task`. `plan_item` alone selects the requirements the plan item covers that have no task. A `statement` is cut at 600 characters, and at most 20 items are described; `remaining_items` names the others.
+
+**`apply`** needs `allow_bulk: true`: use it only when the user asked for a task per item. While a plan is active, implementing tasks also need `plan_item` and go on that item; test runs do not.
 
 **Targets:**
 
@@ -455,7 +465,7 @@ handoff_trace_tasks(items: [id] | select: {layers?, gap_kinds?, dev_stage?}, par
 - `select.dev_stage`: `not_started`, `in_progress`, `implemented`, `tested` or `verified`.
 - Unknown ids in `items` are reported in `warnings`.
 
-**Each ordinary task:** title `"<stable_id> <item title>"`, a requirement link with role `implements` or `executes`, label `layer:<effective layer id>`, `scope_paths` copied from the owning document, status `todo`. Done criteria are **not** copied. (VRT tasks differ: see below.)
+**Each ordinary task:** title `"<stable_id> <item title>"`, a requirement link with role `implements` or `executes`, label `layer:<effective layer id>`, `scope_paths` copied from the owning document, status `todo`, and done criteria copied from its acceptance criteria. (VRT tasks differ: see below.)
 
 **Options:**
 
@@ -463,7 +473,7 @@ handoff_trace_tasks(items: [id] | select: {layers?, gap_kinds?, dev_stage?}, par
 - `estimate_hours`: applied to every task the call creates. It is **required** for `apply` when `[settings] require_estimate_hours` is on.
 - Creation goes through the same validation as `handoff_update_task`.
 - Requirement tree: an `implements` task is generated only for leaves, and for composite/decision items with their own acceptance criteria. Other composites are skipped with a warning, even when named in `items`.
-- Roadmap (`apply`, in a project with plan items): the implementing tasks are put on the roadmap (those of `parent_id` are inherited); test runs and VRT tasks are not. `roadmap` sums them up, one `ROADMAP_UNPLACED` warning names the unplaced ones, and the key is absent when there is nothing to tell.
+- Roadmap (`apply`, in a project with plan items): the implementing tasks are put on `plan_item`; test runs and VRT tasks are not. `roadmap` sums them up, one `ROADMAP_UNPLACED` warning names the unplaced ones, and the key is absent when there is nothing to tell.
 - `default_milestone`: a milestone id set as `schedule.milestone` on every task the call generates (ordinary and VRT) whose item has no effective milestone of its own. The item's `- milestone:` attribute, else its document's milestone, always wins. Omitted: generated tasks get no milestone. A non-string or empty value is an error.
 
 **VRT tasks (GUI verification):** an item carrying a `- mock:` attribute yields a second, separate task next to its ordinary one:

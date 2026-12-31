@@ -1540,6 +1540,9 @@ struct RequirementListItem {
     /// neither is set (byte-compat with output predating milestones).
     #[serde(skip_serializing_if = "Option::is_none")]
     milestone: Option<String>,
+    /// The requirements a plan item is there to carry out.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    covers: Vec<String>,
     /// GUI verification attributes (REQ-GUI-REQ-001), each omitted when
     /// unset (byte-compat with output predating them).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1754,6 +1757,7 @@ pub fn handle_doc_req_list(ctx: &HandlerContext, arguments: &Value) -> Result<St
                     sub_item_index: sub.index,
                     task_ids: sub.task_ids.clone(),
                     milestone: effective_milestone.map(str::to_string),
+                    covers: sub.covers.clone(),
                     mock: sub.mock.clone(),
                     golden: sub.golden.clone(),
                     viewport: sub.viewport.clone(),

@@ -243,7 +243,7 @@ fn each_state_recommends_its_documented_operation() {
         ("no_requirements", "/requirement-loop"),
         (
             "no_tasks",
-            "handoff_trace_tasks(select: {layers: [\"requirement\"]})",
+            "handoff_trace_tasks(mode: \"propose\", select: {layers: [\"requirement\"]})",
         ),
         ("ready_tasks", "/session-loop"),
         ("release_ready", "handoff_release_check(milestone: \"v1\")"),
@@ -278,17 +278,20 @@ fn each_state_recommends_its_documented_operation() {
 }
 
 /// The call that `no_tasks` recommends is one the server accepts, and what it
-/// previews can be created as the reason says.
+/// gathers is what the tasks are made for.
 #[test]
 fn the_call_for_a_project_without_tasks_works() {
     let sandbox = project_in("no_tasks");
     let mut server = sandbox.server();
     let select = json!({ "layers": ["requirement"] });
-    let preview = server.call("handoff_trace_tasks", json!({ "select": select }));
-    assert!(preview.to_string().contains("REQ-1"), "{preview}");
+    let materials = server.call(
+        "handoff_trace_tasks",
+        json!({ "mode": "propose", "select": select }),
+    );
+    assert_eq!(materials["materials"][0]["item"], json!("REQ-1"));
     server.call(
         "handoff_trace_tasks",
-        json!({ "select": select, "mode": "apply", "estimate_hours": 1.0 }),
+        json!({ "select": select, "mode": "apply", "allow_bulk": true, "estimate_hours": 1.0 }),
     );
     assert_eq!(next_step(&mut server)["state"], json!("ready_tasks"));
 }
@@ -307,12 +310,27 @@ fn a_plan_without_tasks_is_told_how_to_add_one() {
     let step = next_step(&mut server);
     assert_eq!(step["state"], json!("no_tasks"), "{step}");
     let command = step["action"]["command"].as_str().unwrap();
-    assert!(command.contains("plan_items"), "{command}");
+    assert_eq!(command, "handoff_roadmap(action: \"next\")");
+    let next = server.call("handoff_roadmap", json!({ "action": "next" }));
+    assert_eq!(next["unlinked_items"][0]["id"], json!("PL-001"));
     server.ok(
         "handoff_update_task",
         json!({ "task": { "title": "Work", "plan_items": ["PL-001"] } }),
     );
     assert_eq!(next_step(&mut server)["state"], json!("ready_tasks"));
+
+    // The work of the first item is done; the second has no task yet.
+    server.call(
+        "handoff_doc_save",
+        json!({ "slug": "more", "title": "More", "doc_type": "plan", "layer": "requirement",
+                "body": "# More\n\n## PL-002 Second\n\n- order: 1\n" }),
+    );
+    server.ok(
+        "handoff_update_task",
+        json!({ "task": { "id": "t1", "status": "done", "schedule": { "estimate_hours": 1 } } }),
+    );
+    let step = next_step(&mut server);
+    assert_eq!(step["state"], json!("plan_unfinished"), "{step}");
 }
 
 #[test]

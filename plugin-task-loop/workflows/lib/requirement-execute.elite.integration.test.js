@@ -37,6 +37,7 @@ const SCOPES = [
 
 const baseArgs = (over = {}) => ({
   scopes: SCOPES,
+  task_creation: 'all',
   parent_task_id: 't-parent',
   context: { branch: 'main', nfr_doc_id: 'doc-nfr', requirement_gate: null },
   ...over,
@@ -348,6 +349,16 @@ test('the prompt orders decomposition, check, cross-document review and registra
   assert.deepEqual(order, [...order].sort((a, b) => a - b), 'stages must be listed in pipeline order');
   assert.match(prompt, /handoff_trace_scaffold/);
   assert.match(prompt, /handoff_trace_tasks/);
+});
+
+test('by default the register stage creates nothing', async () => {
+  const { task_creation, parent_task_id, ...args } = eliteArgs();
+  const { prompt } = eliteCalls(await run(args))[0];
+  const input = promptInput(prompt);
+  assert.equal(input.task_creation, 'on_start');
+  assert.equal('parent_task_id' in input, false);
+  assert.match(prompt, /\*\*Register\*\* — create nothing/);
+  assert.doesNotMatch(prompt, /handoff_trace_tasks/);
 });
 
 test('the prompt carries the effective check types, the gate threshold and the context', async () => {
@@ -713,6 +724,13 @@ test('registering although registration was switched off is a BLOCKER follow-up'
       JSON.stringify(over),
     );
   }
+});
+
+test('an empty registration report without a register stage is no registration', async () => {
+  const empty = { tasks_created: 0, links_created: 0, lint_result: 'clean', scaffold_docs: [] };
+  const r = await run(eliteArgs({ skip_register: true }), okElite({ registration: empty }));
+  assert.equal(r.registered, false);
+  assert.deepEqual(r.pending_followups, []);
 });
 
 // ---------------- stop_after ----------------

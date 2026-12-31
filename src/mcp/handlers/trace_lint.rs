@@ -55,6 +55,10 @@ use crate::trace::quality::{
 };
 use crate::trace::TraceGraph;
 
+/// Rules that ask for work on a requirement whose plan item was not started
+/// yet (SPEC-PLN-003).
+const AWAITED_RULES: [&str; 3] = ["unverified", "unrefined", "missing_profile_layer"];
+
 /// How many findings are listed unless `limit` says otherwise. The CLI lists
 /// all: it is read by scripts, not by an agent whose context it would fill.
 const DEFAULT_FINDINGS: usize = 50;
@@ -167,7 +171,9 @@ fn load_trace_lint_config(handoff: &std::path::Path) -> Result<TraceLintConfig> 
 /// same table the document sync builds. A missing `config.toml` is the
 /// project default; an unparsable one is an error (as in
 /// [`load_trace_lint_config`], which has already rejected it by then).
-fn layer_prefix_table(handoff: &std::path::Path) -> Result<HashMap<String, Vec<String>>> {
+pub(super) fn layer_prefix_table(
+    handoff: &std::path::Path,
+) -> Result<HashMap<String, Vec<String>>> {
     let config_path = handoff.join("config.toml");
     let trace = if config_path.exists() {
         read_config(&config_path)?.trace
@@ -380,6 +386,18 @@ fn handle_lint(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         rules_filter.as_ref(),
     );
 
+    // Nobody has worked on these yet, on purpose: that is one fact about the
+    // plan, not a finding per requirement.
+    let awaiting = super::roadmap_health::awaiting_start(handoff, &read_only.loaded.docs);
+    let before = findings.len();
+    if !awaiting.is_empty() {
+        findings.retain(|f| {
+            !(AWAITED_RULES.contains(&f.rule.as_str())
+                && f.item.as_ref().is_some_and(|id| awaiting.contains(id)))
+        });
+    }
+    let awaited = findings.len() < before;
+
     let mut changed_files: Vec<String> = Vec::new();
     if changed_only {
         changed_files = git_diff_changed_files_strict(&ctx.project_dir)?;
@@ -509,6 +527,9 @@ fn handle_lint(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         "exit_code": exit_code,
         "warnings": warnings,
     });
+    if awaited {
+        out["awaiting_start"] = json!(awaiting.len());
+    }
     if truncated {
         out["truncated"] = json!(true);
     }
@@ -524,18 +545,18 @@ fn handle_lint(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
 }
 
 /// One layer item's definition text as written in its document body.
-struct ItemBody {
+pub(super) struct ItemBody {
     /// The statement without its acceptance-criteria block.
-    statement: String,
+    pub(super) statement: String,
     /// `(label, text)` per acceptance criterion, in source order.
-    acceptance: Vec<(String, String)>,
+    pub(super) acceptance: Vec<(String, String)>,
 }
 
 /// Parses every layer document's body afresh (read-only, so the text is the
 /// document as it is on disk, not as it was last synced) and keeps each
 /// item's statement and acceptance criteria. The first occurrence of a
 /// duplicated id wins, as in the trace graph.
-fn collect_item_bodies(
+pub(super) fn collect_item_bodies(
     handoff: &std::path::Path,
     docs: &[DocMetadata],
     prefix_table: &HashMap<String, Vec<String>>,

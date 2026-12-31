@@ -13,7 +13,7 @@ struct Project {
 impl Project {
     /// Two plans, two requirements, and `t1` linked to `links`.
     fn new(links: &[&str]) -> Self {
-        let sandbox = Sandbox::initialized("");
+        let sandbox = Sandbox::ungated("");
         let mut server = sandbox.server();
         for (slug, kind, ids) in [
             ("plan", "plan", ["PL-001", "PL-002"]),
@@ -293,7 +293,7 @@ fn a_task_generated_for_a_plan_item_gets_no_note_about_requirement_ids() {
     let mut p = Project::new(&[]);
     let made = p.server.call(
         "handoff_trace_tasks",
-        json!({ "mode": "apply", "items": ["PL-002", "FR-001"], "estimate_hours": 1 }),
+        json!({ "mode": "apply", "allow_bulk": true, "items": ["PL-002", "PL-001"], "estimate_hours": 1 }),
     );
     let text = made.to_string();
     assert!(!text.contains("REQUIREMENT_LINKS_KEPT"), "{text}");
@@ -308,28 +308,26 @@ fn a_task_generated_for_a_plan_item_gets_no_note_about_requirement_ids() {
     assert_eq!(made["created"].as_array().unwrap().len(), 2, "{made}");
 }
 
-/// SPEC-RMAP-021 AC5
+/// SPEC-PLN-003: with an active plan a new requirement goes into `covers`; the
+/// items of a plan are no requirements.
 #[test]
-fn the_hint_for_a_new_item_names_the_argument_of_its_kind() {
+fn a_new_requirement_is_to_be_covered_by_the_plan() {
     let mut p = Project::new(&[]);
-    for (kind, id, argument, other) in [
-        ("plan", "PL-005", "plan_items", "requirement_ids"),
-        ("spec", "FR-005", "requirement_ids", "plan_items"),
-    ] {
+    for (kind, id, announced) in [("plan", "PL-005", false), ("spec", "FR-005", true)] {
         let saved = p.server.call(
             "handoff_doc_save",
             json!({ "slug": format!("new-{kind}"), "title": id, "doc_type": kind,
                     "layer": "requirement",
                     "body": format!("# New\n\n## {id} Item\n\nBody.\n") }),
         );
-        let warnings = saved["warnings"].as_array().unwrap();
-        let hint = warnings
+        let hint = saved["warnings"]
+            .as_array()
+            .unwrap()
             .iter()
             .find(|w| w["code"] == "NEW_REQUIREMENT_DETECTED")
-            .and_then(|w| w["fix_hint"].as_str())
-            .unwrap_or_else(|| panic!("no hint: {saved}"));
-        assert!(hint.contains(&format!("{argument}: [\"{id}\"]")), "{hint}");
-        assert!(!hint.contains(other), "{hint}");
+            .and_then(|w| w["fix_hint"].as_str());
+        assert_eq!(hint.is_some(), announced, "{saved}");
+        assert!(hint.is_none_or(|h| h.contains("covers")), "{saved}");
     }
 }
 
@@ -502,7 +500,7 @@ fn a_blocking_orphan_guard_sees_the_links_after_the_change() {
 /// left on a task that moves. An `order` given to a task stays.
 #[test]
 fn auto_schedule_follows_the_item_a_task_is_on_and_writes_no_order() {
-    let sandbox = Sandbox::initialized("");
+    let sandbox = Sandbox::ungated("");
     let mut server = sandbox.server();
     server.ok(
         "handoff_doc_save",
