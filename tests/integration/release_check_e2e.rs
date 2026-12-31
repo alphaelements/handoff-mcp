@@ -1280,6 +1280,36 @@ fn a_plan_with_the_id_of_a_requirement_removes_no_criterion() {
     }
 }
 
+/// One item may verify several criteria of a requirement.
+#[test]
+fn one_verifier_covers_every_criterion_it_names() {
+    for (verifies, status) in [
+        ("REQ-001#AC1, REQ-001#AC2", "pass"),
+        ("REQ-001#AC2, REQ-001#AC1, REQ-001#AC2", "pass"),
+        ("REQ-001#AC1", "fail"),
+        ("REQ-001#AC1, REQ-001", "pass"),
+    ] {
+        let sandbox = project("");
+        let mut server = sandbox.server();
+        let two = format!(
+            "{}- AC2: the owner is told\n",
+            lock_requirement("", LOCK_AC)
+        );
+        save_doc(&mut server, "reqs", "spec", "requirement", &two);
+        save_doc(
+            &mut server,
+            "at",
+            "spec",
+            "acceptance",
+            &AT_LOCK.replace("REQ-001", verifies),
+        );
+        implement(&mut server, &["REQ-001"]);
+        record_pass(&mut server, &["AT-001"]);
+        let item = requirements(&mut server);
+        assert_eq!(item["status"], json!(status), "{verifies}: {item}");
+    }
+}
+
 /// Removing a criterion says at once what it affects, before and after.
 #[test]
 fn removing_a_criterion_names_what_refers_to_it() {

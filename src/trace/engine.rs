@@ -17,7 +17,7 @@
 //! this *same* traversal (the spec's "メモ化 DP の同じ走査で求める") rather
 //! than adding a second recursive pass.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::storage::docs::layer::{LayerSide, RegisteredLayer};
 
@@ -1029,7 +1029,7 @@ fn build_refines_edges(
 /// detail `precompute_horizontal_coverage` needs for §3.1's horizontal
 /// `partial`, on top of the base-id-only `targets_of`/`verified_by` maps
 /// [`build_verifies_edges`] also returns.
-type VerifiedByAc = HashMap<String, Vec<(String, Option<String>)>>;
+type VerifiedByAc = HashMap<String, Vec<(String, Option<BTreeSet<String>>)>>;
 
 /// [`build_verifies_edges`]'s 3 return maps: base-id-only `targets_of`
 /// (verifier -> targets), `verified_by` (target -> verifiers), and the
@@ -1059,16 +1059,15 @@ fn build_verifies_edges(
 ) -> VerifiesEdges {
     let mut targets_of: HashMap<String, Vec<String>> = HashMap::new();
     let mut verified_by: HashMap<String, Vec<String>> = HashMap::new();
-    let mut verified_by_ac: HashMap<String, Vec<(String, Option<String>)>> = HashMap::new();
+    let mut verified_by_ac = VerifiedByAc::new();
     let mut ids: Vec<&String> = items.keys().collect();
     ids.sort();
     for id in ids {
         let verifier = &items[id];
-        // Per-verifier (base target -> ac label reached, `None` = whole-item)
+        // Per-verifier (base target -> ac labels reached, `None` = whole-item)
         // dedup, so a duplicate/"both forms" reference to the same base only
         // ever contributes one edge/one `verified_by_ac` entry.
-        let mut per_target: std::collections::BTreeMap<&str, Option<String>> =
-            std::collections::BTreeMap::new();
+        let mut per_target: BTreeMap<&str, Option<BTreeSet<String>>> = BTreeMap::new();
         for raw_target in &verifier.verifies {
             let (base_id, ac_label) = split_ac_ref(raw_target);
             match items.get(base_id) {
@@ -1096,16 +1095,19 @@ fn build_verifies_edges(
                         ac_label.filter(|ac| target.acceptance_labels.iter().any(|l| l == ac));
                     let entry = per_target
                         .entry(base_id)
-                        .or_insert_with(|| effective_ac.map(str::to_string));
-                    if effective_ac.is_none() {
+                        .or_insert_with(|| Some(BTreeSet::new()));
+                    match (effective_ac, entry.as_mut()) {
+                        (Some(ac), Some(labels)) => {
+                            labels.insert(ac.to_string());
+                        }
                         // A whole-item reference always wins, whichever
                         // order the raw entries were authored in.
-                        *entry = None;
+                        _ => *entry = None,
                     }
                 }
             }
         }
-        for (base_id, ac_label) in per_target {
+        for (base_id, ac_labels) in per_target {
             targets_of
                 .entry(id.clone())
                 .or_default()
@@ -1117,7 +1119,7 @@ fn build_verifies_edges(
             verified_by_ac
                 .entry(base_id.to_string())
                 .or_default()
-                .push((id.clone(), ac_label));
+                .push((id.clone(), ac_labels));
         }
     }
     (targets_of, verified_by, verified_by_ac)
@@ -1220,7 +1222,7 @@ fn precompute_horizontal_coverage(
     items: &HashMap<String, ResolvedItem>,
     in_scope_items: &HashSet<String>,
     effective_layers: &HashMap<String, HashSet<String>>,
-    verified_by_ac: &HashMap<String, Vec<(String, Option<String>)>>,
+    verified_by_ac: &VerifiedByAc,
     registry: &[RegisteredLayer],
     effective_needs: &HashMap<String, HashSet<String>>,
 ) -> (HashMap<String, CoverageStatus>, Vec<(String, String)>) {
@@ -1244,7 +1246,7 @@ fn precompute_horizontal_coverage(
         let mut whole_covered = item.is_inline;
         let mut covered_acs: HashSet<&str> = HashSet::new();
         if let Some(verifiers) = verified_by_ac.get(id) {
-            for (verifier_id, ac_label) in verifiers {
+            for (verifier_id, ac_labels) in verifiers {
                 if !in_scope_items.contains(verifier_id) {
                     continue;
                 }
@@ -1255,11 +1257,9 @@ fn precompute_horizontal_coverage(
                     unwanted_coverage.push((id.clone(), verifier_id.clone()));
                     continue;
                 }
-                match ac_label {
+                match ac_labels {
                     None => whole_covered = true,
-                    Some(label) => {
-                        covered_acs.insert(label.as_str());
-                    }
+                    Some(labels) => covered_acs.extend(labels.iter().map(String::as_str)),
                 }
             }
         }
@@ -1372,7 +1372,7 @@ fn aggregate_composite_horizontal(
     tree: &TreeIndex,
     items: &HashMap<String, ResolvedItem>,
     in_scope_items: &HashSet<String>,
-    verified_by_ac: &HashMap<String, Vec<(String, Option<String>)>>,
+    verified_by_ac: &VerifiedByAc,
     horizontal: &mut HashMap<String, CoverageStatus>,
 ) -> CompositeInfo {
     let mut info = CompositeInfo::default();

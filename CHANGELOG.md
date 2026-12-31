@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`handoff_dashboard` no longer writes to projects other than the calling one.** It used to end expired claims in every project it listed, which changed task files there. It now shows them as expired.
 - **A verification of an acceptance criterion that was removed no longer counts as a pass** in the release check. `handoff_trace_suspect` lists the reference (`REQ-001#AC1`) with an empty `current_hash` until it names a criterion that exists. A result recorded before a `verifies` reference was added or corrected does not count for the new one.
+- **One verification item can cover several acceptance criteria of a requirement** (`verifies: REQ-001#AC1, REQ-001#AC2`). Only the first one was counted.
 - **Items of plan documents are no longer counted as requirements by the release check**, so a milestone that has a plan can pass.
 
 ## [0.53.0] - 2026-12-30
