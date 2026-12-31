@@ -646,6 +646,17 @@ Show the user its `warnings`, if any, with the session plan.
   `commands.verification.mode` of `handoff_get_config` (`source: "config"`); with neither, pass
   no `verification`.
 
+**A `suggestion` in the answer** says that in the last three measured sessions a check was running
+for more than half of the time. Show it with the session plan, with its `reason` and numbers, as a
+choice and not as advice: the other mode may cost more and need not be faster. Go on without
+waiting for an answer, in the mode of the plan.
+
+- The user agrees: `handoff_update_config(updates={"commands.verification.mode": "<mode>"})`, with the
+  key written as here (an object under `commands` would replace the whole section), then run
+  `verify plan` again. Change nothing without that answer.
+- The user declines: `handoff-mcp verify session decline`. It is not shown again until the mode, `red`
+  or a command changes.
+
 The session plan names the mode and its source. The workflow may still run `per_developer`
 (`express`, `elite`, one developer, worktrees, an older CLI, a project whose files git does not list): its result says why.
 
@@ -717,7 +728,10 @@ Inline scripts bypass agent definitions (session-developer = Sonnet, session-rev
 sees neither your reasoning nor the `args`, so a plan you only worked out was not shown. This
 holds for every session, also when an approval of the plan covers it, and also when the user said
 to go on without asking: that saves the question, not the plan. Pass the same text as `session_plan`:
-the workflow does not start without it. Then call `Workflow()` without waiting. In the user's language, one line each, leaving out what does not apply:
+the workflow does not start without it. When `verify plan` gave a `run_id`, run
+`handoff-mcp verify session start --name <run_id>` just before the launch: a workflow has no clock, and
+Step 6 measures the checks from there. A CLI without `verify session` measures nothing; go on without
+a word. Then call `Workflow()` without waiting. In the user's language, one line each, leaving out what does not apply:
 
 ```
 Session plan
@@ -809,6 +823,26 @@ into. `dev_assignments` is not required under `elite` and `budgets` are not appl
 > **Reasoning effort is set by the workflow, not by you.** `express` developer = `medium`, rest = `high`.
 
 ### 6. Process results and close tasks
+
+**Measure the checks first**, when Step 5 started the clock (`verify session start`):
+
+```
+handoff-mcp verify session end --name <run_id> --mode <mode> --red <red> [--rework <n>] [--not-comparable "<reason>"]
+```
+
+- `--mode` and `--red`: `mode` and `red` of the result's `verification`, what really ran.
+- `--rework`: how often work was fixed or sent back. With `batched` the sum of `fix_count` and
+  `red_fix_count` of `verification`, with `per_developer` the `rounds` of the result less one. Leave it out
+  under `elite`, and when an agent that verifies returned no report: it is then not known.
+- `--not-comparable`: when the session could not have run in the other mode, say why: one developer,
+  the profile `express` or `elite`, or developers in worktrees of their own. It is measured, but no
+  suggestion rests on it.
+
+Put the answer into the session's
+report: the runs and time of each command, `check_ms` of `elapsed_ms`, and the rework. `unknown`
+and `null` mean that it is not known, never 0; `problems` says why the numbers are no ground for a
+suggestion. When developers worked in worktrees of their own, say that their runs may be missing from
+the numbers. An error here never fails the session: name it and go on.
 
 The workflow returns:
 

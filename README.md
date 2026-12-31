@@ -1558,8 +1558,10 @@ that were there before, and compared with what was reported.
 default, has every developer check its own scope. With `batched` the developers write code and
 tests side by side and run nothing; then one role formats, checks and tests all of it and fixes what
 fails, until the whole suite passes. Findings of a review go to one role too, which fixes them and
-checks again. What these roles changed is compared with what they reported. The mode is meant for projects whose checks are slow; how the two
-compare has not been measured. It needs `[commands] test` and a git repository that lists the
+checks again. What these roles changed is compared with what they reported. The mode is meant for projects whose checks are slow. In the one
+comparison made (one sample project, 4 developers, 3 sessions each) it took about as long as `per_developer`
+(13.8 and 14.3 minutes), ran the checks for less than half the time in total, and cost about a quarter
+more; neither missed a defect of the sample. It needs `[commands] test` and a git repository that lists the
 files of the project. `express`, `elite`, a single
 developer, developers in worktrees and a CLI without `verify plan` run `per_developer`, and the
 result says why.
@@ -1578,6 +1580,27 @@ whether it has the label `bug` and which tests are affected. Affected tests are 
 of the requirement items whose `impl_refs` lie in the task's `scope_paths` (or contain them), and
 of the items that verify those; at most 50 are listed. It runs and writes nothing, and exits
 with 2 on a wrong value or an unknown task.
+
+#### How long the checks of a session take
+
+```bash
+handoff-mcp verify session start --name <run_id>                          # the `run_id` of `verify plan`
+handoff-mcp verify session end --name <run_id> --mode batched --rework 2  # what ran since, how long
+handoff-mcp verify session decline                                        # do not suggest the other mode again
+```
+
+`/session-loop` calls these. `end` adds up the runs of `verify run` since the start: how many of each
+command and how long, `check_ms` (the time in which at least one was running, an overlap counted
+once) and `elapsed_ms` (from the start to the end of the last one). What is not known is `null` or
+counted as `unknown`, not 0, and `problems` says why a session is not `usable`: a run that did not
+finish, records that were dropped, a clock that was set back, runs in another directory or worktree, a command that was
+defined anew, another session at the same time, or what `--not-comparable` gave as the reason.
+
+When a check was running for more than half of the time in the newest three sessions of the
+mode in use, with the commands as they are now, `verify plan` adds a `suggestion` with the other mode,
+the numbers and what is known of the difference. It changes nothing: set `mode` yourself, or decline.
+A declined suggestion stays away until the mode, `red` or a command changes. The sessions are kept in
+`.handoff/verify/`, for this machine only.
 
 #### Linked git worktrees
 

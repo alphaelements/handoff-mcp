@@ -90,7 +90,10 @@ fn definition(
     if !worktree_env.is_empty() {
         parts["worktree_env"] = json!(worktree_env);
     }
-    let text = parts.to_string();
+    short_hash(&parts.to_string())
+}
+
+pub(super) fn short_hash(text: &str) -> String {
     let hash = Sha256::digest(text.as_bytes());
     hash.iter().take(16).map(|b| format!("{b:02x}")).collect()
 }

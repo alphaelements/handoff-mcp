@@ -143,7 +143,7 @@ EXIT CODE:
 
 ## `verify`
 
-Run a check of [commands] and record it: run <name> [--target <target>], status [<name>], isolation, plan, snapshot --name <name>, changes --since <name>
+Run a check of [commands] and record it: run <name> [--target <target>], status [<name>], isolation, plan, snapshot --name <name>, changes --since <name>, session start|end|decline
 
 ```text
 handoff-mcp verify — run a check of the project and record it
@@ -157,6 +157,11 @@ USAGE:
                             [--task <id>]... [--project-dir <path>]
     handoff-mcp verify snapshot --name <name> [--project-dir <path>]
     handoff-mcp verify changes --since <name> [--project-dir <path>]
+    handoff-mcp verify session start --name <name> [--project-dir <path>]
+    handoff-mcp verify session end --name <name> --mode <mode> [--red <policy>]
+                                   [--rework <count>] [--not-comparable <reason>]
+                                   [--project-dir <path>]
+    handoff-mcp verify session decline [--project-dir <path>]
 
     run     Run a command of [commands] in .handoff/config.toml with the variables of
             [commands.env], print the result as JSON and record it. <name> is test, lint,
@@ -182,6 +187,11 @@ USAGE:
             `verify run` changed them, how often each command ran since, and
             what identifies the definition of each command now. Not seen:
             an edit before the snapshot, and one by hand while a command runs.
+    session Measure how long the checks of a session took. start remembers the time;
+            end sums up the runs recorded since: how many of each command, how long,
+            and for how much of the time one was running. When that is more than half
+            of it in three sessions, plan shows the other mode as `suggestion`;
+            decline keeps it from doing so until the mode or a command changes.
 
 OPTIONS:
     --target <target>       What test_scoped tests; once per target
@@ -191,7 +201,11 @@ OPTIONS:
     --red <policy>          Tasks whose test must be seen to fail first: always
                             (default with per_developer) or bugfix_only (with batched)
     --task <id>             A task of the session; once per task
-    --name, --since <name>  A snapshot: letters, digits, '-', '_' and '.'
+    --rework <count>        How often work was fixed or sent back in the session
+    --not-comparable <reason>
+                            The session could not have run in the other mode: measure it,
+                            but base no suggestion on it
+    --name, --since <name>  A snapshot or session: letters, digits, '-', '_' and '.'
     --project-dir <path>    Project directory (default: the current directory, even
                             when CLAUDE_PROJECT_DIR names another one)
     -h, --help              Print this help

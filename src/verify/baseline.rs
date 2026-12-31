@@ -343,16 +343,22 @@ fn started(record: &Record) -> Option<DateTime<Utc>> {
 
 /// Where the snapshot `name` is kept. The name becomes a file name, so it may
 /// hold nothing that leads elsewhere.
-fn path_of(project_dir: &Path, name: &str) -> Result<PathBuf> {
+/// Whether `name` can name a `what`, which may become a file name.
+pub(super) fn check_name(what: &str, name: &str) -> Result<()> {
     let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
     ensure!(
         !name.is_empty()
             && name.len() <= NAME_LIMIT
             && !name.starts_with('.')
             && name.chars().all(allowed),
-        "the name of a snapshot is made of ASCII letters, digits, '-', '_' and '.', does not \
+        "the name of a {what} is made of ASCII letters, digits, '-', '_' and '.', does not \
          begin with '.' and has at most {NAME_LIMIT} characters, not '{name}'"
     );
+    Ok(())
+}
+
+fn path_of(project_dir: &Path, name: &str) -> Result<PathBuf> {
+    check_name("snapshot", name)?;
     let handoff = crate::storage::find_handoff_dir(project_dir)?;
     Ok(handoff.join(DIR).join(format!("{name}.json")))
 }

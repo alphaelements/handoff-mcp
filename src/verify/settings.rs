@@ -6,8 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
+use super::sessions::{self, Suggestion};
 use super::{checkout, plan};
 use crate::mcp::handlers::affected_tests::TracedTests;
 use crate::storage::config::{read_config, CommandsConfig};
@@ -24,11 +25,27 @@ const AFFECTED_TESTS_LIMIT: usize = 50;
 const BUG_LABEL: &str = "bug";
 
 /// Who verifies the work of the developers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
     PerDeveloper,
     Batched,
+}
+
+impl Mode {
+    pub fn other(self) -> Self {
+        match self {
+            Self::PerDeveloper => Self::Batched,
+            Self::Batched => Self::PerDeveloper,
+        }
+    }
+
+    fn default_red(self) -> Red {
+        match self {
+            Self::PerDeveloper => Red::Always,
+            Self::Batched => Red::BugfixOnly,
+        }
+    }
 }
 
 /// For which tasks a failing test has to be seen before the implementation.
@@ -193,6 +210,9 @@ pub struct VerificationPlan {
     /// Identifies the definition of each usable command, as the records do.
     pub definitions: BTreeMap<&'static str, String>,
     pub tasks: BTreeMap<String, TaskPlan>,
+    /// The other mode, when the last sessions speak for a thought about it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<Suggestion>,
     pub warnings: Vec<String>,
 }
 
@@ -207,10 +227,7 @@ pub fn resolve(project_dir: &Path, given: &Given, task_ids: &[String]) -> Result
         bail!("{wrong}");
     }
     let mode = Setting::of(given.mode, configured.mode, || Mode::PerDeveloper);
-    let red = Setting::of(given.red, configured.red, || match mode.value {
-        Mode::PerDeveloper => Red::Always,
-        Mode::Batched => Red::BugfixOnly,
-    });
+    let red = Setting::of(given.red, configured.red, || mode.value.default_red());
     let mut warnings = configured.unknown;
 
     let linked = plan::has_worktree_settings(&commands) && checkout::linked(project_dir)?.is_some();
@@ -241,6 +258,19 @@ pub fn resolve(project_dir: &Path, given: &Given, task_ids: &[String]) -> Result
         }
     };
     let tasks = task_plans(&handoff, task_ids, &mut warnings)?;
+    // Whoever names a mode for this run has decided.
+    let suggestion = if mode.source == Source::Argument {
+        None
+    } else {
+        // Only advice: the plan holds without it.
+        sessions::suggest(project_dir, mode.value, red.value, snapshots && usable.test)
+            .unwrap_or_else(|e| {
+                warnings.push(format!(
+                    "the times of earlier sessions cannot be used: {e:#}"
+                ));
+                None
+            })
+    };
     Ok(VerificationPlan {
         cli: env!("CARGO_PKG_VERSION"),
         mode,
@@ -254,8 +284,17 @@ pub fn resolve(project_dir: &Path, given: &Given, task_ids: &[String]) -> Result
         commands: usable,
         definitions: definitions(project_dir)?,
         tasks,
+        suggestion,
         warnings,
     })
+}
+
+/// The RED policy of a session that runs in `mode` without an argument.
+pub(super) fn red_for(handoff: &Path, mode: Mode) -> Result<Red> {
+    let commands = read_config(&handoff.join("config.toml"))?.commands;
+    Ok(configured(&commands)
+        .red
+        .unwrap_or_else(|| mode.default_red()))
 }
 
 /// Identifies the definition of each usable command, as the records do.

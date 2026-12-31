@@ -11,13 +11,13 @@ use serde_json::Value;
 
 use crate::storage::gitignore::{ensure_gitignore_entry, VERIFY_DIR};
 
-const DIR: &str = "verify";
+pub(super) const DIR: &str = "verify";
 const FILE: &str = "runs.jsonl";
 const LOCK: &str = "runs.lock";
 /// How many records are kept.
 pub const KEPT: usize = 200;
 /// Writing takes milliseconds: whoever holds the lock longer is stuck.
-const LOCK_WAIT: Duration = Duration::from_secs(10);
+pub(super) const LOCK_WAIT: Duration = Duration::from_secs(10);
 pub(super) const LOCK_POLL: Duration = Duration::from_millis(20);
 
 /// How a run ended.
@@ -112,14 +112,19 @@ fn path(handoff: &Path) -> PathBuf {
     handoff.join(DIR).join(FILE)
 }
 
+/// Creates the directory of the records, which are about this machine only.
+pub(super) fn prepare_dir(handoff: &Path) -> Result<()> {
+    let dir = handoff.join(DIR);
+    std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    ensure_gitignore_entry(handoff, VERIFY_DIR)?;
+    Ok(())
+}
+
 /// Writes a record in place of the one with the same id, or as the newest,
 /// and drops the oldest ones beyond [`KEPT`].
 pub fn save(handoff: &Path, record: &Record) -> Result<()> {
-    let dir = handoff.join(DIR);
-    std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
-    // About this machine only.
-    ensure_gitignore_entry(handoff, VERIFY_DIR)?;
-    let _lock = lock(&dir.join(LOCK), LOCK_WAIT)?;
+    prepare_dir(handoff)?;
+    let _lock = lock(&handoff.join(DIR).join(LOCK), LOCK_WAIT)?;
     let text = read_text(handoff)?;
     let mut lines: Vec<&str> = text
         .lines()

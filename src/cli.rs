@@ -626,7 +626,7 @@ pub const GROUPS: &[(&str, &str)] = &[
     ),
     (
         VERIFY_COMMAND,
-        "Run a check of [commands] and record it: run <name> [--target <target>], status [<name>], isolation, plan, snapshot --name <name>, changes --since <name>",
+        "Run a check of [commands] and record it: run <name> [--target <target>], status [<name>], isolation, plan, snapshot --name <name>, changes --since <name>, session start|end|decline",
     ),
     ("calendar", "Calendar settings (update)"),
     ("labels", "Project labels (update)"),

@@ -238,6 +238,7 @@ mod update_task_done_guard_e2e;
 mod verify_batched_e2e;
 mod verify_e2e;
 mod verify_plan_e2e;
+mod verify_session_e2e;
 mod verify_snapshot_e2e;
 mod verify_worktree_e2e;
 mod warning_noise_settings;

@@ -11,6 +11,7 @@ pub mod cli;
 pub mod isolation;
 pub mod plan;
 pub mod record;
+pub mod sessions;
 pub mod settings;
 mod setup;
 pub(crate) mod slots;

@@ -1,7 +1,7 @@
 //! `handoff-mcp verify run <name>`, `verify status`, `verify isolation`,
-//! `verify plan`, `verify snapshot` and `verify changes` (SPEC-VFY-002,
-//! SPEC-VFY-005, SPEC-VFY-008, SPEC-VFY-011, SPEC-VFY-018). All print JSON on
-//! standard output.
+//! `verify plan`, `verify snapshot`, `verify changes` and `verify session`
+//! (SPEC-VFY-002, SPEC-VFY-005, SPEC-VFY-008, SPEC-VFY-011, SPEC-VFY-018,
+//! SPEC-VFY-021). All print JSON on standard output.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -12,7 +12,7 @@ use serde_json::json;
 use super::isolation::Verdict;
 use super::record::Status;
 use super::settings::{self, Given};
-use super::{baseline, Request};
+use super::{baseline, sessions, Request};
 
 const EXIT_OK: i32 = 0;
 const EXIT_NOT_OK: i32 = 1;
@@ -32,6 +32,11 @@ USAGE:
                             [--task <id>]... [--project-dir <path>]
     handoff-mcp verify snapshot --name <name> [--project-dir <path>]
     handoff-mcp verify changes --since <name> [--project-dir <path>]
+    handoff-mcp verify session start --name <name> [--project-dir <path>]
+    handoff-mcp verify session end --name <name> --mode <mode> [--red <policy>]
+                                   [--rework <count>] [--not-comparable <reason>]
+                                   [--project-dir <path>]
+    handoff-mcp verify session decline [--project-dir <path>]
 
     run     Run a command of [commands] in .handoff/config.toml with the variables of
             [commands.env], print the result as JSON and record it. <name> is test, lint,
@@ -57,6 +62,11 @@ USAGE:
             `verify run` changed them, how often each command ran since, and
             what identifies the definition of each command now. Not seen:
             an edit before the snapshot, and one by hand while a command runs.
+    session Measure how long the checks of a session took. start remembers the time;
+            end sums up the runs recorded since: how many of each command, how long,
+            and for how much of the time one was running. When that is more than half
+            of it in three sessions, plan shows the other mode as `suggestion`;
+            decline keeps it from doing so until the mode or a command changes.
 
 OPTIONS:
     --target <target>       What test_scoped tests; once per target
@@ -66,7 +76,11 @@ OPTIONS:
     --red <policy>          Tasks whose test must be seen to fail first: always
                             (default with per_developer) or bugfix_only (with batched)
     --task <id>             A task of the session; once per task
-    --name, --since <name>  A snapshot: letters, digits, '-', '_' and '.'
+    --rework <count>        How often work was fixed or sent back in the session
+    --not-comparable <reason>
+                            The session could not have run in the other mode: measure it,
+                            but base no suggestion on it
+    --name, --since <name>  A snapshot or session: letters, digits, '-', '_' and '.'
     --project-dir <path>    Project directory (default: the current directory, even
                             when CLAUDE_PROJECT_DIR names another one)
     -h, --help              Print this help
@@ -89,6 +103,72 @@ enum Invocation {
     Plan(Given, Vec<String>, Option<String>),
     Snapshot(String, Option<String>),
     Changes(String, Option<String>),
+    Session(SessionStep, Option<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SessionStep {
+    Start(String),
+    End(String, sessions::Told),
+    Decline,
+}
+
+/// Parses what follows `verify session`.
+fn parse_session(args: &[String]) -> Result<Invocation> {
+    let usage = "`verify session start`, `verify session end` or `verify session decline`";
+    let Some((step, rest)) = args.split_first() else {
+        bail!("say what to do: {usage}");
+    };
+    let known: &[&str] = match step.as_str() {
+        "start" => &["--name"],
+        "end" => &["--name", "--mode", "--red", "--rework", "--not-comparable"],
+        "decline" => &[],
+        other => bail!("unknown step '{other}': use {usage}"),
+    };
+    let (mut name, mut mode, mut rework, mut project_dir) = (None, None, None, None);
+    let (mut red, mut not_comparable) = (None, None);
+    let mut rest = rest.iter();
+    while let Some(arg) = rest.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) => (flag, Some(value.to_string())),
+            None => (arg.as_str(), None),
+        };
+        if flag != "--project-dir" && !known.contains(&flag) {
+            bail!("unknown argument '{arg}'. Run `handoff-mcp verify --help` for usage.");
+        }
+        let value = inline
+            .or_else(|| rest.next().filter(|v| !v.starts_with("--")).cloned())
+            .with_context(|| format!("{flag} needs a value"))?;
+        match flag {
+            "--name" => name = Some(value),
+            "--mode" => mode = Some(settings::mode(flag, &value)?),
+            "--red" => red = Some(settings::red(flag, &value)?),
+            "--not-comparable" => not_comparable = Some(value),
+            "--rework" => {
+                let count = value
+                    .parse()
+                    .with_context(|| format!("--rework needs a number, not '{value}'"))?;
+                rework = Some(count);
+            }
+            _ => project_dir = Some(value),
+        }
+    }
+    let named = || name.clone().context("name the session with --name");
+    let step = match step.as_str() {
+        "start" => SessionStep::Start(named()?),
+        "end" => {
+            let mode = mode.context("say in which mode the session ran with --mode")?;
+            let told = sessions::Told {
+                mode,
+                red,
+                rework,
+                not_comparable,
+            };
+            SessionStep::End(named()?, told)
+        }
+        _ => SessionStep::Decline,
+    };
+    Ok(Invocation::Session(step, project_dir))
 }
 
 /// Parses what follows `verify`. An argument that is not known is an error:
@@ -100,15 +180,19 @@ fn parse(args: &[String]) -> Result<Invocation> {
     let Some((action, rest)) = args.split_first() else {
         bail!(
             "say what to do: `verify run <name>`, `verify status`, `verify isolation`, \
-             `verify plan`, `verify snapshot` or `verify changes`"
+             `verify plan`, `verify snapshot`, `verify changes` or `verify session`"
         );
     };
+    if action == "session" {
+        return parse_session(rest);
+    }
     let running = match action.as_str() {
         "run" => true,
         "status" | "isolation" | "plan" | "snapshot" | "changes" => false,
         other => bail!(
             "unknown action '{other}': use `verify run <name>`, `verify status`, \
-             `verify isolation`, `verify plan`, `verify snapshot` or `verify changes`"
+             `verify isolation`, `verify plan`, `verify snapshot`, `verify changes` or \
+             `verify session`"
         ),
     };
     let planning = action == "plan";
@@ -257,6 +341,16 @@ fn answer(args: &[String]) -> Result<i32> {
         Invocation::Changes(name, dir) => {
             let changes = baseline::changes(&project_dir(dir)?, &name)?;
             crate::outln!("{}", serde_json::to_string_pretty(&changes)?);
+            Ok(EXIT_OK)
+        }
+        Invocation::Session(step, dir) => {
+            let dir = project_dir(dir)?;
+            let answer = match step {
+                SessionStep::Start(name) => json!(sessions::start(&dir, &name)?),
+                SessionStep::End(name, told) => json!(sessions::end(&dir, &name, told)?),
+                SessionStep::Decline => sessions::decline(&dir)?,
+            };
+            crate::outln!("{}", serde_json::to_string_pretty(&answer)?);
             Ok(EXIT_OK)
         }
         Invocation::Isolation(dir) => {
