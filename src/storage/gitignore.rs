@@ -50,6 +50,8 @@ pub(crate) const EXPORTS_DIR: &str = "/exports/";
 pub(crate) const MERMAID_CACHE_DIR: &str = ".mermaid-cache/";
 /// Chart file channel: requests, responses, and rendered output.
 pub(crate) const CHARTS_DIR: &str = "/charts/";
+/// Records of `handoff-mcp verify run`.
+pub(crate) const VERIFY_DIR: &str = "/verify/";
 
 /// Every line of the recommended `.handoff/.gitignore`, verbatim and in file
 /// order. Paths are relative to `.handoff/`; a leading `/` anchors to it.
@@ -68,6 +70,7 @@ pub const RECOMMENDED_GITIGNORE_ENTRIES: &[&str] = &[
     EXPORTS_DIR,
     MERMAID_CACHE_DIR,
     CHARTS_DIR,
+    VERIFY_DIR,
 ];
 
 /// UTF-8 byte order mark an editor may have put in front of the first line.

@@ -18,11 +18,11 @@ use std::path::Path;
 use anyhow::Result;
 
 use crate::storage::docs::{DocMetadata, DocSet};
-use crate::storage::orphan_tasks::{check_scope_guard, load_task_facts};
 use crate::trace::adapter::collect_plan_item_ids;
 use crate::trace::orphan::{
     is_orphan, orphan_tasks, traceability_in_use, TaskFacts, NO_TRACE_LABEL,
 };
+use crate::trace::orphan_tasks::{check_scope_guard, load_task_facts};
 
 /// Code of the "this task has no requirement link" line.
 const REQUIREMENT_LINK_MISSING_CODE: &str = "REQUIREMENT_LINK_MISSING";

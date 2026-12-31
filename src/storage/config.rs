@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use serde::de::{self, SeqAccess};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::roadmap::settings::Setting;
+use super::roadmap_settings::Setting;
 
 /// Convert a weekday name to its number (0=Sun..6=Sat).
 pub fn weekday_to_num(s: &str) -> Option<u32> {
@@ -153,6 +153,9 @@ pub struct Config {
     pub roadmap: RoadmapConfig,
 }
 
+/// `[commands] test_scoped`: the test command for some targets only.
+pub const TEST_SCOPED: &str = "test_scoped";
+
 /// Keys of the `[commands]` section, in the order they are listed to users.
 pub const COMMAND_KEYS: &[&str] = &[
     "install",
@@ -172,7 +175,8 @@ pub const COMMAND_KEYS: &[&str] = &[
 /// fills it from the project's manifests and copies the values into the
 /// `Build & Test` section of `CLAUDE.md`; the readiness and release checks
 /// read it. handoff-mcp's MCP server never runs these commands: it hands them
-/// to the agent, and only the `setup --check --run` CLI executes them.
+/// to the agent. Only the CLI executes them (`setup --check --run`,
+/// `release-check --run`, `verify run`).
 ///
 /// Any string is accepted, so a project whose layout the inference does not
 /// know works once the user writes the commands by hand (SPEC-ONB-093).
@@ -196,9 +200,10 @@ pub struct CommandsConfig {
     /// Dependency audit command.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit: Option<String>,
-    /// Keys this version does not know. They are kept so that rewriting
-    /// config.toml never drops a command the project (or a newer handoff-mcp)
-    /// defined; nothing here reads them.
+    /// Every other key. They are kept so that rewriting config.toml never
+    /// drops a command the project (or a newer handoff-mcp) defined. Only
+    /// `handoff-mcp verify` reads them (`crate::verify::plan`): `test_scoped`,
+    /// `env`, and commands of the project's own.
     #[serde(flatten)]
     pub extra: BTreeMap<String, toml::Value>,
 }
@@ -1426,7 +1431,7 @@ pub struct TraceProfileConfig {
     /// layer id, ...]` — the coverage this profile requires for an item on
     /// that layer whose own `SubItem.needs` is `None` (unset). `None`
     /// (default, and TOML-omitted) means "derive naturally from `layers`"
-    /// (`src/trace/profile.rs`'s `natural_default_needs`): a left-side layer
+    /// (`src/storage/trace_profile.rs`'s `natural_default_needs`): a left-side layer
     /// requires verify-coverage from its `pair` layer when that pair is also
     /// in `layers`, and from the next-deeper left-side layer in `layers`
     /// (for vertical/refine coverage) when one exists. A layer with no

@@ -8,7 +8,7 @@
 //! descendant items (wiki/260 §2.1 規則 1-4) is M2-03's scope. Per-document
 //! overrides are exposed via `handoff_doc_save`'s `trace_profile` argument
 //! (`src/mcp/handlers/docs.rs`), not a separate `handoff_trace_profile` tool.
-//! [`super::engine::resolve_in_use_layers`]'s tier-2 priority
+//! [`crate::trace::engine::resolve_in_use_layers`]'s tier-2 priority
 //! (`configured_layers` ＞ `profile_layers` ＞ auto) is this module's only
 //! consumer of [`resolve_project_profile`] today.
 
@@ -244,7 +244,7 @@ pub fn resolve_profile_by_name(
 
 /// The project *default* profile (`[trace] profile`, §2.1) — `None` when
 /// unset/empty (falls through to auto-detection, per
-/// [`super::engine::resolve_in_use_layers`]'s priority order). When both
+/// [`crate::trace::engine::resolve_in_use_layers`]'s priority order). When both
 /// `[trace] layers` and `[trace] profile` are set, `[trace] layers` wins
 /// (already enforced by `resolve_in_use_layers`'s own tier order) but a
 /// warning is added here so the caller is told their profile is being

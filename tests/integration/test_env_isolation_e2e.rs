@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
-use crate::support::binary::SESSION_ID_ENV;
+use crate::support::binary::{PROJECT_DIR_ENV, SESSION_ID_ENV};
 use crate::support::isolated;
 use crate::support::onboarding_e2e::Sandbox;
 
@@ -24,6 +24,30 @@ fn a_server_under_test_does_not_take_the_developers_session_id() {
             let loaded = sandbox.server().call("handoff_load_context", json!({}));
             let agent = loaded["agent_id"].as_str().expect("agent_id");
             assert_ne!(agent, DEVELOPER);
+        },
+    );
+}
+
+/// Without this a call that names no project would read and write the project
+/// the developer works in.
+#[test]
+fn a_server_under_test_does_not_use_the_developers_project() {
+    isolated::run(
+        module_path!(),
+        "a_server_under_test_does_not_use_the_developers_project",
+        || {
+            let developers = tempfile::tempdir().unwrap();
+            std::env::set_var(PROJECT_DIR_ENV, developers.path());
+            let project = tempfile::tempdir().unwrap();
+            let output = crate::support::binary::handoff_mcp()
+                .args(["init", "--project-name", "under-test"])
+                .current_dir(project.path())
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(project.path().join(".handoff").is_dir());
+            assert!(!developers.path().join(".handoff").exists());
         },
     );
 }

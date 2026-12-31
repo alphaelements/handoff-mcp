@@ -61,6 +61,13 @@ A key is written with dots: `settings.done_task_limit` is the key `done_task_lim
 | `commands.typecheck` | not set | Type check |
 | `commands.smoke` | not set | One command that shows that the application starts |
 | `commands.audit` | not set | Check of the dependencies for known weaknesses |
+| `commands.test_scoped` | not set | Test some targets only, for `handoff-mcp verify run`: a list, the program first, with `{targets}` or `{target}` |
+| `commands.env.*` | not set | A variable for every command `handoff-mcp verify run` starts |
+| `commands.worktree_env.*` | not set | A variable `handoff-mcp verify run` adds in a linked git worktree; `{slot}`, `{slot_dir}` and `{worktree}` are filled in |
+| `commands.worktree_setup` | not set | Prepares a linked git worktree: `verify run` starts it first until it has passed there |
+| `commands.worktree_parallel` | not set | `false` when worktrees cannot be used at the same time; `verify isolation` then says `shared` |
+| `commands.verification.mode` | `"per_developer"` | Who verifies the work in `/session-loop`: every developer (`per_developer`), or one role after the developers have written their code (`batched`) |
+| `commands.verification.red` | by mode | Tasks whose test must be seen to fail before the implementation: `always` (default with `per_developer`) or `bugfix_only` (default with `batched`) |
 | `commands.*` | not set | Any other command of your own |
 
 ## `[onboarding]`

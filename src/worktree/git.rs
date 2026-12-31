@@ -26,7 +26,7 @@ const POLL: Duration = Duration::from_millis(20);
 
 /// `git` in `dir`. File system monitors are off, so that what `status` and
 /// `diff` report is read from the files.
-pub(super) fn command(dir: &Path) -> Command {
+pub(crate) fn command(dir: &Path) -> Command {
     let mut command = Command::new("git");
     command
         .current_dir(dir)
@@ -73,7 +73,7 @@ where
 }
 
 /// Runs a prepared command that has to succeed.
-pub(super) fn checked(command: &mut Command) -> Result<Vec<u8>> {
+pub(crate) fn checked(command: &mut Command) -> Result<Vec<u8>> {
     let output = command.output().context("cannot run git")?;
     if !output.status.success() {
         bail!("{}", failure(command, &output));
@@ -129,26 +129,26 @@ pub(super) fn optional(dir: &Path, args: &[&str]) -> Result<Option<String>> {
 }
 
 /// The trimmed standard output of a command that has to succeed.
-pub(super) fn line(dir: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn line(dir: &Path, args: &[&str]) -> Result<String> {
     let bytes = run(dir, args)?;
     Ok(String::from_utf8_lossy(&bytes).trim_end().to_string())
 }
 
 /// The entries of a `-z` answer.
-pub(super) fn records(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub(crate) fn records(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     bytes.split(|b| *b == 0).filter(|record| !record.is_empty())
 }
 
 /// A path as git printed it.
 #[cfg(unix)]
-pub(super) fn path(bytes: &[u8]) -> PathBuf {
+pub(crate) fn path(bytes: &[u8]) -> PathBuf {
     use std::os::unix::ffi::OsStrExt;
     PathBuf::from(OsStr::from_bytes(bytes))
 }
 
 /// A path as git printed it: git writes UTF-8 on Windows.
 #[cfg(not(unix))]
-pub(super) fn path(bytes: &[u8]) -> PathBuf {
+pub(crate) fn path(bytes: &[u8]) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
 }
 

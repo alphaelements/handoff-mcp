@@ -12,8 +12,8 @@
 use anyhow::Result;
 use serde_json::json;
 
-use super::check::ReleaseReport;
 use crate::mcp::handlers::release_check::{run as run_check, ReleaseCheckRequest};
+use crate::release::check::ReleaseReport;
 use crate::setup::doctor::ResultSource;
 use crate::setup::runner;
 
@@ -176,6 +176,7 @@ fn check(options: &Options) -> Result<ReleaseReport> {
     if !options.run_commands || first.commands_to_run.is_empty() {
         return Ok(first);
     }
+    runner::stop_on_signals();
     let results = runner::run_pending(&first.commands_to_run, &project_dir);
     request(&results, &[])
 }

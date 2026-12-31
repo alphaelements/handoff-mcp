@@ -9,7 +9,7 @@
 //! requirement-linked task), `handoff_doc_verify` (`set_dev_stage`), and
 //! `handoff_doc_update_section`.
 //!
-//! Measurement: `src/mcp/handlers/docs.rs`'s `record_derived_write_for_test`
+//! Measurement: `src/storage/derived_write.rs`'s `record_derived_write_for_test`
 //! appends one `"{path}\t{bytes}"` line to the file named by
 //! `HANDOFF_MCP_DERIVED_WRITE_LOG` every time [it does an actual
 //! (non-skipped) derived-file write. Bracketing a single request's slice of

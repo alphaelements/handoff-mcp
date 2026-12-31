@@ -296,11 +296,12 @@ fn cargo_project_gets_cargo_commands_in_both_places() {
         ("test", "cargo test"),
         ("lint", "cargo clippy"),
         ("format", "cargo fmt"),
+        ("typecheck", "cargo check"),
     ] {
         assert_eq!(sandbox.config_command(key).as_deref(), Some(command));
         assert_eq!(build_test_field(&claude_md, key), format!("`{command}`"));
     }
-    for key in ["install", "typecheck", "smoke", "audit"] {
+    for key in ["install", "smoke", "audit"] {
         assert_eq!(sandbox.config_command(key), None, "{key}");
         assert_eq!(build_test_field(&claude_md, key), TODO, "{key}");
     }
@@ -670,5 +671,120 @@ fn top_level_help_lists_the_scaffold_flag() {
         output.stdout.contains("setup --claude-md-scaffold"),
         "{}",
         output.stdout
+    );
+}
+
+// --- SPEC-VFY-023 ---
+
+fn scoped(sandbox: &Sandbox) -> Option<Vec<String>> {
+    let config = sandbox.config();
+    let args = config.get("commands")?.get("test_scoped")?.as_array()?;
+    Some(
+        args.iter()
+            .map(|arg| arg.as_str().unwrap().to_string())
+            .collect(),
+    )
+}
+
+#[test]
+fn spec_vfy_023_ac1_a_single_project_gets_a_scoped_test_with_its_basis() {
+    let sandbox = Sandbox::with_files(&[(
+        "package.json",
+        r#"{"scripts": {"test": "jest --ci", "lint": "eslint ."}}"#,
+    )]);
+    sandbox.init();
+    let output = sandbox.setup(&["-y"]).stdout;
+
+    let expected = ["npm", "run", "test", "--", "{targets}"];
+    assert_eq!(scoped(&sandbox).unwrap(), expected);
+    assert!(
+        output.contains("(from scripts.test of package.json)"),
+        "{output}"
+    );
+    assert!(output.contains("not set: format, typecheck."), "{output}");
+
+    let before = sandbox.config_text();
+    let again = sandbox.setup(&["-y"]).stdout;
+    assert_eq!(sandbox.config_text(), before);
+    assert!(!again.contains("added test_scoped"), "{again}");
+}
+
+/// What setup wrote is what `verify run` can use.
+#[test]
+fn spec_vfy_023_ac1_the_scoped_test_of_a_cargo_project_runs() {
+    let sandbox = Sandbox::with_files(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        (
+            "Cargo.lock",
+            "version = 3\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "lib.rs",
+            "#[test]\nfn wanted() {}\n#[test]\nfn other() { panic!() }\n",
+        ),
+    ]);
+    std::fs::create_dir(sandbox.project.join("src")).unwrap();
+    std::fs::rename(
+        sandbox.project.join("lib.rs"),
+        sandbox.project.join("src/lib.rs"),
+    )
+    .unwrap();
+    sandbox.init();
+    sandbox.setup(&["-y"]);
+    let run = |target: &str| {
+        let output = sandbox.run(&["verify", "run", "test_scoped", "--target", target]);
+        serde_json::from_str::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let wanted = run("wanted");
+    if wanted["exit_code"] == serde_json::json!(127) {
+        eprintln!("SKIPPED: cargo does not work here");
+        return;
+    }
+    assert_eq!(wanted["status"], "passed", "{wanted:#}");
+    assert_eq!(run("other")["status"], "failed");
+}
+
+#[test]
+fn spec_vfy_023_ac2_values_are_kept_and_another_test_gets_no_scoped_one() {
+    for (commands, expected) in [
+        ("test = \"make test\"\n", None),
+        (
+            "test_scoped = [\"mine\", \"{target}\"]\n",
+            Some(vec!["mine", "{target}"]),
+        ),
+        (
+            "test = \"npm run test\"\n",
+            Some(vec!["npm", "run", "test", "--", "{targets}"]),
+        ),
+    ] {
+        let sandbox =
+            Sandbox::with_files(&[("package.json", r#"{"scripts": {"test": "vitest run"}}"#)]);
+        sandbox.init();
+        let mut config = sandbox.config_text();
+        config.push_str(&format!("\n[commands]\n{commands}"));
+        std::fs::write(sandbox.config_path(), &config).unwrap();
+        sandbox.setup(&["-y"]);
+        assert!(sandbox.config_text().contains(commands), "{commands}");
+        let found = scoped(&sandbox);
+        let found: Option<Vec<&str>> = found
+            .as_ref()
+            .map(|args| args.iter().map(String::as_str).collect());
+        assert_eq!(found, expected, "{commands}");
+    }
+}
+
+#[test]
+fn spec_vfy_023_ac3_a_jvm_project_is_told_what_is_not_set() {
+    let sandbox = Sandbox::with_files(&[("build.gradle.kts", "plugins {}\n")]);
+    sandbox.init();
+    let before = sandbox.config_text();
+    let output = sandbox.setup(&["-y"]).stdout;
+    assert_eq!(sandbox.config_text(), before);
+    assert!(
+        output.contains("not set: format, typecheck, lint, test_scoped, test."),
+        "{output}"
     );
 }

@@ -3,7 +3,7 @@
 
 use serde_json::{json, Value};
 
-use crate::support::onboarding_e2e::{Sandbox, Server};
+use crate::support::onboarding_e2e::{snapshot as files_below, Sandbox, Server};
 
 struct Project {
     sandbox: Sandbox,
@@ -204,6 +204,48 @@ fn an_expired_lease_is_followed_up_by_each_tool_that_clears_it() {
         );
         assert_eq!(p.dev_stage(), "not_started", "{reader}");
     }
+}
+
+/// The dashboard shows the expired lease of another project and leaves every
+/// file of that project alone; from there it clears it.
+#[test]
+fn the_dashboard_changes_nothing_in_another_project() {
+    let mut other = Project::new("todo");
+    other.claim("0");
+    let caller = Project::new("todo");
+    let root = other.sandbox.project.parent().unwrap().to_path_buf();
+    // Milestones have the documents read, one of them in the old format.
+    let config = other.sandbox.handoff().join("config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("{text}\n[milestones.m1]\norder = 1\n")).unwrap();
+    let docs = other.sandbox.handoff().join("docs");
+    std::fs::write(docs.join("_doc.old.md"), "# Old\n\nBody.\n").unwrap();
+    let old = json!({ "version": 2, "id": "doc-1", "slug": "old", "title": "Old", "doc_type": "spec",
+                      "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z" });
+    std::fs::write(docs.join("_doc.old.json"), old.to_string()).unwrap();
+    let before = files_below(&other.sandbox.project);
+
+    let mut server = caller.sandbox.server();
+    let report = server.call("handoff_dashboard", json!({ "scan_dirs": [&root] }));
+    assert_eq!(files_below(&other.sandbox.project), before);
+    assert_eq!(report["projects"].as_array().unwrap().len(), 1, "{report}");
+    let shown = &report["projects"][0];
+    let warnings = shown["warnings"].to_string();
+    assert!(warnings.contains("LEASE EXPIRED: task t1"), "{shown:#}");
+    assert_eq!(shown["tasks"][0]["lease_remaining"], "expired");
+    assert_eq!(shown["tasks"][0]["status"], "in_progress");
+    assert_eq!(shown["milestones"][0]["name"], "m1");
+
+    let own = other
+        .server
+        .call("handoff_dashboard", json!({ "scan_dirs": [&root] }));
+    assert!(own.to_string().contains("LEASE EXPIRED: task t1"), "{own}");
+    assert_eq!(other.status(), "todo");
+    // An ordinary read there does rewrite it.
+    other
+        .server
+        .ok("handoff_doc_get", json!({ "doc_id": "old" }));
+    assert!(!docs.join("_doc.old.json").exists());
 }
 
 /// A lease protects work in progress. A task that was claimed while in review

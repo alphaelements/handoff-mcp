@@ -1919,3 +1919,82 @@ fn gaps_only_includes_items_that_carry_a_trace_gap() {
     assert!(out.get("error").is_none(), "{out}");
     assert!(find_node(&out["roots"], "AT-009").is_some(), "{out}");
 }
+
+// ---------------------------------------------------------------------------
+// SPEC-VFY-017 AC7: own.reverify
+// ---------------------------------------------------------------------------
+
+#[test]
+fn spec_vfy_017_ac7_trace_tree_marks_a_pass_that_rests_on_an_outdated_result() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut s = Server::start(tmp.path());
+    let requirement = |criterion: &str| {
+        format!(
+            "# R\n\n### REQ-001 Root\n\nR.\n\n\
+             ### REQ-002 Changed\n\n- parent: REQ-001\n\nC.\n\n受入基準:\n- AC1: {criterion}\n\n\
+             ### REQ-003 Untouched\n\n- parent: REQ-001\n\nU.\n"
+        )
+    };
+    let acceptance = "# AT\n\n\
+        ### AT-002 Changed\n\n- verifies: REQ-002\n- method: manual\n\nT.\n\n\
+        ### AT-003 Untouched\n\n- verifies: REQ-003\n- method: manual\n\nT.\n";
+    assert!(s
+        .save_layer("req-r", "requirement", &requirement("it locks"))
+        .get("error")
+        .is_none());
+    assert!(s
+        .save_layer("at-r", "acceptance", acceptance)
+        .get("error")
+        .is_none());
+    let out = s.call(
+        "handoff_update_task",
+        json!({"task": {"id": "t1", "title": "t1", "status": "in_progress",
+            "requirement_ids": ["REQ-002", "REQ-003"], "schedule": {"estimate_hours": 1.0}}}),
+    );
+    assert!(out.get("error").is_none(), "{out}");
+    let out = s.call(
+        "handoff_trace_record",
+        json!({"results": [
+            {"item": "AT-002", "result": "pass"},
+            {"item": "AT-003", "result": "pass"},
+        ]}),
+    );
+    assert!(out.get("error").is_none(), "{out}");
+
+    let fresh = s.call("handoff_trace_tree", json!({"root": "REQ-001"}));
+    assert!(
+        !fresh.to_string().contains("\"reverify\""),
+        "nothing is outdated yet: {fresh}"
+    );
+
+    let id = s.call("handoff_doc_get", json!({"doc_id": "req-r"}))["id"].clone();
+    let out = s.call(
+        "handoff_doc_save",
+        json!({"doc_id": id, "slug": "req-r", "title": "req-r",
+               "body": requirement("it locks for an hour")}),
+    );
+    assert!(out.get("error").is_none(), "{out}");
+
+    let tree = s.call("handoff_trace_tree", json!({"root": "REQ-001"}));
+    for id in ["REQ-001", "REQ-002"] {
+        let own = &find_node(&tree["roots"], id).unwrap()["own"];
+        assert_eq!(own["reverify"], json!(true), "{id}: {own}");
+        assert_eq!(own["state"], json!("passing"), "{id}: {own}");
+    }
+    let own = &find_node(&tree["roots"], "REQ-003").unwrap()["own"];
+    assert!(own.get("reverify").is_none(), "{own}");
+    assert_eq!(own["state"], json!("passing"), "{own}");
+
+    let selected = s.call(
+        "handoff_trace_tree",
+        json!({"root": "REQ-001", "fields": ["own.reverify"]}),
+    );
+    assert_eq!(
+        find_node(&selected["roots"], "REQ-002").unwrap()["own"],
+        json!({"reverify": true})
+    );
+    assert_eq!(
+        find_node(&selected["roots"], "REQ-003").unwrap()["own"],
+        json!({})
+    );
+}

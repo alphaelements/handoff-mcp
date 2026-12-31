@@ -400,7 +400,12 @@ fn review_suspect_candidates(ctx: &Ctx, ids: &HashSet<String>) -> Vec<Candidate>
             ctx,
             NextActionKind::ReviewSuspect,
             id,
-            format!("{id} has a suspect upstream link — confirm impact, then clear"),
+            match &s.upstream {
+                Some(upstream) if s.current_hash.is_empty() => format!(
+                    "{id} refers to {upstream}, which no longer exists — correct the reference, then verify again"
+                ),
+                _ => format!("{id} has a suspect upstream link — confirm impact, then clear"),
+            },
             suggest("handoff_trace_impact", serde_json::json!({"item": id})),
         ));
     }
@@ -1294,9 +1299,6 @@ pub fn derive_next_actions(
 fn cmp_candidates(a: &Candidate, b: &Candidate) -> Ordering {
     a.key.cmp(&b.key)
 }
-
-#[cfg(test)]
-mod tests;
 
 #[cfg(test)]
 mod implicit_tests;

@@ -10,7 +10,7 @@
 //! lint rule, the orphan guard on `review`/`done` transitions, the creation
 //! guidance, and the report section — so they can never disagree about which
 //! tasks are orphans. Pure: no file I/O (the loaders live in
-//! `crate::storage::orphan_tasks`).
+//! `crate::trace::orphan_tasks`).
 //!
 //! The rule, for one task:
 //!

@@ -24,7 +24,10 @@ use super::docs::check_task_link_writes;
 use super::{HandlerContext, StructuredWarning, Warning};
 use crate::context::doc_corpus_cache;
 use crate::context::doc_index::{indexed_docs, query_limits, IndexedSection};
-use crate::context::injection::{filter_already_injected, rank_with_cached_semantic, RankConfig};
+use crate::context::injection::{
+    filter_already_injected, rank_with_cached_semantic, RankConfig, DOC_SEMANTIC_MIN_SCORE,
+    DOC_SEMANTIC_ONLY_RESCUE_LIMIT,
+};
 use crate::roadmap::guidance::unknown_section_warnings;
 use crate::semantic::semantic_model;
 use crate::storage::config::read_config_lenient;
@@ -33,7 +36,7 @@ use crate::storage::docs::reassemble::extract_section_trusted;
 use crate::storage::docs::split::{compose_doc_hash, compute_sections, split, DEFAULT_SPLIT_LEVEL};
 use crate::storage::docs::{
     docs_dir, ensure_docs_dir, read_all_docs, read_doc, read_doc_body, read_doc_hashed,
-    validate_slug, write_doc, write_doc_body, CodeRef, DocMetadata,
+    validate_slug, write_doc, write_doc_body, CodeRef, DocMetadata, SubItem,
 };
 use crate::storage::tasks::sync_doc_task_links;
 use crate::storage::test_results::legacy_prefix_match;
@@ -68,103 +71,6 @@ const DOC_QUERY_MIN_SCORE: f64 = 0.0;
 /// the max possible bonus (at cos=1.0) equals this constant. Mirrors
 /// `memory.rs`'s `SEMANTIC_WEIGHT` (same model, same bonus formula).
 const DOC_SEMANTIC_WEIGHT: f64 = 1.0;
-
-/// Independent, lower floor applied to a fragment's semantic bonus **in bonus
-/// space** — i.e. against `semantic_weight * (cos + 1.0) / 2.0`
-/// (`DOC_SEMANTIC_WEIGHT * (cos + 1.0) / 2.0` at the production weight),
-/// **not** against the raw cosine `cos` itself. This lets a lexically-disjoint
-/// (BM25=0) cross-lingual fragment surface even though it can never clear
-/// [`DOC_QUERY_MIN_SCORE`]'s `> 0.0` lexical/scope gate.
-///
-/// pub(crate) so `injection.rs`'s unit tests can assert against the real
-/// production value instead of a hardcoded stand-in that a future
-/// recalibration of this constant could silently drift away from
-/// (round-2 rework fix, see below).
-///
-/// **Calibration history / rework note.** The previous value (`0.72`) was
-/// picked by sampling the *raw cosine* range of genuine cross-lingual pairs
-/// (~0.77-0.83) and unrelated pairs (~0.50-0.65), then using a number
-/// in that gap directly as the filter threshold — but the filter this
-/// constant feeds ([`rank_with_cached_semantic`] in `context/injection.rs`)
-/// compares against the **bonus** `(cos + 1.0) / 2.0`, not `cos` itself. That
-/// unit mismatch meant the real effective cutoff was `cos >= 2*0.72 - 1 =
-/// 0.44` — far below the sampled noise ceiling — so unrelated fragments
-/// routinely cleared it in practice (found in whole-branch review of t230.5,
-/// round 1: unrelated queries like "ログイン画面のボタンの色を変えたい"
-/// returned every fragment in a 3-document corpus via `process_line`).
-///
-/// Recalibrated in bonus space, measured against the **real** end-to-end
-/// `doc_texts` shape a live `handoff_doc_query` call actually embeds — not a
-/// hand-approximated stand-in. This distinction matters: an earlier
-/// recalibration attempt during this same rework approximated a fragment's
-/// text as `title + tags + heading + section-body-without-its-own-heading-
-/// line`, which reads plausible from this function's own doc comment
-/// (`doc.title + doc.tags + section.heading + section.body`) but is *not*
-/// what `doc_query`'s `doc_texts` construction (above) actually produces for
-/// two reasons the approximation missed: (1) `section.body` (via
-/// `extract_section_trusted`) includes the section's own literal Markdown
-/// heading line (`"# Restart\n\n..."`), which is then *also* duplicated by
-/// the `heading` field placed just before it — so the heading text appears
-/// twice; (2) every document additionally produces a **preamble fragment**
-/// (`seq` before the first heading) whose `heading` and `body` are both
-/// empty, so its `doc_texts` entry is just `"{title}  "` — a real, ranked
-/// candidate in its own right, not a hypothetical. Both effects measurably
-/// shift the embedding versus the simplified proxy text, which is why this
-/// value differs from an earlier draft of this comment (`0.87`, calibrated
-/// against the proxy) — that value made
-/// `doc_query_cross_lingual_recall_japanese_query_finds_english_section`
-/// fail RED against the real handler.
-///
-/// Measured live (via a temporary debug hook in this function, since removed
-/// — reproduce by embedding each `doc_texts` entry against each fixture's
-/// query text) across this module's `doc_query_cross_lingual_recall_*` and
-/// `doc_query_unrelated_query_returns_no_documents` fixtures:
-/// - genuine cross-lingual content fragments (the ones that must surface):
-///   bonus 0.857 (JA→EN) and 0.909 (EN→JA)
-/// - every other fragment across all three fixtures — the same fixtures'
-///   own preamble fragments, the "JavaScript Promises" distractor's preamble
-///   and content fragments, and all four fragments against the genuinely
-///   unrelated query "ログイン画面のボタンの色を変えたい": bonus 0.784-0.839
-///   (highest: the distractor's *preamble* fragment against the JA→EN
-///   fixture's query, 0.839 — not its content fragment, underscoring why a
-///   naive "genuine content vs distractor content" comparison alone
-///   understates the real noise ceiling)
-///
-/// `0.848` sat in the resulting (0.839, 0.857) gap — under ~0.02 margin on
-/// either side, tighter than either of the two prior (proxy-based)
-/// calibration attempts assumed. A floor this close to both edges is
-/// fragile on its own, so [`rank_with_cached_semantic`]'s
-/// `semantic_only_limit` parameter (wired below as
-/// [`DOC_SEMANTIC_ONLY_RESCUE_LIMIT`]) adds a second, independent guard that
-/// bounds how many fragments per query can surface through this floor
-/// alone, rather than relying on the floor's precision in isolation.
-///
-/// **t230.6 recalibration (`0.885`).** At ~60 fragments the genuine match
-/// scored 0.857 while an unrelated fragment scored 0.886 (rank 1 went to
-/// "Vintage Typewriter Repair"): no floor could separate them, because the
-/// cause was the *input text*, not the threshold — the embedding was taken
-/// from the title/tags/heading-prefixed lexical index text, whose shared
-/// prefixes compress all fragments toward each other (see
-/// [`body_prose_text`]). Embedding the fragment prose alone widens the gap:
-/// genuine cross-lingual fragments 0.909-0.913 (JA->EN, EN->JA, and the
-/// 20-filler corpus); unrelated queries' highest fragments across the same
-/// fixtures and the 20-filler corpus 0.78-0.867 (the 0.867 being the
-/// typewriter fragment against the genuine JA query). `0.885` sits in the
-/// (0.867, 0.909) gap with ~0.02 margin each side, and the genuine match is
-/// rank 1 in the 20-filler corpus.
-pub(crate) const DOC_SEMANTIC_MIN_SCORE: f64 = 0.885;
-
-/// Second precision guard for [`rank_with_cached_semantic`]'s
-/// `semantic_only_limit` parameter (round-2 rework fix — see
-/// [`DOC_SEMANTIC_MIN_SCORE`]'s doc comment for why a single floor is
-/// fragile here): at most this many fragments per `doc_query` call may
-/// survive purely on the semantic-bonus floor (i.e. fragments whose
-/// lexical+scope base score is `0.0`). A fragment that also clears the
-/// lexical/scope gate is never subject to this cap. `2` bounds a single
-/// noisy/borderline semantic match to at most a couple of injected
-/// fragments per hook call, rather than the unbounded "every fragment in
-/// the corpus" failure mode the round-1 review found.
-pub(crate) const DOC_SEMANTIC_ONLY_RESCUE_LIMIT: usize = 2;
 
 /// Default number of fragments `doc_query` returns per call when the caller
 /// does not pass `limit`.
@@ -942,7 +848,7 @@ pub fn handle_doc_analyze(ctx: &HandlerContext, arguments: &Value) -> Result<Str
         .unwrap_or(false);
 
     let scan_root = project_dir.join(raw_path);
-    let scan_root = super::normalize_project_path(&scan_root)
+    let scan_root = crate::storage::paths::normalize_project_path(&scan_root)
         .map_err(|_| anyhow::anyhow!("Invalid path '{raw_path}'"))?;
     if !scan_root.starts_with(project_dir) {
         anyhow::bail!("path '{}' resolves outside the project directory", raw_path);
@@ -3280,6 +3186,14 @@ pub(super) struct AffectedRequirement {
     pub(super) doc_slug: String,
 }
 
+/// Whether one of the item's `impl_refs` names a file `touches` accepts, given
+/// normalized ([`normalize_req_impact_path`]).
+pub(super) fn implemented_at(sub: &SubItem, touches: impl Fn(&str) -> bool) -> bool {
+    sub.impl_refs
+        .iter()
+        .any(|r| touches(&normalize_req_impact_path(&r.path)))
+}
+
 /// The file-matching core of `handoff_doc_req_impact` (P2 §5.2), factored out
 /// (M2-06, wiki/260-vmodel-m2-design.md §4.2) so `handoff_trace_impact`'s
 /// `file`/`git_diff` entry point can reuse the exact same 3-stage match
@@ -3313,11 +3227,7 @@ pub(super) fn find_affected_requirements(
                 };
 
                 let match_type = normalized_targets.iter().find_map(|target| {
-                    if sub
-                        .impl_refs
-                        .iter()
-                        .any(|r| normalize_req_impact_path(&r.path) == *target)
-                    {
+                    if implemented_at(sub, |path| path == target) {
                         Some("impl_ref")
                     } else if sub
                         .test_refs

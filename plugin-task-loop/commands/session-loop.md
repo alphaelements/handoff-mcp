@@ -1,6 +1,6 @@
 ---
 description: Automated task consumption loop — parallel TDD implementation, testing, and review per session (session manager procedure)
-argument-hint: '[task selector | plan: <selector>] [profile: name] [decision_mode: ask|board] e.g. t1,t2,t3 | t5- | t5-t9 | goal: condition | plan: P0 | t1,t2 profile: elite'
+argument-hint: '[task selector | plan: <selector>] [profile: name] [decision_mode: ask|board] [verify_mode: per_developer|batched] e.g. t1,t2,t3 | t5- | t5-t9 | goal: condition | plan: P0 | t1,t2 profile: elite'
 ---
 
 # Session-based Task Loop (Session Manager)
@@ -50,7 +50,8 @@ Session N:
 ```
 
 > **Parallel work in worktrees.** Only a plan run with `track_mode: worktree` uses git worktrees:
-> the agent runtime makes one for each developer (`dev_isolation`: `worktree`), as "Tracks" of
+> the agent runtime makes one for each developer (`dev_isolation`: `worktree`), unless
+> `handoff-mcp verify isolation` finds their build outputs shared, as "Tracks" of
 > `session-loop-plan` says, and everything else runs in the current working tree. Their branches are
 > merged with `handoff_worktree_merge` only: never write `git merge`, `git worktree remove` or
 > `git reset` by hand. A `[worktree.session_loop]` section in `config.toml` is no longer used.
@@ -77,6 +78,10 @@ Key properties:
   gates, E2E, wiring). There is no separate scoped tester.
 - **Stages are strictly serial.** Testing starts only after ALL developers finish. Review
   starts only after testing passes. This eliminates the old nested-loop complexity.
+- The table and the flow describe `per_developer`. Under `batched` (step 2h) developers only write
+  code and tests, once and side by side. Then the tester runs every check and fixes what fails until
+  all of it passes. Findings of the reviewer go to one `session-review-fixer` (Opus), which
+  alternates with the reviewer; developers and tester are not started again.
 
 Under `elite` one `elite-developer` (Fable) delivers all three layers in a single context: it
 implements with TDD, tests its own work adversarially, runs the whole-project suite, and
@@ -90,9 +95,10 @@ table above describes `express`, `standard` and `full`.
 | `dev_model` | `sonnet` | Model for developers (per-assignment `model_override` available). Not read under `elite`: the elite-developer's model is `elite_model` |
 | `integration_tester_model` | `sonnet` | Model for the tester |
 | `reviewer_model` | `opus` | Model for reviewer |
+| `review_fixer_model` | `opus` | `batched` only: model for the review-fixer |
 | `elite_model` | `fable` | Model for the elite-developer; read under `elite` only. Omit it unless the user names a model for this run |
 | `MAX_TASKS_PER_SESSION` | `5` | Max tasks per session |
-| `max_rounds` | `3` | Max main-loop rounds (implement → test → review = 1 round) |
+| `max_rounds` | `3` | Max main-loop rounds (implement → test → review = 1 round). Under `batched`: the most launches of the review-fixer, and, times the number of tasks, the most fixes in one launch |
 | `profile` | chosen in 2b | Pipeline profile. A per-run `profile: <name>` argument wins over `config.toml` `[session_loop] profile`, which wins over the rules in 2b (`standard` when nothing else matches) |
 | `integration_expected` | `true` | Must the session's work be wired into the system? (see 2c) |
 
@@ -332,7 +338,7 @@ work on top of it would only hide the failure. Instead:
 |---|---|
 | task ids, a range, `t5-`, `goal:` | task run: the rest of this step |
 | `plan: <selector>` | plan run |
-| none, or only `profile:` / `decision_mode:` | call `handoff_roadmap(action="next")` without `selector`: with `no_plan` (no active plan, or a server without the tool) a task run, with any other answer a plan run |
+| none, or only `profile:` / `decision_mode:` / `verify_mode:` | call `handoff_roadmap(action="next")` without `selector`: with `no_plan` (no active plan, or a server without the tool) a task run, with any other answer a plan run |
 
 For a **plan run** call `Skill(handoff-task-loop:session-loop-plan)` now. It takes over this step,
 Step 2e, Step 4b and the goal, and says where the other steps fit. With `plan:` and `no_plan` or an
@@ -617,6 +623,43 @@ Before planning, check if the user has unresolved Review Board items:
 - Do not resolve them on the user's behalf
 - Name the count and titles of the `provisional` ones (the work goes on with their recommendation)
 
+### 2h. Verification mode
+
+Who runs the checks of a session: each developer those of its own scope (`per_developer`, the
+default), or one tester all of them once every developer has stopped editing, fixing what fails
+itself (`batched`, a choice for projects whose checks are slow). Run, from the project root:
+
+```
+handoff-mcp verify plan --task <id> [--task <id> ...]
+```
+
+Add `--mode <m>` (the `verify_mode:` argument) or `--red <r>` only when the user gave it for this
+run. The command runs no check and writes nothing. Pass the JSON it prints
+unchanged as `verification` in the args of Step 5. Name each task of a bundled `t1+t2` on its own.
+Run it anew for every launch of the workflow: an old answer names an old snapshot.
+Show the user its `warnings`, if any, with the session plan.
+
+- It answers `{error}` (exit code 2) for a refused value or an unknown task: show the error and
+  stop to ask.
+- A CLI that has no `verify plan` (the error names an unknown command or action): pass only
+  `{mode: {value, source}}`, from the `verify_mode:` argument (`source: "argument"`) or else
+  `commands.verification.mode` of `handoff_get_config` (`source: "config"`); with neither, pass
+  no `verification`.
+
+**A `suggestion` in the answer** says that in the last three measured sessions a check was running
+for more than half of the time. Show it with the session plan, with its `reason` and numbers, as a
+choice and not as advice: the other mode may cost more and need not be faster. Go on without
+waiting for an answer, in the mode of the plan.
+
+- The user agrees: `handoff_update_config(updates={"commands.verification.mode": "<mode>"})`, with the
+  key written as here (an object under `commands` would replace the whole section), then run
+  `verify plan` again. Change nothing without that answer.
+- The user declines: `handoff-mcp verify session decline`. It is not shown again until the mode, `red`
+  or a command changes.
+
+The session plan names the mode and its source. The workflow may still run `per_developer`
+(`express`, `elite`, one developer, worktrees, an older CLI, a project whose files git does not list): its result says why.
+
 ### 3. Assign developers
 
 - Assign tasks so **file scopes don't conflict** between developers
@@ -685,14 +728,18 @@ Inline scripts bypass agent definitions (session-developer = Sonnet, session-rev
 sees neither your reasoning nor the `args`, so a plan you only worked out was not shown. This
 holds for every session, also when an approval of the plan covers it, and also when the user said
 to go on without asking: that saves the question, not the plan. Pass the same text as `session_plan`:
-the workflow does not start without it. Then call `Workflow()` without waiting. In the user's language, one line each, leaving out what does not apply:
+the workflow does not start without it. When `verify plan` gave a `run_id`, run
+`handoff-mcp verify session start --name <run_id>` just before the launch: a workflow has no clock, and
+Step 6 measures the checks from there. A CLI without `verify session` measures nothing; go on without
+a word. Then call `Workflow()` without waiting. In the user's language, one line each, leaving out what does not apply:
 
 ```
 Session plan
 - Tasks: <id title, id title>
-- Side by side: <A: t1 (plan) | B: t2 (bug)>, each in a worktree of its own   (or: one after the other)
+- Side by side: <A: t1 (plan) | B: t2 (bug)>, each in a worktree of its own   (or: one after the other, and why)
 - Merged into: <branch>                                                       (worktrees only)
 - Checks: <profile>, set by <source>
+- Verification: <mode>, set by <source>
 - Stops when: <stop conditions of the plan, or none>
 - Not in this session: <issues put off, tasks waiting and for whom, tasks on no plan>
 <the decision block of design-decisions section 1: all four lines>
@@ -724,7 +771,9 @@ Workflow({
     session_plan: 'Session plan\n- Tasks: ...\nTo change: this run, `decision_mode: ask`; ...', // the text you just wrote to the user
     decision_mode: 'board',      // 'board' | 'ask' — as resolved in step 2 (item 6)
     // dev_isolation: 'worktree', base_sha: '<sha>', // parallel tracks: session-loop-plan, Tracks
+    // isolation_check: { verdict, reasons }, // with dev_isolation: what `handoff-mcp verify isolation` printed
     trace_profile: 'standard',   // see step 2f (omit for minimal/bugfix)
+    // verification: { ... },    // step 2h: what `handoff-mcp verify plan` printed, unchanged
     tasks: [
       {
         id: 't1+t2',
@@ -746,7 +795,7 @@ Workflow({
     dev_model: 'sonnet',        // developers' model; not read under elite
     // elite_model: 'fable',    // elite only, and only when the user names a model (see below)
     integration_tester_model: 'sonnet',
-    reviewer_model: 'opus',
+    reviewer_model: 'opus',     // batched: review_fixer_model, default 'opus'
     max_rounds: 3,
     // Optional: budgets: { developer: { max_turns: 80 }, ... }
     context: {
@@ -775,15 +824,42 @@ into. `dev_assignments` is not required under `elite` and `budgets` are not appl
 
 ### 6. Process results and close tasks
 
+**Measure the checks first**, when Step 5 started the clock (`verify session start`):
+
+```
+handoff-mcp verify session end --name <run_id> --mode <mode> --red <red> [--rework <n>] [--not-comparable "<reason>"]
+```
+
+- `--mode` and `--red`: `mode` and `red` of the result's `verification`, what really ran.
+- `--rework`: how often work was fixed or sent back. With `batched` the sum of `fix_count` and
+  `red_fix_count` of `verification`, with `per_developer` the `rounds` of the result less one. Leave it out
+  under `elite`, and when an agent that verifies returned no report: it is then not known.
+- `--not-comparable`: when the session could not have run in the other mode, say why: one developer,
+  the profile `express` or `elite`, or developers in worktrees of their own. It is measured, but no
+  suggestion rests on it.
+
+Put the answer into the session's
+report: the runs and time of each command, `check_ms` of `elapsed_ms`, and the rework. `unknown`
+and `null` mean that it is not known, never 0; `problems` says why the numbers are no ground for a
+suggestion. When developers worked in worktrees of their own, say that their runs may be missing from
+the numbers. An error here never fails the session: name it and go on.
+
 The workflow returns:
 
 | Field | Shape | Notes |
 |---|---|---|
-| `passed` | boolean | `true` = converged or `max_rounds` reached (remainder → `pending_followups`). `false` = developer crashed with no report (under `elite`: the elite-developer crashed, or its report has no `## dev result` block for some task), or the tester or the reviewer crashed or twice returned a rejection without content |
+| `passed` | boolean | `true` = converged or `max_rounds` reached (remainder → `pending_followups`). `false` = developer crashed with no report (under `elite`: the elite-developer crashed, or its report has no `## dev result` block for some task), or the tester or the reviewer crashed or twice returned a rejection without content, or the checks of `batched` or of the final check did not pass |
+| `verification` | object | Present when `verification` was passed: `{ mode, source, requested, reason, red, red_source }`; without `batched`, `reason` says why `mode` is not `requested`. `batched` adds `{ state, reason, red_fix_count, fix_count, fixes[{ files, reason, task_ids }], test_changes[{ file, change, reason }], behaviour_changes[{ what, reason }], remaining[{ task_id, stage, problem, location, tried }], undeclared_changes[], review_trigger[], whole_test_runs }`; `state` is `verified`, `unverified` or `failed`, and `review_trigger` says why `standard` was reviewed |
+| `task_outcomes` | object[] | With `passed: false` and a `final_check`: `{ task_id, status, reason }`, the status to give each task |
+| `checks` | object[] | `batched`: every recorded run, `{ command, record_id, targets, status, test_count }` |
+| `skipped_mutations` | string[] | `batched`: places the tester left unmutated (at most 5 mutation checks per session) |
+| `final_check` | object | `{ ok, record_id, rerun, reason }`: the record of the whole test suite, read after review and spec sync (`batched`, and worktrees with `verification`) |
+| `preexisting_failures` | object[] | `batched`: `{ test, evidence }`, test failures the start commit has too |
 | `profile` | string | resolved profile |
 | `stages_run` | object | `{ specPrep, implement, test, integrate, review, reconcile }` |
 | `decision_mode` | string | `board` or `ask`, the mode the agents worked under |
-| `dev_isolation` | string | `worktree`, present only when it was passed (and the profile is not `elite`), with the three fields below |
+| `isolation` | string | Present only when `dev_isolation` was passed (and the profile is not `elite`). `separate`: worktrees, build outputs apart. `unverified`: worktrees, separation not confirmed (also without `isolation_check`). `shared`: no worktrees were used, the developers ran one at a time in the current working tree, and the next four fields are absent. For `shared` and `unverified`, `warnings` says so with the reasons |
+| `dev_isolation` | string | `worktree`, present only when worktrees were used, with the three fields below |
 | `unmerged_tasks` | object[] | `{ task_id, branches[], reason, files[] }`: the tasks whose branch is not merged into the integration branch: see "Unmerged tasks" |
 | `merge_report` | object[] | Per round the merger's answers: `{ round, results[{ branch, status, reason, files, message, before, after, worktree_removed, kept_files }], error? }` |
 | `merged_head` | string | Commit of the integration branch after the last merge |
@@ -792,10 +868,10 @@ The workflow returns:
 | `integration_report` | object\|null | `{ verdict, findings[], report }`. `null` under `express` or crash. Under `elite` it is derived from each block's `#### full_suite` (PASS only if every task's suite passed) and also carries `derived_from: 'elite-developer'` and `missing_sections[]` |
 | `review_report` | object\|null | `{ verdict, findings[], report }`. `null` unless `full` ran. Under `elite` it is derived from each block's `#### review`, `#### fix_loop` and `### pendingFollowups`: APPROVE only if nothing is left open, with one finding per open item; same two extra fields |
 | `spec_prep_report` | object\|null | Stage 0 (Spec-Prep, `standard`/`full`/`elite`) result: `{ specs_generated[], scaffolds_created[], low_confidence_items[], checker_result{ verdict, issues[] }, error? }`. Low-confidence items, a failing checker, or a crash are added to `warnings` (never fails the session). `null` under `express` |
-| `spec_reconcile_report` | object\|null | Stage 3.5 (Spec-Reconcile, `standard`/`full`/`elite`) result: `{ mode: audit\|apply, reconciled[], contract_ambiguities[], trace_updates[], verification_impacts[], error? }`. Each `contract_ambiguity` is also appended to `pending_followups` (source `spec-reconciler`) and each `verification_impact` to `warnings`. `null` under `express` or when `passed: false` |
+| `spec_reconcile_report` | object\|null | Stage 3.5 (Spec-Reconcile, `standard`/`full`/`elite`) result: `{ mode: audit\|apply, reconciled[], contract_ambiguities[], trace_updates[], verification_impacts[], error? }`. Each `contract_ambiguity` is also appended to `pending_followups` (source `spec-reconciler`) and each `verification_impact` to `warnings`. `null` under `express` or when the session did not pass before it. It runs before the final check, so a failed final check can leave this report, with what it applied, beside `passed: false` |
 | `closer_report` | object\|null | Close stage result: `{ tasks_processed[{ task_id, status_set, criteria_checked, hours_logged, trace_updated, requirement_ids_linked, requirement_link_missing, plan_updates[{ doc_id, stable_id, dev_stage, applied }], schedule_stale, ops_failed[{ op, error }], unexecuted_ops[{ op, reason }], notes }], warnings[], error? }`. `requirement_link_missing: true` = the closer left the task in `review` because it has no requirement link (see below). `null` under `express` or when `passed: false` |
 | `closer_failed_tasks` | string[] | Task ids whose close-out the closer reported as failed or incomplete (`ops_failed` / `unexecuted_ops` non-empty), session tasks missing from `closer_report.tasks_processed` (the closer reported no error but skipped them), or every session task when the closer itself failed (`closer_report.error`). A reported-failed/incomplete task has a `closer_failed:` entry in `warnings`; a skipped task has a `Closer did not report on task …` entry. A task whose `status_set` is `unchanged` (the closer could not process it) is always included. Also included: a task whose claimed `status_set` or `criteria_checked` the workflow could not confirm on disk — after the closer, a read-only `session-closer-verifier` reads every claimed task back (`handoff_get_task`) and the workflow compares status and checked criteria deterministically; a mismatch (`status expected done got todo`, `criterion index N claimed checked but unchecked on disk`) or a task/verifier that could not be read back (fail closed) gets a `closer_failed:` warning naming what differs. Criteria checked on disk but not claimed are not a mismatch. `time_log` is not verified here. Close these by hand; never trust their `status_set`. Not included: a task the closer left in `review` because it has no requirement link (`requirement_link_missing: true`), once the verifier has read `orphan: true` for it back from disk — that is a finished close-out, reported under `warnings`. Included: a missing-link claim the disk does not bear out (the task is not an orphan, or its `orphan` value could not be read back), and a task closed as `done` although it is an orphan on disk. Empty when the closer ran clean or did not run |
-| `warnings` | string[] | Close-stage problems (closer crashed, a task not processed, per-task errors). A non-empty list means Step 6 was NOT fully automated, except for three kinds of entry. A `design_decisions:` line says that a report's decision section could not be read, or that a report contradicts the decision rules (read the report; never commit a stop-list operation before the user answers). A `requirement_link_missing:` line names a task the closer closed as `review` on purpose because it has no requirement link (see "Tasks left in review for a missing requirement link"). An `empty_rejection:` line says that the tester or the reviewer rejected without a finding or a usable report and was asked once more (not counted in `rounds`), and how that ended: its second verdict was used, or it counts as crashed and the session did not pass. The line quotes the discarded report and names files the reviewer had edited. In `stage_telemetry` the second request has the label `tester:retry` / `reviewer:retry` |
+| `warnings` | string[] | Close-stage problems (closer crashed, a task not processed, per-task errors). A non-empty list means Step 6 was NOT fully automated, except for five kinds of entry. A `verification:` line says that the work is `unverified` (its tasks stay in `review`, see "Verification results") or what is not known about a check or a change: tell the user. An `isolation:` line says that the worktrees were not used (`shared`) or that their separation was not confirmed (`unverified`), with the reasons: tell the user. A `design_decisions:` line says that a report's decision section could not be read, or that a report contradicts the decision rules (read the report; never commit a stop-list operation before the user answers). A `requirement_link_missing:` line names a task the closer closed as `review` on purpose because it has no requirement link (see "Tasks left in review for a missing requirement link"). An `empty_rejection:` line says that the tester or the reviewer rejected without a finding or a usable report and was asked once more (not counted in `rounds`), and how that ended: its second verdict was used, or it counts as crashed and the session did not pass. The line quotes the discarded report and names files the reviewer had edited. In `stage_telemetry` the second request has the label `tester:retry` / `reviewer:retry` |
 | `pending_followups` | object[] | `{ source, task_id, severity, location, problem, crashed }`. Empty when converged. Under `elite` the `source` is `elite-developer` |
 | `elite_report` | string\|null | `elite` only (absent otherwise): the last elite-developer report as returned, before it was cut into `dev_reports`. Read it when a `dev_reports` entry is `null` |
 | `model` | string | `elite` only (absent otherwise): the model the elite-developer ran on (`elite_model`, default `fable`). Name it when you report what the session cost |
@@ -818,7 +894,7 @@ The workflow returns:
 > runs `trace_update` / `requirement_ids` linking, sets each task to `done` (fully verified
 > and linked to a requirement) or `review`, and logs the developer-reported actual hours with `log_time` (`hours_logged`; do not log them again by hand). Read `closer_report` and **verify rather than repeat** it: the workflow already read every claimed task's status and checked criteria back from disk (a mismatch lands in `closer_failed_tasks`), so spot-check rather than re-verify everything. Do the
 > manual procedure below only for what it did not cover: when `warnings` holds anything but
-> `requirement_link_missing:` / `empty_rejection:` / `design_decisions:` lines or
+> `requirement_link_missing:` / `empty_rejection:` / `design_decisions:` / `verification:` lines or
 > `closer_report.error` is set, for any task listed in `closer_failed_tasks` (this includes a
 > task missing from `closer_report.tasks_processed`),
 > and under `express` / `passed: false` where no closer runs. Surface every closer warning to
@@ -833,6 +909,19 @@ handoff_check_criterion(task_id, criterion_index, checked=true)
 ```
 
 Do this **before** branching on `passed`. Partial progress should not wait for a session-wide pass.
+One exception: under `batched` the developers ran nothing, so when `passed` is `false`, check off
+criteria only when `verification.state` is `verified`.
+
+#### Verification results (when `verification` was passed)
+
+Tell the user the mode that ran and, when `verification.reason` is set, why it is not the one asked
+for. Under `batched`, show what the tester and the review-fixer changed: `fixes` as a count with the
+files, and every entry of `test_changes`, `behaviour_changes`, `undeclared_changes` and
+`skipped_mutations`.
+
+With `passed: true` the `state` can still be `unverified`: no recorded run backs a check, and a
+`verification:` line of `warnings` says which. Leave the tasks in `review`, never `done`, in every step
+below, tell the user the `reason`, and close them only after their checks have run and passed.
 
 #### Design decisions of the reports
 
@@ -897,9 +986,9 @@ handoff_trace_update(task_id="<task_id>", ops: [
 
 **Per session, once — `handoff_trace_ingest`:**
 
-After the integration tester's whole-project test run produces JUnit XML (preferred) or
-cargo JSON output, call `handoff_trace_ingest(format: "junit_xml"|"cargo_json",
-output_file: "<path>")` **once for the whole session** instead of per-task `record`
+After the integration tester's whole-project test run produces a result file that
+`handoff_trace_ingest` reads (JUnit XML preferred; the tool lists its formats), call
+`handoff_trace_ingest(format: "<format>", output_file: "<path>")` **once for the whole session** instead of per-task `record`
 calls for every test that ran as part of the full suite — this both matches test names to
 multiple items in one pass and avoids recording the same CI run N times. Check
 `missing_refs` in the response — a declared `test:` attribute with zero matches means that
@@ -1000,7 +1089,8 @@ files; never move or delete them. The merge and `done` follow "Merging waiting b
 1. (done_criteria already checked off above)
 2. Mark tasks done: `handoff_update_task(task={ id, status: "done", notes_append: "..." })`
    (not a task that is still an orphan: see "Tasks left in review for a missing requirement
-   link" above; not a task of `unmerged_tasks`: see "Unmerged tasks")
+   link" above; not a task of `unmerged_tasks`: see "Unmerged tasks"; no task when
+   the `state` is `unverified`: see "Verification results")
 3. **File discovered issues**, every one, as `_bug-report-protocol.md` says:
    - Collect `### Discovered issues` from `dev_reports`, `integration_report`, `review_report`
    - Duplicate-check via `handoff_list_tasks`
@@ -1009,7 +1099,9 @@ files; never move or delete them. The merge and `done` follow "Merging waiting b
    - Settle its place on the roadmap (`roadmap_placement`), and make a task that cannot be
      finished without a filed bug depend on it
 4. Persist durable findings via `handoff_doc_save` / `handoff_memory_save` if warranted
-5. Run quality gates, then commit (with the `R-nnn` of the design decisions, see above)
+5. Run quality gates, then commit (with the `R-nnn` of the design decisions, see above). After a
+   `final_check.ok`, the whole test suite is not run again while `handoff-mcp verify status test`
+   answers `ok`
 
 #### Parent task completion check
 
@@ -1060,14 +1152,22 @@ Same as above, plus **before commit**:
    - Notes: problem, location, source stage, originating task_id, session ID
 3. Write a doc via `handoff_doc_save` for the batch — what's unresolved, recommended fix, open questions
 4. Tell the user explicitly — this is not a silent pass. If any `crashed: true`, call it out.
-5. Mark original tasks `done` (not those of `unmerged_tasks`) — once filed, the followups are
+5. Mark original tasks `done` (not those of `unmerged_tasks`, and none when the `state` is `unverified`) — once filed, the followups are
    separate backlog items. The closer had left a task with a followup in `review`, because nothing
    was filed yet; a task with a BLOCKER or `crashed: true` followup stays there
 
-#### On failure (passed: false: a developer, the tester or the reviewer crashed or returned nothing usable)
+#### On failure (passed: false)
 
-- Leave tasks in `review` status
+A developer, the tester or the reviewer crashed or returned nothing usable, or the checks did not
+pass.
+
+- With `task_outcomes`: set each task to the `status` it gives (`todo` for a task never started,
+  else `review`), with its `reason` in `notes_append`, a bundled `t1+t2` one by one. Without it,
+  leave tasks in `review` status
 - Record failure reason in `notes_append`
+- Show `verification.state`, its `reason` and `remaining`, and `final_check.reason`, when present. Revert
+  nothing: the changes stay in the tree, uncommitted
+- `preexisting_failures`: show each with its evidence and ask the user what to do
 - **Still file discovered issues and close the session (step 7)**
 - Report to user and ask for guidance
 
@@ -1139,6 +1239,7 @@ only when they are not).
 | `plan: <selector>` | Run a plan: a plan's slug or id, a plan item, a milestone, or a word of a title or priority (Step 1) | `/session-loop plan: P0` |
 | `profile: <name>` | Pipeline profile for this run (step 2b); combines with any selector | `/session-loop t1,t2 profile: elite` |
 | `decision_mode: ask\|board` | How design decisions are handled in this run (step 2, item 6); combines with any selector. An unknown value is an error that names `board` and `ask` | `/session-loop t1 decision_mode: ask` |
+| `verify_mode: per_developer\|batched` | Who runs the checks in this run (step 2h); combines with any selector. An unknown value is an error that names `per_developer` and `batched` | `/session-loop t1,t2 verify_mode: batched` |
 | (no args) | The plan, when one decides (Step 1); else all todo tasks | `/session-loop` |
 
 - Tasks with non-`todo` status are skipped (reported to user). A named parent that is

@@ -134,7 +134,8 @@ When your prompt says `mode: apply`, after steps 1-5:
 
 1. For each intended change, update the spec: HandoffDoc items via
    `handoff_doc_update_section` (never edit `.handoff/` files directly); repo Markdown
-   / Wiki via `Edit`. Keep the edit minimal - change only the statement that diverged.
+   / Wiki via `Edit`, unless your prompt says to change nothing outside `.handoff/` (`batched`
+   verification). Keep the edit minimal - change only the statement that diverged.
 2. Clear the suspect for each reconciled item and re-stamp its refs with
    `handoff_trace_update(task_id, ops: [{op: 'set', item: <stable_id>, impl_refs: [{path, lines?, label?}, ...]}])`
    (`test_refs` likewise, on non-layer items only) so `content_hash` is refreshed and

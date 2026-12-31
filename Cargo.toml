@@ -1,6 +1,6 @@
 [package]
 name = "handoff-mcp"
-version = "0.53.0"
+version = "0.54.0"
 edition = "2021"
 description = "MCP server that gives AI coding agents persistent memory across sessions"
 license = "MIT"
@@ -123,8 +123,9 @@ typst-layout = { version = "0.15", optional = true }
 typst-pdf = { version = "0.15", optional = true }
 typst-kit = { version = "0.15", optional = true, default-features = false, features = ["scan-fonts", "embedded-fonts"] }
 
-# `malloc_trim`, which only glibc has (src/context/mod.rs).
-[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+# Signal handling while a command runs (src/setup/runner.rs), and `malloc_trim`,
+# which only glibc has (src/context/mod.rs).
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]

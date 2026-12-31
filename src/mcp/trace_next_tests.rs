@@ -1,15 +1,19 @@
-//! Unit tests for [`super::derive_next_actions`] (wiki/260-vmodel-m2-design.md
+//! Unit tests for [`derive_next_actions`] (wiki/260-vmodel-m2-design.md
 //! §3.5, M2-10): one test per kind's detection rule, plus the deterministic
 //! cross-kind/priority/layer-level/id ordering §3.5's closing sentence
-//! specifies.
+//! specifies. Here, above `trace`, because they check the suggested calls
+//! against the definitions of the tools.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::Value;
 
-use super::*;
 use crate::storage::docs::layer::LayerRegistry;
-use crate::trace::types::{TaskLinkRole, TaskRequirementLink, TraceInput, TraceItemInput};
+use crate::trace::engine::TraceGraph;
+use crate::trace::next::*;
+use crate::trace::types::{
+    CoverageStatus, TaskLinkRole, TaskRequirementLink, TraceInput, TraceItemInput,
+};
 
 fn item(id: &str, layer: &str, refines: &[&str], verifies: &[&str]) -> TraceItemInput {
     TraceItemInput {

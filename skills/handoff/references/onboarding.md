@@ -182,7 +182,7 @@ handoff_release_check(milestone: "v1.0")
 |------|-------------|
 | `tasks_done` | every leaf task of the milestone is `done` or `skipped`; `refs` = the unfinished task ids. A subtask without a milestone of its own belongs to its parent's |
 | `no_open_bugs` | no task of the milestone labelled `bug` is open; `refs` = the open ones |
-| `requirements_verified` | every requirement-layer item planned for the milestone is `passing`; `refs` = the others. `skip` when the milestone has no requirement item |
+| `requirements_verified` | every requirement-layer item planned for the milestone is `passing` without resting on an outdated result (a `reverify` mark of `handoff_trace_suspect` that no later recorded pass has answered); `refs` = the others. Items only plan documents define do not count. `skip` when the milestone has no requirement item |
 | `tests_pass` | the reported result of `[commands] test` has exit code 0 |
 | `smoke_pass` | the reported result of `[commands] smoke` has exit code 0 |
 | `secrets_untracked` | see above |
@@ -253,8 +253,14 @@ it for people and agents to read.
 | `install` / `build` / `test` / `lint` / `format` / `typecheck` | The usual project commands |
 | `smoke` | One command that shows the application still starts and works |
 | `audit` | Dependency audit |
+| `test_scoped` | The tests of some targets only: a list such as `["npm", "test", "--", "{targets}"]`, run without a shell |
+| `env` | A table of variables for the commands `handoff-mcp verify` runs |
+| `worktree_env` | A table of more variables for a linked git worktree; `{slot}`, `{slot_dir}` (a directory of its own, emptied before reuse) and `{worktree}` are filled in |
+| `worktree_setup` | Command that prepares a linked worktree; `verify run` starts it first until it has passed there |
+| `worktree_parallel` | `false` when worktrees cannot be used at the same time |
+| `verification` | A table of settings for `/session-loop`: `mode` (`per_developer`, the default, or `batched`), `red` (`always` or `bugfix_only`) |
 
-- Each value is a shell command line (a string); every key is optional.
+- Each value but `test_scoped`, `env`, `worktree_env`, `verification` (lists and tables) and `worktree_parallel` (true or false) is a shell command line (a string); every key is optional.
 - `handoff-mcp setup` (run by the user in a terminal) detects commands from
   `package.json` scripts, `Cargo.toml` and `pyproject.toml`, writes the keys
   that have no value yet, and adds the `CLAUDE.md` sections with those values.
@@ -264,6 +270,17 @@ it for people and agents to read.
 - When a command changes, update `[commands]` first, then the `Build & Test`
   copy in `CLAUDE.md`.
 - The MCP server never runs these commands.
+- `handoff-mcp verify run <name>` (in the shell, in the directory to be checked) runs one and
+  records the result; `handoff-mcp verify status <name>` exits with 0 while the last run
+  passed and neither the files nor the command changed since. `verify --help` has the details.
+- In a linked worktree, run checks through `verify run` from inside the worktree, or
+  `worktree_env` and `worktree_setup` are not used. Put build output in a subdirectory of
+  `{slot_dir}` (`CARGO_TARGET_DIR = "{slot_dir}/target"`).
+- `handoff-mcp verify isolation` says, running and writing nothing, whether worktrees would
+  share build output: `shared`, `separate` or `unverified`.
+- `handoff-mcp verify plan [--task <id>]...` prints, running and writing nothing, the
+  verification settings of a session and where each comes from, which commands are defined, and
+  the affected tests of each task. `batched` needs `test`.
 
 ## The `beginner` preset
 

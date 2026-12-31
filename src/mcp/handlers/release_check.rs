@@ -10,6 +10,7 @@
 //! `handoff-mcp release-check --run` CLI executes them, and it reports the
 //! results through [`run`] the same way an agent does.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -336,6 +337,9 @@ fn state_label(state: Option<ItemState>) -> &'static str {
 
 /// The requirement items planned for `milestone` and their verification
 /// state, read without writing anything (no resync, no cache refresh).
+/// Items only plan documents define are planned work, not requirements, and
+/// a `passing` item that rests on an outdated result does not count as
+/// verified (SPEC-VFY-017).
 fn milestone_requirements(handoff_dir: &Path, milestone: &str) -> Result<RequirementFacts> {
     let read_only = load_trace_input_fully_read_only(handoff_dir, Vec::new())?;
     let graph = TraceGraph::build(&read_only.loaded.trace_input);
@@ -347,6 +351,9 @@ fn milestone_requirements(handoff_dir: &Path, milestone: &str) -> Result<Require
             .collect(),
         ..RequirementFacts::default()
     };
+    let plan_items = &read_only.loaded.trace_input.plan_item_ids;
+    // An id several documents define is one requirement.
+    let mut ids: BTreeSet<&str> = BTreeSet::new();
     for doc in &read_only.loaded.docs {
         let Some(verification) = &doc.verification else {
             continue;
@@ -356,19 +363,28 @@ fn milestone_requirements(handoff_dir: &Path, milestone: &str) -> Result<Require
                 continue;
             };
             let layer = sub.layer.as_deref().or(doc.layer.as_deref());
-            if layer != Some(REQUIREMENT_LAYER) || sub.effective_milestone(doc) != Some(milestone) {
+            if layer != Some(REQUIREMENT_LAYER)
+                || sub.effective_milestone(doc) != Some(milestone)
+                || plan_items.contains(id)
+            {
                 continue;
             }
-            facts.total += 1;
-            let state = graph.state(id);
-            if state != Some(ItemState::Passing) {
-                facts
-                    .not_passing
-                    .push((id.clone(), state_label(state).to_string()));
-            }
+            ids.insert(id);
         }
     }
-    facts.not_passing.sort();
+
+    facts.total = ids.len();
+    let outdated = graph.passing_on_outdated_results();
+    for id in ids {
+        let state = graph.state(id);
+        if state != Some(ItemState::Passing) {
+            facts
+                .not_passing
+                .push((id.to_string(), state_label(state).to_string()));
+        } else if outdated.contains(id) {
+            facts.outdated.push(id.to_string());
+        }
+    }
     Ok(facts)
 }
 

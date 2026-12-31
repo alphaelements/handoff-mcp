@@ -235,6 +235,10 @@ pub struct TraceInput {
     /// `runs_latest` entry is `"pass"` (`trace_suspect`'s `result`-kind
     /// check, §3.2).
     pub runs_latest_hashes: HashMap<String, RunResultHashes>,
+    /// stable_id -> what its latest recorded `pass` verified: `verifies`
+    /// reference -> the hash it resolved to then (SPEC-VFY-017). Empty for a
+    /// result recorded without it.
+    pub runs_latest_verified_hashes: HashMap<String, BTreeMap<String, String>>,
     /// stable_id -> owning document ids, project-wide (t360.2's
     /// `collect_all_stable_ids` output shape, reused verbatim — a stable_id
     /// mapping to more than one document is a `duplicate_id` gap).
@@ -345,6 +349,7 @@ impl Default for TraceInput {
             layer_doc_ids: std::collections::HashSet::new(),
             runs_latest: HashMap::new(),
             runs_latest_hashes: HashMap::new(),
+            runs_latest_verified_hashes: HashMap::new(),
             stable_id_owners: HashMap::new(),
             configured_layers: Vec::new(),
             profile_layers: Vec::new(),
@@ -536,6 +541,26 @@ pub struct Suspect {
     pub link_type: Option<String>,
     pub baseline_hash: String,
     pub current_hash: String,
+}
+
+/// Why a pass does not back a `verifies` reference (SPEC-VFY-017).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnbackedReason {
+    /// The acceptance criterion was removed: the reference has to be corrected.
+    CriterionRemoved,
+    /// The upstream changed since the result.
+    Changed,
+    /// The reference, or the criterion it names, was added after the result.
+    AddedLater,
+}
+
+/// A `verifies` reference of a passing item that its pass does not back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnbackedReference {
+    pub item: String,
+    pub upstream: String,
+    pub reason: UnbackedReason,
 }
 
 /// Per-kind unbaselined tallies (wiki/260 §3.2/§4.1/§7): a reference/link

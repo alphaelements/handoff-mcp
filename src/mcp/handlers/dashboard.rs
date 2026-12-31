@@ -12,15 +12,16 @@ use super::metrics_plans::Plans;
 use super::plan_links::linked_stable_ids;
 use super::task_reader::Tasks;
 use super::HandlerContext;
+use crate::mcp::router::acquire_write_lock_extending;
 use crate::roadmap::PLAN_DOC_TYPE;
 use crate::storage::agents::{compute_status, list_agents};
 use crate::storage::config::{read_config, read_config_lenient, Config, DashboardConfig};
 use crate::storage::docs::model::{DocMetadata, SubItem, UNSET_DEV_STAGE};
-use crate::storage::docs::read_all_docs_with_unreadable;
+use crate::storage::docs::read_all_docs_without_migration;
 use crate::storage::expand_tilde;
 use crate::storage::referrals::read_referral_summaries;
 use crate::storage::sessions::{read_active_sessions, read_open_sessions, read_paused_sessions};
-use crate::storage::tasks::{build_task_index_with_expiry, TaskIndex, TaskLock};
+use crate::storage::tasks::{build_task_index, build_task_index_with_expiry, TaskIndex, TaskLock};
 
 /// Dev stages that count a requirement as "covered" in a milestone's
 /// `requirement_coverage` (`implemented` and everything beyond it). Mirrors
@@ -60,7 +61,7 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let mut total_active = 0u32;
     let mut total_blocked = 0u32;
 
-    let deadline = reader_deadline();
+    let mut deadline = reader_deadline();
     for scan_dir in &scan_dirs {
         // A relative directory counts from the calling project.
         let expanded = ctx.project_dir.join(expand_tilde(scan_dir));
@@ -83,7 +84,8 @@ pub fn handle(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         );
 
         for project_path in discovered {
-            if let Ok(info) = collect_project_info(&project_path, deadline) {
+            let own = is_same_dir(&project_path.join(".handoff"), &ctx.handoff_dir);
+            if let Ok(info) = collect_project_info(&project_path, own, &mut deadline) {
                 total_active += info["active_tasks"].as_u64().unwrap_or(0) as u32;
                 total_blocked += info["blocked_tasks"].as_u64().unwrap_or(0) as u32;
                 projects.push(info);
@@ -220,11 +222,23 @@ fn scan_recursive(
     }
 }
 
-/// `deadline` bounds the waits for a documents lock over all projects of one
-/// call.
-fn collect_project_info(project_path: &Path, deadline: Instant) -> Result<Value> {
+/// Whether both paths lead to one directory, also through a link.
+fn is_same_dir(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// `own`: this is the calling project, whose expired leases are reclaimed.
+/// Another project is only read: its expired leases are shown and stay as they
+/// are, for a call from that project to reclaim. `deadline` bounds the wait for
+/// the documents lock; the wait for the project's writer is added to it.
+fn collect_project_info(project_path: &Path, own: bool, deadline: &mut Instant) -> Result<Value> {
     let handoff_dir = project_path.join(".handoff");
     let config = read_config(&handoff_dir.join("config.toml"))?;
+    // Only reclaiming leases writes; see `SELF_LOCKING_TOOLS` in the router.
+    let _write_lock = own.then(|| acquire_write_lock_extending(&handoff_dir, deadline));
 
     // Single pass (P-M6, wiki/240-performance-design.md §3 C6 / §4): lease
     // reclamation, the task tree, and the summary all come out of one
@@ -237,8 +251,13 @@ fn collect_project_info(project_path: &Path, deadline: Instant) -> Result<Value>
     // recent done tasks that list_tasks/load_context cap their *displayed*
     // tree at.
     let mut expired = Vec::new();
-    let built = build_task_index_with_expiry(&handoff_dir.join("tasks"), u32::MAX, &mut expired);
-    let lease_warnings = follow_up_expired_leases(&handoff_dir, &expired, deadline);
+    let tasks_dir = handoff_dir.join("tasks");
+    let built = if own {
+        build_task_index_with_expiry(&tasks_dir, u32::MAX, &mut expired)
+    } else {
+        build_task_index(&tasks_dir, u32::MAX)
+    };
+    let lease_warnings = follow_up_expired_leases(&handoff_dir, &expired, *deadline);
     let (tree, summary) = built?;
 
     let sessions_dir = handoff_dir.join("sessions");
@@ -288,7 +307,7 @@ fn collect_project_info(project_path: &Path, deadline: Instant) -> Result<Value>
     let (docs, unreadable_docs) = if config.milestones.is_empty() {
         Default::default()
     } else {
-        read_all_docs_with_unreadable(&handoff_dir).unwrap_or_else(|e| {
+        read_all_docs_without_migration(&handoff_dir).unwrap_or_else(|e| {
             warnings.push(format!(
                 "⚠ MILESTONES: could not read documents, requirement coverage unavailable and roadmap source assumed milestone_fallback (a plan with SubItems cannot be detected): {e}"
             ));

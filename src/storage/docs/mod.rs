@@ -1090,6 +1090,7 @@ fn describe_unreadable(slug: String, err: &anyhow::Error) -> UnreadableDoc {
 fn scan_all_docs(
     handoff_dir: &Path,
     need_hash: bool,
+    legacy: LegacyDocs,
 ) -> Result<(Vec<DocMetadata>, Vec<UnreadableDoc>)> {
     #[cfg(test)]
     doc_set_io_counts::record(handoff_dir, |c| {
@@ -1098,7 +1099,7 @@ fn scan_all_docs(
     let mut docs = Vec::new();
     let mut unreadable = Vec::new();
     for slug in list_doc_slugs(handoff_dir)? {
-        match read_doc_impl(handoff_dir, &slug, need_hash, LegacyDocs::Migrate) {
+        match read_doc_impl(handoff_dir, &slug, need_hash, legacy) {
             Ok(Some((doc, _stamp))) => docs.push(doc),
             Ok(None) => {}
             Err(e) => unreadable.push(describe_unreadable(slug, &e)),
@@ -1112,7 +1113,7 @@ fn read_all_docs_impl(handoff_dir: &Path, need_hash: bool) -> Result<Vec<DocMeta
     // mirrors memory) rather than failing the whole listing over one bad
     // file — the `unreadable` list `scan_all_docs` also produces is simply
     // discarded here for callers that never asked for it.
-    Ok(scan_all_docs(handoff_dir, need_hash)?.0)
+    Ok(scan_all_docs(handoff_dir, need_hash, LegacyDocs::Migrate)?.0)
 }
 
 /// Like [`read_all_docs`], but also reports every document whose frontmatter
@@ -1123,7 +1124,16 @@ fn read_all_docs_impl(handoff_dir: &Path, need_hash: bool) -> Result<Vec<DocMeta
 pub fn read_all_docs_with_unreadable(
     handoff_dir: &Path,
 ) -> Result<(Vec<DocMetadata>, Vec<UnreadableDoc>)> {
-    scan_all_docs(handoff_dir, false)
+    scan_all_docs(handoff_dir, false, LegacyDocs::Migrate)
+}
+
+/// Like [`read_all_docs_with_unreadable`], but writes nothing: documents in the
+/// old two-file format are read and stay in it. For a project that is only
+/// looked at.
+pub fn read_all_docs_without_migration(
+    handoff_dir: &Path,
+) -> Result<(Vec<DocMetadata>, Vec<UnreadableDoc>)> {
+    scan_all_docs(handoff_dir, false, LegacyDocs::ReadOnly)
 }
 
 // -- P-M2 process-wide id -> slug index (wiki/240-performance-design.md §4) --

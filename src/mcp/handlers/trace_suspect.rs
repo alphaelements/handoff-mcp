@@ -40,7 +40,10 @@ use crate::storage::runs;
 use crate::storage::tasks::{
     find_task_dir_by_id, read_modify_write_task_locked, read_task, Schedule,
 };
-use crate::trace::{Suspect, SuspectKind, TraceGraph, UnbaselinedLink, UnbaselinedTask};
+use crate::trace::suspect::{criterion_is_gone, ItemIndex};
+use crate::trace::{
+    Suspect, SuspectKind, TraceGraph, UnbackedReason, UnbaselinedLink, UnbaselinedTask,
+};
 
 pub fn handle_trace_suspect(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let action = arguments
@@ -202,6 +205,26 @@ fn handle_list(handoff: &Path, arguments: &Value) -> Result<String> {
         "reverify": reverify,
         "truncated": truncated,
     });
+    // Additive as `warnings` below: absent when every pass backs what its
+    // item verifies.
+    let link_suspects: HashSet<(&str, &str)> = graph
+        .suspects()
+        .iter()
+        .filter_map(|s| Some((s.item.as_str(), s.upstream.as_deref()?)))
+        .collect();
+    let unbacked: Vec<_> = graph
+        .unbacked_references()
+        .iter()
+        .filter(|u| item_filter.is_none_or(|f| u.item == f))
+        // A changed upstream with a baseline is told by its link suspect.
+        .filter(|u| {
+            u.reason != UnbackedReason::Changed
+                || !link_suspects.contains(&(u.item.as_str(), u.upstream.as_str()))
+        })
+        .collect();
+    if !unbacked.is_empty() {
+        output["unbacked"] = json!(unbacked);
+    }
     // Additive: the key only appears when the load actually reported
     // something (an unparsable config.toml, an unreadable document), so the
     // documented `list` shape is unchanged for a healthy project.
@@ -488,6 +511,15 @@ fn handle_clear(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
         match s.kind {
             SuspectKind::Link => {
                 let upstream = s.upstream.clone().unwrap_or_default();
+                if s.current_hash.is_empty() {
+                    warnings.push(format!(
+                        "{}: link suspect not cleared — {upstream} no longer exists; correct the {} \
+                         reference to name an acceptance criterion the item has",
+                        s.item,
+                        s.link_type.as_deref().unwrap_or("upstream"),
+                    ));
+                    continue;
+                }
                 let from = set_link_baseline(
                     &mut docs_by_id,
                     &doc_ids,
@@ -540,8 +572,7 @@ fn handle_clear(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
                     handoff,
                     &docs_snapshot,
                     &s.item,
-                    &latest.result,
-                    &latest.run_id,
+                    latest,
                     executor_kind,
                     executor_id.as_deref(),
                 )?;
@@ -777,11 +808,19 @@ fn handle_baseline(handoff: &Path, arguments: &Value) -> Result<String> {
     // an `X#ACn` reference with no implicit item, or an upstream not synced
     // yet) are counted by `list`'s `unbaselined` but can't be baselined —
     // say so, so the leftover count is explained.
-    let unresolvable = graph
+    let index = ItemIndex::new(&loaded.trace_input.items);
+    let (missing, unknown): (Vec<_>, Vec<_>) = graph
         .unbaselined_links()
         .iter()
         .filter(|l| in_scope_link(l) && l.current_hash.is_none())
-        .count()
+        .partition(|l| criterion_is_gone(&l.upstream, &index));
+    for l in missing {
+        warnings.push(format!(
+            "{}: {} does not exist; correct the {} reference",
+            l.item, l.upstream, l.link_type
+        ));
+    }
+    let unresolvable = unknown.len()
         + graph
             .unbaselined_tasks()
             .iter()

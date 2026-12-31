@@ -374,9 +374,11 @@ pub fn compute_task_blockers_for_task(
         }
     }
 
-    let mini_items: Vec<TraceItemInput> = mini_ids
+    // Every definition of an id, in order, as the full graph sees them.
+    let mini_items: Vec<TraceItemInput> = all_items
         .iter()
-        .filter_map(|id| by_id.get(id).map(|i| (*i).clone()))
+        .filter(|item| mini_ids.contains(item.stable_id.as_str()))
+        .cloned()
         .collect();
 
     // Mirrors `adapter::collect_task_links`'s `"requirement"` branch,
@@ -398,8 +400,13 @@ pub fn compute_task_blockers_for_task(
 
     let mut runs_latest: HashMap<String, String> = HashMap::new();
     let mut runs_latest_hashes: HashMap<String, RunResultHashes> = HashMap::new();
+    let mut runs_latest_verified_hashes = HashMap::new();
     for id in &mini_ids {
         if let Some(latest) = runs_latest_cache.items.get(*id) {
+            if !latest.verified_hashes.is_empty() {
+                runs_latest_verified_hashes
+                    .insert((*id).to_string(), latest.verified_hashes.clone());
+            }
             runs_latest.insert((*id).to_string(), latest.result.clone());
             runs_latest_hashes.insert(
                 (*id).to_string(),
@@ -419,6 +426,7 @@ pub fn compute_task_blockers_for_task(
         task_requirement_links,
         runs_latest,
         runs_latest_hashes,
+        runs_latest_verified_hashes,
         layer_registry: layer_registry.all().to_vec(),
         configured_layers,
         plan_item_ids: collect_plan_item_ids(docs),
@@ -931,6 +939,7 @@ mod lightweight_tests {
             note: String::new(),
             evidence: Vec::new(),
             carried_from: None,
+            verified_hashes: Default::default(),
         }
     }
 

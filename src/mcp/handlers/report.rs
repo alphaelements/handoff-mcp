@@ -26,11 +26,11 @@ use crate::report::{
 use crate::report::{ReportEngine, ReportMeta, ReportScope, ReportStatus, ReportType};
 use crate::storage::config::read_config;
 use crate::storage::docs::pdf::template::CoverMeta;
-use crate::storage::orphan_tasks::load_orphan_tasks;
 use crate::storage::runs;
 use crate::storage::tasks::{collect_all_tasks, find_task_dir_by_id, task_status_only};
 use crate::storage::test_runs::find_test_run;
 use crate::storage::time_log::read_time_log;
+use crate::trace::orphan_tasks::load_orphan_tasks;
 
 pub fn handle_report(ctx: &HandlerContext, arguments: &Value) -> Result<String> {
     let action = opt_str(arguments, "action")?.ok_or_else(|| {

@@ -189,6 +189,7 @@ fn collect_runs_latest_flattens_the_latest_cache() {
             note: String::new(),
             evidence: Vec::new(),
             carried_from: None,
+            verified_hashes: Default::default(),
         },
     );
     let latest = collect_runs_latest(&cache);

@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use anyhow::{Context, Result};
 use serde::{Deserialize, Deserializer};
 
 /// Longest path Windows accepts without the verbatim prefix (`MAX_PATH`,
@@ -22,6 +23,34 @@ pub fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
         }
     }
     Ok(canonical)
+}
+
+/// Canonicalize a project path while preserving the caller's prefix on macOS.
+///
+/// `std::fs::canonicalize` resolves every symlink, which on macOS turns
+/// `/var/folders/…` into `/private/var/folders/…` (because `/var` →
+/// `/private/var`). That is technically correct but breaks round-trip
+/// equality: the caller passes `/var/…`, the tool writes `/private/var/…`
+/// into the session file, and a later comparison fails.
+///
+/// This function canonicalizes for correctness (absolute path, `..`
+/// resolved, existence verified) but strips the `/private` prefix that
+/// macOS adds when the *input* did not have it. On Windows the result has no
+/// `\\?\` prefix (see [`canonicalize`]).
+pub(crate) fn normalize_project_path(raw: &Path) -> Result<PathBuf> {
+    let canon =
+        canonicalize(raw).with_context(|| format!("Invalid project path: {}", raw.display()))?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let raw_str = raw.to_string_lossy();
+        let canon_str = canon.to_string_lossy();
+        if !raw_str.starts_with("/private/") && canon_str.starts_with("/private/") {
+            return Ok(PathBuf::from(&canon_str["/private".len()..]));
+        }
+    }
+
+    Ok(canon)
 }
 
 /// `C:\dir` for `\\?\C:\dir`; `None` for every other form, including verbatim

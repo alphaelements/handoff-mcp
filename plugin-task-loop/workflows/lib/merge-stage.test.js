@@ -6,9 +6,11 @@ import { dirname, join } from 'node:path';
 
 import {
   MERGE_SCHEMA,
+  applyIsolationCheck,
   buildIsolationSection,
   buildMergePrompt,
   buildMergedWorkSection,
+  buildSharedTreeSection,
   buildUnmergedCloserSection,
   createMergeState,
   foldMergeResult,
@@ -17,6 +19,7 @@ import {
   pendingBranches,
   recordBranches,
   resolveIsolation,
+  resolveIsolationCheck,
   unmergedTasks,
 } from './merge-stage.js';
 
@@ -66,6 +69,94 @@ test('unknown or incomplete isolation arguments are errors', () => {
     assert.throws(() => resolveIsolation(args, 'feat/x'), message, JSON.stringify(args));
   }
   assert.throws(() => resolveIsolation({ dev_isolation: 'worktree', base_sha: SHA }, undefined), /integration_branch/);
+});
+
+// ---------------------------------------------------------------- isolation_check
+
+test('without isolation_check there is no check', () => {
+  assert.equal(resolveIsolationCheck({}), null);
+  assert.equal(resolveIsolationCheck({ isolation_check: undefined }), null);
+  assert.equal(resolveIsolationCheck({ isolation_check: null }), null);
+});
+
+test('a check carries its verdict and one line per reason', () => {
+  const reasons = [
+    { source: 'environment', detail: 'CARGO_TARGET_DIR is the same for every slot', path: '/tmp/out' },
+    { source: 'declared', detail: 'worktree_parallel = false', path: null },
+    'a plain line',
+    { other: 1 },
+  ];
+  assert.deepEqual(resolveIsolationCheck({ isolation_check: { verdict: 'shared', reasons } }), {
+    verdict: 'shared',
+    reasons: [
+      'environment: CARGO_TARGET_DIR is the same for every slot (/tmp/out)',
+      'declared: worktree_parallel = false',
+      'a plain line',
+      '{"other":1}',
+    ],
+  });
+  for (const verdict of ['separate', 'unverified']) {
+    assert.deepEqual(resolveIsolationCheck({ isolation_check: { verdict } }), { verdict, reasons: [] });
+  }
+});
+
+test('an unknown verdict or a check that is not an object is an error naming the valid values', () => {
+  const valid = /shared, separate or unverified/;
+  for (const isolation_check of ['shared', '', 1, true, [], [{ verdict: 'shared' }]]) {
+    assert.throws(() => resolveIsolationCheck({ isolation_check }), valid, JSON.stringify(isolation_check));
+    assert.throws(() => resolveIsolationCheck({ isolation_check }), /isolation_check must be an object/);
+  }
+  for (const verdict of [undefined, null, '', 'Shared', 'ok', 1]) {
+    assert.throws(() => resolveIsolationCheck({ isolation_check: { verdict } }), valid, String(verdict));
+    assert.throws(() => resolveIsolationCheck({ isolation_check: { verdict } }), /unknown isolation_check\.verdict/);
+  }
+  assert.throws(
+    () => resolveIsolationCheck({ isolation_check: { verdict: 'shared', reasons: 'because' } }),
+    /isolation_check\.reasons must be an array/,
+  );
+});
+
+test('a shared verdict takes the worktrees away and says why', () => {
+  const isolation = { baseSha: SHA, into: 'feat/x', allowDefaultBranch: false };
+  const shared = applyIsolationCheck(isolation, { verdict: 'shared', reasons: ['environment: one place (/o)'] });
+  assert.equal(shared.worktrees, null);
+  assert.equal(shared.verdict, 'shared');
+  assert.equal(shared.warnings.length, 1);
+  assert.match(shared.warnings[0], /^isolation: shared .*worktrees were not used.*one at a time.*environment: one place \(\/o\)/);
+  assert.match(applyIsolationCheck(isolation, { verdict: 'shared', reasons: [] }).warnings[0], /no reason was given/);
+});
+
+test('without a check, or with an unverified one, the worktrees are used and the result says it is unchecked', () => {
+  const isolation = { baseSha: SHA, into: 'feat/x', allowDefaultBranch: false };
+  for (const check of [null, { verdict: 'unverified', reasons: [] }]) {
+    const got = applyIsolationCheck(isolation, check);
+    assert.equal(got.worktrees, isolation);
+    assert.equal(got.verdict, 'unverified');
+    assert.match(got.warnings.join('\n'), /^isolation: unverified .*not confirmed/);
+  }
+  assert.match(
+    applyIsolationCheck(isolation, { verdict: 'unverified', reasons: ['cargo_config: unreadable'] }).warnings[0],
+    /cargo_config: unreadable/,
+  );
+  assert.deepEqual(applyIsolationCheck(isolation, { verdict: 'separate', reasons: [] }), {
+    worktrees: isolation,
+    verdict: 'separate',
+    warnings: [],
+  });
+});
+
+test('without dev_isolation a check changes nothing', () => {
+  for (const check of [null, { verdict: 'shared', reasons: ['x'] }, { verdict: 'separate', reasons: [] }]) {
+    assert.deepEqual(applyIsolationCheck(null, check), { worktrees: null, verdict: null, warnings: [] });
+  }
+});
+
+test('developers sharing a tree are told what is in it and what not to do', () => {
+  const text = buildSharedTreeSection();
+  assert.match(text, /one at a time/);
+  assert.match(text, /uncommitted changes of the developers who ran before you/);
+  assert.match(text, /never revert, stash/i);
+  assert.doesNotMatch(text, /worktree of its own|### Worktree|dev_isolation/);
 });
 
 // ---------------------------------------------------------------- reports
@@ -227,6 +318,17 @@ test('the developer commits only in a worktree of its own', () => {
   assert.match(text, /## Do not commit/);
   assert.match(text, /dev_isolation: worktree[^#]*commit your work on your own branch/i);
   assert.match(text, /never push/i);
+});
+
+test('a developer in a worktree of its own runs the project\'s checks through verify', () => {
+  const text = agent('session-developer');
+  const start = text.indexOf('## Do not commit');
+  const paragraph = text.slice(start, text.indexOf('## Return format', start));
+  assert.match(paragraph, /`\[commands\] test` or `test_scoped`/);
+  assert.match(paragraph, /`handoff-mcp verify run <name>`/);
+  assert.match(paragraph, /from inside (your|the) worktree/i);
+  assert.match(paragraph, /`--target/);
+  assert.doesNotMatch(paragraph, /\b(cargo|npm|pnpm|yarn|pytest|gradle|maven|dotnet|go test)\b/i);
 });
 
 test('a branch reported again carries the newer commit', () => {

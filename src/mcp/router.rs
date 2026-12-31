@@ -1,4 +1,9 @@
-use std::sync::{LazyLock, Mutex};
+use std::collections::BTreeSet;
+#[cfg(unix)]
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard};
+use std::time::Instant;
 
 use serde_json::{json, Value};
 
@@ -10,6 +15,7 @@ use super::types::{
     InitializeResult, JsonRpcResponse, ResourcesCapability, ServerCapabilities, ServerInfo,
     ToolsCapability, ToolsListResult, INTERNAL_ERROR, METHOD_NOT_FOUND, PROTOCOL_VERSION,
 };
+use crate::setup::doctor::locate_handoff_dir;
 
 /// Process-wide agent identity. The server sets it once in `main.rs` before
 /// the first request (SPEC-V0473-006), so every tool call — even a
@@ -89,30 +95,29 @@ pub fn reset_agent_id_for_test() {
     *AGENT_ID.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-/// P-M7 (wiki/240-performance-design.md §3 C9, §4): a process-wide mutex
-/// serializing every write-classified tool call. `main.rs` runs each
-/// JSON-RPC request on its own worker thread and only *waits* up to the
-/// request timeout for a reply — the worker itself keeps running to
-/// completion even after the client-visible timeout fires (§3 C9 "30 秒の
-/// リクエストタイムアウト後も worker が走り続け、次のリクエストと並行に書き
-/// 込みうる"). Without this mutex, a second write-classified request whose
-/// worker starts while the first (possibly already "timed out" from the
-/// caller's point of view) is still running could interleave its own
-/// document/task read-modify-write with the first's, silently losing
-/// whichever side wrote last. Acquiring this guard around
-/// [`handle_tool_call`] for write-classified tools means the *next* such
-/// request's handler body does not even start running until the previous
-/// one's has fully finished — "次の書き込みを開始しない", not merely
-/// "don't corrupt the file once both are running" (that half is
-/// [`crate::storage::docs::DocSetConflict`]'s job, for the case where the
-/// racing writer is a *different* process entirely, which this in-process
-/// mutex cannot see).
+/// P-M7 (wiki/240-performance-design.md §3 C9, §4): the keys (see
+/// [`write_lock_key`]) of the handoff directories being written now. There is
+/// one write lock per project, taken by [`acquire_write_lock`].
 ///
-/// Read-only tools ([`is_write_tool`] returns `false`) never touch this
-/// mutex at all — wiki/240 §4 P-M7 "読み取り専用リクエストはミューテックス
-/// で待たせない（性能）" — so concurrent reads keep running in parallel with
-/// each other and are never blocked behind a write.
-static WRITE_MUTEX: Mutex<()> = Mutex::new(());
+/// `main.rs` runs each JSON-RPC request on its own worker thread and only
+/// *waits* up to the request timeout for a reply: the worker keeps running to
+/// completion after the client-visible timeout has fired. Without the lock, the
+/// next write to the same project could interleave its read-modify-write with
+/// the one still running and silently lose one side. Holding it around the
+/// whole [`handle_tool_call`] means the next write does not even start before
+/// the previous one has finished. A writer in another process is not seen here;
+/// that is [`crate::storage::docs::DocSetConflict`]'s and the file locks' job.
+///
+/// Read-only tools ([`is_write_tool`] returns `false`) never take the lock, and
+/// writes to different projects never wait for each other.
+static HELD_WRITE_LOCKS: Mutex<BTreeSet<WriteLockKey>> = Mutex::new(BTreeSet::new());
+/// Signalled whenever a key leaves [`HELD_WRITE_LOCKS`].
+static WRITE_LOCK_RELEASED: Condvar = Condvar::new();
+
+/// Write tools that take the caller's lock by themselves, only for the part that
+/// writes: `handoff_dashboard` reclaims the expired leases of the calling project
+/// and only reads the others, which can take long.
+const SELF_LOCKING_TOOLS: &[&str] = &["handoff_dashboard"];
 
 /// Tool names that never mutate `.handoff/` state (verified by reading each
 /// handler body — the file it lives in, and the exact line range of the
@@ -121,7 +126,7 @@ static WRITE_MUTEX: Mutex<()> = Mutex::new(());
 /// in this list is treated as a write by [`is_write_tool`] — a fail-safe
 /// default (wiki/240 §4 P-M7), since a newly added tool that forgets to
 /// register itself here ends up over-protected (serialized behind the write
-/// mutex) rather than under-protected (racing document/task RMW).
+/// lock) rather than under-protected (racing document/task RMW).
 ///
 /// A few "read"-shaped tools have a narrow, non-authoritative *cache* side
 /// effect (`_requirements_summary.json` for `handoff_doc_req_status`, the
@@ -154,11 +159,11 @@ static WRITE_MUTEX: Mutex<()> = Mutex::new(());
 /// triggered from a "read" call whenever it happens to be the first one to
 /// touch a not-yet-migrated document.
 ///
-/// Decision: kept read-classified, not moved behind the write mutex.
+/// Decision: kept read-classified, not moved behind the write lock.
 /// Reasoning: first, every project created since t123.3 shipped never has a
 /// `.json` sidecar at all, so this write path is already unreachable for the
 /// overwhelmingly common case — reclassifying the entire doc-reading surface
-/// (the busiest read paths in this server) behind the write mutex to protect
+/// (the busiest read paths in this server) behind the write lock to protect
 /// a legacy-format compatibility shim would trade a real, constant
 /// performance cost (every read now waits behind every write, defeating
 /// P-M7 for its primary use case) against a one-time, self-healing migration
@@ -213,9 +218,10 @@ const READ_ONLY_TOOLS: &[&str] = &[
     // REQ-PDF-006: reads documents and writes only the recomputable
     // `.handoff/exports/` PDF/`.typ` (plus a transient `.mermaid-cache/`).
     // Read-classified on purpose: a compile can run for minutes (Mermaid +
-    // Typst), and holding `WRITE_MUTEX` that long would stall every other
-    // write. The same derived-file exception as `handoff_doc_req_status`;
-    // two exports of the same slug at once just rewrite the same output.
+    // Typst), and holding the project's write lock that long would stall every
+    // other write to it. The same derived-file exception as
+    // `handoff_doc_req_status`; two exports of the same slug at once just
+    // rewrite the same output.
     "handoff_doc_export",
     "handoff_list_agents",
     // RB-005: parses `.handoff/review_board.md` and writes nothing.
@@ -241,7 +247,7 @@ const READ_ONLY_TOOLS: &[&str] = &[
     // `trace::load_trace_input_read_only`, not plain `load_trace_input`: the
     // latter's `runs::sync` call can itself write `runs/_latest.json` (and
     // `.handoff/.gitignore`) on the cache's first materialization, which
-    // would be a real write running outside `WRITE_MUTEX` if this tool used
+    // would be a real write running outside the write lock if this tool used
     // it. `load_trace_input_read_only` does a plain, non-reconciling read of
     // `runs/_latest.json` instead (see its doc comment in
     // `src/mcp/handlers/trace.rs`), so this tool never calls
@@ -274,7 +280,7 @@ const READ_ONLY_TOOLS: &[&str] = &[
     // `runs::load_latest_readonly`, no `task_ids` self-repair. Its one
     // allowed side effect, writing `output_file` when given, is a plain
     // `std::fs::write` to a path under `ctx.project_dir` (never
-    // `.handoff/`), so it needs no `WRITE_MUTEX` serialization against the
+    // `.handoff/`), so it needs no write lock against the
     // writes this list exists to protect against (`.handoff/`'s own files).
     "handoff_trace_matrix",
     // M2-10 (wiki/260-vmodel-m2-design.md §4.5/E6): ranks next actions over
@@ -305,29 +311,144 @@ pub(crate) fn is_write_tool(name: &str) -> bool {
     !READ_ONLY_TOOLS.contains(&name)
 }
 
-/// Acquires the process-wide [`WRITE_MUTEX`] for the duration of a
-/// write-classified tool call, or `None` for a read-classified one (which
-/// must never block behind it). Exposed at `pub(crate)` visibility purely so
-/// `mod tests` below can exercise the primitive directly and
-/// deterministically (via threads + a `Barrier`) without needing to fabricate
-/// a real slow handler — see
-/// `write_mutex_guard_serializes_writes_and_never_blocks_reads`.
-pub(crate) fn write_mutex_guard(name: &str) -> Option<std::sync::MutexGuard<'static, ()>> {
-    if is_write_tool(name) {
-        Some(acquire_write_lock())
-    } else {
-        None
+/// The write lock a tool call holds while it runs: the one of the project it
+/// writes, or `None` for a read and for [`SELF_LOCKING_TOOLS`].
+fn write_lock_guard(name: &str, project_dir: &Path, handoff_dir: &Path) -> Option<WriteLock> {
+    if !is_write_tool(name) || SELF_LOCKING_TOOLS.contains(&name) {
+        return None;
+    }
+    // `handoff_release_check` finds `.handoff/` itself, so for a worktree with
+    // no link yet the directory it was given is not the one it writes.
+    let found = (!handoff_dir.is_dir())
+        .then(|| locate_handoff_dir(project_dir))
+        .flatten();
+    Some(acquire_write_lock(found.as_deref().unwrap_or(handoff_dir)))
+}
+
+/// What the write lock of a project is known by.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum WriteLockKey {
+    /// The directory that holds the handoff directory, as the filesystem
+    /// identifies it, and the name of the handoff directory in it.
+    #[cfg(unix)]
+    Entry {
+        device: u64,
+        inode: u64,
+        name: OsString,
+    },
+    Path(PathBuf),
+}
+
+/// One key for all the ways to reach one handoff directory: symlinks and linked
+/// worktrees are resolved, and on Unix the directory above is told by its
+/// device and inode, because a case-insensitive filesystem keeps the caller's
+/// spelling in the real path. That directory exists before `handoff_init`, so
+/// the key does not change when the handoff directory is created.
+fn write_lock_key(handoff_dir: &Path) -> WriteLockKey {
+    let real = real_path(handoff_dir);
+    #[cfg(unix)]
+    if let (Some(parent), Some(name)) = (real.parent(), real.file_name()) {
+        if let Ok(metadata) = std::fs::metadata(parent) {
+            use std::os::unix::fs::MetadataExt;
+            return WriteLockKey::Entry {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+                name: name.to_os_string(),
+            };
+        }
+    }
+    // Still one key for each real path, only not for each spelling of it.
+    WriteLockKey::Path(real)
+}
+
+/// The real path of `path`. What does not exist yet is appended to the real
+/// path of its nearest existing ancestor.
+fn real_path(path: &Path) -> PathBuf {
+    for ancestor in path.ancestors() {
+        if let Ok(real) = crate::storage::paths::canonicalize(ancestor) {
+            return match path.strip_prefix(ancestor) {
+                Ok(rest) if !rest.as_os_str().is_empty() => real.join(rest),
+                _ => real,
+            };
+        }
+    }
+    path.to_path_buf()
+}
+
+fn held_write_locks() -> MutexGuard<'static, BTreeSet<WriteLockKey>> {
+    HELD_WRITE_LOCKS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Releases the write lock of one project when dropped, also while unwinding
+/// from a panicking handler.
+pub(crate) struct WriteLock {
+    key: WriteLockKey,
+}
+
+impl Drop for WriteLock {
+    fn drop(&mut self) {
+        held_write_locks().remove(&self.key);
+        // All of them: the waiters may be waiting for different projects.
+        WRITE_LOCK_RELEASED.notify_all();
     }
 }
 
-/// Acquires [`WRITE_MUTEX`] unconditionally. For a read-classified tool
-/// whose one narrow action (e.g. `handoff_trace_lint(action="nfr_check")`
-/// merging into `_trace_report.json`) does a read-modify-write of a derived
-/// file and so must not interleave with a write-classified tool. Never call
-/// this from a handler already running under [`write_mutex_guard`] — the
-/// mutex is not reentrant.
-pub(crate) fn acquire_write_lock() -> std::sync::MutexGuard<'static, ()> {
-    WRITE_MUTEX.lock().unwrap_or_else(|e| e.into_inner())
+/// Waits until no one in this process holds the write lock of `handoff_dir` and
+/// takes it. For code that writes a project outside [`write_lock_guard`]'s
+/// reach: a read-classified tool with one writing action
+/// (`handoff_trace_lint(action="nfr_check")`) and [`SELF_LOCKING_TOOLS`]. The
+/// lock is not reentrant: never call this for a project whose lock the thread
+/// already holds, and hold at most one at a time.
+pub(crate) fn acquire_write_lock(handoff_dir: &Path) -> WriteLock {
+    let key = write_lock_key(handoff_dir);
+    let mut held = held_write_locks();
+    while held.contains(&key) {
+        #[cfg(test)]
+        write_lock_probe::blocked();
+        held = WRITE_LOCK_RELEASED
+            .wait(held)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+    held.insert(key.clone());
+    WriteLock { key }
+}
+
+/// [`acquire_write_lock`] that adds the wait for the writer to `deadline`, so
+/// that it does not use up the time meant for waits that come after it.
+pub(crate) fn acquire_write_lock_extending(
+    handoff_dir: &Path,
+    deadline: &mut Instant,
+) -> WriteLock {
+    let waiting = Instant::now();
+    let lock = acquire_write_lock(handoff_dir);
+    *deadline += waiting.elapsed();
+    lock
+}
+
+/// Lets a test learn that its thread started to wait for a write lock. The
+/// call is made before the set of held keys is let go, so a release that
+/// follows it cannot be missed by the waiter.
+#[cfg(test)]
+pub(crate) mod write_lock_probe {
+    use std::cell::RefCell;
+
+    type Probe = Box<dyn Fn()>;
+
+    thread_local! {
+        static ON_BLOCKED: RefCell<Option<Probe>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn on_blocked(probe: impl Fn() + 'static) {
+        ON_BLOCKED.with(|cell| *cell.borrow_mut() = Some(Box::new(probe)));
+    }
+
+    pub(super) fn blocked() {
+        ON_BLOCKED.with(|cell| {
+            if let Some(probe) = cell.borrow().as_ref() {
+                probe();
+            }
+        });
+    }
 }
 
 pub fn handle_request(method: &str, params: Option<&Value>) -> JsonRpcResponse {
@@ -444,12 +565,10 @@ fn handle_tools_call(params: Option<&Value>) -> JsonRpcResponse {
         }
     };
 
-    // P-M7 (wiki/240 §4): held for the whole handler call when `name` is
-    // write-classified; `None` (no blocking at all) for a read. See
-    // `write_mutex_guard`'s doc comment for why this has to wrap the handler
-    // call itself, not just the eventual file write inside it.
+    // P-M7 (wiki/240 §4): held for the whole handler call, not only for the
+    // file writes inside it (see `HELD_WRITE_LOCKS`); `None` for a read.
     let _write_guard = (!is_read_action(name, &arguments))
-        .then(|| write_mutex_guard(name))
+        .then(|| write_lock_guard(name, &ctx.project_dir, &ctx.handoff_dir))
         .flatten();
     handle_tool_call(&ctx, name, &arguments)
 }
@@ -514,15 +633,76 @@ fn handle_resources_read(params: Option<&Value>) -> JsonRpcResponse {
 }
 
 #[cfg(test)]
-mod write_mutex_tests {
+mod write_lock_tests {
     use super::*;
-    use std::sync::{mpsc, Arc};
-    use std::thread;
+    use std::sync::mpsc::{self, Receiver};
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
 
-    /// P-M7 sanity check on the classification table itself: a couple of
-    /// unmistakably-read and unmistakably-write tool names, so a future edit
-    /// to `READ_ONLY_TOOLS` that accidentally flips one direction fails
-    /// loudly here rather than only showing up as a latency regression.
+    /// Only a guard against a hang; no test relies on how long anything takes.
+    const HANG: Duration = Duration::from_secs(20);
+    const BLOCKED: &str = "blocked";
+    const DONE: &str = "done";
+
+    /// Runs `work` on its own thread, which reports [`BLOCKED`] whenever it
+    /// starts to wait for a write lock and [`DONE`] when it has finished.
+    fn watched<T: Send + 'static>(
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> (Receiver<&'static str>, JoinHandle<T>) {
+        let (tx, rx) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            let waiting = tx.clone();
+            write_lock_probe::on_blocked(move || {
+                let _ = waiting.send(BLOCKED);
+            });
+            let result = work();
+            let _ = tx.send(DONE);
+            result
+        });
+        (rx, thread)
+    }
+
+    fn first(events: &Receiver<&'static str>) -> &'static str {
+        events.recv_timeout(HANG).expect("the thread hangs")
+    }
+
+    fn finish<T>(events: Receiver<&'static str>, thread: JoinHandle<T>) -> T {
+        while first(&events) != DONE {}
+        thread.join().unwrap()
+    }
+
+    /// Takes the lock of `second` while the lock of `held` is taken and tells
+    /// whether that had to wait.
+    fn waits_for(held: &Path, second: &Path) -> bool {
+        let guard = acquire_write_lock(held);
+        let second = second.to_path_buf();
+        let (events, thread) = watched(move || drop(acquire_write_lock(&second)));
+        let blocked = first(&events) == BLOCKED;
+        drop(guard);
+        if blocked {
+            finish(events, thread);
+        } else {
+            thread.join().unwrap();
+        }
+        blocked
+    }
+
+    fn project() -> tempfile::TempDir {
+        let project = tempfile::tempdir().unwrap();
+        crate::storage::init_handoff(project.path(), "p", "").unwrap();
+        project
+    }
+
+    fn call(tool: &str, project: &Path, mut arguments: Value) -> String {
+        arguments["project_dir"] = json!(project);
+        let params = json!({ "name": tool, "arguments": arguments });
+        let response = handle_request("tools/call", Some(&params));
+        response.result.expect("result")["content"][0]["text"]
+            .as_str()
+            .expect("text")
+            .to_string()
+    }
+
     #[test]
     fn is_write_tool_classifies_known_read_and_write_tools_correctly() {
         assert!(
@@ -551,104 +731,299 @@ mod write_mutex_tests {
         );
     }
 
-    /// P-M7 (wiki/240 §4): a read-classified tool call must never block
-    /// behind a write-classified one holding the process-wide write mutex —
-    /// proven deterministically via channels (no sleeps/polling): the test
-    /// only calls `write_mutex_guard` for the read tool once it has
-    /// positively confirmed (via `acquired_rx`) that the write-holding
-    /// thread already has the guard.
     #[test]
-    fn write_mutex_guard_never_blocks_a_read() {
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let (acquired_tx, acquired_rx) = mpsc::channel::<()>();
+    fn a_read_gets_no_lock_and_does_not_wait_behind_a_writer() {
+        let project = project();
+        let handoff = project.path().join(".handoff");
+        let writer = acquire_write_lock(&handoff);
 
-        let writer = thread::spawn(move || {
-            let _guard =
-                write_mutex_guard("handoff_update_task").expect("write tool must get a guard");
-            acquired_tx.send(()).unwrap();
-            // Held until the main test thread says so, well past the point
-            // where it has already exercised the read-tool assertion below.
-            release_rx.recv().unwrap();
+        let dir = project.path().to_path_buf();
+        let (events, thread) = watched(move || {
+            assert!(write_lock_guard("handoff_doc_list", &dir, &dir.join(".handoff")).is_none());
+            call("handoff_list_tasks", &dir, json!({}))
         });
-
-        acquired_rx
-            .recv()
-            .expect("writer thread must confirm it holds the guard");
-
-        assert!(
-            write_mutex_guard("handoff_doc_list").is_none(),
-            "a read-classified tool must never be handed a write guard, and must not block \
-             waiting for one that a concurrent write holds"
-        );
-
-        release_tx.send(()).unwrap();
-        writer.join().unwrap();
+        assert_eq!(first(&events), DONE);
+        thread.join().unwrap();
+        drop(writer);
     }
 
-    /// P-M7 (wiki/240 §3 C9, §4): two write-classified calls must be fully
-    /// serialized — the second's critical section cannot start until the
-    /// first's has ended. Deterministic: `b` is only spawned after `a_start_rx`
-    /// confirms thread `a` already holds the guard, so `b`'s `write_mutex_guard`
-    /// call is guaranteed (by `Mutex`'s own blocking semantics, not by timing)
-    /// to block until `a` releases — the recorded `order` can only ever come
-    /// out `["a-enter", "a-exit", "b-enter"]`, never interleaved.
+    /// The order two writes finish in: the second cannot start before the
+    /// first has ended.
     #[test]
-    fn write_mutex_guard_serializes_two_concurrent_writes() {
-        let order: Arc<std::sync::Mutex<Vec<&'static str>>> =
-            Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let (a_start_tx, a_start_rx) = mpsc::channel::<()>();
+    fn two_writes_to_one_project_run_one_after_the_other() {
+        let project = project();
+        let handoff = project.path().join(".handoff");
+        let order = std::sync::Arc::new(Mutex::new(Vec::new()));
 
-        let order_a = Arc::clone(&order);
-        let a = thread::spawn(move || {
-            let _guard = write_mutex_guard("handoff_update_task").unwrap();
-            order_a.lock().unwrap().push("a-enter");
-            a_start_tx.send(()).unwrap();
-            // Simulates the "worker keeps running past the client-visible
-            // 30s timeout" scenario (wiki/240 §3 C9): held until the test
-            // explicitly releases it.
-            release_rx.recv().unwrap();
-            order_a.lock().unwrap().push("a-exit");
+        let first_write = write_lock_guard("handoff_update_task", project.path(), &handoff)
+            .expect("a write tool gets a lock");
+        let second_order = std::sync::Arc::clone(&order);
+        let (dir, second_handoff) = (project.path().to_path_buf(), handoff.clone());
+        let (events, thread) = watched(move || {
+            let _guard = write_lock_guard("handoff_doc_save", &dir, &second_handoff).unwrap();
+            second_order.lock().unwrap().push("second starts");
         });
+        assert_eq!(first(&events), BLOCKED);
+        order.lock().unwrap().push("first ends");
+        drop(first_write);
+        finish(events, thread);
 
-        a_start_rx
-            .recv()
-            .expect("thread a must confirm it holds the guard before b is spawned");
+        assert_eq!(*order.lock().unwrap(), ["first ends", "second starts"]);
+    }
 
-        let order_b = Arc::clone(&order);
-        let b = thread::spawn(move || {
-            let _guard = write_mutex_guard("handoff_doc_save").unwrap();
-            order_b.lock().unwrap().push("b-enter");
+    /// The lock is taken on the way through the server, on the directory the
+    /// call writes, and not only by the helpers the other tests call.
+    #[test]
+    fn a_write_call_waits_for_the_writer_of_its_project() {
+        let project = project();
+        let writer = acquire_write_lock(&project.path().join(".handoff"));
+        let dir = project.path().to_path_buf();
+        let (events, thread) = watched(move || {
+            call(
+                "handoff_update_task",
+                &dir,
+                json!({ "task": { "title": "queued", "status": "todo" } }),
+            )
         });
+        assert_eq!(first(&events), BLOCKED);
+        drop(writer);
+        let text = finish(events, thread);
+        assert!(text.contains("t1"), "{text}");
+    }
 
-        release_tx.send(()).unwrap();
-        a.join().unwrap();
-        b.join().unwrap();
+    /// The lock is still taken while the handler works, here while it waits for
+    /// the documents lock.
+    #[test]
+    fn a_write_call_holds_the_lock_until_it_has_finished() {
+        let project = project();
+        let handoff = project.path().join(".handoff");
+        let documents = crate::storage::docs::lock::lock_documents(&handoff).unwrap();
+        let dir = project.path().to_path_buf();
+        let (events, thread) = watched(move || {
+            call(
+                "handoff_doc_save",
+                &dir,
+                json!({ "slug": "d", "title": "D", "doc_type": "note", "body": "# D\n" }),
+            )
+        });
+        let key = write_lock_key(&handoff);
+        let started = Instant::now();
+        while !held_write_locks().contains(&key) {
+            assert!(started.elapsed() < HANG, "the call took no lock");
+            thread::yield_now();
+        }
+        let (second_events, second) = watched(move || drop(acquire_write_lock(&handoff)));
+        assert_eq!(first(&second_events), BLOCKED);
+        drop(documents);
+        finish(events, thread);
+        finish(second_events, second);
+    }
 
-        assert_eq!(*order.lock().unwrap(), vec!["a-enter", "a-exit", "b-enter"]);
+    /// A case-insensitive filesystem has many spellings for one directory, and
+    /// its real path keeps the one the caller used. On a case-sensitive one the
+    /// second spelling names nothing, and there is nothing to check.
+    #[test]
+    fn another_spelling_of_a_directory_shares_the_lock() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("casedir/.handoff")).unwrap();
+        let spelled = root.path().join("CASEDIR/.handoff");
+        if !spelled.is_dir() {
+            return;
+        }
+        assert!(waits_for(&root.path().join("casedir/.handoff"), &spelled));
+    }
+
+    #[test]
+    fn the_wait_for_a_writer_is_added_to_the_deadline() {
+        let project = project();
+        let handoff = project.path().join(".handoff");
+        let writer = acquire_write_lock(&handoff);
+        let before = Instant::now();
+        let (events, thread) = watched(move || {
+            let mut deadline = before;
+            drop(acquire_write_lock_extending(&handoff, &mut deadline));
+            deadline
+        });
+        assert_eq!(first(&events), BLOCKED);
+        drop(writer);
+        assert!(finish(events, thread) > before);
+    }
+
+    #[test]
+    fn writes_to_two_projects_do_not_wait_for_each_other() {
+        let (a, b) = (project(), project());
+        assert!(!waits_for(
+            &a.path().join(".handoff"),
+            &b.path().join(".handoff")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_handoff_directory_shares_the_lock_of_its_target() {
+        let (primary, linked) = (project(), tempfile::tempdir().unwrap());
+        let target = primary.path().join(".handoff");
+        let link = linked.path().join(".handoff");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(waits_for(&target, &link));
+        assert!(waits_for(&link, &target));
+    }
+
+    #[test]
+    fn a_path_that_goes_through_another_worktree_shares_the_lock() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("primary/.handoff")).unwrap();
+        std::fs::create_dir_all(root.path().join("linked")).unwrap();
+
+        assert!(waits_for(
+            &root.path().join("primary/.handoff"),
+            &root.path().join("linked/../primary/.handoff")
+        ));
+    }
+
+    /// `handoff_release_check` finds `.handoff/` itself, so for a worktree with
+    /// no link it is given a path that does not exist.
+    #[test]
+    fn a_worktree_without_a_link_takes_the_lock_of_the_primary_checkout() {
+        let root = tempfile::tempdir().unwrap();
+        let primary = root.path().join("primary");
+        let linked = root.path().join("linked");
+        let admin = primary.join(".git/worktrees/linked");
+        std::fs::create_dir_all(primary.join(".handoff")).unwrap();
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::create_dir_all(&linked).unwrap();
+        std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            linked.join(".git"),
+            format!("gitdir: {}\n", admin.display()),
+        )
+        .unwrap();
+
+        let writer = acquire_write_lock(&primary.join(".handoff"));
+        let (events, thread) = watched(move || {
+            drop(write_lock_guard(
+                "handoff_release_check",
+                &linked,
+                &linked.join(".handoff"),
+            ))
+        });
+        assert_eq!(first(&events), BLOCKED);
+        drop(writer);
+        finish(events, thread);
+    }
+
+    #[test]
+    fn a_handler_that_panics_releases_the_lock_and_wakes_the_waiter() {
+        let project = project();
+        let handoff = project.path().join(".handoff");
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (panic_tx, panic_rx) = mpsc::channel::<()>();
+        let held = handoff.clone();
+        let panicking = thread::spawn(move || {
+            let _guard = acquire_write_lock(&held);
+            locked_tx.send(()).unwrap();
+            panic_rx.recv().unwrap();
+            panic!("a handler failed");
+        });
+        locked_rx.recv_timeout(HANG).unwrap();
+
+        let (events, thread) = watched(move || drop(acquire_write_lock(&handoff)));
+        assert_eq!(first(&events), BLOCKED);
+        panic_tx.send(()).unwrap();
+        assert!(panicking.join().is_err());
+        finish(events, thread);
+    }
+
+    #[test]
+    fn the_key_of_a_project_is_the_same_before_and_after_init() {
+        let project = tempfile::tempdir().unwrap();
+        let handoff = project.path().join(".handoff");
+        let before = write_lock_key(&handoff);
+
+        let reply = call("handoff_init", project.path(), json!({"project_name": "p"}));
+
+        assert!(handoff.is_dir(), "{reply}");
+        assert_eq!(write_lock_key(&handoff), before);
+        let other = tempfile::tempdir().unwrap();
+        assert_ne!(write_lock_key(&other.path().join(".handoff")), before);
+    }
+
+    /// The dashboard reclaims expired leases in the calling project only, so it
+    /// waits for the writers of that project when it scans it, and for no other.
+    #[test]
+    fn the_dashboard_waits_only_for_the_writers_of_the_calling_project() {
+        let root = tempfile::tempdir().unwrap();
+        let project = |name: &str| {
+            let dir = root.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            crate::storage::init_handoff(&dir, name, "").unwrap();
+            dir
+        };
+        let (own, other) = (project("own"), project("other"));
+        let dashboard = |caller: &Path| {
+            let (dir, arguments) = (
+                caller.to_path_buf(),
+                json!({ "scan_dirs": [root.path()], "exclude_patterns": ["none"] }),
+            );
+            watched(move || call("handoff_dashboard", &dir, arguments))
+        };
+
+        let writer = acquire_write_lock(&other.join(".handoff"));
+        let (events, thread) = dashboard(&own);
+        assert_eq!(first(&events), DONE, "waited for a project it only reads");
+        thread.join().unwrap();
+
+        let (events, thread) = dashboard(&other);
+        assert_eq!(first(&events), BLOCKED, "wrote beside another writer");
+        drop(writer);
+        let text = finish(events, thread);
+        assert!(text.contains("own") && text.contains("other"), "{text}");
+    }
+
+    #[test]
+    fn the_dashboard_can_scan_the_caller() {
+        let project = project();
+        let dir = project.path().to_path_buf();
+        let (events, thread) =
+            watched(move || call("handoff_dashboard", &dir, json!({ "scan_dirs": [&dir] })));
+        assert_eq!(first(&events), DONE);
+        thread.join().unwrap();
+    }
+
+    /// `nfr_check` rewrites the trace report of one project, so only a writer
+    /// of that project holds it back.
+    #[test]
+    fn the_trace_report_rewrite_takes_the_lock_of_its_own_project() {
+        let (a, b) = (project(), project());
+        let writer = acquire_write_lock(&a.path().join(".handoff"));
+        let nfr_check = |dir: &Path| {
+            let dir = dir.to_path_buf();
+            watched(move || call("handoff_trace_lint", &dir, json!({"action": "nfr_check"})))
+        };
+
+        let (events, thread) = nfr_check(b.path());
+        assert_eq!(first(&events), DONE);
+        thread.join().unwrap();
+
+        let (events, thread) = nfr_check(a.path());
+        assert_eq!(first(&events), BLOCKED);
+        drop(writer);
+        finish(events, thread);
     }
 
     /// SPEC-RMAP-008: `roadmap next` only reads, so it answers while a
     /// writer holds the lock that serialises the other roadmap actions.
     #[test]
     fn roadmap_next_does_not_wait_behind_a_writer() {
-        let project = tempfile::tempdir().unwrap();
-        std::fs::create_dir(project.path().join(".handoff")).unwrap();
-        let params = json!({
-            "name": "handoff_roadmap",
-            "arguments": { "action": "next", "project_dir": project.path() },
-        });
-        let held = acquire_write_lock();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let call = std::thread::spawn(move || {
-            tx.send(handle_request("tools/call", Some(&params)))
-                .unwrap();
-        });
-        let answered = rx.recv_timeout(std::time::Duration::from_secs(10));
-        drop(held);
-        call.join().unwrap();
-        let response = answered.expect("next waited for the writer");
-        let text = response.result.expect("result")["content"][0]["text"].to_string();
+        let project = project();
+        let writer = acquire_write_lock(&project.path().join(".handoff"));
+        let dir = project.path().to_path_buf();
+        let (events, thread) =
+            watched(move || call("handoff_roadmap", &dir, json!({ "action": "next" })));
+        assert_eq!(first(&events), DONE, "next waited for the writer");
+        drop(writer);
+        let text = thread.join().unwrap();
         assert!(text.contains("no_plan"), "{text}");
         assert!(is_read_action(
             "handoff_roadmap",

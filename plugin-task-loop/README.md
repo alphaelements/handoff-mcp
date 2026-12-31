@@ -18,6 +18,7 @@ implementation, adversarial testing, and architectural review.
 ### Development loop
 - **Agents** — session-developer (Sonnet), session-tester (Sonnet),
   session-integration-tester (Sonnet), session-reviewer (Opus),
+  session-review-fixer (Opus — `batched` verification: fixes every finding of a rejected review across the tasks and runs the checks again),
   session-spec-writer (Sonnet — Stage 0: derives missing basic_spec from requirements, scaffolds system_test (full: + detailed_spec/unit_test), self-checks with confidence + checker_result),
   session-spec-reconciler (Sonnet — Stage 3.5: syncs basic_spec/system_test with the implementation, reports contract_ambiguity),
   session-closer (Sonnet — automates Step 6 close-out: done_criteria, trace_update, status; a task with no requirement link is closed as `review`, never `done`),
@@ -30,7 +31,7 @@ implementation, adversarial testing, and architectural review.
 - **Command** — `/session-loop` (session manager orchestrator)
 - **Plan runs** — `/session-loop plan: <selector>` (a plan's slug or id, a plan item, a milestone, or a word of a title or priority), and `/session-loop` without arguments in a project with an active plan, take their tasks from `handoff_roadmap(action="next")`: the plan scope is recorded, approval follows the plan's `approval` setting, tasks are claimed, and the loop goes on only while `next` says `ready`. The procedure is the `session-loop-plan` skill
 - **Plan questions** — how a plan is to be carried out is asked with the questionnaire of the `plan-settings` skill, which `/requirement-loop` and a plan run load before asking. It is generated from the `handoff` skill's `references/plan-settings.md` by `scripts/sync-plugin-skills.sh`
-- **Tracks** — a plan that runs bugs beside its own work does it by its `track_mode`: `alternate` takes turns, `agents` implements both in one session when their files are apart, `worktree` has each developer work in a git worktree that the agent runtime makes (`dev_isolation: worktree`). Their branches are merged with `handoff_worktree_merge` only, which checks everything first and never overwrites a file git does not track; test and review run on the merged tree. A task whose branch is not merged waits in `review` with the label `awaiting-merge`. A merge into a default branch always asks. Codex runs the tracks one after the other
+- **Tracks** — a plan that runs bugs beside its own work does it by its `track_mode`: `alternate` takes turns, `agents` implements both in one session when their files are apart, `worktree` has each developer work in a git worktree that the agent runtime makes (`dev_isolation: worktree`; `handoff-mcp verify isolation` runs first, and with shared build outputs the developers take turns in one tree instead). Their branches are merged with `handoff_worktree_merge` only, which checks everything first and never overwrites a file git does not track; test and review run on the merged tree. A task whose branch is not merged waits in `review` with the label `awaiting-merge`. A merge into a default branch always asks. Codex runs the tracks one after the other
 - **Design decisions** — a choice the spec leaves open does not stop `/session-loop` or `/bugfix-loop`: under `decision_mode: board` (default) they go on with the recommendation and file it on the User Review Board; `decision_mode: ask` (argument, plan setting or `[session_loop] decision_mode`) asks first. Push, publishing and other irreversible operations always wait. The rules are the `design-decisions` skill
 - **Protocol** — `_bug-report-protocol` (discovered issue tracking)
 
@@ -106,6 +107,32 @@ Session Manager (main agent, /loop /session-loop)
  |   commits
  +-- Hands off to next session
 ```
+
+### Verification mode
+
+Who runs the checks is `per_developer` (the default: each developer checks its own scope) or
+`batched`: developers write code and tests side by side and run nothing. Then one integration
+tester formats, checks and tests all of it, and fixes what fails until the whole test suite passes.
+When a review rejects the work, one review-fixer (Opus) fixes the findings of all tasks and checks
+again, and only it and the reviewer alternate from there.
+
+What the tester changed is compared with what it reported. Under `standard`, which has no review,
+one runs when existing tests, public behaviour or a stored format changed, or something changed that
+nobody reported. An edit by hand while a check is running can go unnoticed.
+
+Choose it for one run with `verify_mode: per_developer|batched`, or for the project with
+`[commands.verification]` in `.handoff/config.toml`:
+
+```toml
+[commands.verification]
+mode = "batched"   # red = "always" | "bugfix_only"
+```
+
+`express`, `elite`, a single developer, developers in worktrees and a CLI without
+`handoff-mcp verify plan` run `per_developer`; the result says why. So does a project whose files
+git does not list, because changes cannot be compared there. `batched` needs
+`[commands] test`, and its result is `passed: true` only when that suite is recorded as passed
+for the files as they are at the end. `/bugfix-loop` does not use it.
 
 ### Checks before a session (opt-in)
 
@@ -400,7 +427,10 @@ Model selection and loop behavior are tuned per session through the workflow's
 | `integration_expected`     | `true`     | Must the session's work be wired into the system?       |
 | `decision_mode`            | `board`    | How the agents handle a choice the spec leaves open: `board` or `ask`; an unknown value is an error |
 | `dev_isolation`            | —          | `worktree`: each developer works in a git worktree of its own, a merger merges their branches, and test and review run on the merged tree. Needs `base_sha`; takes `integration_branch` and `allow_default_branch`. Ignored under `elite`; any other value is an error |
+| `isolation_check`          | —          | `{ verdict, reasons }` as `handoff-mcp verify isolation` prints it; read only with `dev_isolation`. `shared`: no worktrees, the developers run one at a time in the current working tree; `separate` or `unverified`: worktrees. The result's `isolation` names it. Any other verdict is an error |
 | `dev_model`                | `sonnet`   | Model for developers (not used under `elite`)           |
+| `verification`             | —          | What `handoff-mcp verify plan` prints (see Verification mode). Without it: `per_developer` |
+| `review_fixer_model`       | `opus`     | Model for the review-fixer (`batched` only)             |
 | `elite_model`              | `fable`    | Model for the elite-developer (`elite` only; omit unless the user names a model) |
 | `tester_model`             | `sonnet`   | Model for testers (unused under `express`)              |
 | `integration_tester_model` | `sonnet`   | Model for the integration tester (unused under `express`) |

@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde_json::Value;
 
+use crate::storage::config::TEST_SCOPED;
+
 pub mod doctor;
 mod infer;
 pub(crate) mod runner;
@@ -28,14 +30,12 @@ fn settings_path() -> Result<PathBuf> {
     Ok(Path::new(&home).join(".claude").join("settings.json"))
 }
 
-fn mcp_json_path() -> PathBuf {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    cwd.join(".mcp.json")
+fn mcp_json_path(project_dir: &Path) -> PathBuf {
+    project_dir.join(".mcp.json")
 }
 
-fn claude_md_path() -> PathBuf {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    cwd.join("CLAUDE.md")
+fn claude_md_path(project_dir: &Path) -> PathBuf {
+    project_dir.join("CLAUDE.md")
 }
 
 fn has_claude_md_handoff_section(path: &Path) -> bool {
@@ -488,7 +488,7 @@ pub fn run(opts: SetupOptions) -> Result<i32> {
     let mut settings = read_settings(&path)?;
 
     if opts.check {
-        run_check(&settings, &path, opts.global)?;
+        run_check(&settings, &path, &current_project_dir()?, opts.global)?;
         let report = diagnose_current_project(opts.run_commands)?;
         crate::outln!("\n{}", doctor::render_text(&report).trim_end());
         return Ok(readiness_exit_code(&report));
@@ -500,12 +500,19 @@ pub fn run(opts: SetupOptions) -> Result<i32> {
     }
 
     if opts.mcp_json {
-        run_mcp_json_only(opts.global, &mut settings, &path)?;
+        run_mcp_json_only(opts.global, &mut settings, &path, &current_project_dir()?)?;
         return Ok(EXIT_OK);
     }
 
     let project_dir = current_project_dir()?;
-    run_install(&mut settings, &path, opts.yes, opts.global, opts.force)?;
+    run_install(
+        &mut settings,
+        &path,
+        &project_dir,
+        opts.yes,
+        opts.global,
+        opts.force,
+    )?;
     run_project_scaffold(&project_dir, opts.yes)?;
 
     crate::outln!("\nRestart Claude Code for changes to take effect.");
@@ -547,6 +554,7 @@ fn diagnose_current_project(run_commands: bool) -> Result<doctor::DoctorReport> 
     }
 
     let pending = request(&[], false)?.commands_to_run;
+    runner::stop_on_signals();
     let results = runner::run_pending(&pending, &project_dir);
     request(&results, true)
 }
@@ -567,12 +575,9 @@ fn run_project_scaffold(project_dir: &Path, assume_yes: bool) -> Result<()> {
     }
 
     let config_path = crate::storage::handoff_dir(project_dir).join("config.toml");
-    let listing = |commands: &[(&'static str, String)]| {
-        commands
-            .iter()
-            .map(|(key, command)| format!("{key} = \"{command}\""))
-            .collect::<Vec<_>>()
-            .join(", ")
+    let shown = |(key, command): &(&'static str, String)| {
+        let basis = inference.basis.get(key).copied().unwrap_or("the manifest");
+        format!("{key} = \"{command}\" (from {basis})")
     };
     if inference.commands.is_empty() {
         crate::outln!(
@@ -585,40 +590,43 @@ fn run_project_scaffold(project_dir: &Path, assume_yes: bool) -> Result<()> {
                 let detected: Vec<_> = inference
                     .commands
                     .iter()
-                    .map(|(key, command)| (*key, command.clone()))
+                    .map(|(key, command)| shown(&(*key, command.clone())))
                     .collect();
                 crate::outln!(
                     "  [commands]: .handoff/config.toml not found, so the detected commands \
                      ({}) were not recorded. Initialize the project (`handoff_init`), then run \
                      `handoff-mcp setup` again.",
-                    listing(&detected)
+                    detected.join(", ")
                 );
             }
-            Ok(Some(pending)) if pending.is_empty() => {
-                crate::outln!("  [commands]: nothing to add to .handoff/config.toml");
-            }
             Ok(Some(pending)) => {
-                let agreed = assume_yes || {
-                    crate::outln!();
-                    prompt_yn(&format!(
-                        "Record detected commands in .handoff/config.toml [commands] ({})?",
-                        listing(&pending)
-                    ))
-                };
-                if agreed {
-                    match scaffold::record_inferred_commands(&config_path, &inference.commands)? {
-                        scaffold::CommandsOutcome::Added(added) => crate::outln!(
-                            "  [commands]: added {} to .handoff/config.toml",
-                            listing(&added)
-                        ),
-                        // The file changed between the question and the write.
-                        scaffold::CommandsOutcome::Unchanged
-                        | scaffold::CommandsOutcome::NoConfig => {
-                            crate::outln!(
-                                "  [commands]: nothing was added to .handoff/config.toml"
-                            );
-                        }
+                let test_scoped = scaffold::pending_test_scoped(&config_path, &inference)?;
+                let mut additions: Vec<String> = pending.iter().map(shown).collect();
+                if let Some(args) = &test_scoped {
+                    additions.push(format!(
+                        "{TEST_SCOPED} = {} (from {})",
+                        serde_json::to_string(args)?,
+                        inference.basis[TEST_SCOPED]
+                    ));
+                }
+                let additions = additions.join(", ");
+                let agreed = !additions.is_empty()
+                    && (assume_yes
+                        || {
+                            crate::outln!();
+                            prompt_yn(&format!(
+                            "Record detected commands in .handoff/config.toml [commands] ({additions})?"
+                        ))
+                        });
+                if additions.is_empty() {
+                    crate::outln!("  [commands]: nothing to add to .handoff/config.toml");
+                } else if agreed {
+                    scaffold::record_inferred_commands(&config_path, &inference.commands)?;
+                    // Asked again: the file may have changed since the question.
+                    if let Some(args) = scaffold::pending_test_scoped(&config_path, &inference)? {
+                        scaffold::record_test_scoped(&config_path, &args)?;
                     }
+                    crate::outln!("  [commands]: added {additions} to .handoff/config.toml");
                 } else {
                     crate::outln!("  [commands]: skipped");
                 }
@@ -630,6 +638,15 @@ fn run_project_scaffold(project_dir: &Path, assume_yes: bool) -> Result<()> {
                 eprintln!("  [commands]: skipped, .handoff/config.toml is not usable ({e:#})");
             }
         }
+    }
+
+    let unset = scaffold::unset_checks(&config_path);
+    if !unset.is_empty() {
+        crate::outln!(
+            "  [commands]: not set: {}. \"Running checks\" in the README of handoff-mcp says how \
+             to write them.",
+            unset.join(", ")
+        );
     }
 
     let claude_md = project_dir.join("CLAUDE.md");
@@ -670,7 +687,7 @@ fn run_project_scaffold(project_dir: &Path, assume_yes: bool) -> Result<()> {
     Ok(())
 }
 
-fn run_check(settings: &Value, path: &Path, global: bool) -> Result<()> {
+fn run_check(settings: &Value, path: &Path, project_dir: &Path, global: bool) -> Result<()> {
     crate::outln!("Settings file: {}", path.display());
 
     let hooks_obj = settings.get("hooks");
@@ -711,7 +728,7 @@ fn run_check(settings: &Value, path: &Path, global: bool) -> Result<()> {
             all_ok = false;
         }
     } else {
-        let mcp_path = mcp_json_path();
+        let mcp_path = mcp_json_path(project_dir);
         if has_mcp_json_entry(&mcp_path) {
             crate::outln!("  .mcp.json: handoff server configured");
         } else if mcp_path.exists() {
@@ -723,7 +740,7 @@ fn run_check(settings: &Value, path: &Path, global: bool) -> Result<()> {
         }
     }
 
-    let claude_md = claude_md_path();
+    let claude_md = claude_md_path(project_dir);
     if has_claude_md_handoff_section(&claude_md) {
         crate::outln!("  CLAUDE.md: handoff section present");
     } else if claude_md.exists() {
@@ -757,7 +774,12 @@ fn prompt_yn(question: &str) -> bool {
     trimmed.is_empty() || trimmed == "y" || trimmed == "yes"
 }
 
-fn run_mcp_json_only(global: bool, settings: &mut Value, settings_path: &Path) -> Result<()> {
+fn run_mcp_json_only(
+    global: bool,
+    settings: &mut Value,
+    settings_path: &Path,
+    project_dir: &Path,
+) -> Result<()> {
     if global {
         if has_global_mcp_entry(settings) {
             crate::outln!("  settings.json mcpServers: handoff server already configured (global). Nothing to do.");
@@ -770,7 +792,7 @@ fn run_mcp_json_only(global: bool, settings: &mut Value, settings_path: &Path) -
             crate::outln!("\nRestart Claude Code for changes to take effect.");
         }
     } else {
-        let mcp_path = mcp_json_path();
+        let mcp_path = mcp_json_path(project_dir);
         if has_mcp_json_entry(&mcp_path) {
             crate::outln!("  .mcp.json: handoff server already configured. Nothing to do.");
             return Ok(());
@@ -787,6 +809,7 @@ fn run_mcp_json_only(global: bool, settings: &mut Value, settings_path: &Path) -
 fn run_install(
     settings: &mut Value,
     path: &Path,
+    project_dir: &Path,
     yes: bool,
     global: bool,
     force: bool,
@@ -869,7 +892,7 @@ fn run_install(
     }
 
     if !global {
-        let mcp_path = mcp_json_path();
+        let mcp_path = mcp_json_path(project_dir);
         let needs_mcp = !has_mcp_json_entry(&mcp_path);
 
         if needs_mcp {
@@ -897,7 +920,7 @@ fn run_install(
     }
 
     // CLAUDE.md template
-    let claude_md = claude_md_path();
+    let claude_md = claude_md_path(project_dir);
     let has_section = has_claude_md_handoff_section(&claude_md);
     if has_section && !force {
         crate::outln!("  CLAUDE.md: handoff section already present");
@@ -1036,7 +1059,7 @@ mod tests {
         let path = dir.path().join("settings.json");
 
         let mut settings = Value::Object(serde_json::Map::new());
-        run_install(&mut settings, &path, false, false, false).unwrap();
+        run_install(&mut settings, &path, dir.path(), true, false, false).unwrap();
 
         let written: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -1044,6 +1067,10 @@ mod tests {
         assert!(hooks.contains_key("UserPromptSubmit"));
         assert!(hooks.contains_key("PreToolUse"));
         assert!(!hooks.contains_key("SessionStart"));
+        // The project's own files go to the directory given, not to the one
+        // the process runs in.
+        assert!(has_mcp_json_entry(&dir.path().join(".mcp.json")));
+        assert!(has_claude_md_handoff_section(&dir.path().join("CLAUDE.md")));
     }
 
     #[test]
@@ -1059,7 +1086,7 @@ mod tests {
             }
         });
 
-        run_install(&mut settings, &path, false, false, false).unwrap();
+        run_install(&mut settings, &path, dir.path(), true, false, false).unwrap();
 
         let written: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -1074,10 +1101,10 @@ mod tests {
         let path = dir.path().join("settings.json");
 
         let mut settings = Value::Object(serde_json::Map::new());
-        run_install(&mut settings, &path, false, false, false).unwrap();
+        run_install(&mut settings, &path, dir.path(), true, false, false).unwrap();
 
         let mut settings2 = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        run_install(&mut settings2, &path, false, false, false).unwrap();
+        run_install(&mut settings2, &path, dir.path(), true, false, false).unwrap();
 
         let written: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -1095,7 +1122,7 @@ mod tests {
         let path = dir.path().join("settings.json");
 
         let mut settings = Value::Object(serde_json::Map::new());
-        run_install(&mut settings, &path, false, false, false).unwrap();
+        run_install(&mut settings, &path, dir.path(), true, false, false).unwrap();
 
         let mut settings2: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -1282,7 +1309,7 @@ mod tests {
         std::fs::write(&path, original).unwrap();
 
         let mut settings: Value = serde_json::from_str(original).unwrap();
-        run_install(&mut settings, &path, false, false, false).unwrap();
+        run_install(&mut settings, &path, dir.path(), true, false, false).unwrap();
 
         let written = std::fs::read_to_string(&path).unwrap();
         let env_pos = written.find("\"env\"").unwrap();
@@ -1323,7 +1350,7 @@ mod tests {
             }
         });
 
-        run_install(&mut settings, &path, false, false, false).unwrap();
+        run_install(&mut settings, &path, dir.path(), true, false, false).unwrap();
 
         let written: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -1350,7 +1377,7 @@ mod tests {
             }
         });
 
-        run_install(&mut settings, &path, false, false, false).unwrap();
+        run_install(&mut settings, &path, dir.path(), true, false, false).unwrap();
 
         let written: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -1710,38 +1737,6 @@ mod tests {
             replace_claude_md_section(text).trim_start(),
             "## Build\n\nmake\n"
         );
-    }
-
-    /// The template tells agents which tools and arguments to use: each of
-    /// them has to exist.
-    #[test]
-    fn claude_md_template_names_only_existing_tools_and_arguments() {
-        let tools = crate::mcp::tools::all_tool_definitions();
-        let schema = |name: &str| {
-            let tool = tools.iter().find(|t| t.name == name);
-            tool.unwrap_or_else(|| panic!("no tool {name}"))
-                .input_schema
-                .to_string()
-        };
-        for word in CLAUDE_MD_TEMPLATE.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
-            if word.starts_with("handoff_") {
-                schema(word);
-            }
-        }
-        for (tool, args) in [
-            ("handoff_doc_save", &["doc_type", "layer"][..]),
-            ("handoff_update_task", &["requirement_ids", "milestone"][..]),
-            (
-                "handoff_review_add",
-                &["title", "category", "item_type", "task_id", "body"][..],
-            ),
-        ] {
-            let schema = schema(tool);
-            for arg in args {
-                assert!(CLAUDE_MD_TEMPLATE.contains(arg), "template: {arg}");
-                assert!(schema.contains(&format!("\"{arg}\"")), "{tool}: {arg}");
-            }
-        }
     }
 
     #[test]

@@ -516,7 +516,10 @@ fn dashboard_triggers_lazy_scan() {
     // (it does not treat the scan_dir itself as a project), so scan from
     // the project directory's parent.
     let scan_root = dir.path().parent().unwrap().to_string_lossy().to_string();
-    let resp = call_tool("handoff_dashboard", json!({ "scan_dirs": [scan_root] }));
+    let resp = call_tool(
+        "handoff_dashboard",
+        json!({ "project_dir": dir.path().to_string_lossy(), "scan_dirs": [scan_root] }),
+    );
     assert!(!is_error(&resp), "error: {}", get_text(&resp));
 
     assert_reverted_to_todo(&dir, &expired_id);

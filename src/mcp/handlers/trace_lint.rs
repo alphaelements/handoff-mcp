@@ -44,12 +44,12 @@ use crate::storage::config::{read_config, TraceLintConfig};
 use crate::storage::docs::layer::LayerRegistry;
 use crate::storage::docs::layer_parse::{default_prefix_table, parse_layer_body};
 use crate::storage::docs::{read_doc_body, DocMetadata};
-use crate::storage::orphan_tasks::load_orphan_tasks_with_docs;
 use crate::trace::adapter::approval_str;
 use crate::trace::lint::{
     builtin_rule_is_active, evaluate, is_known_rule_id, validate_lint_config, ItemLintMeta,
     LintContext, LintFinding, Severity, TASK_OFF_ROADMAP_RULE, TASK_ORPHAN_RULE,
 };
+use crate::trace::orphan_tasks::load_orphan_tasks_with_docs;
 use crate::trace::quality::{
     classify_nfr_item, NfrCategory, QualityAspect, ALL_ASPECTS, ALL_NFR_CATEGORIES,
 };

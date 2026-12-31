@@ -21,11 +21,12 @@ use super::trace::resync_direct_edited_layer_docs;
 use super::trace_readonly::load_trace_input_fully_read_only;
 use super::HandlerContext;
 use crate::storage::docs::{read_all_docs, write_doc, CodeRef, DocMetadata};
-use crate::storage::runs::{record_run, RunResultInput};
+use crate::storage::runs::RunResultInput;
 use crate::storage::test_results::{
     aggregate_outcomes, declared_attr_matches, legacy_prefix_match, parse_cargo_test_jsonl,
     parse_junit_xml, test_name_module_path, ParsedTestResult, TestOutcome,
 };
+use crate::trace::record::record_run;
 
 /// `(doc_index, item_index, sub_index, [(test_name, outcome)])` — which
 /// SubItem to write labels onto, and which (test name, outcome) pairs to

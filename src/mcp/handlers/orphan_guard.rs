@@ -19,9 +19,9 @@ use anyhow::Result;
 
 use crate::storage::config::read_config;
 use crate::storage::docs::DocSet;
-use crate::storage::orphan_tasks::task_is_orphan;
 use crate::storage::tasks::TaskLink;
 use crate::trace::orphan::{suggested_action, TaskFacts};
+use crate::trace::orphan_tasks::task_is_orphan;
 
 /// Machine-readable code of the `warn`-mode line.
 const ORPHAN_TASK_CODE: &str = "ORPHAN_TASK";
@@ -110,7 +110,7 @@ pub(super) fn check_entering(
 }
 
 /// The shared predicate, applied to the task as the call would leave it
-/// (`crate::storage::orphan_tasks::task_is_orphan` reads what it needs).
+/// (`crate::trace::orphan_tasks::task_is_orphan` reads what it needs).
 fn judge(handoff_dir: &Path, task: &EnteringTask<'_>, links: &[TaskLink]) -> Result<bool> {
     task_is_orphan(
         handoff_dir,

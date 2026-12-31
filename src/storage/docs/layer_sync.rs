@@ -159,14 +159,14 @@ pub fn resolve_doc_implicit_acceptance(
 ) -> (bool, Vec<String>) {
     if let Some(name) = doc.trace_profile.as_deref().filter(|s| !s.is_empty()) {
         let (resolved, warnings) =
-            crate::trace::profile::resolve_profile_by_name(name, trace_config, registry);
+            crate::storage::trace_profile::resolve_profile_by_name(name, trace_config, registry);
         return (
             resolved.map(|p| p.implicit_acceptance).unwrap_or(false),
             warnings,
         );
     }
     let (resolved, warnings) =
-        crate::trace::profile::resolve_project_profile(trace_config, registry);
+        crate::storage::trace_profile::resolve_project_profile(trace_config, registry);
     (
         resolved.map(|p| p.implicit_acceptance).unwrap_or(false),
         warnings,
@@ -241,8 +241,11 @@ pub fn compute_layer_sync_stamp(
     let profile_parts: Vec<String> = profile_names
         .iter()
         .map(|name| {
-            let (resolved, _warnings) =
-                crate::trace::profile::resolve_profile_by_name(name, trace_config, registry);
+            let (resolved, _warnings) = crate::storage::trace_profile::resolve_profile_by_name(
+                name,
+                trace_config,
+                registry,
+            );
             let implicit = resolved.map(|p| p.implicit_acceptance).unwrap_or(false);
             format!("{name}={implicit}")
         })

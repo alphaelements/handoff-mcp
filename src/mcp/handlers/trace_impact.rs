@@ -362,6 +362,17 @@ fn insert_parsed_item_changes(
             changed_ids.push(ac_ref);
         }
     }
+    // A criterion the proposal drops has no hash any more: references to it
+    // go suspect against an empty one, as in `trace::suspect`.
+    if let Some(current) = by_id.get(parsed_item.id.as_str()) {
+        for label in &current.acceptance_labels {
+            if !parsed_item.acceptance.iter().any(|ac| ac.label == *label) {
+                let ac_ref = format!("{}#{label}", parsed_item.id);
+                changed_hash.insert(ac_ref.clone(), String::new());
+                changed_ids.push(ac_ref);
+            }
+        }
+    }
 }
 
 /// Raw-ref reverse index: literal authored `refines`/`verifies` reference

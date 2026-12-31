@@ -28,6 +28,7 @@ use crate::storage::check_dir_writable;
 use crate::storage::config::{
     push_config_warning, read_config, read_config_lenient, read_trace_config_lenient,
 };
+use crate::storage::derived_write::record_derived_write_for_test;
 use crate::storage::docs::code_hash;
 use crate::storage::docs::doc_type::infer_doc_type;
 use crate::storage::docs::docset::DOC_SET_MAX_RETRIES;
@@ -1602,6 +1603,9 @@ pub(crate) fn suspect_introduced_summary(
     // through the parent (not the implicit `X#ACn` item) keeps AC-level links
     // reported under a profile with no implicit acceptance items.
     let mut current_hash: HashMap<String, &str> = HashMap::new();
+    // The changed items whose criteria are known: a reference to another one is
+    // to a criterion that was removed.
+    let mut labels: HashMap<&str, HashSet<&str>> = HashMap::new();
     for d in docs {
         let Some(v) = &d.verification else { continue };
         for item in &v.items {
@@ -1615,6 +1619,10 @@ pub(crate) fn suspect_introduced_summary(
                 if let Some(hash) = sub.def_hash.as_deref() {
                     current_hash.insert(id.to_string(), hash);
                 }
+                labels
+                    .entry(id)
+                    .or_default()
+                    .extend(sub.acceptance.iter().map(|ac| ac.label.as_str()));
                 for ac in &sub.acceptance {
                     if let Some(hash) = ac.ac_hash.as_deref() {
                         current_hash
@@ -1625,6 +1633,13 @@ pub(crate) fn suspect_introduced_summary(
             }
         }
     }
+
+    let criterion_removed = |raw_ref: &str| {
+        raw_ref
+            .split_once('#')
+            .and_then(|(base, label)| Some(!labels.get(base)?.contains(label)))
+            .unwrap_or(false)
+    };
 
     let mut links: Vec<(String, String, &'static str)> = Vec::new();
     let mut tasks: Vec<(String, String)> = Vec::new();
@@ -1644,10 +1659,12 @@ pub(crate) fn suspect_introduced_summary(
                     let Some(baseline) = sub.link_baselines.get(raw_ref) else {
                         continue;
                     };
-                    let Some(current) = current_hash.get(raw_ref.as_str()) else {
-                        continue;
+                    let current = match current_hash.get(raw_ref.as_str()) {
+                        Some(current) => *current,
+                        None if criterion_removed(raw_ref) => "",
+                        None => continue,
                     };
-                    if baseline != *current {
+                    if baseline != current {
                         links.push((child_id.to_string(), raw_ref.clone(), link_type));
                     }
                 }
@@ -4660,33 +4677,6 @@ pub(crate) fn summary_compare_serialize_count(path: &Path) -> usize {
         .get(path)
         .copied()
         .unwrap_or(0)
-}
-
-/// Test/measurement-only instrumentation (t370.14, wiki/240-performance-design.md
-/// §6 PR-8: derived files must be written "at most 1 file, 1 write per
-/// request"). An external test process spawning this binary over stdio has
-/// no way to see this process's in-memory counters, so when
-/// `HANDOFF_MCP_DERIVED_WRITE_LOG` is set to a file path, every *actual*
-/// (non-skipped) derived-file write appends one `"{path}\t{bytes}\n"` line
-/// to it — letting a test bracket a single request's log growth to assert
-/// the discipline directly, and read the exact byte count instead of
-/// approximating it via a `stat` before/after (`tests/integration/perf_budget.rs`'s
-/// `measure_wchar_split`, `tests/integration/derived_summary_write_discipline.rs`).
-/// A no-op (one extra `env::var` lookup, negligible next to the write it
-/// accompanies) whenever the env var is unset, i.e. always in normal
-/// operation — this never changes production behavior.
-pub(crate) fn record_derived_write_for_test(path: &Path, bytes_written: usize) {
-    let Ok(log_path) = std::env::var("HANDOFF_MCP_DERIVED_WRITE_LOG") else {
-        return;
-    };
-    use std::io::Write as _;
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-    {
-        let _ = writeln!(f, "{}\t{bytes_written}", path.display());
-    }
 }
 
 /// Whether the thread's last summary write ran under the documents lock, so a
@@ -15633,7 +15623,8 @@ mod layer_sync_wiring_tests {
 mod suspect_introduced_tests {
     use super::*;
     use crate::storage::docs::read_doc_hashed;
-    use crate::storage::runs::{record_run, RunResultInput};
+    use crate::storage::runs::RunResultInput;
+    use crate::trace::record::record_run;
 
     fn ctx(handoff: PathBuf) -> HandlerContext {
         HandlerContext {

@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::roadmap::approval::{union, Approval, SessionRoadmap};
+use super::session_roadmap::{union, Approval, SessionRoadmap};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionData {
@@ -91,7 +91,7 @@ pub struct SessionData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_key: Option<String>,
     /// Plan scope, approval and track
-    /// ([`crate::roadmap::approval::SessionRoadmap`]). Kept as raw JSON, so a
+    /// ([`SessionRoadmap`]). Kept as raw JSON, so a
     /// hand-edited value cannot make the session unreadable. Absent when
     /// there is nothing to record. In an update, `Some(Null)` removes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use crate::roadmap::{OffRoadmap, RoadmapTask};
 use crate::storage::config::{TraceLintConfig, TraceLintRequireRule};
 use crate::storage::docs::{DocMetadata, UnreadableDoc};
+pub(crate) use crate::storage::natural::natural_cmp;
 
 use super::engine::TraceGraph;
 use super::orphan::OrphanTask;
@@ -1797,44 +1798,3 @@ fn sort_findings(findings: &mut [LintFinding]) {
 
 #[cfg(test)]
 mod tests;
-
-/// See [`sort_findings`]'s doc comment.
-pub(crate) fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-
-    let mut ai = a.chars().peekable();
-    let mut bi = b.chars().peekable();
-    loop {
-        match (ai.peek().copied(), bi.peek().copied()) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(ca), Some(cb)) => {
-                if ca.is_ascii_digit() && cb.is_ascii_digit() {
-                    let mut na = String::new();
-                    while ai.peek().is_some_and(char::is_ascii_digit) {
-                        na.push(ai.next().unwrap());
-                    }
-                    let mut nb = String::new();
-                    while bi.peek().is_some_and(char::is_ascii_digit) {
-                        nb.push(bi.next().unwrap());
-                    }
-                    let va: u64 = na.parse().unwrap_or(0);
-                    let vb: u64 = nb.parse().unwrap_or(0);
-                    match va.cmp(&vb) {
-                        Ordering::Equal => continue,
-                        other => return other,
-                    }
-                }
-                match ca.cmp(&cb) {
-                    Ordering::Equal => {
-                        ai.next();
-                        bi.next();
-                        continue;
-                    }
-                    other => return other,
-                }
-            }
-        }
-    }
-}

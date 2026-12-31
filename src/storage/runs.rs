@@ -12,7 +12,7 @@
 //! (rebuilt from `runs/*.json` on next access), and excluded from git via
 //! `.handoff/.gitignore` ([`ensure_latest_cache_gitignored`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -61,6 +61,12 @@ pub struct RunResultEntry {
     /// ordinary recorded result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub carried_from: Option<String>,
+    /// What a `pass` verified: the hash each `verifies` reference of `item`
+    /// resolved to at record time, filled in by the tool (SPEC-VFY-017). Any
+    /// other result keeps what the last pass verified. A run written before
+    /// this was recorded has none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub verified_hashes: BTreeMap<String, String>,
 }
 
 /// `executor` field of a [`RunRecord`] (wiki/220 §2.6).
@@ -228,6 +234,9 @@ pub struct LatestItemResult {
     /// [`RunResultEntry::carried_from`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub carried_from: Option<String>,
+    /// Mirrors [`RunResultEntry::verified_hashes`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub verified_hashes: BTreeMap<String, String>,
 }
 
 /// On-disk shape of `runs/_latest.json` (wiki/220 §2.6, wiki/240 §5-4): a
@@ -344,6 +353,7 @@ fn merge_result_into_map(
                 note: r.note.clone(),
                 evidence: r.evidence.clone(),
                 carried_from: r.carried_from.clone(),
+                verified_hashes: r.verified_hashes.clone(),
             },
         );
     }
@@ -544,7 +554,7 @@ pub fn sync(handoff: &Path) -> Result<LatestCache> {
             serde_json::to_string(&new_cache).context("Failed to serialize runs/_latest.json")?;
         crate::storage::atomic_write(&path, content.as_bytes())
             .with_context(|| format!("Failed to write {}", path.display()))?;
-        crate::mcp::handlers::docs::record_derived_write_for_test(&path, content.len());
+        crate::storage::derived_write::record_derived_write_for_test(&path, content.len());
         crate::storage::gitignore::ensure_gitignore_entry(
             handoff,
             crate::storage::gitignore::RUNS_LATEST,
@@ -616,11 +626,18 @@ fn find_item_hashes(
     None
 }
 
+/// What a result recorded after a criterion was removed holds for it in place
+/// of a hash; `""` stands for one that never existed.
+pub const REMOVED_CRITERION: &str = "removed";
+
 /// Records one execution batch (`handoff_trace_record`, or one
 /// `req_test_sync` ingestion of layer-item test results) as a single
 /// `runs/<run_id>.json` file, refreshes `runs/_latest.json`, and returns the
 /// allocated `run_id` plus any non-fatal warnings (unknown stable_ids,
 /// invalid `result` values already filtered out by the caller).
+///
+/// `verified` is what a `pass` of each item recorded now verifies. It is worked
+/// out from the trace links, so callers go through `trace::record::record_run`.
 ///
 /// `docs` is the already-loaded document corpus (no `read_all_docs` call of
 /// its own — P-M1/P-M3 discipline: callers that already loaded it for their
@@ -642,9 +659,22 @@ pub fn record_run(
     commit: Option<String>,
     task_id: Option<String>,
     test_run_id: Option<String>,
+    mut verified: HashMap<String, BTreeMap<String, String>>,
 ) -> Result<(String, Vec<String>)> {
     let now = Utc::now();
     let mut warnings = Vec::new();
+
+    let latest = load_latest_readonly(handoff).unwrap_or_default().items;
+    let last_verified = |item: &str| latest.get(item).map(|latest| &latest.verified_hashes);
+    // The last trace of a criterion that was there: see `REMOVED_CRITERION`.
+    for (item, hashes) in &mut verified {
+        for (upstream, hash) in hashes.iter_mut().filter(|(_, hash)| hash.is_empty()) {
+            let before = last_verified(item).and_then(|last| last.get(upstream));
+            if before.is_some_and(|before| !before.is_empty()) {
+                *hash = REMOVED_CRITERION.to_string();
+            }
+        }
+    }
 
     let result_entries: Vec<RunResultEntry> = results
         .iter()
@@ -667,6 +697,14 @@ pub fn record_run(
                 note: r.note.unwrap_or("").to_string(),
                 evidence: r.evidence.clone(),
                 carried_from: None,
+                // One batch may name an item twice with another result.
+                verified_hashes: if r.result == "pass" {
+                    verified.get(r.item)
+                } else {
+                    last_verified(r.item)
+                }
+                .cloned()
+                .unwrap_or_default(),
             }
         })
         .collect();
@@ -706,15 +744,16 @@ pub fn record_run(
 /// `runs/<run_id>.json` entry that reuses `item`'s last recorded `result`
 /// value verbatim, against `item`'s *current* `{def_hash, body_hash}` (the
 /// new baseline the clear moves the `result` suspect to) — `carried_from`
-/// records the original run_id whose result this carries forward. D2's
+/// records the original run_id whose result this carries forward. What that
+/// run verified ([`RunResultEntry::verified_hashes`]) is carried too: a
+/// clear verifies nothing anew. D2's
 /// "結果の正本は runs だけ" is preserved: nothing about the original run file
 /// is ever modified, this only appends a new one.
 pub fn record_carried_result(
     handoff: &Path,
     docs: &[crate::storage::docs::DocMetadata],
     item: &str,
-    result: &str,
-    carried_from: &str,
+    latest: &LatestItemResult,
     executor_kind: &str,
     executor_id: Option<&str>,
 ) -> Result<(String, Vec<String>)> {
@@ -747,12 +786,13 @@ pub fn record_carried_result(
         test_run_id: None,
         results: vec![RunResultEntry {
             item: item.to_string(),
-            result: result.to_string(),
+            result: latest.result.clone(),
             body_hash,
             def_hash,
             note: String::new(),
             evidence: Vec::new(),
-            carried_from: Some(carried_from.to_string()),
+            carried_from: Some(latest.run_id.clone()),
+            verified_hashes: latest.verified_hashes.clone(),
         }],
     };
 
@@ -771,6 +811,31 @@ pub fn record_carried_result(
 mod tests {
     use super::*;
     use crate::storage::docs::{write_doc, DocMetadata, SubItem, Verification, VerificationItem};
+
+    /// Records without anything verified.
+    #[allow(clippy::too_many_arguments)]
+    fn record_run(
+        handoff: &Path,
+        docs: &[crate::storage::docs::DocMetadata],
+        results: &[RunResultInput],
+        executor_kind: &str,
+        executor_id: Option<&str>,
+        commit: Option<String>,
+        task_id: Option<String>,
+        test_run_id: Option<String>,
+    ) -> Result<(String, Vec<String>)> {
+        super::record_run(
+            handoff,
+            docs,
+            results,
+            executor_kind,
+            executor_id,
+            commit,
+            task_id,
+            test_run_id,
+            HashMap::new(),
+        )
+    }
 
     fn setup(tmp: &std::path::Path) -> PathBuf {
         let handoff = tmp.join(".handoff");
@@ -1150,6 +1215,7 @@ mod tests {
                 def_hash: None,
                 note: String::new(),
                 carried_from: None,
+                verified_hashes: Default::default(),
                 evidence: vec![],
             }],
         };
@@ -1374,6 +1440,7 @@ mod tests {
                 def_hash: None,
                 note: String::new(),
                 carried_from: None,
+                verified_hashes: Default::default(),
                 evidence: vec![],
             }],
         };
@@ -1414,6 +1481,7 @@ mod tests {
                 def_hash: None,
                 note: String::new(),
                 carried_from: None,
+                verified_hashes: Default::default(),
                 evidence: vec![],
             }],
         };
@@ -1434,6 +1502,7 @@ mod tests {
                 def_hash: None,
                 note: String::new(),
                 carried_from: None,
+                verified_hashes: Default::default(),
                 evidence: vec![],
             }],
         };
@@ -1467,6 +1536,7 @@ mod tests {
                 def_hash: None,
                 note: String::new(),
                 carried_from: None,
+                verified_hashes: Default::default(),
                 evidence: vec![],
             }],
         };
@@ -1487,6 +1557,7 @@ mod tests {
                 def_hash: None,
                 note: String::new(),
                 carried_from: None,
+                verified_hashes: Default::default(),
                 evidence: vec![],
             }],
         };
@@ -1521,6 +1592,7 @@ mod tests {
                     def_hash: None,
                     note: String::new(),
                     carried_from: None,
+                    verified_hashes: Default::default(),
                     evidence: vec![],
                 },
                 RunResultEntry {
@@ -1530,6 +1602,7 @@ mod tests {
                     def_hash: None,
                     note: String::new(),
                     carried_from: None,
+                    verified_hashes: Default::default(),
                     evidence: vec![],
                 },
             ],
@@ -1652,6 +1725,7 @@ mod tests {
                         note: String::new(),
                         evidence: vec![],
                         carried_from: None,
+                        verified_hashes: Default::default(),
                     },
                 );
                 m

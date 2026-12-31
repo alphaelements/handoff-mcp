@@ -35,12 +35,13 @@ use serde_json::{json, Map, Value};
 
 use super::docs::{
     collect_all_stable_ids, compute_derived_inputs, plain_requirement_messages,
-    rebuild_item_task_ids_full, record_derived_write_for_test, resolve_pending_cross_doc_baselines,
-    sync_layer_items_if_needed, sync_layer_items_local, write_requirements_summary,
-    write_requirements_summary_with_inputs, DerivedInputs,
+    rebuild_item_task_ids_full, resolve_pending_cross_doc_baselines, sync_layer_items_if_needed,
+    sync_layer_items_local, write_requirements_summary, write_requirements_summary_with_inputs,
+    DerivedInputs,
 };
 use super::{HandlerContext, StructuredWarning, Warning};
 use crate::storage::config::{push_config_warning, read_trace_config_lenient, TraceConfig};
+use crate::storage::derived_write::record_derived_write_for_test;
 use crate::storage::docs::code_hash;
 use crate::storage::docs::layer::LayerRegistry;
 use crate::storage::docs::layer_parse::{default_prefix_table, parse_layer_body};
@@ -51,13 +52,14 @@ use crate::storage::docs::{
     read_doc_body_known_parseable, write_doc, DocSet,
 };
 use crate::storage::layer_status::{read_layer_status_store, write_layer_status_store};
-use crate::storage::runs::{self, is_valid_result, record_run, LatestCache, RunResultInput};
+use crate::storage::runs::{self, is_valid_result, LatestCache, RunResultInput};
 use crate::storage::tasks::{collect_all_tasks, TaskData};
 use crate::trace::layer_status::{
     derive_layer_statuses, project_status, LayerStatus, LayerStatusReport,
 };
 use crate::trace::next::{derive_next_actions, ItemNextMeta};
 use crate::trace::profile::resolve_project_profile;
+use crate::trace::record::record_run;
 use crate::trace::task_view::compute_task_views;
 use crate::trace::tree::TreeGapKind;
 use crate::trace::tree_view::{
@@ -67,6 +69,28 @@ use crate::trace::{
     adapter, GapKind, LayersSource, Suspect, SuspectKind, TaskLinkRole, TraceGraph, TraceInput,
     TraceItemInput,
 };
+
+/// Whether `doc`'s stored items include any of `ids`.
+fn defines_any(doc: &DocMetadata, ids: &HashSet<&str>) -> bool {
+    doc.verification.as_ref().is_some_and(|v| {
+        v.items
+            .iter()
+            .flat_map(|i| &i.sub_items)
+            .any(|s| s.stable_id.as_deref().is_some_and(|id| ids.contains(id)))
+    })
+}
+
+/// Syncs `doc`'s items with its `body` before a run reads their hashes;
+/// `true` when they changed and have to be written.
+fn sync_before_recording(
+    handoff: &Path,
+    doc: &mut DocMetadata,
+    body: &str,
+    warnings: &mut Vec<String>,
+) -> bool {
+    let now = chrono::Utc::now().to_rfc3339();
+    sync_layer_items_if_needed(handoff, doc, body, &now, false, warnings)
+}
 
 /// `handoff_trace_record` (§3.1). Input: `results: [{item, result, note?,
 /// evidence?[]}]` (required, non-empty), `executor_kind?` (`"ai"` | `"human"`,
@@ -189,13 +213,7 @@ pub fn handle_trace_record(ctx: &HandlerContext, arguments: &Value) -> Result<St
         if doc.layer.is_none() {
             continue;
         }
-        let owns = doc.verification.as_ref().is_some_and(|v| {
-            v.items.iter().flat_map(|i| &i.sub_items).any(|s| {
-                s.stable_id
-                    .as_deref()
-                    .is_some_and(|id| target_ids.contains(id))
-            })
-        });
+        let owns = defines_any(doc, &target_ids);
         if !owns && unstored_targets.is_empty() {
             continue;
         }
@@ -209,12 +227,40 @@ pub fn handle_trace_record(ctx: &HandlerContext, arguments: &Value) -> Result<St
         if !owns && !unstored_targets.iter().any(|id| body.contains(id)) {
             continue;
         }
-        let now = chrono::Utc::now().to_rfc3339();
-        let mut sync_warnings = Vec::new();
-        if sync_layer_items_if_needed(handoff, doc, &body, &now, false, &mut sync_warnings) {
+        if sync_before_recording(handoff, doc, &body, &mut warnings) {
             resynced_doc_ids.push(doc.id.clone());
         }
-        warnings.append(&mut sync_warnings);
+    }
+    // What the recorded items verify has to be current too: the run keeps the
+    // hash of the definition it verified (SPEC-VFY-017). An `X#ACn` reference
+    // is defined by the document of `X`.
+    let verified_ids: HashSet<String> = docs
+        .iter()
+        .filter_map(|d| d.verification.as_ref())
+        .flat_map(|v| v.items.iter().flat_map(|i| &i.sub_items))
+        .filter(|s| {
+            s.stable_id
+                .as_deref()
+                .is_some_and(|id| target_ids.contains(id))
+        })
+        .flat_map(|s| &s.verifies)
+        .map(|r| r.split_once('#').map_or(r.as_str(), |(base, _)| base))
+        .map(str::to_string)
+        .collect();
+    let verified_ids: HashSet<&str> = verified_ids.iter().map(String::as_str).collect();
+    for doc in docs.iter_mut() {
+        if doc.layer.is_none()
+            || resynced_doc_ids.contains(&doc.id)
+            || !defines_any(doc, &verified_ids)
+        {
+            continue;
+        }
+        let Some(body) = read_doc_body(handoff, &doc.slug)? else {
+            continue;
+        };
+        if sync_before_recording(handoff, doc, &body, &mut warnings) {
+            resynced_doc_ids.push(doc.id.clone());
+        }
     }
     for doc_id in &resynced_doc_ids {
         if let Some(doc) = docs.iter().find(|d| &d.id == doc_id) {
@@ -507,7 +553,7 @@ pub(super) fn load_trace_input(handoff: &Path, layers_arg: Vec<String>) -> Resul
 /// reconciles against the files on disk (e.g. right after a `git pull`) —
 /// a real write that `handoff_trace_impact` cannot perform while listed in
 /// `router.rs`'s `READ_ONLY_TOOLS` (those writes would run outside
-/// `WRITE_MUTEX`, defeating the fail-safe contract that classification
+/// the write lock, defeating the fail-safe contract that classification
 /// exists for). `trace_impact`'s only use of `TraceInput.items` is fields
 /// derived straight from document/task storage (`def_hash`, `link_baselines`,
 /// `refines`/`verifies`, `method`, `has_test_refs`) — never anything derived
@@ -1630,17 +1676,18 @@ fn read_persisted_trace_report(path: &Path) -> Option<Value> {
 
 /// Read-modify-write of the persisted `_trace_report.json` for state that is
 /// recorded into it rather than derived from the graph (today: `nfr_coverage`).
-/// Runs under the process-wide write lock so it cannot interleave with a
-/// write-classified tool's own rebuild. A missing or unreadable report is
-/// first rebuilt (the same write `handoff_trace_report` does), so the file a
-/// caller merges into is always a complete, schema-versioned report.
+/// Runs under the write lock of `handoff` so it cannot interleave with a
+/// write-classified tool's own rebuild of that project. A missing or
+/// unreadable report is first rebuilt (the same write `handoff_trace_report`
+/// does), so the file a caller merges into is always a complete,
+/// schema-versioned report.
 /// `mutate` receives the report as a JSON object and returns the caller's
 /// result; the file is rewritten only when `mutate` changed it.
 pub(super) fn with_persisted_trace_report<R>(
     handoff: &Path,
     mutate: impl FnOnce(&mut Value) -> Result<R>,
 ) -> Result<R> {
-    let _guard = crate::mcp::router::acquire_write_lock();
+    let _guard = crate::mcp::router::acquire_write_lock(handoff);
     let path = trace_report_path(handoff);
     let usable = |v: &Value| v.is_object() && v.get("schema_version").is_some();
     let mut report = read_persisted_trace_report(&path).filter(usable);

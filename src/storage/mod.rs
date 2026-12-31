@@ -5,6 +5,7 @@ pub mod clears;
 pub mod config;
 pub mod config_preset;
 pub mod deltas;
+pub(crate) mod derived_write;
 pub mod docs;
 pub mod events;
 pub mod git;
@@ -14,8 +15,9 @@ pub mod layer_status;
 pub mod lineage;
 pub mod memory;
 pub mod metrics_snapshots;
-pub mod orphan_tasks;
+pub(crate) mod natural;
 pub mod paths;
+pub mod plan_links;
 pub mod referrals;
 pub mod review_assets;
 pub mod review_autosync;
@@ -26,7 +28,9 @@ pub mod review_images;
 pub mod review_lock;
 pub mod review_scan;
 pub mod review_section;
+pub mod roadmap_settings;
 pub mod runs;
+pub mod session_roadmap;
 pub mod session_target;
 pub mod sessions;
 pub mod task_scope;
@@ -34,6 +38,8 @@ pub mod tasks;
 pub mod test_results;
 pub mod test_runs;
 pub mod time_log;
+pub mod trace_profile;
+pub(crate) mod wait_lock;
 
 use std::path::{Path, PathBuf};
 
@@ -513,6 +519,23 @@ pub fn resolve_handoff_dir(project_dir: &Path) -> Result<PathBuf> {
     }
 
     Ok(local)
+}
+
+/// The `.handoff/` that [`ensure_handoff_exists`] would give, without creating
+/// or removing a link: for a check that must write nothing.
+pub fn find_handoff_dir(project_dir: &Path) -> Result<PathBuf> {
+    let local = project_dir.join(".handoff");
+    if local.exists() {
+        return Ok(local);
+    }
+    let primary = detect_worktree(project_dir).map(|info| info.primary_dir.join(".handoff"));
+    match primary.filter(|primary| primary.exists()) {
+        Some(primary) => Ok(worktree_handoff_root_override(&primary).unwrap_or(primary)),
+        None => anyhow::bail!(
+            ".handoff/ directory not found in {}. Run handoff_init first.",
+            project_dir.display()
+        ),
+    }
 }
 
 /// Classify `project_dir` into a session scope (spec §4.1 FR-2.1): `"primary"`

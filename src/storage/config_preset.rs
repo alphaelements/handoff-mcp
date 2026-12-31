@@ -284,7 +284,7 @@ mod tests {
             let profile = config.trace.profile.as_deref().unwrap_or("");
             assert!(
                 profile.is_empty()
-                    || crate::trace::profile::BUILTIN_PROFILE_NAMES.contains(&profile),
+                    || crate::storage::trace_profile::BUILTIN_PROFILE_NAMES.contains(&profile),
                 "{name}: trace.profile '{profile}' is not a built-in profile"
             );
             assert!(

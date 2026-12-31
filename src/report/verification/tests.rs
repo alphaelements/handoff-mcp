@@ -40,6 +40,7 @@ fn latest_entry(result: &str, run_id: &str, note: &str, evidence: &[&str]) -> La
         note: note.into(),
         evidence: evidence.iter().map(|s| s.to_string()).collect(),
         carried_from: None,
+        verified_hashes: Default::default(),
     }
 }
 

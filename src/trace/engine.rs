@@ -17,7 +17,7 @@
 //! this *same* traversal (the spec's "メモ化 DP の同じ走査で求める") rather
 //! than adding a second recursive pass.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::storage::docs::layer::{LayerSide, RegisteredLayer};
 
@@ -28,7 +28,8 @@ use super::tree::{
 };
 use super::types::{
     CoverageStatus, Gap, GapKind, InUseLayers, ItemState, LayersSource, Suspect, TaskLinkRole,
-    TraceInput, TraceItemInput, UnbaselinedCounts, UnbaselinedLink, UnbaselinedTask, WaiverAxis,
+    TraceInput, TraceItemInput, UnbackedReference, UnbaselinedCounts, UnbaselinedLink,
+    UnbaselinedTask, WaiverAxis,
 };
 
 /// An item resolved against the project's [`LayerRegistry`](crate::storage::docs::layer::LayerRegistry)
@@ -136,6 +137,10 @@ pub struct TraceGraph {
     unbaselined_links: Vec<UnbaselinedLink>,
     unbaselined_tasks: Vec<UnbaselinedTask>,
     reverify: HashSet<String>,
+    /// See [`super::suspect::SuspectDerivation::unbacked`].
+    unbacked: Vec<UnbackedReference>,
+    /// See [`super::suspect::SuspectDerivation::outdated`].
+    outdated_marks: HashSet<String>,
     /// Every item's own run result, resolved independently of aggregation
     /// (wiki/260 §3.4, M2-07 rework): `tasks[].blockers` for an `implements`
     /// link needs the *own* run of an inline-verified left item (its result
@@ -451,6 +456,8 @@ impl TraceGraph {
             unbaselined_links: suspect_derivation.unbaselined_links,
             unbaselined_tasks: suspect_derivation.unbaselined_tasks,
             reverify: suspect_derivation.reverify,
+            unbacked: suspect_derivation.unbacked,
+            outdated_marks: suspect_derivation.outdated,
             own_states,
             in_scope_items,
             effective_needs,
@@ -629,6 +636,56 @@ impl TraceGraph {
     /// `verifies` links is suspect). Does not affect `state` (§11 Q1).
     pub fn reverify_items(&self) -> &HashSet<String> {
         &self.reverify
+    }
+
+    /// See [`super::suspect::SuspectDerivation::unbacked`].
+    pub fn unbacked_references(&self) -> &[UnbackedReference] {
+        &self.unbacked
+    }
+
+    /// The `passing` items whose pass rests on an outdated result
+    /// (SPEC-VFY-017): an item of [`Self::reverify_items`] whose mark no
+    /// later pass has answered ([`super::suspect::SuspectDerivation::outdated`])
+    /// is found by following, within scope, what their state is computed from
+    /// — their verifiers, their own run, their refining children and, for a
+    /// composite, its tree children. `state` itself stays unchanged.
+    ///
+    /// Walked from the marked items upward, so every item is visited once
+    /// whatever the depth, and a cycle ends at an item already seen.
+    pub fn passing_on_outdated_results(&self) -> HashSet<&str> {
+        let mut resting: HashSet<&str> = HashSet::new();
+        let mut pending: Vec<&str> = Vec::new();
+        for marked in &self.outdated_marks {
+            if resting.insert(marked) {
+                pending.push(marked);
+            }
+            // A verifier counts for its target with its own run only, so
+            // only its own mark reaches the target.
+            if self.in_scope(marked) {
+                for target in self.verifies_targets(marked) {
+                    if resting.insert(target) {
+                        pending.push(target);
+                    }
+                }
+            }
+        }
+        while let Some(child) = pending.pop() {
+            if !self.in_scope(child) {
+                continue;
+            }
+            // Only a right-side group or an in-scope composite is judged
+            // from its tree children.
+            let composites = self.tree.parents(child).iter().filter(|parent| {
+                self.item_side(parent) == Some(LayerSide::Right) || self.in_scope(parent)
+            });
+            for parent in self.refines_parents(child).iter().chain(composites) {
+                if resting.insert(parent) {
+                    pending.push(parent);
+                }
+            }
+        }
+        resting.retain(|id| self.state(id) == Some(ItemState::Passing));
+        resting
     }
 
     /// The decomposition DAG (SPEC-TREE-003): `parents_of` / `children_of` /
@@ -972,7 +1029,7 @@ fn build_refines_edges(
 /// detail `precompute_horizontal_coverage` needs for §3.1's horizontal
 /// `partial`, on top of the base-id-only `targets_of`/`verified_by` maps
 /// [`build_verifies_edges`] also returns.
-type VerifiedByAc = HashMap<String, Vec<(String, Option<String>)>>;
+type VerifiedByAc = HashMap<String, Vec<(String, Option<BTreeSet<String>>)>>;
 
 /// [`build_verifies_edges`]'s 3 return maps: base-id-only `targets_of`
 /// (verifier -> targets), `verified_by` (target -> verifiers), and the
@@ -1002,16 +1059,15 @@ fn build_verifies_edges(
 ) -> VerifiesEdges {
     let mut targets_of: HashMap<String, Vec<String>> = HashMap::new();
     let mut verified_by: HashMap<String, Vec<String>> = HashMap::new();
-    let mut verified_by_ac: HashMap<String, Vec<(String, Option<String>)>> = HashMap::new();
+    let mut verified_by_ac = VerifiedByAc::new();
     let mut ids: Vec<&String> = items.keys().collect();
     ids.sort();
     for id in ids {
         let verifier = &items[id];
-        // Per-verifier (base target -> ac label reached, `None` = whole-item)
+        // Per-verifier (base target -> ac labels reached, `None` = whole-item)
         // dedup, so a duplicate/"both forms" reference to the same base only
         // ever contributes one edge/one `verified_by_ac` entry.
-        let mut per_target: std::collections::BTreeMap<&str, Option<String>> =
-            std::collections::BTreeMap::new();
+        let mut per_target: BTreeMap<&str, Option<BTreeSet<String>>> = BTreeMap::new();
         for raw_target in &verifier.verifies {
             let (base_id, ac_label) = split_ac_ref(raw_target);
             match items.get(base_id) {
@@ -1039,16 +1095,19 @@ fn build_verifies_edges(
                         ac_label.filter(|ac| target.acceptance_labels.iter().any(|l| l == ac));
                     let entry = per_target
                         .entry(base_id)
-                        .or_insert_with(|| effective_ac.map(str::to_string));
-                    if effective_ac.is_none() {
+                        .or_insert_with(|| Some(BTreeSet::new()));
+                    match (effective_ac, entry.as_mut()) {
+                        (Some(ac), Some(labels)) => {
+                            labels.insert(ac.to_string());
+                        }
                         // A whole-item reference always wins, whichever
                         // order the raw entries were authored in.
-                        *entry = None;
+                        _ => *entry = None,
                     }
                 }
             }
         }
-        for (base_id, ac_label) in per_target {
+        for (base_id, ac_labels) in per_target {
             targets_of
                 .entry(id.clone())
                 .or_default()
@@ -1060,7 +1119,7 @@ fn build_verifies_edges(
             verified_by_ac
                 .entry(base_id.to_string())
                 .or_default()
-                .push((id.clone(), ac_label));
+                .push((id.clone(), ac_labels));
         }
     }
     (targets_of, verified_by, verified_by_ac)
@@ -1163,7 +1222,7 @@ fn precompute_horizontal_coverage(
     items: &HashMap<String, ResolvedItem>,
     in_scope_items: &HashSet<String>,
     effective_layers: &HashMap<String, HashSet<String>>,
-    verified_by_ac: &HashMap<String, Vec<(String, Option<String>)>>,
+    verified_by_ac: &VerifiedByAc,
     registry: &[RegisteredLayer],
     effective_needs: &HashMap<String, HashSet<String>>,
 ) -> (HashMap<String, CoverageStatus>, Vec<(String, String)>) {
@@ -1187,7 +1246,7 @@ fn precompute_horizontal_coverage(
         let mut whole_covered = item.is_inline;
         let mut covered_acs: HashSet<&str> = HashSet::new();
         if let Some(verifiers) = verified_by_ac.get(id) {
-            for (verifier_id, ac_label) in verifiers {
+            for (verifier_id, ac_labels) in verifiers {
                 if !in_scope_items.contains(verifier_id) {
                     continue;
                 }
@@ -1198,11 +1257,9 @@ fn precompute_horizontal_coverage(
                     unwanted_coverage.push((id.clone(), verifier_id.clone()));
                     continue;
                 }
-                match ac_label {
+                match ac_labels {
                     None => whole_covered = true,
-                    Some(label) => {
-                        covered_acs.insert(label.as_str());
-                    }
+                    Some(labels) => covered_acs.extend(labels.iter().map(String::as_str)),
                 }
             }
         }
@@ -1315,7 +1372,7 @@ fn aggregate_composite_horizontal(
     tree: &TreeIndex,
     items: &HashMap<String, ResolvedItem>,
     in_scope_items: &HashSet<String>,
-    verified_by_ac: &HashMap<String, Vec<(String, Option<String>)>>,
+    verified_by_ac: &VerifiedByAc,
     horizontal: &mut HashMap<String, CoverageStatus>,
 ) -> CompositeInfo {
     let mut info = CompositeInfo::default();

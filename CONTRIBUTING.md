@@ -40,6 +40,19 @@ that changes process-global state (environment variables, the agent identity)
 must run through `support/isolated.rs`, because every module shares one
 process. See the README's "Build and test flow" for the hook/CI split.
 
+### Build time
+
+To see what a change does to the build time, measure the commit before it and
+the commit after it on the same quiet machine, then compare:
+
+```bash
+python3 scripts/measure-build-time.py --out before.json --rev <commit>
+python3 scripts/measure-build-time.py --out after.json
+python3 scripts/measure-build-time.py --compare before.json after.json
+```
+
+Each measurement takes about 25 minutes and does not touch your working tree.
+
 ### Performance gate (NFR-008 / NFR-009)
 
 If your change touches the storage layer (`src/storage/`) or the MCP

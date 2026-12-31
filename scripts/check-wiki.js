@@ -108,9 +108,9 @@ function known() {
       if (argument[2]) tool.required.push(argument[1]);
     }
   }
-  const commands = new Set(
-    [...read("Reference-CLI.md").matchAll(/^\| `handoff-mcp ([^`]+)`/gm)].map((m) => m[1]),
-  );
+  // The table of commands with a tool, and the usage text of those without one.
+  const listed = /^(?:\| `handoff-mcp ([^`]+)`| {4}handoff-mcp ([a-z][a-z-]* [a-z][a-z-]*))/gm;
+  const commands = new Set([...read("Reference-CLI.md").matchAll(listed)].map((m) => m[1] || m[2]));
   const settings = [...read("Reference-Configuration.md").matchAll(/^\| `([^`]+)` \|/gm)].map((m) => m[1]);
   return { tools, commands, settings };
 }

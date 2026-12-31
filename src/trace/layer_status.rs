@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, HashMap};
 use serde::{Deserialize, Serialize};
 
 use super::types::{Gap, LayerCoverage};
+pub use crate::storage::layer_status::ReviewStatus;
 
 /// Lifecycle status of one layer, ordered from least to most mature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -27,15 +28,6 @@ pub enum LayerStatus {
     InProgress,
     UnderReview,
     Verified,
-    Approved,
-}
-
-/// The two statuses that are set by an explicit operation rather than
-/// derived (persisted by `storage::layer_status`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReviewStatus {
-    UnderReview,
     Approved,
 }
 

@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.54.0] - 2026-12-31
+
+### Added
+
+- **`handoff-mcp verify run <name>` runs a command of `[commands]` and records the result**: exit code, times, the end of the output, and what the working tree held. `handoff-mcp verify status` says whether the last result still holds, or whether files, the command or its variables changed since. Both work on the current directory, so a worktree is checked itself. See "Running checks" in the README.
+- **`[commands] test_scoped` declares how to test some targets only** (`["npm", "test", "--", "{targets}"]`), and **`[commands.env]`** variables for the commands `verify` runs. `handoff_update_config` warns about a definition that cannot work.
+- **Git worktrees can be checked side by side.** `[commands.worktree_env]` gives the commands of `verify run` variables of their own in a linked worktree, with `{slot}`, `{slot_dir}` (a directory per worktree in your cache directory) and `{worktree}`; `[commands] worktree_setup` prepares a worktree before its first check. `handoff_worktree_merge` removes the slot directory with the worktree. See "Linked git worktrees" in the README.
+- **`handoff-mcp verify isolation` says whether worktrees would write their build output to the same place** (`shared`, `separate` or `unverified`), without running or writing anything.
+- **`/session-loop` can verify the work of several developers together (`batched`).** The developers write code and tests side by side and run nothing; then one role runs the checks and fixes what fails itself, until the whole test suite passes. Findings of a review go to a new `session-review-fixer` (Opus, `review_fixer_model`), which alternates with the reviewer. After a fix only what failed and what the fix affects is checked again. The session passes only with a current record of the whole suite, and when nothing was changed unreported after the review. Choose it with `[commands.verification] mode = "batched"` or `verify_mode: batched`; `red` is set there too. The default stays `per_developer`. See "Running checks" in the README.
+- **`handoff-mcp verify snapshot` and `verify changes` say which files changed after a certain moment**, without a commit: which were added, modified or deleted, whether only a command such as the formatter changed them, and how often each check ran since. See "What changed since a moment" in the README.
+- **`handoff-mcp verify plan` shows the verification settings of a session**, where each comes from, which commands are defined, and for each task the tests affected by its files. It runs and writes nothing.
+- **The checks of a session are measured.** `handoff-mcp verify session start` and `end` add up the recorded runs of a session: how many of each command, how long, and for how much of the time one was running. `/session-loop` calls them and reports the numbers. When a check was running for more than half of the time in three sessions, `verify plan` shows the other verification mode as a `suggestion` with the numbers; nothing changes unless you say so, and `verify session decline` puts it away. See "How long the checks of a session take" in the README.
+- **`handoff-mcp setup` also proposes `test_scoped` and `typecheck`** where the manifest leaves no doubt (a single Cargo project, `vitest run` or `jest`, pytest, pyright), says what each value rests on, and names the checks that are still not set.
+- **`handoff_trace_tree` marks a pass that rests on an outdated result** (`own.reverify: true`, also selectable in `fields`). The state stays `passing`.
+
+### Changed
+
+- **The release check (`release-check`, `handoff_release_check`, and the release guard) no longer passes a requirement on an outdated result.** A requirement that reads `passing` while its verification, or one below it, is older than what it checked is listed as `passing, needs re-verification`. Verify it again and record the result, or clear the mark with `handoff_trace_suspect` when the change has no effect; for a changed referenced file, set the reference again.
+- **A server that serves several projects no longer makes a write wait for another project's write.**
+- **A command that is stopped because its time is up takes everything it started with it**, also processes started while it is being stopped, and on Linux those whose parent has already ended. The same happens when handoff-mcp itself is told to end while a command runs (`setup --check --run`, `release-check --run`, `verify run`).
+- **Parallel worktrees of the task loop are used only when their build outputs are apart** (`track_mode: worktree`). `/session-loop` runs `verify isolation` first: when the outputs are shared, the developers run one at a time in the current working tree, with no merge, and you are told why. `session-execute` takes the answer as `isolation_check` and reports `isolation` in its result.
+
+### Fixed
+
+- **`handoff_dashboard` no longer writes to projects other than the calling one.** It used to end expired claims in every project it listed, which changed task files there. It now shows them as expired.
+- **A verification of an acceptance criterion that was removed no longer counts as a pass** in the release check. `handoff_trace_suspect` lists the reference (`REQ-001#AC1`) with an empty `current_hash` until it names a criterion that exists. A result recorded before a `verifies` reference was added or corrected does not count for the new one.
+- **One verification item can cover several acceptance criteria of a requirement** (`verifies: REQ-001#AC1, REQ-001#AC2`). Only the first one was counted.
+- **Items of plan documents are no longer counted as requirements by the release check**, so a milestone that has a plan can pass.
+
 ## [0.53.0] - 2026-12-30
 
 ### Added

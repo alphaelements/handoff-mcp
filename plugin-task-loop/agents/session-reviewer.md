@@ -26,6 +26,12 @@ Four layers verify a session, split by **what only that layer can see**:
 | integration tester | the whole tree, once, after all of it is built | is it wired, does the whole suite and E2E pass? |
 | **reviewer (you)** | everything, including the test code | is the design right, and is the *test code itself* correct? |
 
+Under `batched` verification developers run no checks and their reports say `not run`:
+that is expected, and the evidence of a run is the tester's, who also fixed what failed. Your prompt
+then has a `## Verification` section: do its first step before you read any code, and list in
+`repairs` every file you edit. After a rejection a review-fixer settles your findings and answers each
+one; the next review judges only those answers and what the fixes changed.
+
 You run **concurrently with the integration tester**, so you do not see its report and it does
 not see yours. Both verdicts are combined afterwards, and either one failing sends the session
 to rework. Do not try to do its job: **you do not run the whole suite, E2E, or trace wiring.**

@@ -70,6 +70,14 @@ impl Sandbox {
         sandbox
     }
 
+    /// The sandbox as a real path: the temporary directory may be reached
+    /// through a link (macOS).
+    pub fn base(&self) -> &Path {
+        self.project
+            .parent()
+            .expect("the project is in the sandbox")
+    }
+
     pub fn write(&self, name: &str, content: &str) {
         let path = self.project.join(name);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -94,6 +102,9 @@ impl Sandbox {
             .current_dir(&self.project)
             .env("HOME", &self.home)
             .env_remove("USERPROFILE")
+            // The cache of the sandbox, never the developer's.
+            .env("XDG_CACHE_HOME", self.base().join("cache"))
+            .env("LOCALAPPDATA", self.base().join("cache"))
             // Set inside Claude Code; would redirect calls to another project.
             .env_remove("CLAUDE_PROJECT_DIR")
             .env_remove("GIT_DIR")

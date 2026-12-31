@@ -36,7 +36,9 @@ TARGET="plugin-task-loop/workflows/session-execute.js"
 # declaration, hoisted across the whole script, so its position is free too.
 # `design-decisions` is self-contained; the workflow calls it right after its block.
 # `merge-stage` is self-contained; it has to stand before the arguments are read.
-MODULES=(verdict-logic profile context-injection budget gate-ledger task-graph closer-verify merge-stage elite-report design-decisions)
+# `verification` is self-contained; the workflow calls it right after
+# `design-decisions`.
+MODULES=(verdict-logic profile context-injection budget gate-ledger task-graph closer-verify merge-stage elite-report design-decisions verification)
 
 CHECK_MODE=0
 if [ $# -eq 1 ] && [ "$1" = "--check" ]; then

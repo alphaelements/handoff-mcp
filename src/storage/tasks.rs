@@ -1573,7 +1573,7 @@ pub fn settle_session_leases(
     let (tree, _) = build_task_index(&tasks_dir, u32::MAX)?;
     let mut ids = Vec::new();
     held(&tree, session_id, &mut ids);
-    ids.sort_by(|a, b| crate::trace::lint::natural_cmp(a, b));
+    ids.sort_by(|a, b| crate::storage::natural::natural_cmp(a, b));
 
     let mut released = Vec::new();
     let mut problems = Vec::new();
@@ -2876,7 +2876,7 @@ pub fn detect_scope_conflicts(
 /// would make the advisory too noisy to be useful (spec 4.2: "同一ディレクトリ
 /// （パスのプレフィックスが一致）"). See [`detect_scope_conflicts`] for the
 /// semantics this backs.
-fn classify_path_overlap<'a>(a: &str, b: &str) -> Option<&'a str> {
+pub(crate) fn classify_path_overlap<'a>(a: &str, b: &str) -> Option<&'a str> {
     if a == b {
         return Some("warn");
     }

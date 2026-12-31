@@ -39,6 +39,16 @@ pub const COMMAND_ITEMS: &[(&str, &str)] = &[
     (DEPENDENCIES_AUDITED, "audit"),
 ];
 
+/// How a requirement that passes on an outdated result is listed.
+const OUTDATED_STATE: &str = "passing, needs re-verification";
+/// What to do about it, on the same line as the listing.
+const OUTDATED_ADVICE: &str = "A pass that needs re-verification rests on an outdated result: see \
+    handoff_trace_suspect for the cause, then verify again and record the result, or clear the \
+    mark when the change has no effect. A reference it lists under `unbacked` with \
+    `criterion_removed` has to be corrected first, one with `added_later` has to be verified. A \
+    changed referenced file (a `code` suspect) is not answered by a new result: set the item's \
+    impl_refs/test_refs again with handoff_trace_update";
+
 /// How many task or requirement ids a detail lists before summarizing. The
 /// item's `refs` always carry all of them.
 const REFS_LISTED: usize = 20;
@@ -97,6 +107,9 @@ pub struct RequirementFacts {
     pub total: usize,
     /// Those whose verification state is not `passing`: `(id, state)`.
     pub not_passing: Vec<(String, String)>,
+    /// Those that are `passing` but rest on an outdated result
+    /// (SPEC-VFY-017).
+    pub outdated: Vec<String>,
     /// Documents that could not be read, so their items are unknown.
     pub unreadable: Vec<String>,
 }
@@ -347,7 +360,7 @@ fn requirements_verified(requirements: Result<&RequirementFacts, &str>) -> Relea
             "not checked: no requirement item is planned for this milestone",
         );
     }
-    if facts.not_passing.is_empty() {
+    if facts.not_passing.is_empty() && facts.outdated.is_empty() {
         return plain_item(
             REQUIREMENTS_VERIFIED,
             CheckStatus::Pass,
@@ -357,18 +370,31 @@ fn requirements_verified(requirements: Result<&RequirementFacts, &str>) -> Relea
             ),
         );
     }
-    let entries: Vec<(&str, &str)> = facts
+    let mut entries: Vec<(&str, &str)> = facts
         .not_passing
         .iter()
         .map(|(id, state)| (id.as_str(), state.as_str()))
+        .chain(
+            facts
+                .outdated
+                .iter()
+                .map(|id| (id.as_str(), OUTDATED_STATE)),
+        )
         .collect();
+    entries.sort_unstable();
+    // An outdated pass reads `passing`, so it cannot be called "not passing".
+    let (verdict, advice) = if facts.outdated.is_empty() {
+        ("passing", String::new())
+    } else {
+        ("verified", format!(". {OUTDATED_ADVICE}"))
+    };
     ReleaseItem {
         refs: Some(entries.iter().map(|(id, _)| id.to_string()).collect()),
         ..plain_item(
             REQUIREMENTS_VERIFIED,
             CheckStatus::Fail,
             format!(
-                "{} of {} requirement item(s) of the milestone are not passing: {}",
+                "{} of {} requirement item(s) of the milestone are not {verdict}: {}{advice}",
                 entries.len(),
                 facts.total,
                 listed(&entries)
@@ -898,7 +924,7 @@ mod tests {
                 ("REQ-2".to_string(), "failing".to_string()),
                 ("REQ-3".to_string(), "not_run".to_string()),
             ],
-            unreadable: Vec::new(),
+            ..RequirementFacts::default()
         });
         let report = case.report();
         let requirements = item(&report, REQUIREMENTS_VERIFIED);
@@ -914,6 +940,55 @@ mod tests {
             requirements.detail
         );
         assert!(requirements.detail.contains("2 of 3"));
+    }
+
+    #[test]
+    fn a_pass_on_an_outdated_result_fails_and_says_what_to_do() {
+        let mut case = Case::passing();
+        case.requirements = Ok(RequirementFacts {
+            total: 2,
+            outdated: vec!["REQ-1".to_string()],
+            ..RequirementFacts::default()
+        });
+        let report = case.report();
+        let requirements = item(&report, REQUIREMENTS_VERIFIED);
+        assert_eq!(requirements.status, CheckStatus::Fail);
+        assert_eq!(
+            requirements.refs.as_deref(),
+            Some(&["REQ-1".to_string()][..])
+        );
+        let detail = &requirements.detail;
+        assert!(
+            detail.contains("1 of 2 requirement item(s) of the milestone are not verified")
+                && detail.contains("REQ-1 (passing, needs re-verification)")
+                && detail.contains("handoff_trace_suspect"),
+            "{detail}"
+        );
+        assert!(
+            !detail.contains('\n'),
+            "the guard quotes one line: {detail}"
+        );
+
+        // Listed with the items that are not passing, in id order.
+        case.requirements = Ok(RequirementFacts {
+            total: 3,
+            not_passing: vec![("REQ-2".to_string(), "failing".to_string())],
+            outdated: vec!["REQ-3".to_string(), "REQ-1".to_string()],
+            ..RequirementFacts::default()
+        });
+        let report = case.report();
+        let requirements = item(&report, REQUIREMENTS_VERIFIED);
+        assert_eq!(
+            requirements.refs.as_deref(),
+            Some(
+                &[
+                    "REQ-1".to_string(),
+                    "REQ-2".to_string(),
+                    "REQ-3".to_string()
+                ][..]
+            )
+        );
+        assert!(requirements.detail.contains("3 of 3"));
     }
 
     #[test]
@@ -935,8 +1010,8 @@ mod tests {
         let mut unreadable = Case::passing();
         unreadable.requirements = Ok(RequirementFacts {
             total: 2,
-            not_passing: Vec::new(),
             unreadable: vec!["req-auth".to_string()],
+            ..RequirementFacts::default()
         });
         let report = unreadable.report();
         let requirements = item(&report, REQUIREMENTS_VERIFIED);
@@ -951,8 +1026,8 @@ mod tests {
         let mut hidden = Case::passing();
         hidden.requirements = Ok(RequirementFacts {
             total: 0,
-            not_passing: Vec::new(),
             unreadable: vec!["req-auth".to_string()],
+            ..RequirementFacts::default()
         });
         assert_eq!(
             status(&hidden.report(), REQUIREMENTS_VERIFIED),

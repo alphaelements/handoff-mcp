@@ -13,6 +13,8 @@ use crate::mcp::handlers;
 mod claim;
 mod flags;
 mod lock_hold;
+mod release_check;
+mod verify;
 
 use flags::parse_flags;
 
@@ -43,7 +45,11 @@ pub fn run(args: &[String]) -> i32 {
     // exit-code contract (and, with `--run`, executes the project's commands),
     // so it does not go through the generic flag-to-tool mapping.
     if args.first().map(String::as_str) == Some(RELEASE_CHECK_COMMAND) {
-        return crate::release::cli::run(&args[1..]);
+        return release_check::run(&args[1..]);
+    }
+    // `verify` runs the project's commands, which no MCP tool does.
+    if args.first().map(String::as_str) == Some(VERIFY_COMMAND) {
+        return verify::run(&args[1..]);
     }
     // `doc lock` and `review lock` run until their caller lets go and have no
     // MCP tool.
@@ -116,8 +122,19 @@ fn is_ambiguous(output: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// The `release-check` command (see [`crate::release::cli`]).
+/// The `release-check` command (see [`release_check`]).
 const RELEASE_CHECK_COMMAND: &str = "release-check";
+/// The `verify` command (see [`verify`]).
+const VERIFY_COMMAND: &str = "verify";
+
+/// The usage text of a group that is not a list of actions with a tool each.
+pub fn group_usage(group: &str) -> Option<&'static str> {
+    match group {
+        RELEASE_CHECK_COMMAND => Some(release_check::USAGE),
+        VERIFY_COMMAND => Some(verify::USAGE),
+        _ => None,
+    }
+}
 
 /// Whether a `trace update` response carries a `failed` op. The handler
 /// answers `Ok` with `{"applied": [...], "failed": {...}}` for both a
@@ -609,6 +626,10 @@ pub const GROUPS: &[(&str, &str)] = &[
         // take such a list for the group's actions.
         "Pre-release check of a milestone: <milestone> [--run] [--confirm <ids>]",
     ),
+    (
+        VERIFY_COMMAND,
+        "Run a check of [commands] and record it: run <name> [--target <target>], status [<name>], isolation, plan, snapshot --name <name>, changes --since <name>, session start|end|decline",
+    ),
     ("calendar", "Calendar settings (update)"),
     ("labels", "Project labels (update)"),
     ("project", "Project lifecycle (start)"),
@@ -662,8 +683,8 @@ EXAMPLES:
 }
 
 pub fn print_group_help(group: &str) {
-    if group == RELEASE_CHECK_COMMAND {
-        crate::outln!("{}", crate::release::cli::USAGE);
+    if let Some(usage) = group_usage(group) {
+        crate::outln!("{usage}");
         return;
     }
     let Some(actions) = group_actions(group) else {
@@ -1136,7 +1157,7 @@ mod tests {
     /// unknown flag is an error.
     #[test]
     fn every_flag_in_the_help_is_accepted_by_its_command() {
-        for (group, _) in GROUPS.iter().filter(|(g, _)| *g != RELEASE_CHECK_COMMAND) {
+        for (group, _) in GROUPS.iter().filter(|(g, _)| group_usage(g).is_none()) {
             for (action, help) in group_actions(group).unwrap() {
                 if *action == lock_hold::ACTION {
                     continue;

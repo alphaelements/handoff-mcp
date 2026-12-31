@@ -7,6 +7,99 @@
 //! candidate's `scope_paths` prefix-matches one of the query's `file_paths`,
 //! a `min_score` floor, then a stable sort + `limit` truncation.
 
+/// How `handoff_doc_query` (`mcp/handlers/docs_query.rs`, whose private items and
+/// tests are named below) uses the bonus: an independent, lower floor applied to a fragment's semantic bonus **in bonus
+/// space** — i.e. against `semantic_weight * (cos + 1.0) / 2.0`
+/// (`DOC_SEMANTIC_WEIGHT * (cos + 1.0) / 2.0` at the production weight),
+/// **not** against the raw cosine `cos` itself. This lets a lexically-disjoint
+/// (BM25=0) cross-lingual fragment surface even though it can never clear
+/// the lexical/scope gate (`DOC_QUERY_MIN_SCORE`, `> 0.0`).
+///
+/// **Calibration history / rework note.** The previous value (`0.72`) was
+/// picked by sampling the *raw cosine* range of genuine cross-lingual pairs
+/// (~0.77-0.83) and unrelated pairs (~0.50-0.65), then using a number
+/// in that gap directly as the filter threshold — but the filter this
+/// constant feeds ([`rank_with_cached_semantic`])
+/// compares against the **bonus** `(cos + 1.0) / 2.0`, not `cos` itself. That
+/// unit mismatch meant the real effective cutoff was `cos >= 2*0.72 - 1 =
+/// 0.44` — far below the sampled noise ceiling — so unrelated fragments
+/// routinely cleared it in practice (found in whole-branch review of t230.5,
+/// round 1: unrelated queries like "ログイン画面のボタンの色を変えたい"
+/// returned every fragment in a 3-document corpus via `process_line`).
+///
+/// Recalibrated in bonus space, measured against the **real** end-to-end
+/// `doc_texts` shape a live `handoff_doc_query` call actually embeds — not a
+/// hand-approximated stand-in. This distinction matters: an earlier
+/// recalibration attempt during this same rework approximated a fragment's
+/// text as `title + tags + heading + section-body-without-its-own-heading-
+/// line`, which reads plausible from the doc comment of the query
+/// (`doc.title + doc.tags + section.heading + section.body`) but is *not*
+/// what `doc_query`'s `doc_texts` construction actually produces for
+/// two reasons the approximation missed: (1) `section.body` (via
+/// `extract_section_trusted`) includes the section's own literal Markdown
+/// heading line (`"# Restart\n\n..."`), which is then *also* duplicated by
+/// the `heading` field placed just before it — so the heading text appears
+/// twice; (2) every document additionally produces a **preamble fragment**
+/// (`seq` before the first heading) whose `heading` and `body` are both
+/// empty, so its `doc_texts` entry is just `"{title}  "` — a real, ranked
+/// candidate in its own right, not a hypothetical. Both effects measurably
+/// shift the embedding versus the simplified proxy text, which is why this
+/// value differs from an earlier draft of this comment (`0.87`, calibrated
+/// against the proxy) — that value made
+/// `doc_query_cross_lingual_recall_japanese_query_finds_english_section`
+/// fail RED against the real handler.
+///
+/// Measured live (via a temporary debug hook in the query, since removed
+/// — reproduce by embedding each `doc_texts` entry against each fixture's
+/// query text) across the `doc_query_cross_lingual_recall_*` and
+/// `doc_query_unrelated_query_returns_no_documents` fixtures:
+/// - genuine cross-lingual content fragments (the ones that must surface):
+///   bonus 0.857 (JA→EN) and 0.909 (EN→JA)
+/// - every other fragment across all three fixtures — the same fixtures'
+///   own preamble fragments, the "JavaScript Promises" distractor's preamble
+///   and content fragments, and all four fragments against the genuinely
+///   unrelated query "ログイン画面のボタンの色を変えたい": bonus 0.784-0.839
+///   (highest: the distractor's *preamble* fragment against the JA→EN
+///   fixture's query, 0.839 — not its content fragment, underscoring why a
+///   naive "genuine content vs distractor content" comparison alone
+///   understates the real noise ceiling)
+///
+/// `0.848` sat in the resulting (0.839, 0.857) gap — under ~0.02 margin on
+/// either side, tighter than either of the two prior (proxy-based)
+/// calibration attempts assumed. A floor this close to both edges is
+/// fragile on its own, so [`rank_with_cached_semantic`]'s
+/// `semantic_only_limit` parameter (given
+/// [`DOC_SEMANTIC_ONLY_RESCUE_LIMIT`]) adds a second, independent guard that
+/// bounds how many fragments per query can surface through this floor
+/// alone, rather than relying on the floor's precision in isolation.
+///
+/// **t230.6 recalibration (`0.885`).** At ~60 fragments the genuine match
+/// scored 0.857 while an unrelated fragment scored 0.886 (rank 1 went to
+/// "Vintage Typewriter Repair"): no floor could separate them, because the
+/// cause was the *input text*, not the threshold — the embedding was taken
+/// from the title/tags/heading-prefixed lexical index text, whose shared
+/// prefixes compress all fragments toward each other (see
+/// `doc_index::body_prose_text`). Embedding the fragment prose alone widens the gap:
+/// genuine cross-lingual fragments 0.909-0.913 (JA->EN, EN->JA, and the
+/// 20-filler corpus); unrelated queries' highest fragments across the same
+/// fixtures and the 20-filler corpus 0.78-0.867 (the 0.867 being the
+/// typewriter fragment against the genuine JA query). `0.885` sits in the
+/// (0.867, 0.909) gap with ~0.02 margin each side, and the genuine match is
+/// rank 1 in the 20-filler corpus.
+pub(crate) const DOC_SEMANTIC_MIN_SCORE: f64 = 0.885;
+
+/// Second precision guard for [`rank_with_cached_semantic`]'s
+/// `semantic_only_limit` parameter (round-2 rework fix — see
+/// [`DOC_SEMANTIC_MIN_SCORE`]'s doc comment for why a single floor is
+/// fragile here): at most this many fragments per `doc_query` call may
+/// survive purely on the semantic-bonus floor (i.e. fragments whose
+/// lexical+scope base score is `0.0`). A fragment that also clears the
+/// lexical/scope gate is never subject to this cap. `2` bounds a single
+/// noisy/borderline semantic match to at most a couple of injected
+/// fragments per hook call, rather than the unbounded "every fragment in
+/// the corpus" failure mode the round-1 review found.
+pub(crate) const DOC_SEMANTIC_ONLY_RESCUE_LIMIT: usize = 2;
+
 /// One ranked candidate: the index into the caller's original slice, plus its
 /// final score (BM25 + scope bonus).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -815,8 +908,8 @@ mod tests {
             model,
             &doc_query_like_config(),
             1.0,
-            crate::mcp::handlers::docs_query::DOC_SEMANTIC_MIN_SCORE,
-            crate::mcp::handlers::docs_query::DOC_SEMANTIC_ONLY_RESCUE_LIMIT,
+            DOC_SEMANTIC_MIN_SCORE,
+            DOC_SEMANTIC_ONLY_RESCUE_LIMIT,
         );
         assert!(!ranked.is_empty());
         assert_eq!(ranked[0].index, 2);
@@ -862,8 +955,8 @@ mod tests {
             model,
             &doc_query_like_config(),
             1.0,
-            crate::mcp::handlers::docs_query::DOC_SEMANTIC_MIN_SCORE,
-            crate::mcp::handlers::docs_query::DOC_SEMANTIC_ONLY_RESCUE_LIMIT,
+            DOC_SEMANTIC_MIN_SCORE,
+            DOC_SEMANTIC_ONLY_RESCUE_LIMIT,
         );
         assert_eq!(
             ranked.len(),
@@ -923,8 +1016,8 @@ mod tests {
             model,
             &doc_query_like_config(),
             1.0,
-            crate::mcp::handlers::docs_query::DOC_SEMANTIC_MIN_SCORE,
-            crate::mcp::handlers::docs_query::DOC_SEMANTIC_ONLY_RESCUE_LIMIT,
+            DOC_SEMANTIC_MIN_SCORE,
+            DOC_SEMANTIC_ONLY_RESCUE_LIMIT,
         );
         assert!(
             ranked.is_empty(),
@@ -958,8 +1051,8 @@ mod tests {
             model,
             &config,
             1.0,
-            crate::mcp::handlers::docs_query::DOC_SEMANTIC_MIN_SCORE,
-            crate::mcp::handlers::docs_query::DOC_SEMANTIC_ONLY_RESCUE_LIMIT,
+            DOC_SEMANTIC_MIN_SCORE,
+            DOC_SEMANTIC_ONLY_RESCUE_LIMIT,
         );
         let raw_bm25 = corpus.bm25_scores_weighted_tokens(&query_tokens);
         assert!(

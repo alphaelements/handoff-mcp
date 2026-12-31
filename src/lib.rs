@@ -11,6 +11,7 @@ pub mod semantic;
 pub mod setup;
 pub mod storage;
 pub mod trace;
+pub mod verify;
 pub mod worktree;
 
 pub use semantic::semantic_model;

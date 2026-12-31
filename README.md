@@ -461,10 +461,16 @@ value untouched:
 | Manifest | Detected |
 |----------|----------|
 | `package.json` | `build` / `test` / `lint` / `format` / `typecheck`, one per script of that name, as `npm run <name>` (`pnpm` / `yarn` / `bun` when `packageManager` or a lockfile says so). The placeholder `test` script written by `npm init` is not counted. |
-| `Cargo.toml` | `build` = `cargo build`, `test` = `cargo test`, `lint` = `cargo clippy`, `format` = `cargo fmt` |
-| `pyproject.toml` | `test` = `pytest` when pytest is configured or listed as a dependency; `lint` = `ruff check .` and `format` = `ruff format .` likewise for ruff (prefixed with `uv run` / `poetry run` when the project has that lockfile) |
+| `Cargo.toml` | `build` = `cargo build`, `test` = `cargo test`, `lint` = `cargo clippy`, `format` = `cargo fmt`; `typecheck` = `cargo check` and `test_scoped` = `["cargo", "test", "{target}"]` when it is no workspace |
+| `pyproject.toml` | `test` = `pytest` when pytest is configured or listed as a dependency; `lint` = `ruff check .` and `format` = `ruff format .` likewise for ruff, `typecheck` = `pyright` when pyright is a dependency, and `test_scoped` = `pytest {targets}` with pytest (prefixed with `uv run` / `poetry run` when the project has that lockfile) |
 
-When several manifests offer the same key, the first in this order wins.
+For `package.json`, `test_scoped` is set when the `test` script is `vitest run`, or `jest` with nothing
+but flags such as `--ci`: only then what is added to it is sure to name test files.
+Setup shows what each value rests on, and which commands of `verify run` are still not set.
+
+When several manifests offer the same key, the first in this order wins. `test_scoped`, and a `typecheck`
+that is not a script, are not guessed when the directory may hold several projects (two kinds of
+manifest, workspaces, `nx.json`, `turbo.json`, ...) or a JVM build, nor `test_scoped` when `test` is your own.
 `install`, `smoke` and `audit` are never guessed. Any other project layout
 (a `Makefile`, Gradle, ...) is not an error: nothing is detected, every field is
 marked, and you write the commands yourself:
@@ -630,6 +636,7 @@ A program that cannot lock files itself can hold this lock through
 .mermaid-cache/
 # Chart file channel: requests, responses, and rendered output.
 /charts/
+/verify/
 ```
 
 ### What to track
@@ -829,7 +836,9 @@ holds nothing but build output (ignored directories such as `node_modules`,
 `target`, `dist` or `.venv`) and unchanged copies of your files; otherwise it is
 kept and the files are listed. It is also kept when a hook changed the merge
 commit, or when the worktree alone knows commits made on a detached HEAD.
-`--cleanup false` keeps it always.
+`--cleanup false` keeps it always. With a removed worktree its
+[slot](#linked-git-worktrees) is freed and the slot directory removed; when that fails,
+`cleanup.note` says so and the merge stands.
 
 ### Roadmap settings
 
@@ -1436,6 +1445,22 @@ format = "npm run format"
 typecheck = "npm run typecheck"
 smoke = "./scripts/smoke.sh"   # One command that shows the app still starts and works
 audit = "npm audit"            # Dependency audit
+# The tests of some targets only, for `handoff-mcp verify` (see Running checks). A list, run without a shell.
+test_scoped = ["npm", "test", "--", "{targets}"]
+
+# For linked git worktrees only (see Running checks)
+# worktree_setup = "npm install"      # Prepares a worktree before its first check
+# worktree_parallel = false           # Worktrees cannot be used at the same time
+
+[commands.env]             # Variables for the commands `handoff-mcp verify` runs
+CI = "1"
+
+[commands.verification]    # Who verifies the work in /session-loop (see Running checks)
+# mode = "batched"          # per_developer (default) or batched
+# red = "bugfix_only"       # always or bugfix_only; default: always, with batched bugfix_only
+
+# [commands.worktree_env]             # More variables, in a linked worktree only
+# CARGO_TARGET_DIR = "{slot_dir}/target"
 
 [release]                  # Pre-release check (see Release check)
 manual_checks = ["docs_updated", "store_listing"]   # Items a person confirms: manual:<name>
@@ -1465,6 +1490,171 @@ is merged key by key.
 fills it from the project's manifests (see
 [Project sections and commands](#project-sections-and-commands)). The MCP server
 never runs these commands itself.
+
+### Running checks
+
+`handoff-mcp verify run <name>` runs a command of `[commands]`, prints the result as
+JSON and records it. `handoff-mcp verify status` says whether that result still holds.
+`handoff-mcp verify plan` says how the work of a session is to be verified, and `verify snapshot`
+with `verify changes` what was changed after a certain moment. None of them has an MCP tool: the server never runs a command.
+
+```bash
+handoff-mcp verify run test                                    # the whole suite
+handoff-mcp verify run test_scoped --target a.test --target b.test
+handoff-mcp verify status test                                 # exit code 0: passed, and nothing changed since
+handoff-mcp verify isolation                                   # can worktrees run at the same time?
+handoff-mcp verify plan --task t1 --task t2                    # verification settings of a session
+handoff-mcp verify snapshot --name before-fixes                # remember what the files hold now
+handoff-mcp verify changes --since before-fixes                # what has changed since
+```
+
+- **`test_scoped`** is a list, the program first. `{targets}` stands for all targets, each
+  an argument of its own; `{target}` runs the command once per target and may be part of a
+  longer argument (`"--filter={target}"`). No shell is involved, and a target that starts
+  with `-` is refused, because the program would take it as an option. On Windows name the
+  file, such as `npm.cmd`.
+  A placeholder in code for a shell or an interpreter (`sh -c`, `cmd /C`, `python -c`) is refused: pass the target as
+  an argument, as in `["sh", "-c", "npm test -- \"$1\"", "sh", "{target}"]`.
+- Without `test_scoped`, `test` runs instead; without `typecheck`, `lint`. The result says
+  so in `substituted_for`.
+- **`[commands.env]`** holds variables for these commands. Records keep their names, not
+  their values; what a command prints itself is kept as it is. `setup --check --run` and `release-check --run` do not use them.
+- `--timeout <seconds>` (default: `[onboarding] command_timeout_sec`, else 600) stops the
+  command with everything it started. Exit code: 0 passed, 1 failed, 2 could not run,
+  3 timed out.
+- A record is **stale** when a tracked or an untracked file changed (ignored files and
+  `.handoff/` do not count; a commit alone changes nothing), when the command or a variable
+  changed, or when files changed during the run. Without a git repository, or when the
+  repository ignores the project, it is `unknown`.
+- A file that is changed **and put back** during a run cannot be told from one that was
+  only written again: the record then holds, with a warning.
+- A failure of `test_scoped` counts until its targets are run again with the same command and files. A run that was
+  interrupted counts as not passed.
+- Both work on the **current directory**, not on `CLAUDE_PROJECT_DIR`, so that a worktree is
+  checked itself; the commands do not get that variable either. Each worktree has records of its own. The last 200 are kept in
+  `.handoff/verify/`, which belongs in `.handoff/.gitignore`.
+
+#### What changed since a moment
+
+`verify snapshot --name <name>` remembers a hash of every file that is tracked or untracked and
+not ignored; `verify changes --since <name>` lists the files that hold something else now. In
+between nothing has to be committed, so the changes of one person or agent can be told from those
+that were there before, and compared with what was reported.
+
+- The first snapshot of a name stays, so that it cannot be replaced after the fact. The 20 newest
+  are kept in `.handoff/verify/`. A snapshot counts for the worktree it was taken in.
+- `path` is relative to the top of the git working tree, `project_prefix` leads from there to the
+  project. `at_start` says whether the checked out commit has the file.
+- `during_runs_only` is true when nothing but commands of `verify run` changed the file, such as a
+  formatter; `run_commands` names them. `run_origins` lists what the file held before the latest
+  of these commands, to compare with a later moment than the snapshot; `restored` does so for a file
+  that is as it was again. `redefined` names commands that ran under another definition than now. `runs` counts how often each command ran since.
+- **What it cannot see**: an edit made before the snapshot, which part of a changed file somebody
+  did not report, and an edit by hand while a command of `verify run` is running. Run the commands one at a time: two at once look like an edit by hand.
+
+#### Who verifies the work of a session
+
+`/session-loop` of the task loop plugin verifies in one of two modes. `per_developer`, the
+default, has every developer check its own scope. With `batched` the developers write code and
+tests side by side and run nothing; then one role formats, checks and tests all of it and fixes what
+fails, until the whole suite passes. Findings of a review go to one role too, which fixes them and
+checks again. What these roles changed is compared with what they reported. The mode is meant for projects whose checks are slow. In the one
+comparison made (one sample project, 4 developers, 3 sessions each) it took about as long as `per_developer`
+(13.8 and 14.3 minutes), ran the checks for less than half the time in total, and cost about a quarter
+more; neither missed a defect of the sample. It needs `[commands] test` and a git repository that lists the
+files of the project. `express`, `elite`, a single
+developer, developers in worktrees and a CLI without `verify plan` run `per_developer`, and the
+result says why.
+
+```toml
+[commands.verification]
+mode = "batched"          # or `verify_mode: batched` for one run of /session-loop
+# red = "always"          # Tasks whose test must be seen to fail first; batched: only bugs
+```
+
+`handoff-mcp verify plan [--mode <m>] [--red <r>] [--task <id>]...` resolves
+these settings (option, else configuration, else default) and prints them with their source,
+which of `format`, `typecheck`, `lint`, `test_scoped` and `test` are defined with an identifier of
+each definition, a `run_id` for the snapshot of the session, whether `snapshots` can be taken, and for each task
+whether it has the label `bug` and which tests are affected. Affected tests are the `test_refs`
+of the requirement items whose `impl_refs` lie in the task's `scope_paths` (or contain them), and
+of the items that verify those; at most 50 are listed. It runs and writes nothing, and exits
+with 2 on a wrong value or an unknown task.
+
+#### How long the checks of a session take
+
+```bash
+handoff-mcp verify session start --name <run_id>                          # the `run_id` of `verify plan`
+handoff-mcp verify session end --name <run_id> --mode batched --rework 2  # what ran since, how long
+handoff-mcp verify session decline                                        # do not suggest the other mode again
+```
+
+`/session-loop` calls these. `end` adds up the runs of `verify run` since the start: how many of each
+command and how long, `check_ms` (the time in which at least one was running, an overlap counted
+once) and `elapsed_ms` (from the start to the end of the last one). What is not known is `null` or
+counted as `unknown`, not 0, and `problems` says why a session is not `usable`: a run that did not
+finish, records that were dropped, a clock that was set back, runs in another directory or worktree, a command that was
+defined anew, another session at the same time, or what `--not-comparable` gave as the reason.
+
+When a check was running for more than half of the time in the newest three sessions of the
+mode in use, with the commands as they are now, `verify plan` adds a `suggestion` with the other mode,
+the numbers and what is known of the difference. It changes nothing: set `mode` yourself, or decline.
+A declined suggestion stays away until the mode, `red` or a command changes. The sessions are kept in
+`.handoff/verify/`, for this machine only.
+
+#### Linked git worktrees
+
+Worktrees that are used at the same time get in each other's way when they build into one
+directory, or when their dependencies are those of the primary tree. Three settings keep them
+apart; `verify run` uses the first two in a linked worktree only, never in the primary tree.
+
+```toml
+[commands]
+test = "\"$VENV/bin/python\" -m pytest"
+worktree_setup = "python3 -m venv \"$VENV\" && \"$VENV/bin/pip\" install -e ."
+
+[commands.env]
+VENV = ".venv"                  # the primary tree's own environment
+
+[commands.worktree_env]
+VENV = "{slot_dir}/venv"
+CARGO_TARGET_DIR = "{slot_dir}/target"
+```
+
+- **A variable your commands need must exist in the primary tree too**, through
+  `[commands.env]`: the primary tree never gets `worktree_env`, and the full run after a merge
+  happens there.
+- **`[commands.worktree_env]`** holds more variables; one that `[commands.env]` sets too wins
+  over it. `{slot}` is the number of the worktree (from 1), `{slot_dir}` a directory
+  handoff-mcp makes for that number, and `{worktree}` the top of the worktree. No other `{`
+  or `}` can be written.
+- A worktree gets the smallest free number on its first run and keeps it; the number of a
+  worktree that is gone is used again, with its directory emptied first.
+- The directories lie in your cache directory, under `handoff-mcp/verify/`
+  (`$XDG_CACHE_HOME` or `~/.cache`; `~/Library/Caches` on macOS; `%LOCALAPPDATA%` on
+  Windows). Put output in a **subdirectory** of `{slot_dir}`, as above: handoff-mcp only
+  empties or removes a directory that holds its marker file, so a command that replaces
+  `{slot_dir}` itself makes the next run fail.
+- **`worktree_setup`** is a command (a string) that runs before the first check in a worktree,
+  and again when it or one of the variables changed, or when the slot directory is new.
+  Changed files alone do not repeat it. Until it passes, nothing else starts
+  (`status: "error"`, exit code 2). Its time, also a wait for another run that is preparing the
+  worktree, counts towards `--timeout`. `verify run worktree_setup` runs it on purpose.
+- `handoff_worktree_merge` frees the number and removes the directory together with the
+  worktree. It looks in the cache directory of its own environment, so `XDG_CACHE_HOME` has to
+  be the same there. Places you name yourself in `worktree_env` are never removed.
+
+`handoff-mcp verify isolation` says, without running or writing anything, whether two
+worktrees would write their output to the same place:
+
+| `verdict` | Meaning | Exit code |
+|---|---|---|
+| `shared` | `worktree_parallel = false`; a variable of `worktree_env` (or `CARGO_TARGET_DIR` / `CARGO_BUILD_TARGET_DIR` from anywhere) leads both to one path; or a Cargo configuration file sets such a `build.target-dir` | 1 |
+| `separate` | None of that, and `worktree_env` has an absolute path of its own for each slot | 0 |
+| `unverified` | Neither can be said | 0 |
+
+`reasons` names the source and the shared path. Sharing by other tools, and Cargo's
+`build.build-dir` and `include`, are not looked at.
 
 All configuration sections can be updated via `handoff_update_config` with dot-notation keys (e.g., `"calendar.work_hours_per_day": 7`).
 
@@ -1582,7 +1772,7 @@ milestone ships: is everything it promised done, verified and safe to release?
 |------|-------------|
 | `tasks_done` | every leaf task of the milestone is `done` or `skipped` (`refs` lists the others). A subtask without a milestone of its own belongs to its parent's |
 | `no_open_bugs` | no task of the milestone labelled `bug` is still open |
-| `requirements_verified` | every requirement-layer item planned for the milestone is `passing` (`refs` lists the others; `skip` when the milestone has no requirement) |
+| `requirements_verified` | every requirement-layer item planned for the milestone is `passing`, and none of those passes rests on an outdated result (`refs` lists the others; `skip` when the milestone has no requirement). Items only a plan document defines are not requirements. An outdated result is one `handoff_trace_suspect` lists in `reverify` that no later pass has answered: verify again and record it, or clear the mark when the change has no effect. For a changed referenced file, set `impl_refs`/`test_refs` again |
 | `tests_pass` / `smoke_pass` | `[commands] test` / `smoke` ran with exit code 0 |
 | `secrets_untracked` / `dependencies_audited` | see [Secrets files and the dependency audit](#secrets-files-and-the-dependency-audit) |
 | `manual:<name>` | a person confirmed it; one item per entry of `[release] manual_checks` (`manual` until then) |
@@ -2051,7 +2241,7 @@ handoff-mcp dashboard
   `--start-date ""` and `--due-date ""` clear the value.
 
 **Available groups:** `init`, `task`, `session`, `config`, `roadmap`,
-`worktree`, `memory`, `referral`, `assignee`, `milestone`, `release-check`,
+`worktree`, `memory`, `referral`, `assignee`, `milestone`, `release-check`, `verify`,
 `calendar`, `labels`, `project`, `metrics`, `capacity`, `schedule`, `dashboard`,
 `next-step`, `timer`, `doc`, `report`, `review`, `trace`.
 
@@ -2072,7 +2262,9 @@ only: over MCP the identity is always the server's own.
 A claim protects work in progress. It ends when the task leaves `in_progress`,
 when the session it was made for is closed, and when its lease expires. Only
 an expired lease changes the status, and only of an `in_progress` task, which
-goes back to `todo`: a task that waits in `review` or `blocked` stays there. Over
+goes back to `todo`: a task that waits in `review` or `blocked` stays there.
+`handoff_dashboard` ends expired claims of the calling project only; those of the other
+projects it lists are shown as expired, and nothing is written there. Over
 MCP a claim belongs to the caller's active session in this worktree, if there is
 exactly one. A session saved from the CLI has no owner, so there a claim ends
 with a session only when `--session-id` names it. A claim made for a closed

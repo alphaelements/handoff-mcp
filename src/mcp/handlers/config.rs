@@ -529,7 +529,7 @@ pub fn handle_update(ctx: &HandlerContext, arguments: &Value) -> Result<String> 
             validate_roadmap(&rendered)?;
         }
         if updates.keys().any(|k| is_section_key(k, COMMANDS_SECTION)) {
-            validate_commands(&rendered)?;
+            applied.extend(validate_commands(&rendered)?);
         }
         if updates
             .keys()
@@ -694,15 +694,18 @@ const COMMANDS_SECTION: &str = "commands";
 /// whole `config.toml` unreadable for every other tool. Only the section
 /// itself is looked at, and only when the update writes it, so a bad value
 /// elsewhere never blocks setting a command.
-fn validate_commands(rendered: &str) -> Result<()> {
+///
+/// Returns warnings about `test_scoped` and `env`, which only
+/// `handoff-mcp verify` reads: a wrong value harms nothing else.
+fn validate_commands(rendered: &str) -> Result<Vec<String>> {
     let invalid = |e: &dyn std::fmt::Display| anyhow::anyhow!("invalid [{COMMANDS_SECTION}]: {e}");
     let root: toml::Value = toml::from_str(rendered).map_err(|e| invalid(&e))?;
     match root.get(COMMANDS_SECTION) {
-        None => Ok(()),
+        None => Ok(Vec::new()),
         Some(section) => section
             .clone()
             .try_into::<CommandsConfig>()
-            .map(|_| ())
+            .map(|commands| crate::verify::plan::config_warnings(&commands))
             .map_err(|e| invalid(&format!("every command must be a string ({e})"))),
     }
 }
